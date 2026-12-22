@@ -13379,6 +13379,30 @@ fn a_v40_store_tolerates_malformed_repository_json() {
         binding.is_none(),
         "the malformed binding row is skipped by the change_binding fallback"
     );
+    let bound = store
+        .transact(|tx| tx.works_bound_to_change(&repo, "cr-malformed"))
+        .unwrap();
+    assert!(
+        bound.is_empty(),
+        "the malformed works.change_binding row is skipped by works_bound_to_change"
+    );
+    let bindings = store
+        .transact(|tx| tx.change_bindings_for_work(&dead_work))
+        .unwrap();
+    assert_eq!(
+        bindings.len(),
+        1,
+        "the malformed change_bindings row is skipped by change_bindings_for_work"
+    );
+    assert_eq!(bindings[0].change_request, "cr-malformed");
+    let latest = store
+        .transact(|tx| tx.change_binding_for_work(&dead_work))
+        .unwrap()
+        .expect("the valid binding row decodes");
+    assert_eq!(
+        latest.change_request, "cr-malformed",
+        "the malformed newer row is skipped by change_binding_for_work"
+    );
     drop(store);
     let conn = rusqlite::Connection::open(&db).unwrap();
     let version: i64 = conn
@@ -13439,6 +13463,14 @@ fn a_store_skips_structurally_invalid_repository_json_rows() {
             [],
         )
         .unwrap();
+        conn.execute(
+            "UPDATE works SET change_binding=?1 WHERE id=?2",
+            rusqlite::params![
+                "{\"change\":{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"change_request\":\"cr-missing-host\"}}",
+                &work.0
+            ],
+        )
+        .unwrap();
     }
     let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
     let repo = RepositoryRef::new(
@@ -13461,6 +13493,85 @@ fn a_store_skips_structurally_invalid_repository_json_rows() {
             "the structurally invalid arm row is skipped: {change_request}"
         );
     }
+    let bound = store
+        .transact(|tx| tx.works_bound_to_change(&repo, "cr-missing-host"))
+        .unwrap();
+    assert!(
+        bound.is_empty(),
+        "the structurally invalid works.change_binding row is skipped"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: a malformed legacy change_bindings row must not
+/// make `change_bindings_for_work` fail during a terminal settle — the
+/// wait predicate skips it and still opens the execution-less marker.
+#[test]
+fn a_settle_skips_malformed_change_binding_rows() {
+    let root = temp_root("settle-malformed-change-binding");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-settle-bad"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('not-json', 'cr-bad-1', ?1, 'lane', 1)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"repository\":\"local-repo\"}', 'cr-bad-2', ?1, 'lane', 2)",
+            [&work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-settle-bad-cancel",
+            CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles despite the malformed binding rows: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the malformed binding rows are skipped, so the wait marker opens"
+    );
+    let bindings = store
+        .transact(|tx| tx.change_bindings_for_work(&work))
+        .unwrap();
+    assert!(bindings.is_empty(), "malformed rows are skipped");
+    let latest = store
+        .transact(|tx| tx.change_binding_for_work(&work))
+        .unwrap();
+    assert!(latest.is_none(), "malformed rows are skipped");
     drop(store);
     let _ = std::fs::remove_dir_all(&root);
 }

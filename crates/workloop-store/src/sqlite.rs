@@ -4319,11 +4319,15 @@ impl ReadView for Tx<'_> {
         // spelling that deserializes to the canonical ref, so the whole
         // `$.change.repository` JSON text must not be compared — the
         // caller confirms the exact (canonicalized) change equality.
-        self.query_all(
+        // A malformed legacy adoption record is skipped rather than
+        // aborting the arm's wait-linkage re-check.
+        self.query_all_skipping_row_errors(
             &format!(
                 "SELECT {WORK_COLS} FROM works \
-                      WHERE json_extract(change_binding, '$.change.repository.repository') = ?1 \
-                        AND json_extract(change_binding, '$.change.change_request') = ?2 \
+                      WHERE json_extract(CASE WHEN json_valid(change_binding) \
+                          THEN change_binding END, '$.change.repository.repository') = ?1 \
+                        AND json_extract(CASE WHEN json_valid(change_binding) \
+                          THEN change_binding END, '$.change.change_request') = ?2 \
                       ORDER BY created_seq"
             ),
             params![repository.repository.as_str(), change_request],
@@ -5000,18 +5004,19 @@ impl ReadView for Tx<'_> {
         &self,
         work_id: &WorkId,
     ) -> Result<Option<ChangeBinding>, StoreError> {
-        self.query_opt(
+        let mut bindings = self.query_all_skipping_row_errors(
             &format!(
                 "SELECT {BINDING_COLS} FROM change_bindings \
-                 WHERE work_id=?1 ORDER BY recorded_seq DESC LIMIT 1"
+                 WHERE work_id=?1 ORDER BY recorded_seq DESC"
             ),
             params![work_id.0],
             binding_from_row,
-        )
+        )?;
+        Ok(bindings.drain(..).next())
     }
 
     fn change_bindings_for_work(&self, work_id: &WorkId) -> Result<Vec<ChangeBinding>, StoreError> {
-        self.query_all(
+        self.query_all_skipping_row_errors(
             &format!(
                 "SELECT {BINDING_COLS} FROM change_bindings \
                  WHERE work_id=?1 ORDER BY recorded_seq"

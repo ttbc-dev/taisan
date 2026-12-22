@@ -36,7 +36,7 @@ use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::store::*;
-use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
+use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -1622,6 +1622,247 @@ fn a_cross_host_repository_id_collision_is_not_linked() {
     assert!(
         arm.is_none(),
         "same repository id on another host is not an open-arm match"
+    );
+}
+
+/// #831: an applied `open_change_request` receipt writes the durable
+/// binding that links a previously-unbound open arm to the Work. That
+/// binding write must re-evaluate the Work's execution-less wait marker
+/// so a marker opened at terminal settle closes and folds — the open
+/// arm is now a durable machinery continuation.
+#[test]
+fn an_applied_open_receipt_binding_closes_the_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-open-bind-wait");
+    let owned = change("cr-open-bind-wait", 14);
+    // An open arm on a change with no binding to the Work yet.
+    insert_arm(
+        &store,
+        arm_row("arm-open-bind", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-open-bind-wait-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the unbound arm does not hold the wait — the marker opens"
+    );
+
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open-bind".into(),
+                    work_id: work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-open-bind".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    let binding = store
+        .transact(|tx| tx.change_binding(&owned.repository, "cr-open-bind-wait"))
+        .unwrap()
+        .expect("the applied receipt writes the binding");
+    assert_eq!(binding.work_id, work);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the binding links the open arm — the wait marker closes"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 100,
+        "the closed span folds into recorded human-decision waiting"
+    );
+}
+
+/// #831: an applied open receipt whose observation time predates the
+/// marker's anchor must not fold a negative wait span — the fold
+/// clamps the non-positive span to zero and still closes the marker.
+#[test]
+fn an_applied_open_receipt_with_earlier_observation_time_does_not_fold_negative_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-open-bind-early");
+    let owned = change("cr-open-bind-early", 15);
+    insert_arm(
+        &store,
+        arm_row(
+            "arm-open-bind-early",
+            &owned,
+            &rev("h-1"),
+            ArmState::Pending,
+        ),
+    );
+    let cancel_at = NOW + 100;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-open-bind-early-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        cancel_at,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(cancel_at),
+        "the marker anchors at the terminal settle"
+    );
+
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open-bind-early".into(),
+                    work_id: work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    let earlier = NOW + 50;
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-open-bind-early".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: earlier,
+        },
+        earlier,
+    )
+    .unwrap();
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the binding links the open arm — the wait marker closes"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 0,
+        "an observation time before the marker anchor folds zero, never negative"
     );
 }
 

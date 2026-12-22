@@ -7919,7 +7919,7 @@ fn reconcile_intent(
     authenticated_actor: Option<HostActorRef>,
     status: HostActionStatus,
     effects: Vec<NormalizedEffectFact>,
-    _now: i64,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let Some(intent) = tx
         .action_intents()?
@@ -8028,6 +8028,7 @@ fn reconcile_intent(
     // change binding exists (review-arming.md §4 `change_binding`):
     // deferred arms gated on binding proof re-resolve on this write.
     if applied && matches!(intent.action, HostAction::OpenChangeRequest { .. }) {
+        let mut wrote_binding = false;
         for e in &effects {
             if let NormalizedEffectFact::ChangeOpened {
                 change,
@@ -8053,7 +8054,15 @@ fn reconcile_intent(
                     },
                     expected_seq: expected,
                 })?;
+                wrote_binding = true;
             }
+        }
+        if wrote_binding {
+            // The fresh binding can link an already-open review arm to
+            // the Work: re-evaluate the execution-less wait so a marker
+            // opened at terminal settle closes (and folds) now that the
+            // arm is a durable machinery continuation (#831).
+            settle_wait(tx, &intent.work_id, None, None, now_unix_seconds)?;
         }
     }
     Ok(())
