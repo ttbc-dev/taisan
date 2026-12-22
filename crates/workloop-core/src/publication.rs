@@ -23,6 +23,7 @@ use crate::identity::{
 };
 use crate::observation::{HostActionStatus, ObservationFact};
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
+use crate::text::forges_line_shape;
 use crate::work::WorkloopConfig;
 
 /// The verdict class an obligation publishes. The stored tag is the
@@ -190,45 +191,6 @@ fn publication_id(
 const MAX_LISTED_FINDINGS: usize = 20;
 const MAX_FINDING_FIELD_CHARS: usize = 200;
 const MAX_FINDINGS_BLOCK_BYTES: usize = 4000;
-
-/// Whether a character can forge the line shape or display order of a
-/// finding field meant to render as a single line of untrusted text.
-/// `is_control` covers `Cc` only — the `Zl`/`Zp` separators a renderer
-/// honors as line breaks and the `Cf` format controls (ZWSP/ZWJ family,
-/// bidi marks, embeddings and isolates, deprecated format characters,
-/// tag characters, BOM, soft hyphen, invisible operators) all pass
-/// through it; the ranges below are the Unicode 16 `Cf` table plus the
-/// two separators — anything assigned to either collapses to a space,
-/// never rendered raw (same table as `forges_line_shape` in
-/// `workloop-exec/src/adapter.rs`, #580).
-fn forges_line_shape(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{2028}' | '\u{2029}'
-                | '\u{00AD}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08E2}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{110BD}'
-                | '\u{110CD}'
-                | '\u{13430}'..='\u{1345F}'
-                | '\u{1BCA0}'..='\u{1BCA3}'
-                | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0001}'
-                | '\u{E0020}'..='\u{E007F}'
-        )
-}
 
 /// Render one finding field as a single plain-text line: control and
 /// format characters (newlines, bidi/invisible controls included)
@@ -1256,17 +1218,20 @@ mod tests {
         let body = artifact_body(&p, &findings);
         assert!(body.contains("&amp;lt;br&amp;gt; &amp;amp; &amp;#\u{200B}10;"));
         // Bidi overrides and invisible format characters can reorder or
-        // hide rendered text; they collapse to spaces like Cc.
+        // hide rendered text; they collapse to spaces like Cc — the
+        // Khmer inherent vowels U+17B4/U+17B5 are Cf too (Unicode 16).
         let findings = vec![occurrence(
             None,
             None,
-            Some("safe\u{202E}forged\u{202C}text\u{200B}hid\u{FEFF}den\u{00AD}"),
+            Some(
+                "safe\u{202E}forged\u{202C}text\u{200B}hid\u{FEFF}den\u{00AD}kh\u{17B4}m\u{17B5}er",
+            ),
         )];
         let body = artifact_body(&p, &findings);
         let start = body.lines().position(|l| l == "findings:").unwrap();
         assert_eq!(
             body.lines().nth(start + 1).unwrap(),
-            "- [unspecified] (no position): safe forged text hid den"
+            "- [unspecified] (no position): safe forged text hid den kh m er"
         );
     }
 
