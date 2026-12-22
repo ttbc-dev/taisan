@@ -2828,8 +2828,10 @@ fn run_check(cli: &Cli, probe: bool) -> i32 {
             options.verification_cache_paths = boundary.cache_paths;
             // The record's capability floor is check's runtime
             // counterpart (#837): stage 1 reconciles it against the
-            // profile's [capabilities.required] and stage 8 probes the
-            // union the launch gate composes.
+            // profile's [capabilities.required] and stage 8 asks the
+            // structural floor ∪ both configured floors (equal to the
+            // launch gate's union for a review/discussion role the
+            // record keys, stricter when it does not key the role).
             options.capabilities_required = Some(installation.capabilities_required.clone());
         }
         Ok(None) => {}

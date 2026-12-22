@@ -156,3 +156,28 @@ No new credential, mount, env, or file-write surface is introduced by
 this round: `clear_probe_readiness` writes only the installation-owned
 config under the existing atomic publish path, and the new diagnostics
 name roles, capabilities, and config keys only.
+
+## Follow-up round — shadow verdict 4f527fe441d0 (e6295c5b06f0)
+
+Two documentation findings; both fixed with no behavior change:
+
+- **docs — stage-8 probe union overstated launch-gate parity**
+  (installation-config.md stage 8, required-capability-reconciliation
+  D-3, and the code doc comments that repeated the claim in
+  preflight.rs / identity.rs / main.rs / supervisor.rs). **Defect;
+  fixed.** The probe asks the structural floor ∪ the profile's
+  `[capabilities.required].<role>` ∪ the record's
+  `capabilities_required.<role>`, while the launch gate composes the
+  structural floor ∪ the record floor only, and only for the lanes
+  with a launch-side floor consumer (`review`/`discussion`). The two
+  agree for a `review`/`discussion` role the record keys (stage 1
+  requires the two configured floors to agree there) and differ when
+  the record omits a role's floor entry: the probe is then stricter
+  than dispatch. The text now says so.
+  Behavior (probe_question_set) is unchanged.
+- **docs — U7.4 evidence date stale** (evidence/u7.4.md). **Defect;
+  fixed.** The "Evidence recorded (UTC)" row kept the superseded
+  2026-12-16 initial capture date while the record cites #837
+  fix-round commits and #837 readiness-gate transcripts; it now
+  records 2026-12-21 (the readiness-gate re-capture, matching the
+  #837 incident date) and notes the initial capture date.

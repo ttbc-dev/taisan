@@ -1501,7 +1501,9 @@ pub struct Supervisor<P: ProcessControlPort> {
 // The structural permission floor a Review-role launch must prove
 // on the bound repository before its Invocation exists (#321) is
 // `workloop_core::identity::REVIEW_LANE_STRUCTURAL_FLOOR` — the
-// single source `check --probe` composes the same union from (#837).
+// single source `check --probe` composes its question set from
+// (#837; the probe adds both configured floors, which equals this
+// launch gate's union for a review/discussion role the record keys).
 // `inline_comment` is deliberately absent from it: `post_inline_comment`
 // has no `HostAction` variant (host-conformance HC-OPT-04), so no
 // adapter can implement it and no lane effect can mint it — asking

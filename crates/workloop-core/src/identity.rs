@@ -409,8 +409,13 @@ impl HostCapability {
 /// the review threads. The launch gate composes this set with the
 /// deployment's configured `capabilities_required.<role>` floor — a
 /// deployment extends its requirement, never weakens what the lane's
-/// effects need. `check --probe` asks the same union so a passing
-/// probe proves exactly what dispatch will demand (#837).
+/// effects need. `check --probe` asks this set ∪ the profile's
+/// `[capabilities.required].<role>` ∪ the record's
+/// `capabilities_required.<role>`: equal to the launch gate's union
+/// for a `review`/`discussion` role the record keys (stage 1 requires
+/// the two configured floors to agree there), stricter when the
+/// record omits a role's floor entry; no parity applies to
+/// `publication` (no launch-side floor consumer, F-7) (#837).
 ///
 /// `inline_comment` is deliberately absent: `post_inline_comment` has
 /// no `HostAction` variant (host-conformance HC-OPT-04), so no adapter

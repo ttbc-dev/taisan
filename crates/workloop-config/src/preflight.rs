@@ -265,7 +265,9 @@ pub struct CheckOptions<'a> {
     /// (#321), supplied already deserialized because `check` reads only
     /// the profile and the caller owns the record read (#837). Stage 1
     /// reconciles the two floors (`capability.floor_mismatch`) and stage
-    /// 8 probes the union the launch gate actually composes. `None`
+    /// 8 asks the structural floor ∪ both configured floors (equal to
+    /// the launch gate's composition for a review/discussion role the
+    /// record keys; stricter when it does not key the role). `None`
     /// when no record exists — `run` creates a floorless record on
     /// first use, so an absent record is not a divergence.
     pub capabilities_required: Option<BTreeMap<String, Vec<String>>>,
@@ -1727,13 +1729,19 @@ fn wal_store_facts(store_path: &Path, header: &[u8; 100]) -> Result<WalScan, Str
 }
 
 /// The capability question set one bound role's probe read covers
-/// (#837): exactly the union the launch gate composes — the review
-/// lane's structural floor for `review`/`discussion` bindings
-/// (`REVIEW_LANE_STRUCTURAL_FLOOR`, the single source the supervisor
-/// reads) — plus every capability either configured floor declares
-/// (the profile's `[capabilities.required]` and the record's
+/// (#837): the review lane's structural floor for `review`/`discussion`
+/// bindings (`REVIEW_LANE_STRUCTURAL_FLOOR`, the single source the
+/// supervisor reads) plus every capability either configured floor
+/// declares (the profile's `[capabilities.required]` and the record's
 /// `capabilities_required`). `publication` composes no structural
-/// floor; its configured floors alone are asked.
+/// floor; its configured floors alone are asked. For a `review`/
+/// `discussion` role the record keys, stage 1 requires the profile and
+/// record floors to agree, so this set equals the launch gate's
+/// composition (structural floor ∪ the record's
+/// `capabilities_required.<role>`); when the record omits a role's
+/// floor entry the launch gate composes the structural floor only and
+/// the probe's profile floor is stricter than dispatch. `publication`
+/// has no launch-side floor consumer (F-7), so no parity applies there.
 fn probe_question_set(
     role_name: &str,
     required: &RequiredCapabilities,

@@ -138,11 +138,22 @@ non-empty profile floor, rather than passing as an absent entry.
 
 ### D-3 — Stage-8 question set parity
 
-The probe asks, per bound role, the union the launch gate will demand:
-the structural floor (`review`/`discussion` only) ∪ the profile's
-`required.<role>` ∪ the record's `capabilities_required.<role>`.
-`publication` composes no structural floor — its launch-side check is
-the submit gate's fixed work-requirement set (F-7).
+The probe asks, per bound role, the structural floor (`review`/`discussion`
+only) ∪ the profile's `required.<role>` ∪ the record's
+`capabilities_required.<role>`. The launch gate composes the structural
+floor ∪ the record's `capabilities_required.<role>` only, and only for
+the lanes that have a launch-side floor consumer (`review`,
+`discussion`). The two agree for a `review`/`discussion` role the
+record keys — stage 1 requires the profile floor and the record floor
+to agree there (D-2) — and differ when the record omits a role's floor
+entry: the launch gate composes the structural floor only while the
+probe still asks the profile's declared floor. The probe is then
+stricter than dispatch, so a probe can hold readiness on a
+profile-declared requirement the launch gate does not compose.
+`publication` composes no structural floor and has no launch-side
+floor consumer — its launch-side check is the submit gate's fixed
+work-requirement set (F-7), so the parity statement does not apply to
+it.
 
 ### D-4 — Per-role, per-capability, per-axis collection
 
