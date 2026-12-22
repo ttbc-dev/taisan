@@ -1582,6 +1582,126 @@ fn conflict_repair_dispatch_binds_the_reported_pair() {
     );
 }
 
+/// #848: a conflict-repair launch whose source mirror lacks the bound
+/// target refreshes from the mirror's origin once and launches without
+/// operator fetch + resume.
+#[test]
+fn a_conflict_repair_launches_after_refreshing_a_stale_source_mirror() {
+    let root = tmp_root("v2-conflict-target-refresh");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let origin = root.join("origin");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            src.to_str().unwrap(),
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    std::fs::write(origin.join("target.txt"), "target").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "post-merge target"]);
+    let target = git(&origin, &["rev-parse", "HEAD"]);
+    git(&src, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    let present = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&src)
+        .args(["cat-file", "-t", &target])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    assert!(!present, "fixture: target must be absent from the mirror");
+
+    let (w, e, rid0) = admit(&store, "v2-conflict-target-refresh", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let lo = layout(&root);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&lo, &src, &artifact_id, &produced);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_conflict_request(&store, &w, &e, &rid1, &produced, &target);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = launch_refusals(&store, &w);
+    assert!(refusals.is_empty(), "launch is not refused: {refusals:?}");
+    let invocation = invocation_for(&store, &rid1).expect("invocation recorded");
+    assert_ne!(
+        invocation.state,
+        InvocationState::Abandoned,
+        "the refreshed launch proceeds past preparation"
+    );
+    let ws = sup.workspace_of(&w);
+    assert_eq!(
+        git(&ws, &["cat-file", "-t", &target]),
+        "commit",
+        "the launched workspace carries the refreshed conflict target"
+    );
+}
+
+/// #848: when the stale mirror's refresh cannot bring the bound
+/// conflict target in, the existing fail-closed path is preserved —
+/// the launch is refused with the exact missing-base detail, no
+/// workspace is created, and the LaunchRefused fact still parks the
+/// Execution in the operator `paused_judgment` repair pause.
+#[test]
+fn a_conflict_repair_with_an_unrefreshable_target_pauses_with_the_existing_refusal() {
+    let root = tmp_root("v2-conflict-target-missing");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-conflict-target-missing", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let lo = layout(&root);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&lo, &src, &artifact_id, &produced);
+    // A configured origin whose path does not exist: the bounded
+    // refresh attempts and fails, leaving the refusal unchanged.
+    let missing_origin = root.join("no-such-origin");
+    git(
+        &src,
+        &["remote", "add", "origin", missing_origin.to_str().unwrap()],
+    );
+    let target_revision = "1".repeat(40);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_conflict_request(&store, &w, &e, &rid1, &produced, &target_revision);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid1).expect("invocation recorded");
+    assert_eq!(invocation.state, InvocationState::Abandoned);
+    let refusals = launch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0],
+        "workspace preparation refused: missing base: conflict target is not present in the source"
+    );
+    assert!(
+        !sup.workspace_of(&w).exists(),
+        "a refused preparation creates no workspace"
+    );
+
+    let launch_fact = store
+        .transact(|tx| tx.observations_for_work(&w))
+        .unwrap()
+        .into_iter()
+        .find(|o| matches!(o.fact, ObservationFact::LaunchRefused { .. }))
+        .expect("LaunchRefused observation recorded");
+    handle_observation(&store, &config(), &launch_fact, NOW).unwrap();
+    let paused = execution(&store, &e);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some("repair: launch refused before spawn")
+    );
+}
+
 fn insert_conflict_request(
     store: &SqliteStore,
     work_id: &WorkId,
