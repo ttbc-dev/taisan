@@ -2647,6 +2647,7 @@ fn declared_capabilities_are_backed_by_the_transport_surface() {
         "thread_reply",
         "thread_resolve",
         "mark_ready",
+        "comment_read",
     ] {
         assert!(
             declared.contains(&name),
@@ -2695,6 +2696,23 @@ fn declared_capabilities_are_backed_by_the_transport_surface() {
         Some(Some(false)),
         "the remote reports the change ready"
     );
+    // `comment_read` is backed by a concrete typed read: the transport
+    // returns the stored comment rows scoped to the change request.
+    adapter.client_mut().seed_issue_comment(
+        &repo(),
+        change.change_request.as_str(),
+        "c-read-1",
+        "discussion body",
+        "commenter",
+    );
+    let comments = adapter
+        .client_mut()
+        .issue_comments(&repo(), &change.change_request)
+        .unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].comment_id, "c-read-1");
+    assert_eq!(comments[0].body, "discussion body");
+    assert_eq!(comments[0].author, "commenter");
 }
 
 /// A head-bound review feedback write applies: the remote binds the

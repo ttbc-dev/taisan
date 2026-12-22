@@ -53,8 +53,8 @@ use workloop_core::observation::{CheckConclusion, IssueState};
 
 use crate::api::{
     ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteCheckRun,
-    RemoteComment, RemoteIssue, RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread,
-    RemoteThreadComment, RemoteThreadOwner, RepositoryPermissions,
+    RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview, RemoteReviewFinding,
+    RemoteReviewThread, RemoteThreadComment, RemoteThreadOwner, RepositoryPermissions,
 };
 use crate::credential::{AccessLevel, CredentialError, InstallationAssertion, ResolvedCredential};
 
@@ -1105,9 +1105,9 @@ impl GhCliApi {
     /// Every issue comment on the pull request behind `change_id`,
     /// paginated through the same read `find_comment` uses — a
     /// uniqueness check needs the whole comment stream, not the
-    /// first marker hit. Returns the raw comment payloads; callers
-    /// read `body`/`id` themselves.
-    pub fn issue_comments(
+    /// first marker hit. Returns the raw comment payloads; the typed
+    /// `GitHubApi::issue_comments` row maps them.
+    fn issue_comment_pages(
         &mut self,
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
@@ -1904,6 +1904,39 @@ impl GitHubApi for GhCliApi {
         })
     }
 
+    fn issue_comments(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<Vec<RemoteIssueComment>, ApiError> {
+        let pages = self.issue_comment_pages(repository, change_id)?;
+        pages
+            .iter()
+            .map(|comment| {
+                let comment_id = comment
+                    .get("id")
+                    .and_then(|id| id.as_u64())
+                    .map(|id| id.to_string())
+                    .ok_or_else(|| ApiError::Unknown {
+                        reason: "issue comment response missing numeric id".into(),
+                    })?;
+                Ok(RemoteIssueComment {
+                    comment_id,
+                    body: comment
+                        .get("body")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    author: comment
+                        .pointer("/user/login")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+            })
+            .collect()
+    }
+
     fn find_comment(
         &mut self,
         repository: &RepositoryRef,
@@ -1911,15 +1944,13 @@ impl GitHubApi for GhCliApi {
         marker: &str,
         author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError> {
-        let slug = Self::slug(repository)?;
         if !valid_marker(marker) {
             return Err(ApiError::Refused {
                 reason: format!("invalid comment marker: {marker:?}"),
             });
         }
-        let number = self.pull_number(repository, change_id)?;
         let envelope = marker_envelope(marker);
-        let comments = self.api_pages(&format!("repos/{slug}/issues/{number}/comments"), &[])?;
+        let comments = self.issue_comment_pages(repository, change_id)?;
         Ok(comments
             .iter()
             .find(|comment| {

@@ -339,6 +339,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             "change_request_read",
             "change_request_update",
             "comment_create",
+            "comment_read",
             "checks_read",
             "review_findings_read",
             "issue_read",

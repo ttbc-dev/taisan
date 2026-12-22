@@ -39,6 +39,8 @@ use workloop_core::work::{
     IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
 };
 
+use crate::api::RemoteIssueComment;
+
 /// One project (repository) on this host instance: an independent
 /// numbering, branch, and merge-request namespace.
 #[derive(Debug, Default)]
@@ -86,6 +88,10 @@ pub struct GitlabFixture {
     bound_host: HostInstanceId,
     /// `repository` (host-scoped identity string) → project state.
     projects: BTreeMap<String, Project>,
+    /// Seeded issue comments keyed by `(repository, change_request)` —
+    /// the typed `comment_read` surface, scoped like the host's own
+    /// repository/IID namespace.
+    seeded_comments: BTreeMap<(String, String), Vec<RemoteIssueComment>>,
     /// The write history, for test assertions.
     applied: Vec<String>,
 }
@@ -108,8 +114,57 @@ impl GitlabFixture {
         Self {
             bound_host,
             projects: BTreeMap::new(),
+            seeded_comments: BTreeMap::new(),
             applied: Vec::new(),
         }
+    }
+
+    /// Test control: seed one issue comment for the typed
+    /// `comment_read` surface, keyed by scoped `(repository,
+    /// change_request)` identity.
+    pub fn seed_comment(
+        &mut self,
+        change: &ChangeRequestRef,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        self.seeded_comments
+            .entry((
+                change.repository.to_string(),
+                change.change_request.as_str().to_string(),
+            ))
+            .or_default()
+            .push(RemoteIssueComment {
+                comment_id: comment_id.to_string(),
+                body: body.to_string(),
+                author: author.to_string(),
+            });
+    }
+
+    /// The typed issue-comment read for `change` — notes already posted
+    /// to the merge request plus any seeded comments, scoped by
+    /// repository and change-request identity.
+    pub fn comment_read(&self, change: &ChangeRequestRef) -> Vec<RemoteIssueComment> {
+        let repository = change.repository.to_string();
+        let change_id = change.change_request.as_str().to_string();
+        let mut out = self
+            .seeded_comments
+            .get(&(repository.clone(), change_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(mr) = self
+            .projects
+            .get(&repository)
+            .and_then(|project| project.merge_requests.get(&change_id))
+        {
+            out.extend(mr.notes.iter().map(|note| RemoteIssueComment {
+                comment_id: note.comment_id.clone(),
+                body: note.body.clone(),
+                author: note.actor.actor.as_str().to_string(),
+            }));
+        }
+        out
     }
 
     /// The capability set this fixture declares: the full baseline
@@ -125,6 +180,7 @@ impl GitlabFixture {
             "change_request_read",
             "change_request_update",
             "comment_create",
+            "comment_read",
             "checks_read",
             "review_findings_read",
         ]
