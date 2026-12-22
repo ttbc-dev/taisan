@@ -191,21 +191,76 @@ const MAX_LISTED_FINDINGS: usize = 20;
 const MAX_FINDING_FIELD_CHARS: usize = 200;
 const MAX_FINDINGS_BLOCK_BYTES: usize = 4000;
 
-/// Render one finding field as a single plain-text line: control
-/// characters (newlines included) collapse to spaces, and HTML comment
-/// delimiters are neutralized so finding text can neither break the
-/// one-line-per-finding format nor spoof the artifact's own
-/// `<!-- wl-review-verdict-... -->` marker envelope.
+/// Whether a character can forge the line shape or display order of a
+/// finding field meant to render as a single line of untrusted text.
+/// `is_control` covers `Cc` only — the `Zl`/`Zp` separators a renderer
+/// honors as line breaks and the `Cf` format controls (ZWSP/ZWJ family,
+/// bidi marks, embeddings and isolates, deprecated format characters,
+/// tag characters, BOM, soft hyphen, invisible operators) all pass
+/// through it; the ranges below are the Unicode 16 `Cf` table plus the
+/// two separators — anything assigned to either collapses to a space,
+/// never rendered raw (same table as `forges_line_shape` in
+/// `workloop-exec/src/adapter.rs`, #580).
+fn forges_line_shape(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}'
+                | '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1345F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+}
+
+/// Render one finding field as a single plain-text line: control and
+/// format characters (newlines, bidi/invisible controls included)
+/// collapse to spaces; `&`, `<`, `>` are entity-escaped so field text
+/// can emit neither HTML entities nor elements — `<br>` and friends
+/// cannot fabricate rendered line breaks and `<!--`/`-->` cannot spoof
+/// the artifact's own `<!-- wl-review-verdict-... -->` marker envelope;
+/// and the ASCII punctuation GFM turns into inline constructs
+/// (emphasis, code spans, links, images, strikethrough, escape
+/// sequences) is backslash-escaped so markup displays literally instead
+/// of formatting the line.
 fn sanitize_finding_field(value: &str) -> String {
     let mut cleaned = String::with_capacity(value.len());
     for ch in value.chars() {
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+        if forges_line_shape(ch) {
             cleaned.push(' ');
-        } else {
-            cleaned.push(ch);
+            continue;
+        }
+        match ch {
+            '&' => cleaned.push_str("&amp;"),
+            '<' => cleaned.push_str("&lt;"),
+            '>' => cleaned.push_str("&gt;"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '~' => {
+                cleaned.push('\\');
+                cleaned.push(ch);
+            }
+            _ => cleaned.push(ch),
         }
     }
-    cleaned.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+    // Collapsed edge characters would leave stray whitespace on the
+    // line — the field contract is a single clean plain-text run.
+    cleaned.trim().to_string()
 }
 
 /// Truncate one field to the per-field char bound, keeping the
@@ -1126,6 +1181,48 @@ mod tests {
         assert_eq!(body.lines().filter(|l| l.starts_with("head: ")).count(), 1);
         assert!(finding_lines[0].contains("&lt;!--"));
         assert!(finding_lines[0].contains("--&gt;"));
+    }
+
+    #[test]
+    fn finding_fields_render_as_plain_text() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("<br>**bold**"),
+            Some("file.rs:1<br>- [critical] forged.rs:9: fake"),
+            Some("x <br> <details>spoof</details> [l](https://evil) `code` **s** _e_ ~~t~~ \\*esc"),
+        )];
+        let body = artifact_body(&p, &findings);
+        // Inline HTML can fabricate rendered line breaks or elements —
+        // every HTML metacharacter is entity-escaped.
+        assert!(!body.contains('<'));
+        assert!(!body.contains('>'));
+        assert!(body.contains("&lt;br&gt;"));
+        assert!(body.contains("&lt;details&gt;spoof&lt;/details&gt;"));
+        // GFM inline constructs are backslash-escaped so markup renders
+        // as literal text instead of active formatting.
+        assert!(body.contains("\\[l\\](https://evil)"));
+        assert!(body.contains("\\`code\\`"));
+        assert!(body.contains("\\*\\*s\\*\\*"));
+        assert!(body.contains("\\_e\\_"));
+        assert!(body.contains("\\~\\~t\\~\\~"));
+        assert!(body.contains("\\\\\\*esc"));
+        // A field-authored entity decodes nothing: '&' escapes first.
+        let findings = vec![occurrence(None, None, Some("&lt;br&gt; &amp; &#10;"))];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("&amp;lt;br&amp;gt; &amp;amp; &amp;#10;"));
+        // Bidi overrides and invisible format characters can reorder or
+        // hide rendered text; they collapse to spaces like Cc.
+        let findings = vec![occurrence(
+            None,
+            None,
+            Some("safe\u{202E}forged\u{202C}text\u{200B}hid\u{FEFF}den\u{00AD}"),
+        )];
+        let body = artifact_body(&p, &findings);
+        let start = body.lines().position(|l| l == "findings:").unwrap();
+        assert_eq!(
+            body.lines().nth(start + 1).unwrap(),
+            "- [unspecified] (no position): safe forged text hid den"
+        );
     }
 
     #[test]

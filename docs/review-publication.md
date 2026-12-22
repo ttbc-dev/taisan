@@ -94,11 +94,18 @@ verdict the body also carries a **bounded findings block** (#845):
   `… and N more finding(s) (see taisan store)` naming the omitted
   count;
 - finding text is host/user content rendered as plain text: newlines,
-  control characters, and Unicode line/paragraph separators (U+2028 /
-  U+2029) collapse to spaces, and HTML comment
-  delimiters (`<!--` / `-->`) are neutralized so the only HTML comment
-  the posted comment carries is the obligation's own
-  `<!-- wl-review-verdict-<publication_id> -->` marker envelope.
+  control characters, Unicode line/paragraph separators (U+2028 /
+  U+2029), and the Unicode format (`Cf`) characters — bidi marks,
+  embeddings and isolates, the ZWSP/ZWJ family, tag characters, BOM,
+  soft hyphen — collapse to spaces; `&`, `<`, and `>` are entity-escaped so
+  field text emits neither HTML entities nor elements — inline HTML such
+  as `<br>` cannot fabricate rendered line breaks or elements, and
+  `<!--` / `-->` cannot spoof the obligation's own
+  `<!-- wl-review-verdict-<publication_id> -->` marker envelope; and the
+  ASCII punctuation GFM turns into inline constructs
+  (`\` `` ` `` `*` `_` `[` `]` `~` — emphasis, code spans, links, images,
+  strikethrough, escape sequences) is backslash-escaped so markup
+  displays literally instead of formatting the line.
 
 A `pass` or `inconclusive` verdict body carries no findings block and
 is byte-identical to the pre-#845 rendering. The dedup key

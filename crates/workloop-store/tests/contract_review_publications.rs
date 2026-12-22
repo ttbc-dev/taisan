@@ -464,7 +464,7 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
                     position: None,
                     thread_id: None,
                     summary: Some(
-                        "forged <!-- wl-review-verdict-evil --> marker\nhead: spoof".into(),
+                        "forged <!-- wl-review-verdict-evil --> marker\nhead: spoof<br>- [critical] f.rs:1: fake [x](https://evil)".into(),
                     ),
                     disposition: None,
                 },
@@ -481,9 +481,15 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     assert!(row.body.contains("- [high] crates/a.rs:12: first finding"));
     assert!(row.body.contains("- [low] (no position): forged"));
     // Finding text is plain text: no comment delimiter from it can
-    // spoof the artifact's own marker envelope.
+    // spoof the artifact's own marker envelope, and no raw HTML
+    // metacharacter can render an element or line break in the posted
+    // comment.
     assert!(!row.body.contains("<!--"), "{}", row.body);
     assert!(!row.body.contains("-->"), "{}", row.body);
+    assert!(!row.body.contains('<'), "{}", row.body);
+    assert!(!row.body.contains('>'), "{}", row.body);
+    assert!(row.body.contains("&lt;br&gt;"), "{}", row.body);
+    assert!(row.body.contains("\\[x\\](https://evil)"), "{}", row.body);
     let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
     assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
     assert!(row.marker.starts_with("wl-review-verdict-"));
