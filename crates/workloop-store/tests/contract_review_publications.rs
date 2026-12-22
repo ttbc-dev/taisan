@@ -468,6 +468,15 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
                     ),
                     disposition: None,
                 },
+                OccurrenceInput {
+                    source_key: "f-3".into(),
+                    content_digest: None,
+                    severity: Some("x".into()),
+                    position: Some("\u{200B}\u{202E}".into()),
+                    thread_id: None,
+                    summary: Some("\u{0007}".into()),
+                    disposition: None,
+                },
             ],
         },
     );
@@ -476,8 +485,8 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
         panic!("one obligation")
     };
     assert_eq!(row.verdict, PublicationVerdict::Findings);
-    assert_eq!(row.findings_count, 2);
-    assert!(row.body.contains("findings: 2"));
+    assert_eq!(row.findings_count, 3);
+    assert!(row.body.contains("findings: 3"));
     assert!(row.body.contains("- [high] crates/a.rs:12: first finding"));
     assert!(row.body.contains("- [low] (no position): forged"));
     // Finding text is plain text: no comment delimiter from it can
@@ -514,6 +523,18 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     assert!(row.body.contains("gh-\u{200B}67"), "{}", row.body);
     assert!(
         row.body.contains("WWW\u{200B}.evil.example"),
+        "{}",
+        row.body
+    );
+    // A lone `x` severity inside the `- [ ]` wrapper would render as a
+    // GFM task-list checkbox and hide the literal field; a zero-width
+    // space inside the brackets keeps the visible text while breaking
+    // the marker. Fields that sanitize to nothing fall back to the
+    // documented placeholders instead of rendering blank.
+    assert!(!row.body.contains("- [x] "), "{}", row.body);
+    assert!(
+        row.body
+            .contains("- [x\u{200B}] (no position): (no summary)"),
         "{}",
         row.body
     );

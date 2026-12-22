@@ -315,18 +315,27 @@ fn truncate_finding_field(value: &str) -> String {
 }
 
 /// One finding line: `- [severity] position: summary`, with explicit
-/// placeholders when the occurrence recorded none of the fields.
+/// placeholders when a field records no renderable content.
 fn render_finding_line(finding: &FindingOccurrence) -> String {
+    // The placeholder applies to the effective field value — a field
+    // that sanitizes to nothing recorded no renderable content.
     let field = |value: Option<&str>, placeholder: &str| {
         value
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
             .map(truncate_finding_field)
+            .filter(|v| !v.is_empty())
             .unwrap_or_else(|| placeholder.to_string())
     };
     let severity = field(finding.severity.as_deref(), "unspecified");
     let position = field(finding.position.as_deref(), "(no position)");
     let summary = field(finding.summary.as_deref(), "(no summary)");
+    // A lone `x`/`X` severity inside the fixed `- [ ]` wrapper would
+    // render as a GFM task-list checkbox and hide the literal field;
+    // a zero-width space inside the brackets keeps the visible text
+    // while breaking the marker.
+    let severity = match severity.as_str() {
+        "x" | "X" => format!("{severity}\u{200B}"),
+        _ => severity,
+    };
     format!("- [{severity}] {position}: {summary}")
 }
 
@@ -1298,6 +1307,39 @@ mod tests {
         // Non-trigger uses stay literal: no ZWSP inserted where no
         // autolink/mention pattern can form.
         assert!(body.contains("10.0.0.1 x:y"));
+    }
+
+    #[test]
+    fn fields_that_sanitize_to_empty_fall_back_to_placeholders() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        // Fields holding only control/format characters carry no
+        // renderable content, so the documented placeholders apply.
+        let findings = vec![occurrence(
+            Some("\u{202E}\u{200B}"),
+            Some("\u{0007}"),
+            Some("\u{FEFF}\u{00AD}"),
+        )];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("- [unspecified] (no position): (no summary)"));
+        assert!(!body.contains("- [] "));
+        assert!(!body.contains(": \n") && !body.ends_with(": "));
+    }
+
+    #[test]
+    fn an_x_severity_does_not_form_a_task_list_item() {
+        let p = publication(PublicationVerdict::Findings, 2);
+        let findings = vec![
+            occurrence(Some("x"), Some("a.rs:1"), Some("lower severity")),
+            occurrence(Some("X"), Some("b.rs:2"), Some("upper severity")),
+        ];
+        let body = artifact_body(&p, &findings);
+        // `- [x] ` renders as a GFM task-list checkbox and hides the
+        // literal severity; a zero-width space inside the brackets
+        // keeps the visible `[x]` while breaking the marker.
+        assert!(!body.contains("- [x] "));
+        assert!(!body.contains("- [X] "));
+        assert!(body.contains("- [x\u{200B}] a.rs:1: lower severity"));
+        assert!(body.contains("- [X\u{200B}] b.rs:2: upper severity"));
     }
 
     #[test]

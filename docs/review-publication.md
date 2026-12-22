@@ -115,6 +115,13 @@ verdict the body also carries a **bounded findings block** (#845):
   case-insensitively) — keeping the visible text while
   breaking the pattern, so field text can neither link to arbitrary
   URLs or issues nor mention-notify users through the posted comment.
+  A lone `x`/`X` severity inside the fixed `- [ ]` wrapper would render
+  as a GFM task-list checkbox and hide the literal field, so a
+  zero-width space is inserted inside the brackets for that value as
+  well. Each field falls back to its placeholder
+  (`unspecified` / `(no position)` / `(no summary)`) when it carries no
+  renderable content after sanitization — a field containing only
+  control or format characters does not render blank.
 
 A `pass` or `inconclusive` verdict body carries no findings block and
 is byte-identical to the pre-#845 rendering. The dedup key
