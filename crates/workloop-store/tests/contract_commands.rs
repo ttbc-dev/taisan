@@ -13874,6 +13874,293 @@ fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// c2bf772ab077 follow-up: the host-insensitive reads resolve a
+/// pre-unification raw-host `change_bindings` row, but the upsert keyed
+/// its UPDATE/EXISTS on the exact repository JSON text — a write over
+/// the legacy row inserted a second canonical row and left the stale
+/// row's Work linkage live. The upsert must repair the legacy row in
+/// place, converging its stored repository to the canonical spelling
+/// under the `recorded_seq` CAS.
+#[test]
+fn a_change_binding_upsert_repairs_a_raw_host_row() {
+    let root = temp_root("binding-upsert-raw-host");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-upsert-raw"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-raw-bind', ?1, 'lane', 7)",
+            [&work.0],
+        )
+        .unwrap();
+        // A canonical-spelling row for another change: the exact-key
+        // path resolves it and the legacy fallback never runs.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-canon', ?1, 'lane', 3)",
+            [&work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let binding = |seq: i64| workloop_core::arm::ChangeBinding {
+        repository: repo.clone(),
+        change_request: "cr-raw-bind".to_string(),
+        work_id: work.clone(),
+        target_branch: Some("main".to_string()),
+        base: None,
+        target_revision: None,
+        provenance: workloop_core::arm::BindingProvenance::Lane,
+        recorded_seq: seq,
+    };
+    // A stale expected_seq is the same typed conflict as the exact-key
+    // path, and the row is untouched.
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: binding(9),
+                expected_seq: 8,
+            })
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::ConstraintConflict { .. }),
+        "stale recorded_seq conflicts on the legacy row: {err:?}"
+    );
+    // The matching CAS repairs the row in place.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: binding(9),
+                expected_seq: 7,
+            })
+        })
+        .unwrap();
+    let bindings = store
+        .transact(|tx| tx.change_bindings_for_work(&work))
+        .unwrap();
+    let repaired: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.change_request == "cr-raw-bind")
+        .collect();
+    assert_eq!(
+        repaired.len(),
+        1,
+        "the raw row was repaired, not shadowed by a canonical twin"
+    );
+    assert_eq!(repaired[0].recorded_seq, 9);
+    assert_eq!(repaired[0].target_branch.as_deref(), Some("main"));
+    // With a canonical row already present the exact-key path resolves
+    // it: a stale expected_seq conflicts, a matching one updates.
+    let canon_binding = |seq: i64| workloop_core::arm::ChangeBinding {
+        repository: repo.clone(),
+        change_request: "cr-canon".to_string(),
+        ..binding(seq)
+    };
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: canon_binding(4),
+                expected_seq: 7,
+            })
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::ConstraintConflict { .. }),
+        "stale recorded_seq conflicts on the canonical row: {err:?}"
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: canon_binding(4),
+                expected_seq: 3,
+            })
+        })
+        .unwrap();
+    let canon = store
+        .transact(|tx| tx.change_binding(&repo, "cr-canon"))
+        .unwrap()
+        .expect("canonical row present");
+    assert_eq!(canon.recorded_seq, 4);
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let rows: Vec<String> = conn
+        .prepare("SELECT repository FROM change_bindings WHERE change_request='cr-raw-bind'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "one logical binding row per change");
+    assert!(
+        rows[0].contains("\"host\":\"github.com\"") && !rows[0].contains("api.github.com"),
+        "the PK text converged to the canonical spelling: {}",
+        rows[0]
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// c2bf772ab077 follow-up: a `change_bindings` row superseded by a
+/// write under a different repository spelling (a shadow pair the
+/// pre-repair upsert could leave, or a re-bind to another Work) is
+/// stale history — its open-arm linkage cannot hold the superseded
+/// Work's execution-less wait closed. The live row still holds the
+/// bound Work's marker off.
+#[test]
+fn a_stale_binding_row_cannot_hold_the_wait() {
+    let root = temp_root("stale-binding-wait");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let (old_work, _e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-old"), NOW).unwrap(),
+    );
+    let (new_work, _e2) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-new"), NOW).unwrap(),
+    );
+    // The old Work still carries its embedded adoption record for the
+    // change — stale the same way once the live binding names the new
+    // Work.
+    store
+        .transact(|tx| {
+            let mut w = tx.work(&old_work)?.expect("work exists");
+            let expected = w.version;
+            let change_repo = RepositoryRef::new(
+                HostInstanceId::trusted("github.com"),
+                RepositoryId::trusted("local-repo"),
+            );
+            w.change_binding = Some(Box::new(ChangeBinding {
+                change: ChangeRequestRef {
+                    repository: change_repo.clone(),
+                    change_request: ChangeRequestId::trusted("cr-rebound"),
+                    display_number: Some(3),
+                },
+                source_branch: "pr-branch".into(),
+                target_branch: "main".into(),
+                head: CommitRevision::new(change_repo.clone(), "h-1").unwrap(),
+                base: CommitRevision::new(change_repo.clone(), "h-0").unwrap(),
+                adopted_by: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                adopted_seq: 1,
+            }));
+            tx.apply(&Effect::UpdateWork { work: w, expected })
+        })
+        .unwrap();
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // The stale row: raw-host spelling, still naming the old Work.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-rebound', ?1, 'lane', 7)",
+            [&old_work.0],
+        )
+        .unwrap();
+        // The live row: canonical spelling, re-bound to the new Work.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-rebound', ?1, 'lane', 9)",
+            [&new_work.0],
+        )
+        .unwrap();
+        // An open arm on the change — the machinery's continuation for
+        // the live binding, not for the superseded Work.
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-rebound', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-rebound', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    // The superseded Work's marker opens: its stale row cannot hold
+    // the wait closed.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-stale-old-cancel",
+            CommandBody::Cancel {
+                work_id: old_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&old_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the stale binding row does not hold the superseded Work's wait"
+    );
+    // The live-bound Work's marker stays off while its open arm stands.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-stale-new-cancel",
+            CommandBody::Cancel {
+                work_id: new_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&new_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the live binding still holds the bound Work's wait off"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Regression (#704): a v28 store lacks the v31 `executions.resume_note`
 /// and `invocation_requests.resume_note` columns; opening it adds both
 /// inside the idempotent upgrade transaction, stamped rows survive and

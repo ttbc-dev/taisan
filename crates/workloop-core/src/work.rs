@@ -3919,16 +3919,37 @@ fn execution_less_wait_opens(
     }
     if let Some(work) = tx.work(work_id)?
         && let Some(binding) = &work.change_binding
-        && tx
-            .open_arm(
-                &binding.change.repository,
-                binding.change.change_request.as_str(),
-            )?
-            .is_some()
     {
-        return Ok(false);
+        // The embedded adoption record is stale when the change's live
+        // binding row names a different Work — the arm continues that
+        // Work, not this one.
+        let live = tx.change_binding(
+            &binding.change.repository,
+            binding.change.change_request.as_str(),
+        )?;
+        if !live.is_some_and(|b| b.work_id != *work_id)
+            && tx
+                .open_arm(
+                    &binding.change.repository,
+                    binding.change.change_request.as_str(),
+                )?
+                .is_some()
+        {
+            return Ok(false);
+        }
     }
     for binding in tx.change_bindings_for_work(work_id)? {
+        // A row shadowed by the change's live binding (a superseding
+        // write landed under a different repository spelling) is stale
+        // history — it can no longer hold this Work's wait closed.
+        if tx
+            .change_binding(&binding.repository, &binding.change_request)?
+            .is_some_and(|live| {
+                live.recorded_seq != binding.recorded_seq || live.work_id != binding.work_id
+            })
+        {
+            continue;
+        }
         if tx
             .open_arm(&binding.repository, &binding.change_request)?
             .is_some()

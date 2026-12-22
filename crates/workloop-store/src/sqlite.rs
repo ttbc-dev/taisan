@@ -3386,6 +3386,68 @@ fn upsert_change_binding(
             detail: "change_binding recorded_seq conflict".into(),
         });
     }
+    // Pre-unification rows may carry a raw host spelling in the stored
+    // RepositoryRef JSON that the exact key cannot match; resolve the
+    // row host-insensitively the way `change_binding` does and repair
+    // it in place — inserting the canonical key would shadow it with a
+    // second row and leave the stale row's Work linkage live
+    // (`change_bindings_for_work`, #831).
+    let legacy = tx
+        .query_some(
+            &format!(
+                "SELECT {BINDING_COLS} FROM change_bindings \
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?1 \
+                   AND change_request=?2 \
+                 ORDER BY recorded_seq"
+            ),
+            params![
+                binding.repository.repository.as_str(),
+                binding.change_request
+            ],
+            binding_from_row_or_skip,
+        )?
+        .into_iter()
+        .find(|b| b.repository == binding.repository && b.change_request == binding.change_request);
+    if let Some(legacy) = legacy {
+        if legacy.recorded_seq != expected_seq {
+            return Err(StoreError::ConstraintConflict {
+                detail: "change_binding recorded_seq conflict".into(),
+            });
+        }
+        // The stored repository text converges to the canonical
+        // spelling — the row's PK text — so the ledger keeps one row
+        // per change.
+        let n = tx.exec(
+            &format!(
+                "UPDATE change_bindings SET repository=?1, work_id=?3, provenance=?4, \
+                 target_branch=COALESCE(?5, target_branch), \
+                 {revision_columns}, recorded_seq=?8 \
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?10 \
+                   AND change_request=?2 AND recorded_seq=?9"
+            ),
+            params![
+                repo,
+                binding.change_request,
+                binding.work_id.0,
+                tag(&binding.provenance),
+                binding.target_branch,
+                binding.base.as_ref().map(json).transpose()?,
+                binding.target_revision.as_ref().map(json).transpose()?,
+                binding.recorded_seq,
+                expected_seq,
+                binding.repository.repository.as_str(),
+            ],
+        )?;
+        return if n > 0 {
+            Ok(())
+        } else {
+            Err(StoreError::ConstraintConflict {
+                detail: "change_binding recorded_seq conflict".into(),
+            })
+        };
+    }
     tx.exec(
         "INSERT INTO change_bindings (repository, change_request, work_id, \
          target_branch, base, target_revision, provenance, recorded_seq) \
