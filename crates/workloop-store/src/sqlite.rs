@@ -2562,28 +2562,18 @@ impl Tx<'_> {
         rows.collect::<Result<Vec<_>, _>>().map_err(map_err)
     }
 
-    /// Collect rows while skipping per-row decode failures — a
-    /// structurally malformed legacy row (valid JSON but missing a
-    /// required `RepositoryRef` field) must not turn a tolerant
-    /// fallback lookup into an error. SQLite-level failures still
-    /// propagate.
-    fn query_all_skipping_row_errors<T>(
+    /// Collect rows, dropping the `None`s a gating row decoder returns.
+    /// The decoder decides which rows are skippable — only the
+    /// pre-unification malformed-repository class (see
+    /// `repository_decodes`); every other decode failure is corruption
+    /// and propagates.
+    fn query_some<T>(
         &self,
         sql: &str,
         p: impl rusqlite::Params,
-        f: impl FnMut(&rusqlite::Row<'_>) -> Result<T, rusqlite::Error>,
+        f: impl FnMut(&rusqlite::Row<'_>) -> Result<Option<T>, rusqlite::Error>,
     ) -> Result<Vec<T>, StoreError> {
-        let mut stmt = self.tx.prepare(sql).map_err(internal)?;
-        let rows = stmt.query_map(p, f).map_err(map_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            match row {
-                Ok(v) => out.push(v),
-                Err(e @ rusqlite::Error::SqliteFailure(..)) => return Err(map_err(e)),
-                Err(_) => {}
-            }
-        }
-        Ok(out)
+        Ok(self.query_all(sql, p, f)?.into_iter().flatten().collect())
     }
 
     /// The decision a candidate may link: the command row must belong
@@ -3031,6 +3021,44 @@ fn arm_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewArm, rusqlite::Error> {
         armed_request_id: row.get(24)?,
         closed_reason: row.get(25)?,
     })
+}
+
+/// Whether a stored `repository` JSON value deserializes to a
+/// `RepositoryRef`. A row whose repository reference fails to decode is
+/// the pre-unification malformed-legacy class — it can never attribute
+/// to a canonical ref, so no lookup could ever return it; that is the
+/// only row the review-linkage reads may skip. Any other decode failure
+/// on an attributable row is store corruption and propagates.
+fn repository_decodes(raw: &str) -> bool {
+    de_row::<workloop_core::identity::RepositoryRef>(raw).is_ok()
+}
+
+fn work_from_row_or_skip(row: &rusqlite::Row<'_>) -> Result<Option<Work>, rusqlite::Error> {
+    // `works.change_binding` (column 9) is the repository-bearing
+    // field — a stored adoption record that fails to deserialize can
+    // never attribute the Work to a change.
+    if let Some(raw) = row.get::<_, Option<String>>(9)?
+        && de_row::<Box<workloop_core::domain::ChangeBinding>>(&raw).is_err()
+    {
+        return Ok(None);
+    }
+    work_from_row(row).map(Some)
+}
+
+fn binding_from_row_or_skip(
+    row: &rusqlite::Row<'_>,
+) -> Result<Option<ChangeBinding>, rusqlite::Error> {
+    if !repository_decodes(&row.get::<_, String>(0)?) {
+        return Ok(None);
+    }
+    binding_from_row(row).map(Some)
+}
+
+fn arm_from_row_or_skip(row: &rusqlite::Row<'_>) -> Result<Option<ReviewArm>, rusqlite::Error> {
+    if !repository_decodes(&row.get::<_, String>(1)?) {
+        return Ok(None);
+    }
+    arm_from_row(row).map(Some)
 }
 
 fn arm_decision_from_row(row: &rusqlite::Row<'_>) -> Result<ArmDecision, rusqlite::Error> {
@@ -4321,7 +4349,7 @@ impl ReadView for Tx<'_> {
         // caller confirms the exact (canonicalized) change equality.
         // A malformed legacy adoption record is skipped rather than
         // aborting the arm's wait-linkage re-check.
-        self.query_all_skipping_row_errors(
+        self.query_some(
             &format!(
                 "SELECT {WORK_COLS} FROM works \
                       WHERE json_extract(CASE WHEN json_valid(change_binding) \
@@ -4331,7 +4359,7 @@ impl ReadView for Tx<'_> {
                       ORDER BY created_seq"
             ),
             params![repository.repository.as_str(), change_request],
-            work_from_row,
+            work_from_row_or_skip,
         )
     }
 
@@ -4984,7 +5012,7 @@ impl ReadView for Tx<'_> {
         // deserialization, matching works_bound_to_change. `json_valid`
         // only proves syntax, so structurally malformed rows are skipped
         // rather than failing the lookup.
-        let candidates = self.query_all_skipping_row_errors(
+        let candidates = self.query_some(
             &format!(
                 "SELECT {BINDING_COLS} FROM change_bindings \
                  WHERE json_extract(CASE WHEN json_valid(repository) \
@@ -4993,7 +5021,7 @@ impl ReadView for Tx<'_> {
                  ORDER BY recorded_seq"
             ),
             params![repository.repository.as_str(), change_request],
-            binding_from_row,
+            binding_from_row_or_skip,
         )?;
         Ok(candidates
             .into_iter()
@@ -5004,25 +5032,25 @@ impl ReadView for Tx<'_> {
         &self,
         work_id: &WorkId,
     ) -> Result<Option<ChangeBinding>, StoreError> {
-        let mut bindings = self.query_all_skipping_row_errors(
+        let mut bindings = self.query_some(
             &format!(
                 "SELECT {BINDING_COLS} FROM change_bindings \
                  WHERE work_id=?1 ORDER BY recorded_seq DESC"
             ),
             params![work_id.0],
-            binding_from_row,
+            binding_from_row_or_skip,
         )?;
         Ok(bindings.drain(..).next())
     }
 
     fn change_bindings_for_work(&self, work_id: &WorkId) -> Result<Vec<ChangeBinding>, StoreError> {
-        self.query_all_skipping_row_errors(
+        self.query_some(
             &format!(
                 "SELECT {BINDING_COLS} FROM change_bindings \
                  WHERE work_id=?1 ORDER BY recorded_seq"
             ),
             params![work_id.0],
-            binding_from_row,
+            binding_from_row_or_skip,
         )
     }
 
@@ -5031,7 +5059,7 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<ReviewArm>, StoreError> {
-        let exact = self.query_all_skipping_row_errors(
+        if let Some(arm) = self.query_opt(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE repository=?1 AND change_request=?2 \
@@ -5039,8 +5067,7 @@ impl ReadView for Tx<'_> {
             ),
             params![json(repository)?, change_request],
             arm_from_row,
-        )?;
-        if let Some(arm) = exact.into_iter().next() {
+        )? {
             return Ok(Some(arm));
         }
         // Pre-unification rows may carry a raw host spelling in the
@@ -5049,7 +5076,7 @@ impl ReadView for Tx<'_> {
         // deserialization. `json_valid` only proves syntax, so
         // structurally malformed rows are skipped rather than failing
         // the lookup.
-        let candidates = self.query_all_skipping_row_errors(
+        let candidates = self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE json_extract(CASE WHEN json_valid(repository) \
@@ -5059,7 +5086,7 @@ impl ReadView for Tx<'_> {
                  ORDER BY recorded_seq"
             ),
             params![repository.repository.as_str(), change_request],
-            arm_from_row,
+            arm_from_row_or_skip,
         )?;
         Ok(candidates.into_iter().find(|a| {
             a.change.repository == *repository && a.change.change_request.as_str() == change_request
@@ -5071,46 +5098,62 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all_skipping_row_errors(
+        // The same host-insensitive narrowing `open_arm` carries:
+        // pre-unification rows may store a raw host spelling in the
+        // RepositoryRef JSON, so the D7 bound count and coverage
+        // classification narrow on the repository id and confirm the
+        // canonical ref after deserialization — a raw-host row must
+        // not be invisible here.
+        let candidates = self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
-                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?1 \
+                   AND change_request=?2 \
+                 ORDER BY recorded_seq"
             ),
-            params![json(repository)?, change_request],
-            arm_from_row,
-        )
+            params![repository.repository.as_str(), change_request],
+            arm_from_row_or_skip,
+        )?;
+        Ok(candidates
+            .into_iter()
+            .filter(|a| {
+                a.change.repository == *repository
+                    && a.change.change_request.as_str() == change_request
+            })
+            .collect())
     }
 
     fn open_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all_skipping_row_errors(
+        self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE state IN ('pending','deferred') ORDER BY recorded_seq"
             ),
             [],
-            arm_from_row,
+            arm_from_row_or_skip,
         )
     }
 
     fn arms_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all_skipping_row_errors(
+        self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE bound_work_id=?1 ORDER BY recorded_seq"
             ),
             params![work_id.0],
-            arm_from_row,
+            arm_from_row_or_skip,
         )
     }
 
     fn dropped_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all_skipping_row_errors(
+        self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE state='dropped' ORDER BY recorded_seq"
             ),
             [],
-            arm_from_row,
+            arm_from_row_or_skip,
         )
     }
 

@@ -1473,7 +1473,9 @@ pub trait ReadView {
         change_request: &str,
     ) -> Result<Option<crate::arm::ReviewArm>, StoreError>;
     /// Every arm row for the pair, oldest first — bound-hit counting and
-    /// supersede history.
+    /// supersede history. A stored row whose repository JSON carries a
+    /// pre-unification raw host spelling still matches on the
+    /// host-insensitive repository id and canonicalized ref.
     fn arms_for_change(
         &self,
         repository: &crate::identity::RepositoryRef,

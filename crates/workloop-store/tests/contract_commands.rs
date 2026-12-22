@@ -13489,30 +13489,81 @@ fn a_settle_skips_malformed_bound_arm_rows() {
     );
     let arms = store.transact(|tx| tx.arms_for_work(&work)).unwrap();
     assert!(arms.is_empty(), "malformed bound arm rows are skipped");
-    let open = store.transact(|tx| tx.open_arms()).unwrap();
-    assert!(open.is_empty(), "malformed open arm rows are skipped");
     let canonical_repo = RepositoryRef::new(
         HostInstanceId::trusted("github.com"),
         RepositoryId::trusted("local-repo"),
     );
-    let exact = store
-        .transact(|tx| tx.open_arm(&canonical_repo, "cr-bad-exact"))
-        .unwrap();
+    // An attributable row whose other columns are corrupt is store
+    // corruption: it surfaces as an error, never a silent absence.
     assert!(
-        exact.is_none(),
-        "the malformed exact-match open arm row is skipped"
+        store.transact(|tx| tx.open_arms()).is_err(),
+        "the attributable corrupt open arm row errors instead of skipping"
     );
-    let by_change = store
-        .transact(|tx| tx.arms_for_change(&canonical_repo, "cr-bad-exact"))
-        .unwrap();
     assert!(
-        by_change.is_empty(),
-        "the malformed arms_for_change row is skipped"
+        store
+            .transact(|tx| tx.open_arm(&canonical_repo, "cr-bad-exact"))
+            .is_err(),
+        "the exact-match corrupt arm row errors instead of skipping"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.arms_for_change(&canonical_repo, "cr-bad-exact"))
+            .is_err(),
+        "the corrupt arms_for_change row errors instead of skipping"
     );
     let dropped = store.transact(|tx| tx.dropped_arms()).unwrap();
     assert!(
         dropped.is_empty(),
         "the malformed dropped arm row is skipped"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 shadow-review: `arms_for_change` must see the pre-unification
+/// raw-host repository spelling — the same host-insensitive narrowing
+/// `open_arm`/`change_binding`/`works_bound_to_change` carry — or a
+/// legacy `armed` row is invisible to the D7 bound count and coverage.
+#[test]
+fn arms_for_change_matches_raw_host_repository_spelling() {
+    let root = temp_root("arms-for-change-raw-host");
+    let db = root.join("store.db");
+    {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        drop(store);
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-raw-armed', \
+                     '{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-raw-armed', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'webhook', 'armed', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let arms = store
+        .transact(|tx| tx.arms_for_change(&repo, "cr-raw-armed"))
+        .unwrap();
+    assert_eq!(
+        arms.len(),
+        1,
+        "the raw-host arm row is visible to arms_for_change"
+    );
+    assert_eq!(
+        arms[0].state,
+        workloop_core::arm::ArmState::Armed,
+        "the armed raw-host row counts toward the D7 bound"
     );
     drop(store);
     let _ = std::fs::remove_dir_all(&root);
