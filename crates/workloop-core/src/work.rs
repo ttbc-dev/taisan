@@ -11284,16 +11284,21 @@ fn trim_title_punctuation(s: &str) -> &str {
 /// whitespace within the first 70 chars (hard cut at 70 when none
 /// exists) and append `…`.
 fn change_request_title(intent: &str) -> String {
-    let first_line = intent
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
     // Control characters that are not whitespace (ESC, NUL, BEL, …) would
-    // survive `split_whitespace`; flatten them on the selected line only so
-    // the first-line rule stays intact (#702 review FIND-001).
-    let first_line = flatten_line_breaks(first_line);
-    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    // survive `split_whitespace`; flatten each line before deciding whether
+    // it is non-empty, so a line of only control characters is skipped
+    // rather than selected and then blanked (#702 review FIND-001, shadow
+    // review).
+    let collapsed = intent
+        .lines()
+        .map(|line| {
+            flatten_line_breaks(line.trim())
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
     let trimmed = trim_title_punctuation(&collapsed);
     if trimmed.is_empty() {
         return String::new();
@@ -11333,59 +11338,74 @@ fn render_source_line(source: &SourceSnapshot) -> String {
         flatten_line_breaks(&source.content_digest).trim(),
         MAX_SOURCE_FIELD_CHARS,
     );
-    format!("- {repository} issue {issue} @ {revision} (digest {digest})")
+    let line = format!("- {repository} issue {issue} @ {revision} (digest {digest})");
+    truncate_body_bytes(&line, MAX_BODY_ITEM_BYTES).0
 }
 
 /// Render one verification command argv as a single Markdown code
-/// span line.
+/// span line, bounded to `MAX_BODY_ITEM_BYTES` without ever cutting the
+/// closing backtick fence.
 fn render_verification_line(argv: &[String]) -> String {
     let command = argv
         .iter()
         .map(|arg| flatten_line_breaks(arg))
         .collect::<Vec<_>>()
         .join(" ");
-    format!("- {}", markdown_code_span(&command))
+    if command.trim().is_empty() {
+        return "- (empty command)".to_string();
+    }
+    // Shrink the raw command text until its rendered code span fits the
+    // per-item bound: the fence length depends on the longest backtick
+    // run in the text, so a fixed raw cap is not enough.
+    let mut budget = MAX_BODY_ITEM_BYTES / 2;
+    loop {
+        let (bounded, _) = truncate_body_bytes(&command, budget);
+        let line = format!("- {}", markdown_code_span(&bounded));
+        if line.len() <= MAX_BODY_ITEM_BYTES || budget <= 2 {
+            return line;
+        }
+        budget = (budget / 2).max(2);
+    }
 }
 
 /// Render a list section within `max_bytes`, deterministically omitting
-/// trailing items with an explicit truncation note.
+/// trailing items with an explicit truncation note. Items are expected
+/// to be bounded to `MAX_BODY_ITEM_BYTES` already. A list whose items
+/// all fit is rendered whole with no omission note.
 fn render_bounded_list(items: &[String], max_bytes: usize, noun: &str) -> String {
     let note_for = |omitted: usize| format!("- … ({omitted} more {noun} omitted; list truncated)");
-    let bounded: Vec<String> = items
-        .iter()
-        .map(|item| truncate_body_bytes(item, MAX_BODY_ITEM_BYTES).0)
-        .collect();
-    let mut out = String::new();
-    let mut included = 0usize;
-    for (index, item) in bounded.iter().enumerate() {
-        let remaining_after = bounded.len() - index - 1;
-        let reserve = if remaining_after > 0 {
-            note_for(remaining_after).len() + 1
-        } else {
-            0
-        };
-        let separator = usize::from(!out.is_empty());
-        if out.len() + separator + item.len() + reserve > max_bytes {
+    let joined_len = |count: usize| -> usize {
+        items[..count].iter().map(String::len).sum::<usize>() + count.saturating_sub(1)
+    };
+    if joined_len(items.len()) <= max_bytes {
+        return items.join("\n");
+    }
+    // Largest prefix that fits together with the omission note for the
+    // remaining items. Because the note shrinks as fewer items remain
+    // omitted, the prefix length is found by shrinking from the full
+    // list; this never reports an omission when every item would fit.
+    let mut included = items.len();
+    while included > 0 {
+        let omitted = items.len() - included;
+        let note = note_for(omitted);
+        let prefix = joined_len(included);
+        let needed = prefix + usize::from(included > 0) + note.len();
+        if needed <= max_bytes {
             break;
         }
-        if separator == 1 {
-            out.push('\n');
-        }
-        out.push_str(item);
-        included += 1;
+        included -= 1;
     }
-    let omitted = bounded.len() - included;
-    if omitted > 0 {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        let note = note_for(omitted);
-        if out.len() + note.len() <= max_bytes {
-            out.push_str(&note);
-        } else {
-            let room = max_bytes.saturating_sub(out.len());
-            out.push_str(&truncate_body_bytes(&note, room).0);
-        }
+    let omitted = items.len() - included;
+    let mut out = items[..included].join("\n");
+    let note = note_for(omitted);
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    if out.len() + note.len() <= max_bytes {
+        out.push_str(&note);
+    } else {
+        let room = max_bytes.saturating_sub(out.len());
+        out.push_str(&truncate_body_bytes(&note, room).0);
     }
     out
 }
@@ -11431,7 +11451,10 @@ fn change_request_body(work_id: &str, payload: &SpecPayload) -> String {
         let items: Vec<String> = payload
             .required_checks
             .iter()
-            .map(|check| format!("- {}", flatten_line_breaks(check).trim()))
+            .map(|check| {
+                let line = format!("- {}", flatten_line_breaks(check).trim());
+                truncate_body_bytes(&line, MAX_BODY_ITEM_BYTES).0
+            })
             .collect();
         sections.push(format!(
             "## Required checks\n\n{}",
@@ -15713,6 +15736,45 @@ mod lifecycle_tests {
         let title = change_request_title("Fix \u{1b}[31m bug\u{7}\nsecond line");
         assert!(!title.chars().any(char::is_control), "title: {title:?}");
         assert_eq!(title, "Fix [31m bug");
+        // A first line of only control characters is skipped rather than
+        // selected and blanked.
+        assert_eq!(
+            change_request_title("\u{1b}\u{7}\nActual title"),
+            "Actual title"
+        );
+        assert_eq!(change_request_title("\u{1b}\u{7}"), "");
+    }
+
+    #[test]
+    fn change_request_body_bounds_items_without_breaking_code_spans() {
+        let long_command = "x".repeat(1000);
+        let line = render_verification_line(std::slice::from_ref(&long_command));
+        assert!(
+            line.len() <= MAX_BODY_ITEM_BYTES,
+            "line: {} bytes",
+            line.len()
+        );
+        assert!(line.starts_with("- `"), "line: {line}");
+        assert!(line.ends_with('`'), "closing fence intact: {line}");
+        assert_eq!(
+            render_verification_line(&["a".into(), "b".into()]),
+            "- `a b`"
+        );
+        assert_eq!(render_verification_line(&[]), "- (empty command)");
+        let backticks = "`".repeat(400);
+        let fenced = render_verification_line(&[backticks]);
+        assert!(fenced.len() <= MAX_BODY_ITEM_BYTES);
+        let fence = fenced.trim_start_matches("- ");
+        let opening: String = fence.chars().take_while(|c| *c == '`').collect();
+        assert!(fence.ends_with(&opening), "fence closes: {fenced}");
+        // A list that fits exactly renders whole with no omission note.
+        let items: Vec<String> = (0..10)
+            .map(|i| format!("- {i}-{}", "y".repeat(45)))
+            .collect();
+        let rendered = render_bounded_list(&items, 500, "check(s)");
+        assert_eq!(rendered, items.join("\n"));
+        assert!(!rendered.contains("omitted"));
+        assert!(rendered.len() <= 500);
     }
 
     #[test]

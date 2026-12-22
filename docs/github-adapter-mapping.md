@@ -69,7 +69,9 @@ work: <work_id>
   id when no display number exists), recorded `source_revision`, and
   `content_digest`; each field is bounded to 128 characters with `…`,
   and each rendered list item (source, verification command, required
-  check) is bounded to 300 bytes with `…` when longer.
+  check) is bounded to 300 bytes with `…` when longer; a verification
+  command is truncated inside its code span so the closing backtick
+  fence is always preserved.
 - Each `verification_argv` command renders on its own line as a
   CommonMark code span (the fence grows when the command contains
   backticks).

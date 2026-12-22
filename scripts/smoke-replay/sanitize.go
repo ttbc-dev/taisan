@@ -421,6 +421,14 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 		[2]string{url.QueryEscape(branch), "{work_branch_url}"},
 		[2]string{branch, "{work_branch}"},
 	)
+	// The rendered change-request body ends with `work: w-N`; rebind that
+	// work id too so a future capture on another work number still replays
+	// under the coordinator's assigned id.
+	if workID, ok := strings.CutPrefix(branch, "work/"); ok && workID != "" {
+		replacements = append(replacements,
+			[2]string{"work: " + workID, "work: {work_id}"},
+		)
+	}
 	for i := range out.Interactions {
 		for _, pair := range replacements {
 			literal, token := []byte(pair[0]), []byte(pair[1])
