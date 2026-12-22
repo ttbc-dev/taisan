@@ -14017,6 +14017,181 @@ fn a_change_binding_upsert_repairs_a_raw_host_row() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// 3c9619ab89b4 follow-up: a canonical+raw-host shadow pair the
+/// pre-repair upsert left behind converges on the next successful
+/// write — the exact-key UPDATE on the canonical row deletes the raw
+/// sibling so the ledger keeps one logical row per change.
+#[test]
+fn a_change_binding_upsert_converges_a_shadow_pair() {
+    let root = temp_root("binding-upsert-shadow-pair");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-shadow-pair"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // The shadow pair: canonical spelling written post-unification,
+        // raw spelling left over from before.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow', ?1, 'lane', 3)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow', ?1, 'lane', 7)",
+            [&work.0],
+        )
+        .unwrap();
+        // A different host's row for the same repo id is a different
+        // change — the canonical post-filter must keep it.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"ghe.corp\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow', ?1, 'lane', 5)",
+            [&work.0],
+        )
+        .unwrap();
+        // A shadow newer than the incoming write is kept — residue
+        // post-dating the write is not provably stale.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow2', ?1, 'lane', 4)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow2', ?1, 'lane', 99)",
+            [&work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-shadow".to_string(),
+                    work_id: work.clone(),
+                    target_branch: Some("main".to_string()),
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 9,
+                },
+                expected_seq: 3,
+            })
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT repository, change_request FROM change_bindings \
+                  WHERE change_request='cr-shadow' ORDER BY recorded_seq",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows.len(),
+        2,
+        "the raw shadow is deleted; the different-host row stays: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(r, _)| r.contains("\"host\":\"github.com\"")),
+        "the canonical row carries the write: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(r, _)| r.contains("\"host\":\"ghe.corp\"")),
+        "a different host's same-repo-id row is not the shadow: {rows:?}"
+    );
+    let bindings = SqliteStore::open(&db, 3)
+        .unwrap()
+        .transact(|tx| tx.change_binding(&repo, "cr-shadow"))
+        .unwrap()
+        .expect("the canonical row remains");
+    assert_eq!(bindings.recorded_seq, 9);
+    assert_eq!(bindings.target_branch.as_deref(), Some("main"));
+    drop(conn);
+    // The newer shadow: a canonical upsert at seq 10 updates its row
+    // but keeps the seq-99 raw sibling.
+    let store = SqliteStore::open(&db, 3).unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-shadow2".to_string(),
+                    work_id: work.clone(),
+                    target_branch: None,
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 10,
+                },
+                expected_seq: 4,
+            })
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut rows2: Vec<String> = conn
+        .prepare("SELECT repository FROM change_bindings WHERE change_request='cr-shadow2'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    rows2.sort();
+    assert_eq!(
+        rows2.len(),
+        2,
+        "a shadow newer than the write is kept, not discarded: {rows2:?}"
+    );
+    assert!(
+        rows2.iter().any(|r| r.contains("\"host\":\"github.com\""))
+            && rows2.iter().any(|r| r.contains("api.github.com")),
+        "the canonical write lands and only the raw sibling survives: {rows2:?}"
+    );
+    let resolved = SqliteStore::open(&db, 3)
+        .unwrap()
+        .transact(|tx| tx.change_binding(&repo, "cr-shadow2"))
+        .unwrap()
+        .expect("the canonical row resolves first");
+    assert_eq!(
+        resolved.recorded_seq, 10,
+        "reads prefer the canonical row of the surviving pair"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// c2bf772ab077 follow-up: a `change_bindings` row superseded by a
 /// write under a different repository spelling (a shadow pair the
 /// pre-repair upsert could leave, or a re-bind to another Work) is

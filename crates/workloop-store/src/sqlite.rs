@@ -3370,6 +3370,7 @@ fn upsert_change_binding(
         ],
     )?;
     if n > 0 {
+        delete_shadow_binding_rows(tx, binding)?;
         return Ok(());
     }
     let exists: bool = tx
@@ -3441,7 +3442,7 @@ fn upsert_change_binding(
             ],
         )?;
         return if n > 0 {
-            Ok(())
+            delete_shadow_binding_rows(tx, binding)
         } else {
             Err(StoreError::ConstraintConflict {
                 detail: "change_binding recorded_seq conflict".into(),
@@ -3463,6 +3464,56 @@ fn upsert_change_binding(
             binding.recorded_seq,
         ],
     )?;
+    Ok(())
+}
+
+/// Delete rows that canonically name the same `(repository,
+/// change_request)` under a non-canonical spelling — shadow residue
+/// from before repository unification. A successful write owns the
+/// logical row, so the ledger converges to one row per change; the
+/// shadow's fields are superseded residue (#831).
+fn delete_shadow_binding_rows(tx: &Tx<'_>, binding: &ChangeBinding) -> Result<(), StoreError> {
+    let canonical = json(&binding.repository)?;
+    // Only the repository column is decoded: a row whose stored
+    // spelling canonicalizes to this binding's ref is residue of the
+    // same logical row whatever its other columns hold — a
+    // corrupt-non-repository sibling converges instead of surviving
+    // or failing this write. A row whose repository itself cannot
+    // decode is unattributable and kept (skip). The canonical
+    // post-filter is what keeps a different host's same-repo-id row —
+    // the narrowing predicate alone cannot distinguish them.
+    let shadows = tx.query_some(
+        "SELECT repository, recorded_seq FROM change_bindings \
+         WHERE json_extract(CASE WHEN json_valid(repository) \
+             THEN repository END, '$.repository')=?1 \
+           AND change_request=?2 AND repository != ?3",
+        params![
+            binding.repository.repository.as_str(),
+            binding.change_request,
+            canonical,
+        ],
+        |row| {
+            let raw: String = row.get(0)?;
+            let same = de_row::<workloop_core::identity::RepositoryRef>(&raw)
+                .ok()
+                .is_some_and(|r| r == binding.repository);
+            let seq: Option<i64> = row.get::<_, Option<i64>>(1).ok().flatten();
+            Ok(same.then_some((raw, seq)))
+        },
+    )?;
+    for (raw, seq) in shadows {
+        // Defence in depth: a shadow newer than this write — or one
+        // whose recorded_seq cannot even be read — is unproven
+        // residue; keep it rather than discard possibly-live linkage.
+        // Unreachable under a monotonic recorded_seq, since every
+        // write carries a fresh global seq.
+        if seq.is_some_and(|seq| seq <= binding.recorded_seq) {
+            tx.exec(
+                "DELETE FROM change_bindings WHERE repository=?1 AND change_request=?2",
+                params![raw, binding.change_request],
+            )?;
+        }
+    }
     Ok(())
 }
 

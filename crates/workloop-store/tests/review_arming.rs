@@ -1158,6 +1158,93 @@ fn an_adopt_rebind_settles_the_superseded_works_wait() {
     );
 }
 
+/// #831: an arm opening on a re-bound change must not close a
+/// stale-linked Work's wait. w-1's embedded adoption record still
+/// names the change after the re-bind to w-2 — it is superseded
+/// linkage, so the arm-open `close_wait` may only fold the wait of the
+/// Work the machinery actually continues.
+#[test]
+fn an_arm_open_does_not_close_a_stale_linked_works_wait() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-1", &head);
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let (w2, _e2, _seq2) = adopt(&store, "adopt-2", &head);
+    assert_eq!(bound_row(&store).work_id, w2);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the re-bind opens the superseded Work's wait marker"
+    );
+    // The bound Work's own wait opens too once its Execution goes
+    // terminal — the fresh arm is its machinery continuation.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "w2-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: w2.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "w-2's cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w2))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "w-2's execution-less wait opens with no open arm"
+    );
+
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &head),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the stale-linked superseded Work's marker stays open"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w2))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the arm is w-2's continuation — its marker closes"
+    );
+}
+
 /// The row check carries the same `ineligible` shape when the bound
 /// Work is a live lane Work the `change_binding` column never carried
 /// (#599): adoption stays refused, naming the owner.

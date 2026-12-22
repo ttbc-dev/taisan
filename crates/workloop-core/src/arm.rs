@@ -954,15 +954,28 @@ fn evaluate(
 /// `execution_less_wait_opens` consults, so an arm's open/death
 /// transitions re-evaluate the wait on all of them (#831).
 fn wait_linked_works(tx: &dyn ReadView, arm: &ReviewArm) -> Result<Vec<WorkId>, StoreError> {
+    let live = tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())?;
+    // `bound_work_id` and an embedded adoption record still naming the
+    // change are stale linkage once the change's live binding names a
+    // different Work — the same currency rule
+    // `execution_less_wait_opens` applies, so an arm transition's
+    // close/settle never touches a Work the machinery no longer
+    // continues (#831). At arm-open the column is gate-resolved from
+    // this same live binding, so the stale `bound_work_id` branch is
+    // structural for the settle-side callers (drop/skip), where an
+    // excluded Work loses nothing — its settle would be
+    // predicate-consistent anyway.
+    let stale = |work_id: &WorkId| live.as_ref().is_some_and(|b| b.work_id != *work_id);
     let mut ids: Vec<WorkId> = Vec::new();
-    if let Some(work_id) = &arm.bound_work_id {
+    if let Some(work_id) = &arm.bound_work_id
+        && !stale(work_id)
+    {
         ids.push(work_id.clone());
     }
-    if let Some(binding) =
-        tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())?
-        && !ids.contains(&binding.work_id)
+    if let Some(b) = &live
+        && !ids.contains(&b.work_id)
     {
-        ids.push(binding.work_id);
+        ids.push(b.work_id.clone());
     }
     // The adoption-record direction is narrowed store-side on the
     // host-insensitive repository id — a full `works()` scan would
@@ -977,6 +990,7 @@ fn wait_linked_works(tx: &dyn ReadView, arm: &ReviewArm) -> Result<Vec<WorkId>, 
             .change_binding
             .as_ref()
             .is_some_and(|b| b.change == arm.change)
+            && !stale(&work.id)
             && !ids.contains(&work.id)
         {
             ids.push(work.id.clone());
