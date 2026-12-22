@@ -11289,6 +11289,10 @@ fn change_request_title(intent: &str) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
+    // Control characters that are not whitespace (ESC, NUL, BEL, …) would
+    // survive `split_whitespace`; flatten them on the selected line only so
+    // the first-line rule stays intact (#702 review FIND-001).
+    let first_line = flatten_line_breaks(first_line);
     let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = trim_title_punctuation(&collapsed);
     if trimmed.is_empty() {
@@ -15705,6 +15709,13 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn change_request_title_flattens_control_characters() {
+        let title = change_request_title("Fix \u{1b}[31m bug\u{7}\nsecond line");
+        assert!(!title.chars().any(char::is_control), "title: {title:?}");
+        assert_eq!(title, "Fix [31m bug");
+    }
+
+    #[test]
     fn change_request_body_renders_full_template() {
         let mut payload = sample_payload("Implement #702 body template\nwith a second line");
         payload.sources = vec![sample_source(702, "rev-abc123", "digest-def456")];
@@ -15728,6 +15739,17 @@ mod lifecycle_tests {
         payload.sources = (0..40)
             .map(|i| sample_source(i, &"r".repeat(300), &"d".repeat(300)))
             .collect();
+        // A source line whose fields exceed the per-field cap is bounded
+        // to the per-item byte cap with an explicit `…`.
+        let long_source = render_source_line(&sample_source(1, &"r".repeat(200), &"d".repeat(200)));
+        assert!(long_source.contains('…'));
+        let bounded_source = render_bounded_list(
+            &[long_source],
+            MAX_BODY_SOURCES_BYTES,
+            "source reference(s)",
+        );
+        assert!(bounded_source.len() <= MAX_BODY_ITEM_BYTES);
+        assert!(bounded_source.ends_with('…'));
         payload.verification_argv = (0..40)
             .map(|i| vec!["echo".into(), format!("command-{i}-{}", "x".repeat(300))])
             .collect();

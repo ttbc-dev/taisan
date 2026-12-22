@@ -67,7 +67,9 @@ work: <work_id>
 
 - Each `sources` entry renders the repository, display number (or issue
   id when no display number exists), recorded `source_revision`, and
-  `content_digest`; each field is bounded to 128 characters with `…`.
+  `content_digest`; each field is bounded to 128 characters with `…`,
+  and each rendered list item (source, verification command, required
+  check) is bounded to 300 bytes with `…` when longer.
 - Each `verification_argv` command renders on its own line as a
   CommonMark code span (the fence grows when the command contains
   backticks).
@@ -78,9 +80,10 @@ work: <work_id>
   and explicit: a long intent ends with `…` plus `_(intent truncated)_`,
   and a list that cannot fit ends with a `- … (N more <noun> omitted;
   list truncated)` line.
-- Fields rendered on a single line flatten embedded control characters
-  to spaces. Only the fields above are rendered — no secrets, store
-  paths, or other internal state appear.
+- Fields rendered on a single line (body sections and the derived
+  title) flatten embedded control characters to spaces. Only the fields
+  above are rendered — no secrets, store paths, or other internal state
+  appear.
 
 **Title** is derived from the intent's first non-empty line:
 
