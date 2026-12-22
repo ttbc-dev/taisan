@@ -37,6 +37,64 @@ A head read is not atomic with the subsequent write: every head-bound
 operation re-reads immediately before writing and re-observes afterward.
 The fixtures model exactly this guard point.
 
+## Change-request payload derivation (#702)
+
+The stage-2 `open_change_request` mint derives `title` and `body`
+deterministically from the approved spec payload; no worker-report field
+is consumed.
+
+**Body** is a Markdown template built from allowlisted spec fields only:
+
+```markdown
+## Intent
+
+<spec.payload.intent>
+
+## Sources
+
+- <repository> issue <#display_number (issue_id) | issue_id> @ <source_revision> (digest <content_digest>)
+
+## Verification
+
+- `<verification_argv joined with spaces>`
+
+## Required checks
+
+- <required_checks entry>
+
+work: <work_id>
+```
+
+- Each `sources` entry renders the repository, display number (or issue
+  id when no display number exists), recorded `source_revision`, and
+  `content_digest`; each field is bounded to 128 characters with `…`.
+- Each `verification_argv` command renders on its own line as a
+  CommonMark code span (the fence grows when the command contains
+  backticks).
+- Empty optional lists (`sources`, `verification_argv`, `required_checks`)
+  omit their section entirely; the intent and trailing `work:` line are
+  always present.
+- The whole body is bounded to 4000 bytes. Truncation is deterministic
+  and explicit: a long intent ends with `…` plus `_(intent truncated)_`,
+  and a list that cannot fit ends with a `- … (N more <noun> omitted;
+  list truncated)` line.
+- Fields rendered on a single line flatten embedded control characters
+  to spaces. Only the fields above are rendered — no secrets, store
+  paths, or other internal state appear.
+
+**Title** is derived from the intent's first non-empty line:
+
+1. Collapse whitespace runs to single spaces and trim trailing sentence
+   punctuation.
+2. If the result is at most 70 characters, use it as-is.
+3. Otherwise cut at the last whitespace within the first 70 characters
+   (hard-cut at 70 when no whitespace exists there), trim trailing
+   punctuation, and append `…`.
+
+The derivation is deterministic for an identical spec, so the action
+payload and its `payload_digest` stay stable across re-mints; dedup,
+idempotency, and reconciliation behavior are unchanged.
+
 ## Read paths
 
 | Read | GitHub surface | Binding requirement |

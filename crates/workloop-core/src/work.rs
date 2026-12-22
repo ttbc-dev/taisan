@@ -11181,6 +11181,293 @@ fn invariant_lane_gate(
     )
 }
 
+/// Byte cap for the stage-2 `open_change_request` body (#702).
+const MAX_CHANGE_REQUEST_BODY_BYTES: usize = 4000;
+/// Per-section budgets keep the rendered body deterministic and bounded
+/// below `MAX_CHANGE_REQUEST_BODY_BYTES` even before the fixed headings
+/// and trailing work-id line.
+const MAX_BODY_INTENT_BYTES: usize = 1200;
+const MAX_BODY_SOURCES_BYTES: usize = 1000;
+const MAX_BODY_VERIFICATION_BYTES: usize = 1000;
+const MAX_BODY_CHECKS_BYTES: usize = 500;
+/// Per-item byte cap for list entries (before section assembly).
+const MAX_BODY_ITEM_BYTES: usize = 300;
+/// Per-field character cap for source refs (repository, issue id,
+/// revision, digest) and the work-id line.
+const MAX_SOURCE_FIELD_CHARS: usize = 128;
+/// Character cap for the derived change-request title (#702).
+const MAX_CHANGE_REQUEST_TITLE_CHARS: usize = 70;
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a character
+/// boundary, appending one `…` when anything was dropped. Returns
+/// `(bounded, truncated)`.
+fn truncate_body_bytes(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    let ellipsis = '…';
+    let ellipsis_len = ellipsis.len_utf8();
+    if max_bytes < ellipsis_len {
+        return (String::new(), true);
+    }
+    let mut end = max_bytes - ellipsis_len;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].trim_end().to_string();
+    out.push(ellipsis);
+    (out, true)
+}
+
+/// Bound a single-line field to `max_chars` characters, ending with
+/// `…` when truncated.
+fn truncate_field_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Flatten control characters so a field renders on one template line.
+fn flatten_line_breaks(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Render `text` as a CommonMark code span, choosing a backtick fence
+/// longer than any backtick run in the text and padding when the text
+/// starts or ends with a backtick.
+fn markdown_code_span(text: &str) -> String {
+    let mut longest_run = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest_run = longest_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest_run + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
+/// Strip trailing sentence punctuation and whitespace from a derived
+/// title (#702: no trailing punctuation). Falls back to the trimmed
+/// input when stripping would empty the title.
+fn trim_title_punctuation(s: &str) -> &str {
+    let trimmed = s.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | ',' | ';' | ':' | '!' | '?' | '。' | '、' | '！' | '？' | '；' | '：'
+            )
+    });
+    if trimmed.is_empty() {
+        s.trim_end()
+    } else {
+        trimmed
+    }
+}
+
+/// Derive the stage-2 change-request title from the work intent's
+/// first non-empty line (#702): collapse whitespace, trim trailing
+/// punctuation, and when longer than 70 chars cut at the last
+/// whitespace within the first 70 chars (hard cut at 70 when none
+/// exists) and append `…`.
+fn change_request_title(intent: &str) -> String {
+    let first_line = intent
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = trim_title_punctuation(&collapsed);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= MAX_CHANGE_REQUEST_TITLE_CHARS {
+        return trimmed.to_string();
+    }
+    let prefix: String = chars[..MAX_CHANGE_REQUEST_TITLE_CHARS].iter().collect();
+    let base = match prefix.rfind(char::is_whitespace) {
+        Some(index) => trim_title_punctuation(&prefix[..index]),
+        None => trim_title_punctuation(&prefix),
+    };
+    format!("{base}…")
+}
+
+/// Render one source snapshot line: repository, display number/issue
+/// id, recorded revision and content digest, each field bounded.
+fn render_source_line(source: &SourceSnapshot) -> String {
+    let repository = truncate_field_chars(
+        flatten_line_breaks(&source.issue.repository.to_string()).trim(),
+        MAX_SOURCE_FIELD_CHARS,
+    );
+    let issue_id = truncate_field_chars(
+        flatten_line_breaks(source.issue.issue.as_str()).trim(),
+        MAX_SOURCE_FIELD_CHARS,
+    );
+    let issue = match source.issue.display_number {
+        Some(number) => format!("#{number} ({issue_id})"),
+        None => issue_id,
+    };
+    let revision = truncate_field_chars(
+        flatten_line_breaks(&source.source_revision).trim(),
+        MAX_SOURCE_FIELD_CHARS,
+    );
+    let digest = truncate_field_chars(
+        flatten_line_breaks(&source.content_digest).trim(),
+        MAX_SOURCE_FIELD_CHARS,
+    );
+    format!("- {repository} issue {issue} @ {revision} (digest {digest})")
+}
+
+/// Render one verification command argv as a single Markdown code
+/// span line.
+fn render_verification_line(argv: &[String]) -> String {
+    let command = argv
+        .iter()
+        .map(|arg| flatten_line_breaks(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("- {}", markdown_code_span(&command))
+}
+
+/// Render a list section within `max_bytes`, deterministically omitting
+/// trailing items with an explicit truncation note.
+fn render_bounded_list(items: &[String], max_bytes: usize, noun: &str) -> String {
+    let note_for = |omitted: usize| format!("- … ({omitted} more {noun} omitted; list truncated)");
+    let bounded: Vec<String> = items
+        .iter()
+        .map(|item| truncate_body_bytes(item, MAX_BODY_ITEM_BYTES).0)
+        .collect();
+    let mut out = String::new();
+    let mut included = 0usize;
+    for (index, item) in bounded.iter().enumerate() {
+        let remaining_after = bounded.len() - index - 1;
+        let reserve = if remaining_after > 0 {
+            note_for(remaining_after).len() + 1
+        } else {
+            0
+        };
+        let separator = usize::from(!out.is_empty());
+        if out.len() + separator + item.len() + reserve > max_bytes {
+            break;
+        }
+        if separator == 1 {
+            out.push('\n');
+        }
+        out.push_str(item);
+        included += 1;
+    }
+    let omitted = bounded.len() - included;
+    if omitted > 0 {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let note = note_for(omitted);
+        if out.len() + note.len() <= max_bytes {
+            out.push_str(&note);
+        } else {
+            let room = max_bytes.saturating_sub(out.len());
+            out.push_str(&truncate_body_bytes(&note, room).0);
+        }
+    }
+    out
+}
+
+/// Build the deterministic stage-2 change-request body from the
+/// approved spec payload (#702): intent, source refs, verification
+/// commands, required checks when non-empty, and a trailing work id
+/// line. Only these public spec fields are rendered; the whole body is
+/// bounded to `MAX_CHANGE_REQUEST_BODY_BYTES` with explicit truncation
+/// notes.
+fn change_request_body(work_id: &str, payload: &SpecPayload) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let (intent, intent_truncated) =
+        truncate_body_bytes(payload.intent.trim(), MAX_BODY_INTENT_BYTES);
+    let mut intent_section = format!("## Intent\n\n{intent}");
+    if intent_truncated {
+        intent_section.push_str("\n\n_(intent truncated)_");
+    }
+    sections.push(intent_section);
+    if !payload.sources.is_empty() {
+        let items: Vec<String> = payload.sources.iter().map(render_source_line).collect();
+        sections.push(format!(
+            "## Sources\n\n{}",
+            render_bounded_list(&items, MAX_BODY_SOURCES_BYTES, "source reference(s)")
+        ));
+    }
+    if !payload.verification_argv.is_empty() {
+        let items: Vec<String> = payload
+            .verification_argv
+            .iter()
+            .map(|argv| render_verification_line(argv))
+            .collect();
+        sections.push(format!(
+            "## Verification\n\n{}",
+            render_bounded_list(
+                &items,
+                MAX_BODY_VERIFICATION_BYTES,
+                "verification command(s)"
+            )
+        ));
+    }
+    if !payload.required_checks.is_empty() {
+        let items: Vec<String> = payload
+            .required_checks
+            .iter()
+            .map(|check| format!("- {}", flatten_line_breaks(check).trim()))
+            .collect();
+        sections.push(format!(
+            "## Required checks\n\n{}",
+            render_bounded_list(&items, MAX_BODY_CHECKS_BYTES, "required check(s)")
+        ));
+    }
+    let work_id = truncate_field_chars(flatten_line_breaks(work_id).trim(), MAX_SOURCE_FIELD_CHARS);
+    let trailing = format!("\n\nwork: {work_id}");
+    let mut body = sections.join("\n\n");
+    if body.len() + trailing.len() > MAX_CHANGE_REQUEST_BODY_BYTES {
+        let content_budget = MAX_CHANGE_REQUEST_BODY_BYTES.saturating_sub(trailing.len());
+        body = truncate_body_bytes(&body, content_budget).0;
+    }
+    body.push_str(&trailing);
+    debug_assert!(
+        body.len() <= MAX_CHANGE_REQUEST_BODY_BYTES,
+        "change request body exceeds bound: {} bytes",
+        body.len()
+    );
+    body
+}
+
+/// Construct the stage-2 `open_change_request` action from the work id,
+/// branch pair, and approved spec payload. Deterministic for an
+/// identical spec so the action payload participates in `payload_digest`
+/// without changing dedup/reconciliation semantics.
+fn open_change_request_action(
+    work_id: &str,
+    source_branch: String,
+    target_branch: String,
+    payload: &SpecPayload,
+) -> HostAction {
+    HostAction::OpenChangeRequest {
+        source_branch,
+        target_branch,
+        title: change_request_title(&payload.intent),
+        body: change_request_body(work_id, payload),
+    }
+}
+
 /// Once the producing Invocation's evidence is complete — and, when
 /// the invariant lane is enabled, a completed invariant-check
 /// Invocation recorded after it — record the next stage effect intent:
@@ -11547,12 +11834,7 @@ fn maybe_publish(
         tx,
         &work,
         ActorRole::Publication,
-        HostAction::OpenChangeRequest {
-            source_branch: branch,
-            target_branch: "main".into(),
-            title: spec.payload.intent.chars().take(70).collect(),
-            body: String::new(),
-        },
+        open_change_request_action(&work.id.0, branch, "main".into(), &spec.payload),
         execution,
     )
     .map(|_| ())
@@ -15391,5 +15673,150 @@ mod lifecycle_tests {
                 i.action.name()
             );
         }
+    }
+
+    fn sample_payload(intent: &str) -> SpecPayload {
+        SpecPayload {
+            intent: intent.into(),
+            sources: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+            verification_writable_paths: None,
+            required_checks: vec![],
+            lanes: LanePolicy::default(),
+            invariant_set: None,
+        }
+    }
+
+    fn sample_source(number: u64, revision: &str, digest: &str) -> SourceSnapshot {
+        let repository = RepositoryRef::new(
+            HostInstanceId::trusted("github.com"),
+            crate::identity::RepositoryId::trusted("R_kgDO123"),
+        );
+        SourceSnapshot {
+            issue: IssueRef {
+                repository,
+                issue: crate::identity::IssueId::trusted(format!("I_kwDO{number}")),
+                display_number: Some(number),
+            },
+            source_revision: revision.into(),
+            content_digest: digest.into(),
+        }
+    }
+
+    #[test]
+    fn change_request_body_renders_full_template() {
+        let mut payload = sample_payload("Implement #702 body template\nwith a second line");
+        payload.sources = vec![sample_source(702, "rev-abc123", "digest-def456")];
+        payload.verification_argv = vec![
+            vec!["cargo".into(), "test".into(), "--workspace".into()],
+            vec!["cargo".into(), "clippy".into(), "--all-targets".into()],
+        ];
+        payload.required_checks = vec!["ci".into(), "security".into()];
+        let body = change_request_body("w-126", &payload);
+        let expected = "## Intent\n\nImplement #702 body template\nwith a second line\n\n## Sources\n\n- github.com/R_kgDO123 issue #702 (I_kwDO702) @ rev-abc123 (digest digest-def456)\n\n## Verification\n\n- `cargo test --workspace`\n- `cargo clippy --all-targets`\n\n## Required checks\n\n- ci\n- security\n\nwork: w-126";
+        assert_eq!(body, expected);
+        assert_eq!(
+            change_request_title(&payload.intent),
+            "Implement #702 body template"
+        );
+    }
+
+    #[test]
+    fn change_request_body_bounds_long_intent_and_lists() {
+        let mut payload = sample_payload(&"long intent words ".repeat(400));
+        payload.sources = (0..40)
+            .map(|i| sample_source(i, &"r".repeat(300), &"d".repeat(300)))
+            .collect();
+        payload.verification_argv = (0..40)
+            .map(|i| vec!["echo".into(), format!("command-{i}-{}", "x".repeat(300))])
+            .collect();
+        payload.required_checks = (0..40)
+            .map(|i| format!("check-{i}-{}", "c".repeat(200)))
+            .collect();
+        let body = change_request_body("w-9", &payload);
+        assert!(
+            body.len() <= MAX_CHANGE_REQUEST_BODY_BYTES,
+            "body is {} bytes",
+            body.len()
+        );
+        assert!(body.contains("_(intent truncated)_"));
+        assert!(body.contains("list truncated"));
+        assert!(body.contains("more source reference(s) omitted; list truncated"));
+        assert!(body.ends_with("\n\nwork: w-9"));
+        assert_eq!(body, change_request_body("w-9", &payload), "deterministic");
+    }
+
+    #[test]
+    fn change_request_body_omits_empty_optional_lists() {
+        let payload = sample_payload("Do the thing");
+        let body = change_request_body("w-1", &payload);
+        assert_eq!(body, "## Intent\n\nDo the thing\n\nwork: w-1");
+        assert!(!body.contains("## Sources"));
+        assert!(!body.contains("## Verification"));
+        assert!(!body.contains("## Required checks"));
+    }
+
+    #[test]
+    fn change_request_title_boundary_cases() {
+        assert_eq!(change_request_title("Fix the bug"), "Fix the bug");
+        assert_eq!(change_request_title("  Fix   the\nsecond line"), "Fix the");
+        assert_eq!(change_request_title("Fix the bug."), "Fix the bug");
+        assert_eq!(change_request_title("Fix the bug, "), "Fix the bug");
+        assert_eq!(
+            change_request_title("\n\nActual title\nmore"),
+            "Actual title"
+        );
+        let exactly = "a".repeat(70);
+        assert_eq!(change_request_title(&exactly), exactly);
+        let hard = "z".repeat(80);
+        assert_eq!(change_request_title(&hard), format!("{}…", "z".repeat(70)));
+        let long_words = vec!["word"; 20].join(" ");
+        assert_eq!(
+            change_request_title(&long_words),
+            format!("{}…", vec!["word"; 14].join(" "))
+        );
+        let mid_word = format!("{} {}", "x".repeat(50), "y".repeat(40));
+        assert_eq!(
+            change_request_title(&mid_word),
+            format!("{}…", "x".repeat(50))
+        );
+    }
+
+    #[test]
+    fn change_request_payload_is_deterministic_for_identical_spec() {
+        let mut payload = sample_payload("Deterministic title\nbody line");
+        payload.sources = vec![sample_source(7, "rev", "digest")];
+        payload.verification_argv = vec![vec!["cargo".into(), "test".into()]];
+        payload.required_checks = vec!["ci".into()];
+        let action = |p: &SpecPayload| {
+            open_change_request_action("w-7", "work/w-7".into(), "main".into(), p)
+        };
+        let first = serde_json::to_value(action(&payload)).unwrap();
+        let second = serde_json::to_value(action(&payload.clone())).unwrap();
+        assert_eq!(first, second);
+        let digest = |value: &serde_json::Value| sha256_hex("intent-v1", &canonical_json(value));
+        assert_eq!(digest(&first), digest(&second));
+    }
+
+    #[test]
+    fn change_request_body_sanitizes_lines_and_code_spans() {
+        let mut payload = sample_payload("Title\nwith newline");
+        let mut source = sample_source(3, "rev\nline", "digest\tvalue");
+        source.issue.display_number = None;
+        payload.sources = vec![source];
+        payload.verification_argv =
+            vec![vec!["sh".into(), "-c".into(), "echo `x`\necho `y`".into()]];
+        payload.required_checks = vec!["check\ninjected".into()];
+        let body = change_request_body("w-3", &payload);
+        assert!(
+            body.contains("- github.com/R_kgDO123 issue I_kwDO3 @ rev line (digest digest value)")
+        );
+        assert!(body.contains("- `` sh -c echo `x` echo `y` ``"));
+        assert!(body.contains("- check injected"));
+        assert!(!body.lines().any(|line| line == "injected"));
+        payload.constraints = vec!["SECRET-DO-NOT-ECHO".into()];
+        let body2 = change_request_body("w-3", &payload);
+        assert!(!body2.contains("SECRET-DO-NOT-ECHO"));
     }
 }
