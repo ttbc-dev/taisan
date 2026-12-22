@@ -980,20 +980,12 @@ fn wait_linked_works(tx: &dyn ReadView, arm: &ReviewArm) -> Result<Vec<WorkId>, 
     // The adoption-record direction is narrowed store-side on the
     // host-insensitive repository id — a full `works()` scan would
     // deserialize every Work row on every arm transition (#831). The
-    // stored binding can carry a pre-unification host spelling, so the
-    // exact linkage is confirmed on the deserialized (canonicalized)
-    // change ref.
-    for work in
-        tx.works_bound_to_change(&arm.change.repository, arm.change.change_request.as_str())?
-    {
-        if work
-            .change_binding
-            .as_ref()
-            .is_some_and(|b| b.change == arm.change)
-            && !stale(&work.id)
-            && !ids.contains(&work.id)
-        {
-            ids.push(work.id.clone());
+    // narrowing is shared with `settle_stale_change_links` via
+    // `adoption_record_works` so the live set collected here stays the
+    // exact complement of the stale set binding writes settle.
+    for work_id in crate::work::adoption_record_works(tx, &arm.change)? {
+        if !stale(&work_id) && !ids.contains(&work_id) {
+            ids.push(work_id);
         }
     }
     Ok(ids)
@@ -1117,6 +1109,13 @@ fn gate(
                     // wait back to the machinery — the marker closes
                     // (#831).
                     crate::work::close_wait(tx, &work_id, None, now_unix_seconds)?;
+                    crate::work::settle_stale_change_links(
+                        tx,
+                        &arm.change,
+                        &work_id,
+                        None,
+                        now_unix_seconds,
+                    )?;
                     Some(binding)
                 }
                 None => None,
@@ -1547,7 +1546,7 @@ fn adopt_change(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
     arm: &ReviewArm,
-    _now_unix_seconds: i64,
+    now_unix_seconds: i64,
 ) -> Result<Option<ChangeBinding>, StoreError> {
     // The review needs a comparison point the wire can bind: without a
     // host-read base the adopted review can never prove its diff —
@@ -1652,6 +1651,13 @@ fn adopt_change(
         binding: binding.clone(),
         expected_seq: 0,
     })?;
+    crate::work::settle_stale_change_links(
+        tx,
+        &arm.change,
+        &binding.work_id,
+        None,
+        now_unix_seconds,
+    )?;
     Ok(Some(binding))
 }
 

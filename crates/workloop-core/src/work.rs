@@ -1978,14 +1978,14 @@ fn decide_adopt(
             },
             expected_seq: bound_row.as_ref().map(|b| b.recorded_seq).unwrap_or(0),
         })?;
-        // The re-bound row no longer names the superseded Work: with
-        // no linkage left its execution-less wait is human-decision
-        // waiting from this commit — re-check it now so the marker
-        // anchors here instead of leaking automatic time until an
-        // unrelated transition (#831).
-        if let Some(superseded) = superseded.filter(|w| w != work_id) {
-            settle_wait(tx, &superseded, None, None, now_unix_seconds)?;
-        }
+        // The re-bound row no longer names the superseded Work, and
+        // every embedded adoption record naming the change but a
+        // different Work is stale linkage from this commit: with no
+        // linkage left their execution-less waits are human-decision
+        // waiting — re-check them now so the markers anchor here
+        // instead of leaking automatic time until an unrelated
+        // transition (#831).
+        settle_stale_change_links(tx, change, work_id, superseded, now_unix_seconds)?;
     }
     Ok((decision, effects))
 }
@@ -3930,8 +3930,10 @@ fn wait_ledger_effects(
 /// a live or `paused` Execution keeps its own accounting honest. Every
 /// `change_bindings` row for the Work is consulted — a Work linked to
 /// several changes must not lose an older binding's open arm to the
-/// newest row's shadow (#831).
-fn execution_less_wait_opens(
+/// newest row's shadow (#831). `pub` so the store's upgrade backfill
+/// can anchor markers by the identical predicate instead of a SQL
+/// mirror that drifts each time a staleness rule lands (#831).
+pub fn execution_less_wait_opens(
     tx: &dyn ReadView,
     work_id: &WorkId,
     settling: Option<&ExecutionId>,
@@ -4000,6 +4002,83 @@ fn execution_less_wait_opens(
         }
     }
     Ok(true)
+}
+
+/// Works whose embedded `works.change_binding` adoption record still
+/// names `change` — the host-insensitive store-side narrowing plus the
+/// canonical change confirmation shared by `wait_linked_works`
+/// (collects the non-stale set an arm transition settles) and
+/// `settle_stale_change_links` (collects the complementary stale set a
+/// binding write settles). Single-sourced so a future staleness or
+/// narrowing rule cannot drift the two sets; the complement holds
+/// because every caller settles right after its binding write —
+/// `settle_stale_change_links` compares against the `live_work_id`
+/// the write just stored, which is the row `wait_linked_works` reads
+/// back as the live binding (#831).
+pub(crate) fn adoption_record_works(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Vec<WorkId>, StoreError> {
+    Ok(tx
+        .works_bound_to_change(&change.repository, change.change_request.as_str())?
+        .into_iter()
+        .filter(|w| {
+            w.change_binding
+                .as_ref()
+                .is_some_and(|b| b.change == *change)
+        })
+        .map(|w| w.id)
+        .collect())
+}
+
+/// A binding write that re-points the change's live row at
+/// `live_work_id` stales every other linkage the change still carries:
+/// the superseded row's `prior_work_id` and any Work whose embedded
+/// `works.change_binding` adoption record still names the change.
+/// `wait_linked_works` excludes stale-linked Works from an arm
+/// transition's settle set by the same currency rule, so every
+/// binding-write seam re-checks their waits — a Work whose linkage a
+/// write just made stale never keeps a closed marker (#831). A fresh
+/// bind (`expected_seq: 0`, `prior_work_id: None`) normally cannot
+/// stale an embedded record — the record is written with its row —
+/// but a record surviving a store-format backfill could exist without
+/// one, so the call is unconditional at every seam.
+///
+/// Sibling `change_bindings` rows — non-canonical spellings the
+/// upsert's `delete_shadow_binding_rows` sweep deletes — are
+/// deliberately not walked here: their Works are healed by three
+/// other mechanisms. The v41 upgrade backfill re-anchors every
+/// unsettled marker through the same predicate (a closed marker is a
+/// NULL anchor and a backfill target), `wait_linked_works` never
+/// collects shadow-linked Works (sibling rows surface in none of its
+/// three directions), and INV-004's convergence keeps new pairs from
+/// forming.
+pub(crate) fn settle_stale_change_links(
+    tx: &mut dyn TxView,
+    change: &ChangeRequestRef,
+    live_work_id: &WorkId,
+    prior_work_id: Option<WorkId>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let mut stale: Vec<WorkId> = Vec::new();
+    if let Some(id) = prior_work_id.filter(|id| id != live_work_id) {
+        stale.push(id);
+    }
+    // The adoption-record direction shares `wait_linked_works`'s
+    // narrowing via `adoption_record_works` — on this direction the
+    // stale set here is the exact complement of the live set arm
+    // transitions collect. The bound_work_id direction is settled
+    // only through `prior_work_id`: each rebind's stored prior row is
+    // what an earlier write made stale (#831).
+    for work_id in adoption_record_works(tx, change)? {
+        if work_id != *live_work_id && !stale.contains(&work_id) {
+            stale.push(work_id);
+        }
+    }
+    for work_id in stale {
+        settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
+    }
+    Ok(())
 }
 
 /// The `settle_wait_effects` writes applied in the same transaction —
@@ -8137,12 +8216,19 @@ fn reconcile_intent(
                     expected_seq: expected,
                 })?;
                 // The re-bound row no longer names the superseded
-                // Work: re-check its execution-less wait now so the
-                // marker anchors at this receipt rather than leaking
-                // automatic time until an unrelated transition (#831).
-                if let Some(superseded) = superseded.filter(|w| w != &intent.work_id) {
-                    settle_wait(tx, &superseded, None, None, now_unix_seconds)?;
-                }
+                // Work, and every embedded adoption record naming the
+                // change but a different Work is stale linkage from
+                // this commit: re-check their execution-less waits now
+                // so the markers anchor at this receipt rather than
+                // leaking automatic time until an unrelated transition
+                // (#831).
+                settle_stale_change_links(
+                    tx,
+                    change,
+                    &intent.work_id,
+                    superseded,
+                    now_unix_seconds,
+                )?;
                 wrote_binding = true;
             }
         }

@@ -12881,7 +12881,9 @@ fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
               last_head_update_unix_seconds, recorded_seq) \
              VALUES ('arm-migrated', \
                      '{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
-                     'cr-armed', '\"h-1\"', 'reconciler', 'pending', 1, 1)",
+                     'cr-armed', \
+                     '{\"repository\":{\"host\":\"test-host\",\"repository\":\"armed-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
             [],
         )
         .unwrap();
@@ -12922,6 +12924,350 @@ fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
         .unwrap();
     assert_eq!(version, 41, "the upgrade lands on the current format");
     drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: the v41 backfill evaluates the runtime's own
+/// `execution_less_wait_opens` — a `change_bindings` row shadowed by
+/// the change's live write (a re-bind under another spelling, or a
+/// superseding row) is stale linkage and cannot hold the marker shut.
+/// The live row still holds its Work off.
+#[test]
+fn an_upgrade_backfill_ignores_stale_binding_linkage() {
+    let root = temp_root("upgrade-v40-stale-linkage");
+    let db = root.join("store.db");
+    let (stale_bound, live_bound, plain_dead, orphan_record) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (stale_bound, e_s) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-stale-bound"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-stale-bound-cancel",
+                    CommandBody::Cancel {
+                        work_id: stale_bound.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_s).state,
+            ExecutionState::Cancelled
+        );
+        let (live_bound, e_l) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-live-bound"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-live-bound-cancel",
+                    CommandBody::Cancel {
+                        work_id: live_bound.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_l).state,
+            ExecutionState::Cancelled
+        );
+        let (plain_dead, e_p) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-plain-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-plain-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: plain_dead.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_p).state,
+            ExecutionState::Cancelled
+        );
+        let (orphan_record, e_o) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-orphan-record"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-orphan-record-cancel",
+                    CommandBody::Cancel {
+                        work_id: orphan_record.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_o).state,
+            ExecutionState::Cancelled
+        );
+        // The adoption record persisted without any change_bindings
+        // row — the Work's only linkage to `cr-orphan`.
+        let orphan_repo = RepositoryRef::new(
+            HostInstanceId::trusted("test-host"),
+            RepositoryId::trusted("orphan-repo"),
+        );
+        store
+            .transact(|tx| {
+                let mut w = tx.work(&orphan_record)?.expect("work exists");
+                let expected = w.version;
+                w.change_binding = Some(Box::new(ChangeBinding {
+                    change: ChangeRequestRef {
+                        repository: orphan_repo.clone(),
+                        change_request: ChangeRequestId::trusted("cr-orphan"),
+                        display_number: None,
+                    },
+                    source_branch: "pr-branch".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(orphan_repo.clone(), "h-1").unwrap(),
+                    base: CommitRevision::new(orphan_repo, "h-0").unwrap(),
+                    adopted_by: Actor {
+                        kind: ActorKind::Human,
+                        external_id: "operator".into(),
+                    },
+                    adopted_seq: 1,
+                }));
+                tx.apply(&Effect::UpdateWork { work: w, expected })
+            })
+            .unwrap();
+        drop(store);
+        (stale_bound, live_bound, plain_dead, orphan_record)
+    };
+    // Reshape into a faithful v40 file, then stage the stale linkage:
+    // an older raw-spelling row still names the first dead Work while
+    // the change's live row (canonical spelling, newer seq) names the
+    // second — plus an open arm on the change.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"https://test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-stale', ?1, 'lane', 3)",
+            [&stale_bound.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-stale', ?1, 'lane', 7)",
+            [&live_bound.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-stale-link', \
+                     '{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-stale', \
+                     '{\"repository\":{\"host\":\"test-host\",\"repository\":\"armed-repo\"},\"object\":\"abc1\"}', \
+                     'reconciler', 'pending', 1, 9)",
+            [],
+        )
+        .unwrap();
+        // The orphan adoption record above names a change with no
+        // change_bindings row at all — the open arm on that change
+        // still holds the wait off (no live row can stale the record).
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-orphan', \
+                     '{\"host\":\"test-host\",\"repository\":\"orphan-repo\"}', \
+                     'cr-orphan', \
+                     '{\"repository\":{\"host\":\"test-host\",\"repository\":\"orphan-repo\"},\"object\":\"abc2\"}', \
+                     'reconciler', 'pending', 1, 10)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+        let stale_usage = store
+            .transact(|tx| tx.work_usage(&stale_bound))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            stale_usage.human_wait_open_since_unix_seconds.is_some(),
+            "a stale binding row holds nothing — the marker opens at the upgrade instant"
+        );
+        let live_usage = store
+            .transact(|tx| tx.work_usage(&live_bound))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            live_usage.human_wait_open_since_unix_seconds, None,
+            "the live binding's open arm still holds its Work off"
+        );
+        let plain_usage = store
+            .transact(|tx| tx.work_usage(&plain_dead))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            plain_usage.human_wait_open_since_unix_seconds.is_some(),
+            "an unlinked dead Work's marker still anchors"
+        );
+        let orphan_usage = store
+            .transact(|tx| tx.work_usage(&orphan_record))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            orphan_usage.human_wait_open_since_unix_seconds, None,
+            "an orphan adoption record with no binding row is live linkage — the arm holds off"
+        );
+        drop(store);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831: when the backfill's predicate cannot even read a Work's
+/// linkage — here an arm whose repository is canonically reachable but
+/// whose `event_head` fails to decode — the Work keeps its marker off
+/// (the conservative direction for the spend bound) and the upgrade
+/// still completes for every other Work.
+#[test]
+fn an_upgrade_backfill_holds_off_works_whose_linkage_fails_to_decode() {
+    let root = temp_root("upgrade-v40-decode-hold");
+    let db = root.join("store.db");
+    let (corrupt_bound, plain_dead) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (corrupt_bound, e_c) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-corrupt-bound"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-corrupt-bound-cancel",
+                    CommandBody::Cancel {
+                        work_id: corrupt_bound.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_c).state,
+            ExecutionState::Cancelled
+        );
+        let (plain_dead, e_p) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-plain-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-plain-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: plain_dead.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_p).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        (corrupt_bound, plain_dead)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"corrupt-repo\"}', \
+                     'cr-corrupt', ?1, 'lane', 3)",
+            [&corrupt_bound.0],
+        )
+        .unwrap();
+        // The repository is canonically reachable — the exact-key
+        // `open_arm` read picks this row — but `event_head` fails to
+        // decode, so the strict `arm_from_row` errors inside the
+        // predicate.
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-corrupt-head', \
+                     '{\"host\":\"test-host\",\"repository\":\"corrupt-repo\"}', \
+                     'cr-corrupt', 'not-json', 'reconciler', 'pending', 1, 4)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+        let corrupt_usage = store
+            .transact(|tx| tx.work_usage(&corrupt_bound))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            corrupt_usage.human_wait_open_since_unix_seconds, None,
+            "a Work whose linkage the predicate cannot read keeps the marker off"
+        );
+        let plain_usage = store
+            .transact(|tx| tx.work_usage(&plain_dead))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            plain_usage.human_wait_open_since_unix_seconds.is_some(),
+            "the per-work error does not block the upgrade for other Works"
+        );
+        drop(store);
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -13253,7 +13599,9 @@ fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
               last_head_update_unix_seconds, recorded_seq) \
              VALUES ('arm-raw-join', \
                      '{\"host\":\"github.com\",\"repository\":\"raw-repo\"}', \
-                     'cr-raw-join', '\"h-1\"', 'reconciler', 'pending', 1, 1)",
+                     'cr-raw-join', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"raw-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
             [],
         )
         .unwrap();
@@ -13333,7 +13681,8 @@ fn a_v40_store_tolerates_malformed_repository_json() {
             "INSERT INTO review_arms \
              (arm_id, repository, change_request, event_head, source, state, \
               last_head_update_unix_seconds, recorded_seq) \
-             VALUES ('arm-malformed', 'not-json', 'cr-malformed', '\"h-1\"', \
+             VALUES ('arm-malformed', 'not-json', 'cr-malformed', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"malformed-repo\"},\"object\":\"h-1\"}', \
                      'reconciler', 'pending', 1, 1)",
             [],
         )
@@ -13357,9 +13706,16 @@ fn a_v40_store_tolerates_malformed_repository_json() {
         .transact(|tx| tx.work_usage(&dead_work))
         .unwrap()
         .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the malformed adoption record fails the work read — the backfill \
+         holds the marker off, matching runtime settle which errors on the row"
+    );
     assert!(
-        usage.human_wait_open_since_unix_seconds.is_some(),
-        "the malformed arm is skipped by the JOIN, so the dead Work anchors"
+        store.transact(|tx| tx.work(&dead_work)).is_err(),
+        "a malformed adoption record fails the strict work read — attribution \
+         corruption surfaces rather than silently dropping the Work from \
+         one-owner checks"
     );
     let repo = RepositoryRef::new(
         HostInstanceId::trusted("github.com"),
@@ -13435,7 +13791,9 @@ fn a_settle_skips_malformed_bound_arm_rows() {
              (arm_id, repository, change_request, event_head, source, state, \
               bound_work_id, last_head_update_unix_seconds, recorded_seq) \
              VALUES ('arm-bad-bound', '{\"repository\":\"local-repo\"}', \
-                     'cr-bad-bound', '\"h-1\"', 'reconciler', 'pending', ?1, 1, 1)",
+                     'cr-bad-bound', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
             [&work.0],
         )
         .unwrap();
@@ -13454,7 +13812,9 @@ fn a_settle_skips_malformed_bound_arm_rows() {
              (arm_id, repository, change_request, event_head, source, state, \
               last_head_update_unix_seconds, recorded_seq) \
              VALUES ('arm-bad-dropped', '{\"repository\":\"local-repo\"}', \
-                     'cr-bad-dropped', '\"h-1\"', 'reconciler', 'dropped', 1, 3)",
+                     'cr-bad-dropped', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'dropped', 1, 3)",
             [],
         )
         .unwrap();
@@ -13606,7 +13966,9 @@ fn a_store_skips_structurally_invalid_repository_json_rows() {
              (arm_id, repository, change_request, event_head, source, state, \
               last_head_update_unix_seconds, recorded_seq) \
              VALUES ('arm-missing-host', '{\"repository\":\"local-repo\"}', \
-                     'cr-missing-host', '\"h-1\"', 'reconciler', 'pending', 1, 1)",
+                     'cr-missing-host', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
             [],
         )
         .unwrap();
@@ -13615,7 +13977,9 @@ fn a_store_skips_structurally_invalid_repository_json_rows() {
              (arm_id, repository, change_request, event_head, source, state, \
               last_head_update_unix_seconds, recorded_seq) \
              VALUES ('arm-missing-repo', '{\"host\":\"github.com\"}', \
-                     'cr-missing-repo', '\"h-1\"', 'reconciler', 'pending', 1, 2)",
+                     'cr-missing-repo', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 2)",
             [],
         )
         .unwrap();
@@ -13839,7 +14203,9 @@ fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
               last_head_update_unix_seconds, recorded_seq) \
              VALUES ('arm-raw-spelling', \
                      '{\"host\":\"github.com\",\"repository\":\"adopted-repo\"}', \
-                     'cr-adopted', '\"h-1\"', 'reconciler', 'pending', 1, 1)",
+                     'cr-adopted', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"adopted-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
             [],
         )
         .unwrap();

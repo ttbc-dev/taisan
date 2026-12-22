@@ -1177,7 +1177,7 @@ impl SqliteStore {
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
             // guarded by NOT EXISTS).
-            let tx = conn.unchecked_transaction().map_err(internal)?;
+            let mut tx = conn.unchecked_transaction().map_err(internal)?;
             // v21's `review_arms` predates the producer-liveness gate
             // ledger shape (#310 ingest slice vs #311's gate record). A
             // table carrying the v21-only `host` column is moved aside
@@ -1947,54 +1947,70 @@ impl SqliteStore {
                 // the marker anchors at the upgrade instant rather
                 // than letting the pre-existing drain continue. The
                 // span before it stays unrecorded — no retroactive
-                // correction. The predicate mirrors the runtime check:
-                // nothing nonterminal left, no open arm bound to the
-                // Work (bound_work_id), bound through the change's live
-                // row (change_bindings), or reachable through the Work's
-                // own adoption record (works.change_binding JSON). Both
-                // JSON directions compare repository ids, not the whole
-                // RepositoryRef JSON — a pre-unification change_bindings
-                // or adoption record may carry a raw host spelling that
-                // deserializes to the canonical ref the runtime side
-                // sees; a cross-host id collision errs toward holding
-                // the marker off, the conservative direction for the
-                // spend bound.
-                tx.execute(
-                    "UPDATE work_usage \
-                     SET human_wait_open_since_unix_seconds = CAST(strftime('%s','now') AS INTEGER) \
-                     WHERE human_wait_open_since_unix_seconds IS NULL \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM executions e \
-                         WHERE e.work_id = work_usage.work_id \
-                         AND e.state NOT IN ('succeeded','failed','cancelled')) \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM review_arms a \
-                         WHERE a.bound_work_id = work_usage.work_id \
-                         AND a.state IN ('pending','deferred')) \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM review_arms a \
-                         JOIN change_bindings b \
-                           ON json_extract(CASE WHEN json_valid(b.repository) \
-                                THEN b.repository END, '$.repository') \
-                              = json_extract(CASE WHEN json_valid(a.repository) \
-                                THEN a.repository END, '$.repository') \
-                          AND b.change_request = a.change_request \
-                         WHERE b.work_id = work_usage.work_id \
-                         AND a.state IN ('pending','deferred')) \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM review_arms a \
-                         JOIN works w ON w.id = work_usage.work_id \
-                         WHERE a.state IN ('pending','deferred') \
-                         AND json_extract(CASE WHEN json_valid(a.repository) \
-                             THEN a.repository END, '$.repository') \
-                             = json_extract(CASE WHEN json_valid(w.change_binding) \
-                                 THEN w.change_binding END, '$.change.repository.repository') \
-                         AND a.change_request = json_extract( \
-                             CASE WHEN json_valid(w.change_binding) \
-                                 THEN w.change_binding END, '$.change.change_request'))",
-                    [],
-                )
-                .map_err(internal)?;
+                // correction. The predicate is the runtime's own
+                // `execution_less_wait_opens` evaluated over this
+                // transaction's reads — a SQL mirror drifts each time
+                // a staleness rule lands (the live-binding currency
+                // rules of #831 had already left it holding stale
+                // linkage as proof of work).
+                let view = Tx { tx };
+                // One anchor instant for every row the backfill opens —
+                // the marker anchors at the upgrade instant.
+                let anchor: i64 = view
+                    .tx
+                    .query_row("SELECT CAST(strftime('%s','now') AS INTEGER)", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(internal)?;
+                let mut work_ids: Vec<String> = Vec::new();
+                {
+                    // Pre-filter to genuinely dead Works — the
+                    // predicate's first check rejects nonterminal
+                    // Executions anyway, so the cheap NOT EXISTS keeps
+                    // live Works out of the per-work evaluation.
+                    let mut stmt = view
+                        .tx
+                        .prepare(
+                            "SELECT work_id FROM work_usage \
+                             WHERE human_wait_open_since_unix_seconds IS NULL \
+                             AND NOT EXISTS ( \
+                                 SELECT 1 FROM executions e \
+                                 WHERE e.work_id = work_usage.work_id \
+                                 AND e.state NOT IN ('succeeded','failed','cancelled'))",
+                        )
+                        .map_err(internal)?;
+                    let rows = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(internal)?;
+                    for row in rows {
+                        work_ids.push(row.map_err(internal)?);
+                    }
+                }
+                for work_id in work_ids {
+                    // A Work whose linkage data the predicate cannot
+                    // read keeps its marker off — the conservative
+                    // direction for the spend bound, and it must never
+                    // block the upgrade for every other Work (#831).
+                    if matches!(
+                        workloop_core::work::execution_less_wait_opens(
+                            &view,
+                            &WorkId(work_id.clone()),
+                            None,
+                        ),
+                        Ok(true)
+                    ) {
+                        view.tx
+                            .execute(
+                                "UPDATE work_usage \
+                                 SET human_wait_open_since_unix_seconds = ?2 \
+                                 WHERE work_id=?1 \
+                                 AND human_wait_open_since_unix_seconds IS NULL",
+                                params![work_id, anchor],
+                            )
+                            .map_err(internal)?;
+                    }
+                }
+                tx = view.tx;
             }
             tx.pragma_update(None, "user_version", FORMAT_VERSION)
                 .map_err(internal)?;
