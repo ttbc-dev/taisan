@@ -2293,15 +2293,43 @@ impl GitHubApi for GhCliApi {
                 reason: "empty thread id".into(),
             });
         }
-        let query = "query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { id isResolved resolvedBy { login } pullRequest { id repository { owner { login } name } } comments(first: 100) { pageInfo { hasNextPage } nodes { id body author { login } } } } } }";
+        let query = "query($id: ID!) { node(id: $id) { __typename ... on PullRequestReviewThread { id isResolved resolvedBy { login } pullRequest { id repository { owner { login } name } } comments(first: 100) { pageInfo { hasNextPage } nodes { id body author { login } } } } } }";
         let value = self.graphql("read_thread", query, &[("id", thread_id.to_string())])?;
-        let Some(node) = value.pointer("/data/node").filter(|n| !n.is_null()) else {
-            return Ok(None);
+        let data = value
+            .get("data")
+            .and_then(|data| data.as_object())
+            .ok_or_else(|| ApiError::Unknown {
+                reason: format!("thread {thread_id} read response missing data object"),
+            })?;
+        let Some(node_value) = data.get("node") else {
+            return Err(ApiError::Unknown {
+                reason: format!("thread {thread_id} read response missing node field"),
+            });
         };
-        // A node that resolves to something other than a review
-        // thread is definite absence: this id is not our thread.
-        let Some(resolved) = node.get("isResolved").and_then(|v| v.as_bool()) else {
+        if node_value.is_null() {
+            // Explicit `node: null` is a definite absence.
             return Ok(None);
+        }
+        let Some(node) = node_value.as_object().map(|_| node_value) else {
+            return Err(ApiError::Unknown {
+                reason: format!("thread {thread_id} read response carried a malformed node"),
+            });
+        };
+        // A node typed as something other than a review thread is
+        // definite absence: this id is not our thread. A response with
+        // no type and no `isResolved` is a malformed partial success —
+        // fail closed as Unknown, never a definite absence.
+        if node
+            .get("__typename")
+            .and_then(|v| v.as_str())
+            .is_some_and(|typename| typename != "PullRequestReviewThread")
+        {
+            return Ok(None);
+        }
+        let Some(resolved) = node.get("isResolved").and_then(|v| v.as_bool()) else {
+            return Err(ApiError::Unknown {
+                reason: format!("thread {thread_id} read response missing isResolved"),
+            });
         };
         // Bind the global node id to the repository this call names:
         // a thread from another repository must never be read through
@@ -2323,10 +2351,12 @@ impl GitHubApi for GhCliApi {
         // returned flag records that the listing is not complete so a
         // marker scan never treats a missing marker as absence, while
         // the thread's resolution state stays readable for resolve ops.
-        let comments_complete = !node
+        // Missing pageInfo/hasNextPage is unproven completeness (false),
+        // never a default-complete listing.
+        let comments_complete = node
             .pointer("/comments/pageInfo/hasNextPage")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .is_some_and(|has_next| !has_next);
         let comments = node
             .pointer("/comments/nodes")
             .and_then(|v| v.as_array())

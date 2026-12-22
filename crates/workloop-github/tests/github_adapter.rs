@@ -324,6 +324,10 @@ fn push_and_open(
     config: &WorkloopConfig,
     key: &str,
 ) -> (WorkId, ChangeRequestRef, CommitRevision) {
+    // Default test identity: the publication actor on the test host,
+    // so host-reported write attribution matches the bound actor.
+    adapter.client_mut().set_host_instance("test-host");
+    adapter.client_mut().set_viewer("pub-agent");
     let (work_id, _eid) = submit(store, key);
     let branch = format!("work/{key}");
     insert_intent(
@@ -2662,6 +2666,9 @@ fn declared_capabilities_are_backed_by_the_transport_surface() {
     let config = config();
     let mut adapter = Adapter::new(InMemoryGitHub::new());
     let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "declared-ready");
+    adapter
+        .client_mut()
+        .set_pull_draft(&repo(), change.change_request.as_str(), true);
     let ready_id = insert_intent(
         &store,
         &work_id,
@@ -4328,6 +4335,247 @@ fn indeterminate_reconcile_never_overwrites_attribution_verdict() {
     );
 }
 
+/// Immediate post-write read-backs bind host-reported attribution:
+/// a foreign-attributed review/reply/resolution/ready response records
+/// `reviewer_actor_mismatch`, never `applied` from the local viewer.
+#[test]
+fn post_write_readbacks_bind_host_reported_attribution() {
+    let config = config();
+
+    // PublishReviewFeedback response author is foreign.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "post-review");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter
+        .client_mut()
+        .set_write_author_override(Some("foreign-actor"));
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "feedback".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        },
+        "a foreign-authored review response never settles applied"
+    );
+
+    // ReplyToThread response author is foreign.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "post-reply");
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter
+        .client_mut()
+        .set_write_author_override(Some("foreign-actor"));
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::ReplyToThread {
+            change,
+            thread_id: "th-1".into(),
+            marker: "m".into(),
+            body: "answered".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        },
+        "a foreign-authored reply response never settles applied"
+    );
+
+    // ResolveThread read-back resolver is foreign.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "post-resolve");
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter
+        .client_mut()
+        .set_write_author_override(Some("foreign-actor"));
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::ResolveThread {
+            change,
+            thread_id: "th-1".into(),
+            head,
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        },
+        "a foreign-resolved read-back never settles applied"
+    );
+
+    // MarkReady read-back ready actor is foreign.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "post-ready");
+    adapter
+        .client_mut()
+        .set_pull_draft(&repo(), change.change_request.as_str(), true);
+    adapter.client_mut().set_viewer("review-agent");
+    adapter
+        .client_mut()
+        .set_write_author_override(Some("foreign-actor"));
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::MarkReady {
+            change,
+            expected_head: head,
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        },
+        "a foreign ready read-back never settles applied"
+    );
+}
+
+/// A malformed or mutated write response body (or missing author)
+/// records Unknown instead of settling `applied` from the transport's
+/// returned digest.
+#[test]
+fn malformed_write_responses_record_unknown() {
+    let config = config();
+
+    // Review response body differs from the recorded payload.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "bad-review-body");
+    adapter
+        .client_mut()
+        .set_write_body_override(Some("normalized feedback"));
+    let review_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "feedback".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &review_id),
+        HostActionStatus::Unknown {
+            reason: "the review response body does not match the recorded payload".into()
+        }
+    );
+
+    // Reply response body lacks the marker envelope / differs from payload.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "bad-reply-body");
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter
+        .client_mut()
+        .set_write_body_override(Some("answered"));
+    let reply_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ReplyToThread {
+            change,
+            thread_id: "th-1".into(),
+            marker: "reply-marker".into(),
+            body: "answered".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &reply_id),
+        HostActionStatus::Unknown {
+            reason: "the reply response body does not match the recorded payload".into()
+        }
+    );
+
+    // Missing host-reported author fails closed as Unknown.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "no-reply-author");
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter.client_mut().set_write_author_override(Some(""));
+    let reply_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ReplyToThread {
+            change,
+            thread_id: "th-1".into(),
+            marker: "m".into(),
+            body: "answered".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &reply_id),
+        HostActionStatus::Unknown {
+            reason: "the reply author is not attributable".into()
+        }
+    );
+}
+
+/// In-memory open_pull mirrors production: `POST /pulls` omits draft,
+/// so a newly opened pull is non-draft rather than implicitly a draft.
+#[test]
+fn opened_pull_is_non_draft_like_production() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (_work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "open-non-draft");
+    assert_eq!(
+        adapter
+            .client()
+            .pull(&repo(), change.change_request.as_str())
+            .map(|pull| pull.draft),
+        Some(Some(false)),
+        "newly opened pulls match production's non-draft POST /pulls"
+    );
+}
+
 /// Resolving a thread is head-bound: the receipt reports the resolved
 /// state and observed head a fresh read shows; a moved head aborts
 /// the write and leaves the thread unresolved.
@@ -4508,6 +4756,9 @@ fn mark_ready_reconcile_settles_from_the_draft_bit() {
     gh.set_viewer("pub-agent");
     let mut adapter = Adapter::new(gh);
     let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "ready-lost");
+    adapter
+        .client_mut()
+        .set_pull_draft(&repo(), change.change_request.as_str(), true);
     let action_id = insert_intent(
         &store,
         &work_id,
@@ -4602,6 +4853,9 @@ fn mark_ready_aborts_when_the_head_moved() {
     let config = config();
     let mut adapter = Adapter::new(InMemoryGitHub::new());
     let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "ready-stale");
+    adapter
+        .client_mut()
+        .set_pull_draft(&repo(), change.change_request.as_str(), true);
     adapter
         .client_mut()
         .set_pull_head(&repo(), change.change_request.as_str(), "head-2");

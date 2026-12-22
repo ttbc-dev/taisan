@@ -121,6 +121,11 @@ pub struct InMemoryGitHub {
     /// `credential value` → the actor the host reports for it — the
     /// `authenticate` surface the adapter-boundary binding checks.
     credential_seats: BTreeMap<String, HostActorRef>,
+    /// Test control: override the author/actor the host reports for
+    /// write responses/read-backs without changing the viewer gate.
+    write_author_override: Option<String>,
+    /// Test control: override the stored body a write response reports.
+    write_body_override: Option<String>,
     /// The credential the adapter bound for the current intent —
     /// `viewer` answers its actor when set.
     active_credential: Option<ResolvedCredential>,
@@ -185,6 +190,27 @@ impl InMemoryGitHub {
             .map(|actor| actor.actor.as_str().to_string())
             .or_else(|| self.viewer_login.clone())
             .filter(|login| !login.is_empty())
+    }
+
+    /// The login attributed to writes/read-backs: a test override when
+    /// armed, else the current credential/viewer actor.
+    fn write_login(&self) -> Option<String> {
+        match &self.write_author_override {
+            Some(login) => Some(login.clone()).filter(|login| !login.is_empty()),
+            None => self.current_login(),
+        }
+    }
+
+    /// Test control: override the host-reported write author/actor for
+    /// post-write responses and read-backs.
+    pub fn set_write_author_override(&mut self, login: Option<&str>) {
+        self.write_author_override = login.map(str::to_string);
+    }
+
+    /// Test control: override the stored body the write response
+    /// reports (the remote still stores the posted body).
+    pub fn set_write_body_override(&mut self, body: Option<&str>) {
+        self.write_body_override = body.map(str::to_string);
     }
 
     /// Test control: credit `actor` with the change's ready transition
@@ -884,10 +910,10 @@ impl GitHubApi for InMemoryGitHub {
                 .unwrap_or_default(),
             state: PullState::Open,
             merged: false,
-            // Opened pulls start as drafts, like
-            // `POST /pulls {draft: true}` — the `mark_ready` write
-            // path stays exercisable; `mark_pull_ready` flips it.
-            draft: true,
+            // `POST /pulls` omits `draft`, which GitHub creates
+            // non-draft — mirror production; tests exercising the
+            // mark_ready write path set draft explicitly.
+            draft: false,
             mergeable: Some(true),
             mergeable_state: "clean".into(),
             ready_actor: None,
@@ -1168,29 +1194,34 @@ impl GitHubApi for InMemoryGitHub {
             });
         }
         self.next_review += 1;
-        let author = self
-            .active_credential
-            .as_ref()
-            .and_then(|credential| self.credential_seats.get(credential.expose()))
-            .map(|actor| actor.actor.as_str().to_string())
-            .or_else(|| self.viewer_login.clone())
-            .unwrap_or_default();
-        let review = RemoteReview {
+        let author = self.write_login().unwrap_or_default();
+        let stored = RemoteReview {
             review_id: format!("rv-{}", self.next_review),
             // The remote binds the review to the revision it was
             // posted against — the `commit_id` the caller passed.
             commit_sha: head.to_string(),
-            author,
+            author: author.clone(),
             body: body.to_string(),
             changes_requested: false,
         };
-        self.reviews.entry(key).or_default().push(review.clone());
+        self.reviews.entry(key).or_default().push(stored.clone());
         self.writes
             .push(format!("publish_review_feedback:{repository}:{change_id}"));
         if let Some(err) = self.take_lost("publish_review") {
             return Err(err);
         }
-        Ok(review)
+        let response = RemoteReview {
+            body: self
+                .write_body_override
+                .clone()
+                .unwrap_or_else(|| stored.body.clone()),
+            author: match &self.write_author_override {
+                Some(login) => login.clone(),
+                None => author,
+            },
+            ..stored
+        };
+        Ok(response)
     }
 
     fn read_thread(
@@ -1217,33 +1248,39 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_refusal("reply_on_thread") {
             return Err(err);
         }
+        let author = self.write_login().unwrap_or_default();
         let Some(thread) = self.threads.get_mut(thread_id) else {
             return Err(ApiError::Refused {
                 reason: "unknown thread".into(),
             });
         };
         self.next_reply += 1;
-        let reply = RemoteThreadComment {
+        let stored = RemoteThreadComment {
             reply_id: format!("rp-{}", self.next_reply),
             // The stored bytes carry the marker envelope — the same
             // shape the wire keeps, so the adapter's marker scan
             // reads what it would read live.
             body: format!("{body}\n\n<!-- {marker} -->"),
-            author: self
-                .active_credential
-                .as_ref()
-                .and_then(|credential| self.credential_seats.get(credential.expose()))
-                .map(|actor| actor.actor.as_str().to_string())
-                .or_else(|| self.viewer_login.clone())
-                .unwrap_or_default(),
+            author: author.clone(),
         };
-        thread.comments.push(reply.clone());
+        thread.comments.push(stored.clone());
         self.writes
             .push(format!("thread_reply:{repository}:{thread_id}"));
         if let Some(err) = self.take_lost("reply_on_thread") {
             return Err(err);
         }
-        Ok(reply)
+        let response = RemoteThreadComment {
+            body: self
+                .write_body_override
+                .clone()
+                .unwrap_or_else(|| stored.body.clone()),
+            author: match &self.write_author_override {
+                Some(login) => login.clone(),
+                None => author,
+            },
+            ..stored
+        };
+        Ok(response)
     }
 
     fn resolve_thread(
@@ -1254,7 +1291,7 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_refusal("resolve_thread") {
             return Err(err);
         }
-        let login = self.current_login();
+        let login = self.write_login();
         let Some(thread) = self.threads.get_mut(thread_id) else {
             return Err(ApiError::Refused {
                 reason: "unknown thread".into(),
@@ -1279,7 +1316,7 @@ impl GitHubApi for InMemoryGitHub {
             return Err(err);
         }
         let key = Self::pull_key(repository, change_id);
-        let login = self.current_login();
+        let login = self.write_login();
         let Some(pull) = self.pulls.get_mut(&key) else {
             return Err(ApiError::Refused {
                 reason: "pull request not found".into(),

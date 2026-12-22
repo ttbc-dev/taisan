@@ -72,6 +72,9 @@ trait OutboxHost {
     /// typed read so scoped-identity assertions need no string format.
     fn remote_head(&self, repository: &RepositoryRef, branch: &str) -> Option<String>;
     fn set_change_head(&mut self, repository: &RepositoryRef, change_id: &str, head: &str);
+    /// Seed the change as a draft where the host's open state is
+    /// non-draft by default (production `POST /pulls`).
+    fn seed_draft_change(&mut self, _change: &ChangeRequestRef) {}
     fn emit(&self, store: &SqliteStore, config: &WorkloopConfig, observation: Observation);
     /// Seed one discussion thread on a change for fixtures that declare
     /// thread operations. Fixtures that do not declare them leave the
@@ -172,6 +175,13 @@ impl OutboxHost for SparseHost {
 /// transport double: the unchanged scenarios record intents, drain
 /// them through the adapter's outbox, and ingest Observations through
 /// its `ingest` — the same two calls every registered host makes.
+fn in_memory_adapter() -> GitHubAdapter<InMemoryGitHub> {
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.set_viewer("pub-agent");
+    GitHubAdapter::new(gh)
+}
+
 impl OutboxHost for GitHubAdapter<InMemoryGitHub> {
     fn declared_names(&self) -> BTreeSet<&'static str> {
         Self::declared_capabilities().iter().copied().collect()
@@ -187,6 +197,10 @@ impl OutboxHost for GitHubAdapter<InMemoryGitHub> {
     }
     fn set_change_head(&mut self, repository: &RepositoryRef, change_id: &str, head: &str) {
         self.client_mut().set_pull_head(repository, change_id, head);
+    }
+    fn seed_draft_change(&mut self, change: &ChangeRequestRef) {
+        self.client_mut()
+            .set_pull_draft(&change.repository, change.change_request.as_str(), true);
     }
     fn emit(&self, store: &SqliteStore, config: &WorkloopConfig, observation: Observation) {
         self.ingest(store, config, observation, NOW).unwrap();
@@ -1323,6 +1337,7 @@ fn ready_marking_applies_with_fresh_readback(
     config: &WorkloopConfig,
 ) {
     let (work_id, change, head) = opened_change(fixture, store, config, "hc-opt-2");
+    fixture.seed_draft_change(&change);
     let writes_before = fixture.applied().len();
     let ready_id = insert_intent(
         store,
@@ -1681,7 +1696,7 @@ fn registered_fixtures() -> Vec<RegisteredFixture> {
         },
         RegisteredFixture {
             name: "adapter-real",
-            build: || Box::new(GitHubAdapter::new(InMemoryGitHub::new())),
+            build: || Box::new(in_memory_adapter()),
         },
     ]
 }
@@ -1820,7 +1835,7 @@ fn gitlab_fixture_runs_the_same_suite_within_its_declared_set() {
 /// which name no `HostAction` vocabulary, stay explicit-unsupported.
 #[test]
 fn real_adapter_runs_the_same_suite_within_its_declared_set() {
-    let mut adapter = GitHubAdapter::new(InMemoryGitHub::new());
+    let mut adapter = in_memory_adapter();
     let results = run_suite(&mut adapter);
     for result in &results {
         if result.row.starts_with("HC-OPT-01")
@@ -2562,7 +2577,7 @@ fn stale_push_refusal_surfaces_the_fresh_position_first() {
     for mut fixture in [
         Box::new(GitlabFixture::new()) as Box<dyn OutboxHost>,
         Box::new(SparseHost::new()),
-        Box::new(GitHubAdapter::new(InMemoryGitHub::new())),
+        Box::new(in_memory_adapter()),
     ] {
         let store = SqliteStore::in_memory(1).unwrap();
         let config = config_for(&*fixture);

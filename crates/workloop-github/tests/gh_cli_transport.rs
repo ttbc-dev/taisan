@@ -2169,7 +2169,15 @@ if echo "$@" | grep -q 'id=th-live'; then
 elif echo "$@" | grep -q 'id=th-absent'; then
   echo '{"data":{"node":null}}'
 elif echo "$@" | grep -q 'id=th-other-kind'; then
-  echo '{"data":{"node":{"id":"PR_node_9","number":9}}}'
+  echo '{"data":{"node":{"__typename":"PullRequest","id":"PR_node_9","number":9}}}'
+elif echo "$@" | grep -q 'id=th-malformed'; then
+  echo '{"data":{"node":{"id":"PRRT_2"}}}'
+elif echo "$@" | grep -q 'id=th-nodata'; then
+  echo '{}'
+elif echo "$@" | grep -q 'id=th-nonode'; then
+  echo '{"data":{}}'
+elif echo "$@" | grep -q 'id=th-nopageinfo'; then
+  echo '{"data":{"node":{"__typename":"PullRequestReviewThread","id":"PRRT_2","isResolved":false,"pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}},"comments":{"nodes":[]}}}}'
 elif echo "$@" | grep -q 'id=th-truncated'; then
   echo '{"data":{"node":{"id":"PRRT_2","isResolved":true,"pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}},"comments":{"pageInfo":{"hasNextPage":true},"nodes":[]}}}}'
 fi
@@ -2213,6 +2221,36 @@ fi
     assert!(
         truncated.comments.is_empty(),
         "the truncated listing is never presented as the whole thread"
+    );
+
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-malformed"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a partial node without isResolved fails closed as Unknown, never Ok(None)"
+    );
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-nodata"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a success body missing data fails closed as Unknown"
+    );
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-nonode"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a success body missing the node field fails closed as Unknown"
+    );
+    let no_page_info = api
+        .read_thread(&repo, "th-nopageinfo")
+        .unwrap()
+        .expect("the thread state is still readable");
+    assert!(
+        !no_page_info.comments_complete,
+        "missing comment pageInfo is unproven completeness, never a default-complete listing"
     );
 }
 

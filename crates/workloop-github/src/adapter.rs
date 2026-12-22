@@ -4259,14 +4259,20 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 })
             })
         });
+        let result_as = |authenticated_actor: Option<HostActorRef>,
+                         action_id: String,
+                         status: HostActionStatus,
+                         effects: Vec<NormalizedEffectFact>| {
+            ObservationFact::HostActionResult {
+                action_id,
+                authenticated_actor,
+                status,
+                effects,
+            }
+        };
         let result =
             |action_id: String, status: HostActionStatus, effects: Vec<NormalizedEffectFact>| {
-                ObservationFact::HostActionResult {
-                    action_id,
-                    authenticated_actor: authenticated_actor.clone(),
-                    status,
-                    effects,
-                }
+                result_as(authenticated_actor.clone(), action_id, status, effects)
             };
 
         // Reconcile-before-write: an intent whose effect the remote
@@ -5215,13 +5221,46 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
+                    Ok(review) if review.body != *body => {
+                        // A normalized, mutated or missing response
+                        // body is not this intent's recorded payload —
+                        // never settle `applied` from it.
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown {
+                                    reason: "the review response body does not match the recorded payload"
+                                        .into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
                     Ok(review) => {
+                        let Some(actor) = self.observed_actor(&review.author) else {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(result(
+                                    intent.action_id,
+                                    HostActionStatus::Unknown {
+                                        reason: "the review author is not attributable".into(),
+                                    },
+                                    vec![],
+                                )),
+                                now,
+                            )?;
+                            return Ok(AttemptOutcome::Attempted);
+                        };
                         self.applied.push(format!(
                             "publish_review_feedback:{}:{}",
                             intent.repository, change.change_request
                         ));
-                        // The digest covers the stored body — the
-                        // read-back, never the attempted payload.
+                        // The digest covers the stored body verified
+                        // against the recorded payload.
                         let body_digest = sha256_hex(
                             "review-v1",
                             &canonical_json(&serde_json::json!({
@@ -5231,7 +5270,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         self.ingest(
                             store,
                             config,
-                            obs(result(
+                            obs(result_as(
+                                Some(actor),
                                 intent.action_id,
                                 HostActionStatus::Applied,
                                 vec![NormalizedEffectFact::ReviewPublished {
@@ -5322,7 +5362,43 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .client
                     .reply_on_thread(&intent.repository, thread_id, marker, body)
                 {
+                    Ok(reply)
+                        if !reply.body.ends_with(&format!("\n\n<!-- {marker} -->"))
+                            || Self::logical_comment_body(&reply.body, marker) != body.as_str() =>
+                    {
+                        // A normalized, mutated or missing stored body
+                        // (or a reply without the marker envelope) is
+                        // not this intent's recorded payload.
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown {
+                                    reason: "the reply response body does not match the recorded payload"
+                                        .into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
                     Ok(reply) => {
+                        let Some(actor) = self.observed_actor(&reply.author) else {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(result(
+                                    intent.action_id,
+                                    HostActionStatus::Unknown {
+                                        reason: "the reply author is not attributable".into(),
+                                    },
+                                    vec![],
+                                )),
+                                now,
+                            )?;
+                            return Ok(AttemptOutcome::Attempted);
+                        };
                         self.applied
                             .push(format!("thread_reply:{}:{}", intent.repository, thread_id));
                         // The receipt cites the remote-issued reply
@@ -5338,7 +5414,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         self.ingest(
                             store,
                             config,
-                            obs(result(
+                            obs(result_as(
+                                Some(actor),
                                 intent.action_id,
                                 HostActionStatus::Applied,
                                 vec![NormalizedEffectFact::ReplyPosted {
@@ -5479,20 +5556,27 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         // Read-back: the receipt reports the thread
                         // state and head a fresh read observes — a
                         // racing actor may move the change across the
-                        // write/read gap.
-                        let resolved = self
+                        // write/read gap. The resolver attribution
+                        // comes from the host-reported `resolvedBy`,
+                        // never the local viewer credential.
+                        let thread = self
                             .client
                             .read_thread(&intent.repository, thread_id)
                             .ok()
-                            .flatten()
-                            .is_some_and(|thread| thread.resolved);
+                            .flatten();
+                        let resolved = thread.as_ref().is_some_and(|thread| thread.resolved);
+                        let resolved_by = thread
+                            .as_ref()
+                            .and_then(|thread| thread.resolved_by.as_deref())
+                            .and_then(|login| self.observed_actor(login));
+                        let had_resolver = resolved_by.is_some();
                         let observed_head = self
                             .client
                             .read_pull(&intent.repository, &change.change_request)
                             .ok()
                             .map(|pull| pull.head_sha);
-                        match (resolved, observed_head) {
-                            (true, Some(object)) => {
+                        match (resolved, resolved_by, observed_head) {
+                            (true, Some(actor), Some(object)) => {
                                 self.applied.push(format!(
                                     "resolve_thread:{}:{}",
                                     intent.repository, thread_id
@@ -5530,7 +5614,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 self.ingest(
                                     store,
                                     config,
-                                    obs(result(
+                                    obs(result_as(
+                                        Some(actor),
                                         intent.action_id,
                                         HostActionStatus::Applied,
                                         vec![NormalizedEffectFact::ThreadResolved {
@@ -5550,17 +5635,22 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 )?;
                             }
                             // The write may have been undone by a
-                            // racing actor: the outcome cannot be
-                            // established — unknown, never a
+                            // racing actor, or the resolver is not
+                            // host-attributed: unknown, never a
                             // fabricated resolve.
                             _ => {
+                                let reason = if resolved && !had_resolver {
+                                    "the thread resolver is not attributable"
+                                } else {
+                                    "thread not resolved at read-back"
+                                };
                                 self.ingest(
                                     store,
                                     config,
                                     obs(result(
                                         intent.action_id,
                                         HostActionStatus::Unknown {
-                                            reason: "thread not resolved at read-back".into(),
+                                            reason: reason.into(),
                                         },
                                         vec![],
                                     )),
@@ -5667,6 +5757,38 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             .ok();
                         match observed {
                             Some(pull) if pull.draft == Some(false) => {
+                                // The ready attribution comes from the
+                                // host-reported ready transition, never
+                                // the local viewer credential.
+                                let ready_actor = match self
+                                    .client
+                                    .pull_ready_actor(&intent.repository, &change.change_request)
+                                {
+                                    Ok(ReadyAttribution::Actor(login)) => {
+                                        self.observed_actor(&login)
+                                    }
+                                    Ok(
+                                        ReadyAttribution::NoTransition
+                                        | ReadyAttribution::Unattributable,
+                                    )
+                                    | Err(_) => None,
+                                };
+                                let Some(actor) = ready_actor else {
+                                    self.ingest(
+                                        store,
+                                        config,
+                                        obs(result(
+                                            intent.action_id,
+                                            HostActionStatus::Unknown {
+                                                reason: "the ready actor is not attributable"
+                                                    .into(),
+                                            },
+                                            vec![],
+                                        )),
+                                        now,
+                                    )?;
+                                    return Ok(AttemptOutcome::Attempted);
+                                };
                                 self.applied.push(format!(
                                     "mark_ready:{}:{}",
                                     intent.repository, change.change_request
@@ -5706,7 +5828,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 self.ingest(
                                     store,
                                     config,
-                                    obs(result(
+                                    obs(result_as(
+                                        Some(actor),
                                         intent.action_id,
                                         HostActionStatus::Applied,
                                         vec![NormalizedEffectFact::ReadyObserved {
