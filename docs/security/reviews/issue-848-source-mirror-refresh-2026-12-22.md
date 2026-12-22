@@ -5,8 +5,10 @@
   commit `7056bb6d` is test-only and this record itself are the only
   content not covered by that pin).
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`; independent pi manifest review
-  is recorded in the PR/impact manifest.
+  `docs/security/audit-checklist.md`. An independent pi
+  manifest-conformance review was attempted and blocked by the
+  provider quota (`usage_limit_reached`); no independent review result
+  exists, so the PR is reported as `PR_READY_WITH_BLOCKED_REVIEW`.
 - **Review date**: 2026-12-22.
 - **Verdict**: no blocking findings from the implementer self-review.
   The refresh path is bounded, operator-scoped, and fails closed into
@@ -74,7 +76,9 @@
   mirror's remote-tracking refs exactly as the documented manual
   recovery did, and never changes local branches or the prepared
   workspace.
-- **Independent review**: the pi manifest-conformance review and any
-  subsequent PR bot findings are tracked in the PR and findings
-  ledger; any finding that changes this surface is resolved in the
-  same change and recorded here.
+- **Independent review**: unavailable at review time (pi provider
+  quota reached; not retried per the review workflow). The local
+  self-review and manifest/test correspondence check stand in its
+  place; any subsequent PR bot findings are tracked in the PR and
+  findings ledger, and any finding that changes this surface is
+  resolved in the same change and recorded here.
