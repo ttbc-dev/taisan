@@ -3424,6 +3424,360 @@ fn foreign_attributed_effect_reconcile_appends_no_duplicate_receipt() {
     );
 }
 
+/// A definite refusal of the review-lane precondition read (invalid
+/// or unknown thread id, missing pull) records the promised `failed`
+/// receipt — never an indeterminate skip that hides the refusal.
+#[test]
+fn definite_read_refusals_record_failed_receipts() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "read-refusals");
+    let writes_before = adapter.client().writes().len();
+
+    // ReplyToThread: the thread read is refused as NOT_FOUND.
+    let reply_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ReplyToThread {
+            change: change.clone(),
+            thread_id: "th-missing".into(),
+            marker: "m".into(),
+            body: "answered".into(),
+        },
+    );
+    adapter
+        .client_mut()
+        .refuse_next("read_thread", "Could not resolve to a node");
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &reply_id),
+        HostActionStatus::Failed {
+            reason: "Could not resolve to a node".into()
+        },
+        "a refused thread read is a definite failed receipt"
+    );
+
+    // ResolveThread: the transport's own empty-id refusal.
+    let resolve_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ResolveThread {
+            change: change.clone(),
+            thread_id: "".into(),
+            head: head.clone(),
+        },
+    );
+    adapter
+        .client_mut()
+        .refuse_next("read_thread", "empty thread id");
+    adapter.apply_outbox(&store, &config, NOW + 1).unwrap();
+    assert_eq!(
+        intent_status(&store, &resolve_id),
+        HostActionStatus::Failed {
+            reason: "empty thread id".into()
+        },
+        "an empty thread id records the promised failed receipt"
+    );
+
+    // MarkReady: the pull precondition read is refused (the pull is
+    // absent on the remote).
+    let ready_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::MarkReady {
+            change: ChangeRequestRef {
+                repository: repo(),
+                change_request: ChangeRequestId::trusted("missing-change"),
+                display_number: None,
+            },
+            expected_head: head.clone(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW + 2).unwrap();
+    assert_eq!(
+        intent_status(&store, &ready_id),
+        HostActionStatus::Failed {
+            reason: "pull request not found".into()
+        },
+        "a refused pull read records the promised failed receipt"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "no write reaches the remote after a refused precondition read"
+    );
+
+    // The unknown-intent reconcile path records the same refusal.
+    let lost_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ReplyToThread {
+            change: change.clone(),
+            thread_id: "th-lost".into(),
+            marker: "m".into(),
+            body: "answered".into(),
+        },
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: lost_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "response lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    adapter
+        .client_mut()
+        .refuse_next("read_thread", "Could not resolve to a node");
+    let resolved = adapter
+        .reconcile_outstanding(&store, &config, NOW + 3)
+        .unwrap();
+    assert!(resolved.contains(&lost_id));
+    assert_eq!(
+        intent_status(&store, &lost_id),
+        HostActionStatus::Failed {
+            reason: "Could not resolve to a node".into()
+        },
+        "the reconcile pass settles a refused read failed, not unknown"
+    );
+}
+
+/// A read outage (`ApiError::Unknown`) is never mistaken for a definite
+/// refusal: pending intents stay pending and unknown intents stay
+/// unknown across the attempt and bounded reconcile paths.
+#[test]
+fn unknown_read_errors_keep_intents_outstanding() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "read-outage");
+    let writes_before = adapter.client().writes().len();
+
+    // Pending attempt: an unreadable precondition read skips, never
+    // fabricating a failed verdict.
+    let pending_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ReplyToThread {
+            change: change.clone(),
+            thread_id: "th-1".into(),
+            marker: "m".into(),
+            body: "answered".into(),
+        },
+    );
+    adapter.client_mut().fail_next("read_thread");
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &pending_id),
+        HostActionStatus::Pending,
+        "a read outage leaves the pending intent pending"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "an outage never authorizes a write"
+    );
+
+    // Unknown reconcile: the outage leaves it unknown, not failed.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: pending_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "response lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    adapter.client_mut().fail_next("read_thread");
+    let report = adapter
+        .reconcile_outbox_bounded(&store, &config, &mut || NOW + 1, None, None, usize::MAX)
+        .unwrap();
+    assert_eq!(report.failed, 0);
+    assert!(matches!(
+        intent_status(&store, &pending_id),
+        HostActionStatus::Unknown { .. }
+    ));
+}
+
+/// Definite refusals of every observe_effect read record the promised
+/// failed receipt, including the bounded reconcile arm.
+#[test]
+fn definite_read_refusals_cover_all_actions_and_bounded_reconcile() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "read-refusals-all");
+    let writes_before = adapter.client().writes().len();
+
+    // PushRef: the branch read is refused.
+    let push_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PushRef {
+            branch: "work/refused".into(),
+            produced: rev("head-9"),
+            expected_prior: None,
+        },
+    );
+    adapter.client_mut().refuse_next("read_branch", "FORBIDDEN");
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &push_id),
+        HostActionStatus::Failed {
+            reason: "FORBIDDEN".into()
+        }
+    );
+
+    // OpenChangeRequest: the pull listing is refused.
+    let open_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::OpenChangeRequest {
+            source_branch: "work/read-refusals-all".into(),
+            target_branch: "main".into(),
+            title: "t".into(),
+            body: "b".into(),
+        },
+    );
+    adapter
+        .client_mut()
+        .refuse_next("list_pulls_on_branch", "FORBIDDEN");
+    adapter.apply_outbox(&store, &config, NOW + 1).unwrap();
+    assert_eq!(
+        intent_status(&store, &open_id),
+        HostActionStatus::Failed {
+            reason: "FORBIDDEN".into()
+        }
+    );
+
+    // UpdateChangeRequest: the pull read is refused (missing pull).
+    let update_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpdateChangeRequest {
+            change: ChangeRequestRef {
+                repository: repo(),
+                change_request: ChangeRequestId::trusted("missing-change"),
+                display_number: None,
+            },
+            expected_head: head.clone(),
+            title: Some("t2".into()),
+            body: None,
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW + 2).unwrap();
+    assert_eq!(
+        intent_status(&store, &update_id),
+        HostActionStatus::Failed {
+            reason: "pull request not found".into()
+        }
+    );
+
+    // PostComment and UpsertComment: the comment listing is refused.
+    for (offset, action) in [
+        (
+            3,
+            HostAction::PostComment {
+                change: change.clone(),
+                expected_head: head.clone(),
+                marker: "m-post".into(),
+                body: "b".into(),
+            },
+        ),
+        (
+            4,
+            HostAction::UpsertComment {
+                change: change.clone(),
+                expected_head: head.clone(),
+                marker: "m-upsert".into(),
+                body: "b".into(),
+            },
+        ),
+    ] {
+        let id = insert_intent(&store, &work_id, action);
+        adapter
+            .client_mut()
+            .refuse_next("find_comment", "FORBIDDEN");
+        adapter.apply_outbox(&store, &config, NOW + offset).unwrap();
+        assert_eq!(
+            intent_status(&store, &id),
+            HostActionStatus::Failed {
+                reason: "FORBIDDEN".into()
+            }
+        );
+    }
+
+    // PublishReviewFeedback: the review listing is refused.
+    let review_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::PublishReviewFeedback {
+            change: change.clone(),
+            head: head.clone(),
+            body: "feedback".into(),
+        },
+    );
+    adapter.client_mut().refuse_next("reviews", "FORBIDDEN");
+    adapter.apply_outbox(&store, &config, NOW + 5).unwrap();
+    assert_eq!(
+        intent_status(&store, &review_id),
+        HostActionStatus::Failed {
+            reason: "FORBIDDEN".into()
+        }
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "no write reaches the remote after a refused reconcile read"
+    );
+
+    // Bounded reconcile: an unknown intent whose read is definitively
+    // refused settles failed through the bounded pass too.
+    let bounded_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ReplyToThread {
+            change,
+            thread_id: "th-bounded".into(),
+            marker: "m".into(),
+            body: "answered".into(),
+        },
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: bounded_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "response lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    adapter
+        .client_mut()
+        .refuse_next("read_thread", "Could not resolve to a node");
+    let report = adapter
+        .reconcile_outbox_bounded(&store, &config, &mut || NOW + 6, None, None, usize::MAX)
+        .unwrap();
+    assert!(report.failed >= 1);
+    assert_eq!(
+        intent_status(&store, &bounded_id),
+        HostActionStatus::Failed {
+            reason: "Could not resolve to a node".into()
+        }
+    );
+}
+
 /// Resolving a thread is head-bound: the receipt reports the resolved
 /// state and observed head a fresh read shows; a moved head aborts
 /// the write and leaves the thread unresolved.

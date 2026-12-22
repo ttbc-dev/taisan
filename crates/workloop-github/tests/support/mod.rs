@@ -715,6 +715,9 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         branch: &str,
     ) -> Result<Option<String>, ApiError> {
+        if let Some(err) = self.take_refusal("read_branch") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("read_branch") {
             return Err(err);
         }
@@ -773,6 +776,9 @@ impl GitHubApi for InMemoryGitHub {
         change_id: &ChangeRequestId,
     ) -> Result<RemotePull, ApiError> {
         self.pull_reads += 1;
+        if let Some(err) = self.take_refusal("read_pull") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("read_pull") {
             return Err(err);
         }
@@ -920,6 +926,9 @@ impl GitHubApi for InMemoryGitHub {
         marker: &str,
         author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError> {
+        if let Some(err) = self.take_refusal("find_comment") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("find_comment") {
             return Err(err);
         }
@@ -970,6 +979,12 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         target_branch: &str,
     ) -> Result<Vec<RemotePull>, ApiError> {
+        if let Some(err) = self.take_refusal("list_open_pulls_on_base") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_lost("list_open_pulls_on_base") {
+            return Err(err);
+        }
         Ok(self
             .pulls
             .iter()
@@ -985,6 +1000,9 @@ impl GitHubApi for InMemoryGitHub {
         &mut self,
         repository: &RepositoryRef,
     ) -> Result<Vec<RemotePull>, ApiError> {
+        if let Some(err) = self.take_refusal("list_open_pull_requests") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("list_open_pull_requests") {
             return Err(err);
         }
@@ -1004,6 +1022,9 @@ impl GitHubApi for InMemoryGitHub {
         source_branch: &str,
         head_sha: Option<&str>,
     ) -> Result<Vec<RemotePull>, ApiError> {
+        if let Some(err) = self.take_refusal("list_pulls_on_branch") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("list_pulls_on_branch") {
             return Err(err);
         }
@@ -1042,6 +1063,9 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
     ) -> Result<Vec<RemoteReview>, ApiError> {
+        if let Some(err) = self.take_refusal("reviews") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("reviews") {
             return Err(err);
         }
@@ -1116,6 +1140,9 @@ impl GitHubApi for InMemoryGitHub {
         _repository: &RepositoryRef,
         thread_id: &str,
     ) -> Result<Option<RemoteReviewThread>, ApiError> {
+        if let Some(err) = self.take_refusal("read_thread") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("read_thread") {
             return Err(err);
         }

@@ -733,6 +733,20 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         )?;
                     }
                 }
+                RemoteEffect::Refused { reason } => {
+                    // A definitive refusal of the read settles an
+                    // unknown intent `failed`; a pending intent is left
+                    // for the write drain, whose own precondition read
+                    // records the refusal.
+                    if matches!(intent.status, HostActionStatus::Unknown { .. }) {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(receipt(None, HostActionStatus::Failed { reason }, vec![])),
+                            now,
+                        )?;
+                    }
+                }
                 RemoteEffect::Indeterminate { reason } => {
                     // Update the record when the read's explanation
                     // moved; an unchanged reason needs no new receipt,
@@ -3147,7 +3161,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         RemoteEffect::Present { fact, .. } => {
                             terminal = record(self, HostActionStatus::Applied, vec![*fact])?;
                         }
-                        RemoteEffect::Absent { reason } => {
+                        RemoteEffect::Absent { reason } | RemoteEffect::Refused { reason } => {
                             terminal = record(self, HostActionStatus::Failed { reason }, vec![])?;
                         }
                         RemoteEffect::Indeterminate { .. } => {}
@@ -3357,7 +3371,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }
                         terminal = attributed_to_intent;
                     }
-                    RemoteEffect::Absent { reason } => {
+                    RemoteEffect::Absent { reason } | RemoteEffect::Refused { reason } => {
                         terminal = record(self, HostActionStatus::Failed { reason }, vec![])?;
                     }
                     RemoteEffect::Indeterminate { .. } => {}
@@ -3441,7 +3455,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             } => {
                 let head = match self.client.read_branch(&intent.repository, branch) {
                     Ok(head) => head,
-                    Err(_) => {
+                    Err(ApiError::Refused { reason }) => {
+                        return Ok(RemoteEffect::Refused { reason });
+                    }
+                    Err(ApiError::Unknown { .. }) => {
                         return Ok(RemoteEffect::Indeterminate {
                             reason: "branch read failed".into(),
                         });
@@ -3537,7 +3554,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     },
                 ) {
                     Ok(pulls) => pulls,
-                    Err(_) => {
+                    Err(ApiError::Refused { reason }) => {
+                        return Ok(RemoteEffect::Refused { reason });
+                    }
+                    Err(ApiError::Unknown { .. }) => {
                         return Ok(RemoteEffect::Indeterminate {
                             reason: "change-request listing failed".into(),
                         });
@@ -3591,7 +3611,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .read_pull(&intent.repository, &change.change_request)
                 {
                     Ok(pull) => pull,
-                    Err(_) => {
+                    Err(ApiError::Refused { reason }) => {
+                        return Ok(RemoteEffect::Refused { reason });
+                    }
+                    Err(ApiError::Unknown { .. }) => {
                         return Ok(RemoteEffect::Indeterminate {
                             reason: "change-request read failed".into(),
                         });
@@ -3667,7 +3690,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     marker,
                     None,
                 ) {
-                    Err(_) => Ok(RemoteEffect::Indeterminate {
+                    Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                    Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
                         reason: "comment listing failed".into(),
                     }),
                     // The marker is the idempotence key; a stored body
@@ -3725,7 +3749,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     marker,
                     Some(intent.actor.actor.as_str()),
                 ) {
-                    Err(_) => Ok(RemoteEffect::Indeterminate {
+                    Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                    Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
                         reason: "comment listing failed".into(),
                     }),
                     Ok(Some(comment))
@@ -3770,7 +3795,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 .client
                 .reviews(&intent.repository, &change.change_request)
             {
-                Err(_) => Ok(RemoteEffect::Indeterminate {
+                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
                     reason: "review listing failed".into(),
                 }),
                 // A review is bound to the revision it was posted
@@ -3829,7 +3855,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 marker,
                 body,
             } => match self.client.read_thread(&intent.repository, thread_id) {
-                Err(_) => Ok(RemoteEffect::Indeterminate {
+                // A definite refusal of the thread read (invalid id,
+                // NOT_FOUND, ...) is the same verdict the guarded
+                // write's own thread check records: a failed receipt,
+                // never an indeterminate read that skips the attempt.
+                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
                     reason: "thread read failed".into(),
                 }),
                 // A missing thread — or one belonging to another
@@ -3902,7 +3933,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 thread_id,
                 head,
             } => match self.client.read_thread(&intent.repository, thread_id) {
-                Err(_) => Ok(RemoteEffect::Indeterminate {
+                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
                     reason: "thread read failed".into(),
                 }),
                 Ok(Some(thread))
@@ -3960,7 +3992,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 .client
                 .read_pull(&intent.repository, &change.change_request)
             {
-                Err(_) => Ok(RemoteEffect::Indeterminate {
+                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
                     reason: "change-request read failed".into(),
                 }),
                 // Non-draft is the effect itself: a fresh read showing
@@ -4148,6 +4181,23 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         status: HostActionStatus::Applied,
                         effects: vec![*fact],
                     }),
+                    now,
+                )?;
+                return Ok(AttemptOutcome::Attempted);
+            }
+            RemoteEffect::Refused { reason } => {
+                // A definite refusal of the precondition read is the
+                // promised failed receipt, exactly like the lower
+                // per-action `Err(ApiError::Refused)` branch — never an
+                // indeterminate skip that hides it.
+                self.ingest(
+                    store,
+                    config,
+                    obs(result(
+                        intent.action_id,
+                        HostActionStatus::Failed { reason },
+                        vec![],
+                    )),
                     now,
                 )?;
                 return Ok(AttemptOutcome::Attempted);
@@ -5710,6 +5760,12 @@ enum RemoteEffect {
     /// "possibly never attempted" and proceeds to the guarded
     /// write instead.
     Absent { reason: String },
+    /// The read itself was definitively refused by the host (a typed
+    /// `ApiError::Refused`: invalid/unknown thread, NOT_FOUND, ...).
+    /// That is a terminal `failed` verdict, not an outage: the lower
+    /// per-action refusal branches would record exactly this receipt,
+    /// so the pre-write check must not swallow it as indeterminate.
+    Refused { reason: String },
     /// The read establishes neither presence nor absence — the
     /// intent stays outstanding rather than authorizing a blind
     /// second write.
