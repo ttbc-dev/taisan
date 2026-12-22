@@ -1054,24 +1054,29 @@ mod tests {
         let p = publication(PublicationVerdict::Findings, 20);
         let multibyte = "あ".repeat(300);
         let huge_severity = "S".repeat(1000);
+        let huge_position = "P".repeat(300);
         let findings: Vec<_> = (0..20)
-            .map(|i| {
-                occurrence(
-                    Some(&huge_severity),
-                    Some(&format!("path/{i}.rs:1")),
-                    Some(&multibyte),
-                )
-            })
+            .map(|_| occurrence(Some(&huge_severity), Some(&huge_position), Some(&multibyte)))
             .collect();
         let body = artifact_body(&p, &findings);
         let block = body.split_once("\nfindings:").unwrap().1;
         assert!("\nfindings:".len() + block.len() <= MAX_FINDINGS_BLOCK_BYTES);
         assert_eq!(body, artifact_body(&p, &findings));
         let line = body.lines().find(|l| l.starts_with("- [")).unwrap();
+        // Every field is truncated to 200 chars including the ellipsis,
+        // and a multibyte summary is never split.
+        assert!(line.contains(&format!("{}…", "S".repeat(199))));
+        assert!(line.contains(&format!("{}…", "P".repeat(199))));
         assert!(line.contains(&format!("{}…", "あ".repeat(199))));
-        assert!(!line.contains(&"あ".repeat(201)));
         assert!(!body.contains(&"S".repeat(201)));
-        assert!(body.contains("more finding(s) (see taisan store)"));
+        assert!(!body.contains(&"P".repeat(201)));
+        assert!(!body.contains(&"あ".repeat(201)));
+        // The byte cap omitted findings: the note names the exact
+        // number of findings not listed.
+        let listed = body.lines().filter(|l| l.starts_with("- [")).count();
+        assert!(listed < 20, "the byte cap must omit findings here");
+        let expected_note = format!("\n… and {} more finding(s) (see taisan store)", 20 - listed);
+        assert!(body.ends_with(&expected_note), "{body}");
     }
 
     #[test]

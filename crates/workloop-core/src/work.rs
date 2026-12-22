@@ -8434,6 +8434,14 @@ fn seal_round(
     };
     let finding_count = occurrences.len() as u32;
     let round_id = round.id.clone();
+    // Insert the round first, preserving the pre-#845 effect/sequence
+    // order (round + occurrences allocate before the publication
+    // obligation). The clone keeps the occurrence list available for
+    // the artifact's bounded findings block.
+    tx.apply(&Effect::InsertReviewRound {
+        round,
+        occurrences: occurrences.clone(),
+    })?;
     if let Some(work) = tx.work(work_id)? {
         crate::publication::commit_publication(
             tx,
@@ -8451,7 +8459,6 @@ fn seal_round(
             None,
         )?;
     }
-    tx.apply(&Effect::InsertReviewRound { round, occurrences })?;
     // Evidence for the CURRENT diff target changed: bump the Work
     // version so every precondition on the old evidence surface is
     // stale. A round sealed for a superseded or not-yet-current target

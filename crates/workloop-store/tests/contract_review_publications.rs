@@ -490,6 +490,29 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
 }
 
 #[test]
+fn sealed_round_keeps_round_seq_before_publication_seq() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-2c");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &["f-1"]);
+
+    let round = store
+        .transact(|tx| tx.latest_round(&work))
+        .unwrap()
+        .expect("round sealed");
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation")
+    };
+    assert!(
+        round.seq < row.recorded_seq,
+        "round seq {} must stay before publication recorded_seq {}",
+        round.seq,
+        row.recorded_seq
+    );
+}
+
+#[test]
 fn an_applied_receipt_marks_the_obligation_delivered() {
     let store = store();
     let (work, _) = submit(&store, "pub-3");
