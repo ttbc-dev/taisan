@@ -520,26 +520,37 @@ esac
 }
 
 #[test]
-fn issue_comments_fails_closed_on_a_comment_without_an_id() {
-    let dir = tempdir("issue-comments-malformed");
-    let gh = stub_gh(
-        &dir,
-        "gh",
-        r#"
+fn issue_comments_fails_closed_on_a_malformed_comment_id() {
+    for (tag, payload) in [
+        ("missing", r#"[[{"body":"no id"}]]"#),
+        ("string", r#"[[{"id":"41","body":"string id"}]]"#),
+        ("object", r#"[[{"id":{"x":1},"body":"object id"}]]"#),
+    ] {
+        let dir = tempdir(&format!("issue-comments-malformed-{tag}"));
+        let gh = stub_gh(
+            &dir,
+            "gh",
+            &format!(
+                r#"
 case "$2" in
-  graphql) echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}' ;;
+  graphql) echo '{{"data":{{"node":{{"number":7,"repository":{{"owner":{{"login":"owner"}},"name":"repo"}}}}}}}}' ;;
   repos/owner/repo/issues/7/comments)
     if echo "$@" | grep -q -- '--paginate'; then
-      echo '[[{"body":"no id"}]]'
+      printf '%s\n' '{payload}'
     fi ;;
 esac
-"#,
-    );
-    let mut api = GhCliApi::with_gh(gh);
-    assert!(matches!(
-        api.issue_comments(&repository(), &change_id()),
-        Err(ApiError::Unknown { .. })
-    ));
+"#
+            ),
+        );
+        let mut api = GhCliApi::with_gh(gh);
+        assert!(
+            matches!(
+                api.issue_comments(&repository(), &change_id()),
+                Err(ApiError::Unknown { .. })
+            ),
+            "malformed id case {tag} must fail closed as Unknown"
+        );
+    }
 }
 
 #[test]

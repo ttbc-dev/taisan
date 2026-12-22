@@ -1915,10 +1915,10 @@ impl GitHubApi for GhCliApi {
             .map(|comment| {
                 let comment_id = comment
                     .get("id")
-                    .filter(|id| !id.is_null())
-                    .map(|v| v.to_string())
+                    .and_then(|id| id.as_u64())
+                    .map(|id| id.to_string())
                     .ok_or_else(|| ApiError::Unknown {
-                        reason: "issue comment response missing id".into(),
+                        reason: "issue comment response missing numeric id".into(),
                     })?;
                 Ok(RemoteIssueComment {
                     comment_id,

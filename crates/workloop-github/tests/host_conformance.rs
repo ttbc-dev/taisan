@@ -1183,7 +1183,7 @@ fn comment_reads_are_scoped_by_repository_and_change(
     assert!(
         fixture
             .comment_read(&same_change_elsewhere)
-            .unwrap_or_default()
+            .expect("a fixture declaring comment_read answers the foreign-repository read")
             .is_empty(),
         "a comment read is scoped by repository and change-request identity"
     );

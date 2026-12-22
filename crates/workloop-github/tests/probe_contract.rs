@@ -439,6 +439,29 @@ fn the_production_declared_surface_is_the_adapter_implementation() {
         CapabilityGrant::Allowed,
         "the proven credential's read bit grants comment_read"
     );
+
+    // comment_read is read-class: pull alone must grant it. A write-class
+    // misclassification would pass the full-permission check above and
+    // still deny a read-only discussion credential.
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("review-agent");
+    remote.set_permissions(false, true);
+    let mut probe = GithubProbe::new(remote, Box::new(EnvProviders::default()), declared);
+    let observation = probe
+        .read_capabilities(&CapabilityRead {
+            role: "discussion".into(),
+            actor: "review-agent".into(),
+            host_instance: "github.com".into(),
+            repository: "acme/widget".into(),
+            credential_ref: None,
+            capabilities: vec!["comment_read".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        observation.statuses[0].grant,
+        CapabilityGrant::Allowed,
+        "comment_read is read-class: pull alone grants it"
+    );
 }
 
 /// A name the host vocabulary knows but the adapter does not declare
