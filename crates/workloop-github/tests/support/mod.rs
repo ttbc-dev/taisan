@@ -10,9 +10,9 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
-    ApiError, GitHubApi, PermissionEvidence, PullState, RemoteCheckRun, RemoteComment, RemoteIssue,
-    RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread, RemoteThreadComment,
-    RepositoryPermissions,
+    ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteCheckRun,
+    RemoteComment, RemoteIssue, RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread,
+    RemoteThreadComment, RepositoryPermissions,
 };
 use workloop_github::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
@@ -33,6 +33,12 @@ struct PullRecord {
     mergeable: Option<bool>,
     mergeable_state: String,
     conflicting_paths: Vec<String>,
+    /// The login credited with the latest ready transition, when one
+    /// was observed.
+    ready_actor: Option<String>,
+    /// Whether a ready transition was observed with no attributable
+    /// actor (e.g. a deleted-user actor).
+    ready_unattributable: bool,
 }
 
 impl PullRecord {
@@ -168,6 +174,46 @@ impl InMemoryGitHub {
     /// Test control: the transport can no longer prove an identity.
     pub fn clear_viewer(&mut self) {
         self.viewer_login = None;
+    }
+
+    /// The login the current credential/viewer acts as, if any — the
+    /// attribution the in-memory remote records on writes.
+    fn current_login(&self) -> Option<String> {
+        self.active_credential
+            .as_ref()
+            .and_then(|credential| self.credential_seats.get(credential.expose()))
+            .map(|actor| actor.actor.as_str().to_string())
+            .or_else(|| self.viewer_login.clone())
+            .filter(|login| !login.is_empty())
+    }
+
+    /// Test control: credit `actor` with the change's ready transition
+    /// without issuing a write (models a racing foreign actor).
+    pub fn set_ready_actor(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &str,
+        actor: Option<&str>,
+    ) {
+        if let Some(pull) = self
+            .pulls
+            .get_mut(&(repository.to_string(), change_id.to_string()))
+        {
+            pull.ready_actor = actor.map(str::to_string);
+            pull.ready_unattributable = actor.is_none();
+        }
+    }
+
+    /// Test control: model a ready transition whose actor the host
+    /// reports as absent (e.g. a deleted user).
+    pub fn set_ready_unattributable(&mut self, repository: &RepositoryRef, change_id: &str) {
+        if let Some(pull) = self
+            .pulls
+            .get_mut(&(repository.to_string(), change_id.to_string()))
+        {
+            pull.ready_actor = None;
+            pull.ready_unattributable = true;
+        }
     }
 
     /// Test control: the host recognizes `value` and reports `actor`
@@ -388,6 +434,7 @@ impl InMemoryGitHub {
                 thread_id: thread_id.to_string(),
                 change_id: change_id.to_string(),
                 resolved: false,
+                resolved_by: None,
                 comments: vec![],
             },
         );
@@ -834,6 +881,8 @@ impl GitHubApi for InMemoryGitHub {
             draft: true,
             mergeable: Some(true),
             mergeable_state: "clean".into(),
+            ready_actor: None,
+            ready_unattributable: false,
             conflicting_paths: vec![],
         };
         let remote = record.remote();
@@ -1113,7 +1162,7 @@ impl GitHubApi for InMemoryGitHub {
         let author = self
             .active_credential
             .as_ref()
-            .and_then(|credential| self.credential_seats.get(credential))
+            .and_then(|credential| self.credential_seats.get(credential.expose()))
             .map(|actor| actor.actor.as_str().to_string())
             .or_else(|| self.viewer_login.clone())
             .unwrap_or_default();
@@ -1174,7 +1223,7 @@ impl GitHubApi for InMemoryGitHub {
             author: self
                 .active_credential
                 .as_ref()
-                .and_then(|credential| self.credential_seats.get(credential))
+                .and_then(|credential| self.credential_seats.get(credential.expose()))
                 .map(|actor| actor.actor.as_str().to_string())
                 .or_else(|| self.viewer_login.clone())
                 .unwrap_or_default(),
@@ -1196,12 +1245,14 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_refusal("resolve_thread") {
             return Err(err);
         }
+        let login = self.current_login();
         let Some(thread) = self.threads.get_mut(thread_id) else {
             return Err(ApiError::Refused {
                 reason: "unknown thread".into(),
             });
         };
         thread.resolved = true;
+        thread.resolved_by = login;
         self.writes
             .push(format!("resolve_thread:{repository}:{thread_id}"));
         if let Some(err) = self.take_lost("resolve_thread") {
@@ -1219,18 +1270,44 @@ impl GitHubApi for InMemoryGitHub {
             return Err(err);
         }
         let key = Self::pull_key(repository, change_id);
+        let login = self.current_login();
         let Some(pull) = self.pulls.get_mut(&key) else {
             return Err(ApiError::Refused {
                 reason: "pull request not found".into(),
             });
         };
         pull.draft = false;
+        pull.ready_unattributable = login.is_none();
+        pull.ready_actor = login;
         self.writes
             .push(format!("mark_ready:{repository}:{change_id}"));
         if let Some(err) = self.take_lost("mark_pull_ready") {
             return Err(err);
         }
         Ok(())
+    }
+
+    fn pull_ready_actor(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<ReadyAttribution, ApiError> {
+        if let Some(err) = self.take_refusal("pull_ready_actor") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_lost("pull_ready_actor") {
+            return Err(err);
+        }
+        Ok(
+            match self.pulls.get(&Self::pull_key(repository, change_id)) {
+                Some(pull) if pull.ready_unattributable => ReadyAttribution::Unattributable,
+                Some(pull) => match &pull.ready_actor {
+                    Some(login) => ReadyAttribution::Actor(login.clone()),
+                    None => ReadyAttribution::NoTransition,
+                },
+                None => ReadyAttribution::NoTransition,
+            },
+        )
     }
 
     fn read_issue(&mut self, issue: &IssueRef) -> Result<RemoteIssue, ApiError> {

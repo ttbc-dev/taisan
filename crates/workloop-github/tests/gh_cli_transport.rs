@@ -15,7 +15,7 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::adapter::GitHubAdapter;
-use workloop_github::api::{ApiError, GitHubApi, PermissionEvidence};
+use workloop_github::api::{ApiError, GitHubApi, PermissionEvidence, ReadyAttribution};
 use workloop_github::credential::{
     AccessLevel, OsProviders, ResolvedCredential, resolve_credential,
 };
@@ -2069,7 +2069,6 @@ fn a_bare_installation_token_proves_identity_not_grants() {
             .any(|line| line.starts_with("api repos/")),
         "an unproven installation spends no repository read: {}",
         calls(&dir)
-
     );
 }
 
@@ -2166,13 +2165,13 @@ fn read_thread_reads_the_thread_shape_and_absences() {
 if echo "$@" | grep -q 'id=th-live'; then
   # printf, not echo: BSD echo would expand \n escapes into raw
   # control characters and corrupt the JSON.
-  printf '%s\n' '{"data":{"node":{"id":"PRRT_1","isResolved":false,"pullRequest":{"id":"PR_node_1"},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"C1","body":"first\n\n<!-- m -->","author":{"login":"u1"}}]}}}}'
+  printf '%s\n' '{"data":{"node":{"id":"PRRT_1","isResolved":false,"resolvedBy":{"login":"resolver"},"pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"C1","body":"first\n\n<!-- m -->","author":{"login":"u1"}}]}}}}'
 elif echo "$@" | grep -q 'id=th-absent'; then
   echo '{"data":{"node":null}}'
 elif echo "$@" | grep -q 'id=th-other-kind'; then
   echo '{"data":{"node":{"id":"PR_node_9","number":9}}}'
 elif echo "$@" | grep -q 'id=th-truncated'; then
-  echo '{"data":{"node":{"id":"PRRT_2","isResolved":true,"pullRequest":{"id":"PR_node_1"},"comments":{"pageInfo":{"hasNextPage":true},"nodes":[]}}}}'
+  echo '{"data":{"node":{"id":"PRRT_2","isResolved":true,"pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}},"comments":{"pageInfo":{"hasNextPage":true},"nodes":[]}}}}'
 fi
 "#,
     );
@@ -2186,6 +2185,7 @@ fi
     assert_eq!(thread.thread_id, "PRRT_1");
     assert_eq!(thread.change_id, "PR_node_1");
     assert!(!thread.resolved);
+    assert_eq!(thread.resolved_by.as_deref(), Some("resolver"));
     assert_eq!(thread.comments.len(), 1);
     assert_eq!(thread.comments[0].reply_id, "C1");
     assert_eq!(thread.comments[0].author, "u1");
@@ -2226,6 +2226,8 @@ mode=$(cat "MODE_FILE" 2>/dev/null || echo not-found)
 case "$mode" in
   not-found) echo '{"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a node"}]}' ; exit 1 ;;
   forbidden-line) echo 'gh: Resource not accessible by integration (FORBIDDEN)' >&2; exit 1 ;;
+  forbidden-in-message) echo 'gh: upstream said FORBIDDEN while retrying (INTERNAL)' >&2; exit 1 ;;
+  not-found-in-message) echo 'gh: could not find NOT_FOUND cache entry (RATE_LIMITED)' >&2; exit 1 ;;
   internal) echo '{"errors":[{"type":"INTERNAL","message":"boom"}]}' ; exit 1 ;;
   lost) echo 'gh: connection reset by peer' >&2; exit 1 ;;
 esac
@@ -2251,6 +2253,22 @@ esac
             Err(ApiError::Refused { .. })
         ),
         "a definite type in the stderr rendering is still a verdict"
+    );
+    fs::write(dir.join("mode.txt"), "forbidden-in-message").unwrap();
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-1"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a definite token inside the message text is not the trailing type"
+    );
+    fs::write(dir.join("mode.txt"), "not-found-in-message").unwrap();
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-1"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "only the trailing (TYPE) token classifies the failure"
     );
     fs::write(dir.join("mode.txt"), "internal").unwrap();
     assert!(
@@ -2279,7 +2297,12 @@ fn reply_on_thread_posts_the_marker_envelope() {
         &dir,
         "gh",
         r#"
-printf '%s\n' '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_1","body":"answered\n\n<!-- workloop:r1 -->","author":{"login":"u1"}}}}}'
+case "$*" in
+  *addPullRequestReviewThreadReply*)
+    printf '%s\n' '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_1","body":"answered\n\n<!-- workloop:r1 -->","author":{"login":"u1"}}}}}' ;;
+  *)
+    printf '%s\n' '{"data":{"node":{"id":"PRRT_1","isResolved":false,"resolvedBy":null,"pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}' ;;
+esac
 "#,
     );
     let mut api = GhCliApi::with_gh(gh);
@@ -2319,7 +2342,12 @@ fn graphql_string_variables_are_raw_fields_never_file_typed() {
         &dir,
         "gh",
         r#"
-printf '%s\n' '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_1","body":"@/etc/hosts\n\n<!-- workloop:r1 -->","author":{"login":"u1"}}}}}'
+case "$*" in
+  *addPullRequestReviewThreadReply*)
+    printf '%s\n' '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_1","body":"@/etc/hosts\n\n<!-- workloop:r1 -->","author":{"login":"u1"}}}}}' ;;
+  *)
+    printf '%s\n' '{"data":{"node":{"id":"PRRT_1","isResolved":false,"resolvedBy":null,"pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}' ;;
+esac
 "#,
     );
     let mut api = GhCliApi::with_gh(gh);
@@ -2351,10 +2379,14 @@ fn resolve_and_ready_mutations_bind_their_node_ids() {
 mode=$(cat "MODE_FILE" 2>/dev/null || echo ok)
 case "$mode" in
   ok)
-    if echo "$@" | grep -q 'resolveReviewThread'; then
+    if echo "$@" | grep -q 'PullRequestReviewThread'; then
+      echo '{"data":{"node":{"id":"PRRT_1","isResolved":false,"resolvedBy":null,"pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}'
+    elif echo "$@" | grep -q 'resolveReviewThread'; then
       echo '{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":true}}}}'
     elif echo "$@" | grep -q 'markPullRequestReadyForReview'; then
       echo '{"data":{"markPullRequestReadyForReview":{"pullRequest":{"id":"PR_node_1","isDraft":false}}}}'
+    elif echo "$@" | grep -q 'on PullRequest { number'; then
+      echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}'
     fi ;;
   scopes) echo '{"errors":[{"type":"INSUFFICIENT_SCOPES","message":"no scope"}]}' ; exit 1 ;;
 esac
@@ -2393,6 +2425,159 @@ esac
         api.read_thread(&repo, ""),
         Err(ApiError::Refused { .. })
     ));
+}
+
+/// GraphQL thread operations bind the global node id to the named
+/// repository before reading or mutating: a foreign-repository thread
+/// is refused and no mutation reaches the host.
+#[test]
+fn thread_operations_refuse_a_foreign_repository_node() {
+    let dir = tempdir("thread-foreign-repo");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+printf '%s\n' '{"data":{"node":{"id":"PRRT_9","isResolved":false,"resolvedBy":null,"pullRequest":{"id":"PR_node_9","repository":{"owner":{"login":"other"},"name":"repo"}},"comments":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}'
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let repo = repository();
+    assert!(
+        matches!(
+            api.read_thread(&repo, "PRRT_9"),
+            Err(ApiError::Refused { .. })
+        ),
+        "a foreign-repository thread read is refused"
+    );
+    assert!(
+        matches!(
+            api.reply_on_thread(&repo, "PRRT_9", "m", "b"),
+            Err(ApiError::Refused { .. })
+        ),
+        "a foreign-repository thread reply is refused before mutation"
+    );
+    assert!(
+        matches!(
+            api.resolve_thread(&repo, "PRRT_9"),
+            Err(ApiError::Refused { .. })
+        ),
+        "a foreign-repository thread resolve is refused before mutation"
+    );
+    let log = calls(&dir);
+    assert!(
+        !log.contains("addPullRequestReviewThreadReply") && !log.contains("resolveReviewThread"),
+        "no mutation reached the foreign thread: {log}"
+    );
+}
+
+/// The reply/resolve ownership pre-check is a minimal node query: a
+/// thread whose comment page is truncated (100+ comments) still
+/// accepts a reply instead of being misreported as not found.
+#[test]
+fn reply_on_thread_succeeds_on_a_thread_with_truncated_comments() {
+    let dir = tempdir("thread-reply-truncated");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+if echo "$@" | grep -q 'addPullRequestReviewThreadReply'; then
+  printf '%s\n' '{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"RC_1","body":"answered\n\n<!-- workloop:r1 -->","author":{"login":"u1"}}}}}'
+elif echo "$@" | grep -q 'comments(first'; then
+  printf '%s\n' '{"data":{"node":{"id":"PRRT_1","isResolved":false,"resolvedBy":null,"pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}},"comments":{"pageInfo":{"hasNextPage":true},"nodes":[]}}}}'
+else
+  printf '%s\n' '{"data":{"node":{"id":"PRRT_1","pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}}}}}'
+fi
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let reply = api
+        .reply_on_thread(&repository(), "PRRT_1", "workloop:r1", "answered")
+        .unwrap();
+    assert_eq!(reply.reply_id, "RC_1");
+    let log = calls(&dir);
+    assert!(
+        !log.contains("comments(first"),
+        "the ownership pre-check never fetches the comment page: {log}"
+    );
+    assert!(log.contains("addPullRequestReviewThreadReply"));
+}
+
+/// `mark_pull_ready` binds the pull node id to the repository before
+/// mutating it: a foreign-repository pull node is refused and the
+/// ready mutation never runs.
+#[test]
+fn mark_pull_ready_refuses_a_foreign_repository_node() {
+    let dir = tempdir("ready-foreign-repo");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+printf '%s\n' '{"data":{"node":{"number":9,"repository":{"owner":{"login":"other"},"name":"repo"}}}}'
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    assert!(matches!(
+        api.mark_pull_ready(&repository(), &change_id()),
+        Err(ApiError::Refused { .. })
+    ));
+    let log = calls(&dir);
+    assert!(
+        !log.contains("markPullRequestReadyForReview"),
+        "no ready mutation reached the foreign pull: {log}"
+    );
+}
+
+/// `pull_ready_actor` reads the latest ready-for-review timeline
+/// actor and binds the node to the named repository.
+#[test]
+fn pull_ready_actor_reads_the_timeline_and_binds_repository() {
+    let dir = tempdir("ready-actor");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+if echo "$@" | grep -q 'id=PR_node_1'; then
+  printf '%s\n' '{"data":{"node":{"repository":{"owner":{"login":"owner"},"name":"repo"},"timelineItems":{"nodes":[{"actor":{"login":"first"}},{"actor":{"login":"second"}}]}}}}'
+elif echo "$@" | grep -q 'id=PR_node_9'; then
+  printf '%s\n' '{"data":{"node":{"repository":{"owner":{"login":"other"},"name":"repo"},"timelineItems":{"nodes":[]}}}}'
+fi
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let repo = repository();
+    assert_eq!(
+        api.pull_ready_actor(&repo, &change_id()).unwrap(),
+        ReadyAttribution::Actor("second".to_string()),
+        "the latest ready event actor is reported"
+    );
+    assert!(
+        matches!(
+            api.pull_ready_actor(&repo, &ChangeRequestId::trusted("PR_node_9")),
+            Err(ApiError::Refused { .. })
+        ),
+        "a foreign-repository pull node is refused"
+    );
+}
+
+/// Only the latest ready-for-review event attributes the current
+/// transition: an unreported latest actor yields None instead of
+/// falling back to an older event's actor.
+#[test]
+fn pull_ready_actor_does_not_fall_back_to_an_older_ready_event() {
+    let dir = tempdir("ready-actor-latest");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+printf '%s\n' '{"data":{"node":{"repository":{"owner":{"login":"owner"},"name":"repo"},"timelineItems":{"nodes":[{"actor":{"login":"own"}},{"actor":null}]}}}}'
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    assert_eq!(
+        api.pull_ready_actor(&repository(), &change_id()).unwrap(),
+        ReadyAttribution::Unattributable,
+        "an unreported latest actor never borrows an older event's actor"
+    );
 }
 
 /// `remote_pull` parses the draft bit: a present `draft` reports the

@@ -68,8 +68,8 @@ use workloop_core::work::{
 };
 
 use crate::api::{
-    ApiError, GitHubApi, PermissionEvidence, PullState, RemoteMergeability, RemotePull,
-    RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+    ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteMergeability,
+    RemotePull, RemoteReview, RemoteReviewFinding, RepositoryPermissions,
 };
 use crate::credential::{
     AccessLevel, CredentialError, CredentialProviders, ResolvedCredential, resolve_credential,
@@ -734,15 +734,35 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }
                 }
                 RemoteEffect::Refused { reason } => {
-                    // A definitive refusal of the read settles an
-                    // unknown intent `failed`; a pending intent is left
-                    // for the write drain, whose own precondition read
-                    // records the refusal.
-                    if matches!(intent.status, HostActionStatus::Unknown { .. }) {
+                    // A refused read does not prove the earlier write
+                    // failed (403/FORBIDDEN/INSUFFICIENT_SCOPES are
+                    // not evidence of absence): an unknown intent stays
+                    // outstanding with the refusal recorded as its
+                    // reason; a pending intent is left for the write
+                    // drain, whose own precondition read records the
+                    // definite refusal.
+                    let reason = format!("read refused: {reason}");
+                    // Record the refusal class once: the raw detail can
+                    // vary per pass (request ids, reset times), and a
+                    // fresh Observation per tick would grow the durable
+                    // log unboundedly. Never overwrite a durable
+                    // attribution verdict either: a flaky transport
+                    // alternating foreign-attribution and refused reads
+                    // must not grow the log or lose the class.
+                    let recorded_reason = match &intent.status {
+                        HostActionStatus::Unknown { reason } => Some(reason.as_str()),
+                        _ => None,
+                    };
+                    let protected = recorded_reason.is_some_and(|recorded| {
+                        recorded.starts_with("read refused:")
+                            || recorded == reviewer_actor_mismatch_reason(&intent)
+                            || recorded == "actor_unverifiable"
+                    });
+                    if recorded_reason.is_some() && !protected {
                         self.ingest(
                             store,
                             config,
-                            obs(receipt(None, HostActionStatus::Failed { reason }, vec![])),
+                            obs(receipt(None, HostActionStatus::Unknown { reason }, vec![])),
                             now,
                         )?;
                     }
@@ -3161,10 +3181,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         RemoteEffect::Present { fact, .. } => {
                             terminal = record(self, HostActionStatus::Applied, vec![*fact])?;
                         }
-                        RemoteEffect::Absent { reason } | RemoteEffect::Refused { reason } => {
+                        RemoteEffect::Absent { reason } => {
                             terminal = record(self, HostActionStatus::Failed { reason }, vec![])?;
                         }
-                        RemoteEffect::Indeterminate { .. } => {}
+                        // A refused read proves nothing about the prior
+                        // write's outcome — the intent stays unknown.
+                        RemoteEffect::Refused { .. } | RemoteEffect::Indeterminate { .. } => {}
                     }
                 }
                 HostAction::PostComment {
@@ -3371,10 +3393,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         }
                         terminal = attributed_to_intent;
                     }
-                    RemoteEffect::Absent { reason } | RemoteEffect::Refused { reason } => {
+                    RemoteEffect::Absent { reason } => {
                         terminal = record(self, HostActionStatus::Failed { reason }, vec![])?;
                     }
-                    RemoteEffect::Indeterminate { .. } => {}
+                    // A refused read proves nothing about the prior
+                    // write's outcome — the intent stays unknown.
+                    RemoteEffect::Refused { .. } | RemoteEffect::Indeterminate { .. } => {}
                 },
             }
             if terminal {
@@ -3940,6 +3964,20 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 Ok(Some(thread))
                     if thread.change_id == change.change_request.as_str() && thread.resolved =>
                 {
+                    // Bind the host-reported resolver: a thread resolved
+                    // by another actor (or with no attributable resolver)
+                    // never settles this intent — the receipt carries the
+                    // observed actor so the durable ingest records the
+                    // #321 `reviewer_actor_mismatch` class.
+                    let Some(actor) = thread
+                        .resolved_by
+                        .as_deref()
+                        .and_then(|login| self.observed_actor(login))
+                    else {
+                        return Ok(RemoteEffect::Indeterminate {
+                            reason: "the thread resolver is not attributable".into(),
+                        });
+                    };
                     match self.observed_head_relation(
                         intent,
                         change,
@@ -3953,7 +3991,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 RefRelation::Ancestor
                             };
                             Ok(RemoteEffect::Present {
-                                actor: None,
+                                actor: Some(actor),
                                 fact: Box::new(NormalizedEffectFact::ThreadResolved {
                                     change: change.clone(),
                                     thread_id: thread_id.clone(),
@@ -4003,32 +4041,69 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     Some(true) => Ok(RemoteEffect::Absent {
                         reason: "reconciled: the change is still a draft".into(),
                     }),
-                    Some(false) => match self.observed_head_relation(
-                        intent,
-                        change,
-                        expected_head,
-                        "ready but the bound head is not on the observed ancestry",
-                    )? {
-                        HeadRelation::Equal(observed) | HeadRelation::Ancestor(observed) => {
-                            let relation = if observed.object == expected_head.object {
-                                RefRelation::Equal
-                            } else {
-                                RefRelation::Ancestor
-                            };
-                            Ok(RemoteEffect::Present {
-                                actor: None,
-                                fact: Box::new(NormalizedEffectFact::ReadyObserved {
-                                    change: change.clone(),
-                                    head: expected_head.clone(),
-                                    observed,
-                                    relation,
-                                }),
-                            })
+                    Some(false) => {
+                        // Bind the host-reported ready attribution when
+                        // the transport exposes one: a change marked ready
+                        // by a foreign actor must not settle this intent
+                        // `applied` with `authenticated_actor: None`.
+                        let ready_actor = match self
+                            .client
+                            .pull_ready_actor(&intent.repository, &change.change_request)
+                        {
+                            Ok(ReadyAttribution::Actor(login)) => {
+                                let Some(actor) = self.observed_actor(&login) else {
+                                    return Ok(RemoteEffect::Indeterminate {
+                                        reason: "the ready actor is not attributable".into(),
+                                    });
+                                };
+                                Some(actor)
+                            }
+                            // No ready transition (pull created non-draft):
+                            // the postcondition holds with no attributed
+                            // actor, matching the existing already-ready
+                            // reconcile contract.
+                            Ok(ReadyAttribution::NoTransition) => None,
+                            Ok(ReadyAttribution::Unattributable) => {
+                                return Ok(RemoteEffect::Indeterminate {
+                                    reason: "the ready actor is not attributable".into(),
+                                });
+                            }
+                            Err(ApiError::Refused { reason }) => {
+                                return Ok(RemoteEffect::Refused { reason });
+                            }
+                            Err(ApiError::Unknown { .. }) => {
+                                return Ok(RemoteEffect::Indeterminate {
+                                    reason: "ready attribution read failed".into(),
+                                });
+                            }
+                        };
+                        match self.observed_head_relation(
+                            intent,
+                            change,
+                            expected_head,
+                            "ready but the bound head is not on the observed ancestry",
+                        )? {
+                            HeadRelation::Equal(observed) | HeadRelation::Ancestor(observed) => {
+                                let relation = if observed.object == expected_head.object {
+                                    RefRelation::Equal
+                                } else {
+                                    RefRelation::Ancestor
+                                };
+                                Ok(RemoteEffect::Present {
+                                    actor: ready_actor,
+                                    fact: Box::new(NormalizedEffectFact::ReadyObserved {
+                                        change: change.clone(),
+                                        head: expected_head.clone(),
+                                        observed,
+                                        relation,
+                                    }),
+                                })
+                            }
+                            HeadRelation::Indeterminate { reason } => {
+                                Ok(RemoteEffect::Indeterminate { reason })
+                            }
                         }
-                        HeadRelation::Indeterminate { reason } => {
-                            Ok(RemoteEffect::Indeterminate { reason })
-                        }
-                    },
+                    }
                     None => Ok(RemoteEffect::Indeterminate {
                         reason: "the transport cannot report the draft state".into(),
                     }),

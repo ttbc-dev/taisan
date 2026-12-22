@@ -248,6 +248,17 @@ pub struct RemoteThreadComment {
     pub author: String,
 }
 
+/// Who the host attributes a pull's ready (non-draft) state to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadyAttribution {
+    /// The latest ready-for-review transition was performed by this login.
+    Actor(String),
+    /// No ready transition is recorded (e.g. the pull was created non-draft).
+    NoTransition,
+    /// The host reports a ready state without an attributable actor.
+    Unattributable,
+}
+
 /// One review thread as the host reports it: its stable identity, the
 /// change request it belongs to, its resolution state, and its
 /// comments — the read-back surface behind `thread_reply` and
@@ -260,6 +271,10 @@ pub struct RemoteReviewThread {
     pub change_id: String,
     /// Whether the host reports the thread resolved.
     pub resolved: bool,
+    /// The host-reported login that resolved the thread, when the
+    /// transport reports one. `None` is an unattributable resolution —
+    /// never a fabricated actor.
+    pub resolved_by: Option<String>,
     /// The thread's comments in the host's order — the marker scan a
     /// lost reply response reconciles against.
     pub comments: Vec<RemoteThreadComment>,
@@ -492,6 +507,20 @@ pub trait GitHubApi {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
     ) -> Result<(), ApiError>;
+
+    /// The attribution the host reports for the pull's ready state:
+    /// the latest ready-for-review transition's actor, no transition
+    /// (the pull was created non-draft), or an unreported actor. A
+    /// transport that does not implement attribution answers
+    /// `Unattributable` — never a silent `None` that would bypass the
+    /// reviewer-actor check.
+    fn pull_ready_actor(
+        &mut self,
+        _repository: &RepositoryRef,
+        _change_id: &ChangeRequestId,
+    ) -> Result<ReadyAttribution, ApiError> {
+        Ok(ReadyAttribution::Unattributable)
+    }
 
     /// Whether `descendant`'s recorded ancestry contains `ancestor` —
     /// used to classify a push read-back (`Equal`/`Ancestor`/

@@ -52,9 +52,9 @@ use workloop_core::identity::{
 use workloop_core::observation::{CheckConclusion, IssueState};
 
 use crate::api::{
-    ApiError, GitHubApi, PermissionEvidence, PullState, RemoteCheckRun, RemoteComment, RemoteIssue,
-    RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread, RemoteThreadComment,
-    RepositoryPermissions,
+    ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteCheckRun,
+    RemoteComment, RemoteIssue, RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread,
+    RemoteThreadComment, RepositoryPermissions,
 };
 use crate::credential::{AccessLevel, CredentialError, InstallationAssertion, ResolvedCredential};
 
@@ -1000,6 +1000,45 @@ impl GhCliApi {
         Ok(value)
     }
 
+    fn verify_thread_repository(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<(), ApiError> {
+        let slug = Self::slug(repository)?;
+        if thread_id.is_empty() {
+            return Err(ApiError::Refused {
+                reason: "empty thread id".into(),
+            });
+        }
+        let query = "query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { id pullRequest { repository { owner { login } name } } } } }";
+        let value = self.graphql("thread_owner", query, &[("id", thread_id.to_string())])?;
+        let Some(node) = value.pointer("/data/node").filter(|n| !n.is_null()) else {
+            return Err(ApiError::Refused {
+                reason: format!("thread {thread_id} not found"),
+            });
+        };
+        let owner = node
+            .pointer("/pullRequest/repository/owner/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let name = node
+            .pointer("/pullRequest/repository/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if owner.is_empty() || name.is_empty() {
+            return Err(ApiError::Refused {
+                reason: format!("thread {thread_id} not found"),
+            });
+        }
+        if format!("{owner}/{name}") != slug {
+            return Err(ApiError::Refused {
+                reason: format!("thread {thread_id} belongs to {owner}/{name}, not {slug}"),
+            });
+        }
+        Ok(())
+    }
+
     /// Classify a failed `gh api graphql` call. `gh` renders GraphQL
     /// errors into stderr (`gh: <message> (<TYPE>)`) or leaves the
     /// errors body on stdout; a definite error type names a verdict
@@ -1014,14 +1053,17 @@ impl GhCliApi {
                 return graphql_typed_error(label, error_type, &value);
             }
         }
-        // `gh: <message> (<TYPE>)` lines on stderr — the type token a
-        // non-JSON rendering still carries.
-        for error_type in DEFINITE_GRAPHQL_TYPES {
-            if output.stderr.contains(error_type) {
-                return ApiError::Refused {
-                    reason: format!("gh api graphql {label}: {error_type}: {}", output.stderr),
-                };
-            }
+        // `gh: <message> (<TYPE>)` lines on stderr — parse the trailing
+        // `(TYPE)` token only. Substring matching would misclassify a
+        // transient failure whose message happens to contain a token
+        // such as `FORBIDDEN` or `NOT_FOUND`.
+        if let Some(error_type) = graphql_stderr_type(&output.stderr) {
+            let reason = format!("gh api graphql {label}: {error_type}: {}", output.stderr);
+            return if DEFINITE_GRAPHQL_TYPES.contains(&error_type.as_str()) {
+                ApiError::Refused { reason }
+            } else {
+                ApiError::Unknown { reason }
+            };
         }
         self.classify_err(&format!("graphql {label}"), output)
     }
@@ -1456,6 +1498,22 @@ fn graphql_error_type(value: &serde_json::Value) -> Option<String> {
         .and_then(|error| error.get("type"))
         .and_then(|error_type| error_type.as_str())
         .map(str::to_string)
+}
+
+/// The trailing `(<TYPE>)` token of a `gh: <message> (<TYPE>)` stderr
+/// rendering. Only the final parenthesized uppercase token counts — a
+/// type name appearing inside the message text is never a verdict.
+fn graphql_stderr_type(stderr: &str) -> Option<String> {
+    stderr.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_suffix(')')?;
+        let open = rest.rfind('(')?;
+        let token = &rest[open + 1..];
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+            return None;
+        }
+        Some(token.to_string())
+    })
 }
 
 /// Classify a GraphQL `errors` response by its first error's `type`:
@@ -2233,13 +2291,13 @@ impl GitHubApi for GhCliApi {
         repository: &RepositoryRef,
         thread_id: &str,
     ) -> Result<Option<RemoteReviewThread>, ApiError> {
-        Self::slug(repository)?;
+        let slug = Self::slug(repository)?;
         if thread_id.is_empty() {
             return Err(ApiError::Refused {
                 reason: "empty thread id".into(),
             });
         }
-        let query = "query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { id isResolved pullRequest { id } comments(first: 100) { pageInfo { hasNextPage } nodes { id body author { login } } } } } }";
+        let query = "query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { id isResolved resolvedBy { login } pullRequest { id repository { owner { login } name } } comments(first: 100) { pageInfo { hasNextPage } nodes { id body author { login } } } } } }";
         let value = self.graphql("read_thread", query, &[("id", thread_id.to_string())])?;
         let Some(node) = value.pointer("/data/node").filter(|n| !n.is_null()) else {
             return Ok(None);
@@ -2249,6 +2307,22 @@ impl GitHubApi for GhCliApi {
         let Some(resolved) = node.get("isResolved").and_then(|v| v.as_bool()) else {
             return Ok(None);
         };
+        // Bind the global node id to the repository this call names:
+        // a thread from another repository must never be read through
+        // this repository's identity.
+        let owner = node
+            .pointer("/pullRequest/repository/owner/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let name = node
+            .pointer("/pullRequest/repository/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if format!("{owner}/{name}") != slug {
+            return Err(ApiError::Refused {
+                reason: format!("thread {thread_id} belongs to {owner}/{name}, not {slug}"),
+            });
+        }
         if node
             .pointer("/comments/pageInfo/hasNextPage")
             .and_then(|v| v.as_bool())
@@ -2298,6 +2372,11 @@ impl GitHubApi for GhCliApi {
                 .unwrap_or_default()
                 .to_string(),
             resolved,
+            resolved_by: node
+                .pointer("/resolvedBy/login")
+                .and_then(|v| v.as_str())
+                .filter(|login| !login.is_empty())
+                .map(str::to_string),
             comments,
         }))
     }
@@ -2320,6 +2399,12 @@ impl GitHubApi for GhCliApi {
                 reason: "empty thread id".into(),
             });
         }
+        // Bind the mutation's global thread id to this repository
+        // before any effect: a foreign thread is refused, never
+        // mutated. The ownership query is independent of the comment
+        // listing shape (a long thread's truncated page must not block
+        // a reply).
+        self.verify_thread_repository(repository, thread_id)?;
         let query = "mutation($thread: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) { comment { id body author { login } } } }";
         let value = self.graphql(
             "thread_reply",
@@ -2368,6 +2453,9 @@ impl GitHubApi for GhCliApi {
                 reason: "empty thread id".into(),
             });
         }
+        // Same repository binding as the reply: verify the global node
+        // id belongs to this repository before resolving it.
+        self.verify_thread_repository(repository, thread_id)?;
         let query = "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } } }";
         self.graphql("resolve_thread", query, &[("id", thread_id.to_string())])?;
         Ok(())
@@ -2378,7 +2466,9 @@ impl GitHubApi for GhCliApi {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
     ) -> Result<(), ApiError> {
-        Self::slug(repository)?;
+        let slug = Self::slug(repository)?;
+        // Bind the pull node id to this repository before mutating it.
+        self.graphql_node_pull(change_id, &slug)?;
         let query = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }";
         self.graphql(
             "mark_ready",
@@ -2386,6 +2476,58 @@ impl GitHubApi for GhCliApi {
             &[("id", change_id.as_str().to_string())],
         )?;
         Ok(())
+    }
+
+    fn pull_ready_actor(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<ReadyAttribution, ApiError> {
+        let slug = Self::slug(repository)?;
+        let query = "query($id: ID!) { node(id: $id) { ... on PullRequest { repository { owner { login } name } timelineItems(last: 20, itemTypes: [READY_FOR_REVIEW_EVENT]) { nodes { ... on ReadyForReviewEvent { actor { login } } } } } } }";
+        let value = self.graphql(
+            "pull_ready_actor",
+            query,
+            &[("id", change_id.as_str().to_string())],
+        )?;
+        let Some(node) = value.pointer("/data/node").filter(|n| !n.is_null()) else {
+            return Err(ApiError::Refused {
+                reason: format!("change request {} not found", change_id.as_str()),
+            });
+        };
+        let owner = node
+            .pointer("/repository/owner/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let name = node
+            .pointer("/repository/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if format!("{owner}/{name}") != slug {
+            return Err(ApiError::Refused {
+                reason: format!(
+                    "change request {} belongs to {owner}/{name}, not {slug}",
+                    change_id.as_str()
+                ),
+            });
+        }
+        let Some(nodes) = node
+            .pointer("/timelineItems/nodes")
+            .and_then(|v| v.as_array())
+        else {
+            return Ok(ReadyAttribution::Unattributable);
+        };
+        let Some(latest) = nodes.last() else {
+            return Ok(ReadyAttribution::NoTransition);
+        };
+        let login = latest
+            .pointer("/actor/login")
+            .and_then(|v| v.as_str())
+            .filter(|login| !login.is_empty());
+        Ok(match login {
+            Some(login) => ReadyAttribution::Actor(login.to_string()),
+            None => ReadyAttribution::Unattributable,
+        })
     }
 
     fn contains_revision(
