@@ -1153,10 +1153,10 @@ fn issue_reads_are_scoped_and_revision_bound(
 }
 
 /// HC-READ-02: an issue-comment read is scoped by repository and
-/// change-request identity — comments on one repository's change request
-/// are never returned for the same change-request id on another
-/// repository, and each row keeps the host-reported identity, stored
-/// body, and author.
+/// change-request identity — comments on one change request are never
+/// returned for a different change request on the same repository or
+/// for the same change-request id on another repository, and each row
+/// keeps the host-reported identity, stored body, and author.
 fn comment_reads_are_scoped_by_repository_and_change(
     fixture: &mut dyn OutboxHost,
     _store: &SqliteStore,
@@ -1167,26 +1167,59 @@ fn comment_reads_are_scoped_by_repository_and_change(
         change_request: ChangeRequestId::trusted("conformance-comment-change"),
         display_number: Some(7),
     };
-    fixture.seed_comment(&change, "comment-1", "discussion body", "commenter");
-    let read = fixture
-        .comment_read(&change)
-        .expect("a fixture declaring comment_read serves the read");
-    assert_eq!(read.len(), 1, "the seeded comment is read back");
-    assert_eq!(read[0].comment_id, "comment-1");
-    assert_eq!(read[0].body, "discussion body");
-    assert_eq!(read[0].author, "commenter");
-
+    let other_change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("conformance-comment-change-other"),
+        display_number: Some(8),
+    };
     let same_change_elsewhere = ChangeRequestRef {
         repository: repo_b(),
         ..change.clone()
     };
-    assert!(
-        fixture
-            .comment_read(&same_change_elsewhere)
-            .expect("a fixture declaring comment_read answers the foreign-repository read")
-            .is_empty(),
-        "a comment read is scoped by repository and change-request identity"
+    fixture.seed_comment(&change, "comment-1", "discussion body", "commenter");
+    fixture.seed_comment(&other_change, "comment-2", "other body", "other-commenter");
+    fixture.seed_comment(
+        &same_change_elsewhere,
+        "comment-foreign",
+        "foreign body",
+        "foreign-commenter",
     );
+
+    let read = fixture
+        .comment_read(&change)
+        .expect("a fixture declaring comment_read serves the read");
+    assert_eq!(
+        read.len(),
+        1,
+        "only this change request's comment is returned"
+    );
+    assert_eq!(read[0].comment_id, "comment-1");
+    assert_eq!(read[0].body, "discussion body");
+    assert_eq!(read[0].author, "commenter");
+
+    let other_read = fixture
+        .comment_read(&other_change)
+        .expect("a fixture declaring comment_read serves the sibling read");
+    assert_eq!(
+        other_read.len(),
+        1,
+        "another change request on the same repository keeps its own stream"
+    );
+    assert_eq!(other_read[0].comment_id, "comment-2");
+    assert_eq!(other_read[0].body, "other body");
+    assert_eq!(other_read[0].author, "other-commenter");
+
+    let foreign_read = fixture
+        .comment_read(&same_change_elsewhere)
+        .expect("a fixture declaring comment_read answers the foreign-repository read");
+    assert_eq!(
+        foreign_read.len(),
+        1,
+        "the same change-request id on another repository keeps its own stream"
+    );
+    assert_eq!(foreign_read[0].comment_id, "comment-foreign");
+    assert_eq!(foreign_read[0].body, "foreign body");
+    assert_eq!(foreign_read[0].author, "foreign-commenter");
 }
 
 /// HC-PERM-01: authorization loss is distinct from support: with
