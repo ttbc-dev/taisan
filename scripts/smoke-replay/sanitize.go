@@ -425,8 +425,11 @@ func sanitize(rec recording, producedSHAs []string) (recording, error) {
 	// work id too so a future capture on another work number still replays
 	// under the coordinator's assigned id.
 	if workID, ok := strings.CutPrefix(branch, "work/"); ok && workID != "" {
+		// Anchor on the JSON-escaped blank line and closing quote so
+		// free-form intent/title text mentioning `work: w-N` is untouched
+		// and a longer work id is never partially rewritten.
 		replacements = append(replacements,
-			[2]string{"work: " + workID, "work: {work_id}"},
+			[2]string{"\\n\\nwork: " + workID + "\"", "\\n\\nwork: {work_id}\""},
 		)
 	}
 	for i := range out.Interactions {

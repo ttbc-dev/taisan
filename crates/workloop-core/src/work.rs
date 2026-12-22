@@ -11261,21 +11261,16 @@ fn markdown_code_span(text: &str) -> String {
 }
 
 /// Strip trailing sentence punctuation and whitespace from a derived
-/// title (#702: no trailing punctuation). Falls back to the trimmed
-/// input when stripping would empty the title.
+/// title (#702: no trailing punctuation). A punctuation-only input
+/// strips to empty rather than retaining the trailing punctuation.
 fn trim_title_punctuation(s: &str) -> &str {
-    let trimmed = s.trim_end_matches(|c: char| {
+    s.trim_end_matches(|c: char| {
         c.is_whitespace()
             || matches!(
                 c,
                 '.' | ',' | ';' | ':' | '!' | '?' | '。' | '、' | '！' | '？' | '；' | '：'
             )
-    });
-    if trimmed.is_empty() {
-        s.trim_end()
-    } else {
-        trimmed
-    }
+    })
 }
 
 /// Derive the stage-2 change-request title from the work intent's
@@ -11312,6 +11307,9 @@ fn change_request_title(intent: &str) -> String {
         Some(index) => trim_title_punctuation(&prefix[..index]),
         None => trim_title_punctuation(&prefix),
     };
+    if base.is_empty() {
+        return String::new();
+    }
     format!("{base}…")
 }
 
@@ -15750,6 +15748,11 @@ mod lifecycle_tests {
             "Actual title"
         );
         assert_eq!(change_request_title("\u{1b}\u{7}"), "");
+        // No trailing punctuation survives even when the line is all
+        // punctuation, and a long punctuation-only prefix never collapses
+        // to a bare ellipsis.
+        assert_eq!(change_request_title("!!!"), "");
+        assert_eq!(change_request_title(&"!".repeat(90)), "");
     }
 
     #[test]

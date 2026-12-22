@@ -15,8 +15,9 @@ exchange is substituted:
 - `sanitize` strips credentials, auth material, URLs, and
   non-allowlisted fields, and rewrites volatile values as `{token}`
   placeholders: the produced commit SHA (`{produced_head}`), the
-  recorded base head (`{base_head}`), and the work branch
-  (`{work_branch}` / `{work_branch_url}`).
+  recorded base head (`{base_head}`), the work branch
+  (`{work_branch}` / `{work_branch_url}`), and the rendered
+  change-request body's trailing `work: w-N` line (`{work_id}`).
 - `replay` answers `gh`'s requests from the sanitized recording and
   redirects the git push to a local HTTPS `git-http-backend` stand-in
   (`gitserve`).
