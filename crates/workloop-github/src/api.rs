@@ -310,6 +310,17 @@ pub struct RemoteIssue {
     pub body: String,
 }
 
+/// One issue comment as the host reports it — the typed read-model
+/// row behind `comment_read`. `comment_id` is the host's stable comment
+/// identity, `body` the stored text verbatim, and `author` the
+/// host-reported login (display metadata, never an equality key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteIssueComment {
+    pub comment_id: String,
+    pub body: String,
+    pub author: String,
+}
+
 /// One successfully-read issue source carried out of a refresh pass:
 /// the full content a retained snapshot body is built from. The
 /// composition root persists these as immutable bodies; the refresh
@@ -655,6 +666,22 @@ pub trait GitHubApi {
     fn read_issue(&mut self, _issue: &IssueRef) -> Result<RemoteIssue, ApiError> {
         Err(ApiError::Refused {
             reason: "issue reads are not supported by this transport".into(),
+        })
+    }
+
+    /// Every issue comment on the change request behind `change_id` —
+    /// the typed read-model row behind `comment_read`. Scoped to
+    /// `repository` and the stable change-request identity, returning
+    /// the host's stored comment identities, bodies, and authors in
+    /// host order. A transport that cannot answer refuses rather than
+    /// returning an empty stream.
+    fn issue_comments(
+        &mut self,
+        _repository: &RepositoryRef,
+        _change_id: &ChangeRequestId,
+    ) -> Result<Vec<RemoteIssueComment>, ApiError> {
+        Err(ApiError::Refused {
+            reason: "issue comment reads are not supported by this transport".into(),
         })
     }
 

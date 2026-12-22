@@ -493,6 +493,56 @@ esac
 }
 
 #[test]
+fn issue_comments_returns_the_typed_comment_rows() {
+    let dir = tempdir("issue-comments");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  graphql) echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}' ;;
+  repos/owner/repo/issues/7/comments)
+    if echo "$@" | grep -q -- '--paginate'; then
+      echo '[[{"id":41,"body":"hello","user":{"login":"alice"}},{"id":42,"body":"second"}]]'
+    fi ;;
+esac
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let comments = api.issue_comments(&repository(), &change_id()).unwrap();
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0].comment_id, "41");
+    assert_eq!(comments[0].body, "hello");
+    assert_eq!(comments[0].author, "alice");
+    assert_eq!(comments[1].comment_id, "42");
+    assert_eq!(comments[1].body, "second");
+    assert_eq!(comments[1].author, "");
+}
+
+#[test]
+fn issue_comments_fails_closed_on_a_comment_without_an_id() {
+    let dir = tempdir("issue-comments-malformed");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  graphql) echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}' ;;
+  repos/owner/repo/issues/7/comments)
+    if echo "$@" | grep -q -- '--paginate'; then
+      echo '[[{"body":"no id"}]]'
+    fi ;;
+esac
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    assert!(matches!(
+        api.issue_comments(&repository(), &change_id()),
+        Err(ApiError::Unknown { .. })
+    ));
+}
+
+#[test]
 fn a_node_id_from_another_repository_is_refused() {
     let dir = tempdir("foreign-node");
     let gh = stub_gh(

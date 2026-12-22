@@ -412,6 +412,33 @@ fn the_production_declared_surface_is_the_adapter_implementation() {
             "{name} must resolve into the closed vocabulary"
         );
     }
+    assert!(
+        declared.contains(&"comment_read"),
+        "the documented discussion floor requires comment_read"
+    );
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("review-agent");
+    let mut probe = GithubProbe::new(remote, Box::new(EnvProviders::default()), declared);
+    let observation = probe
+        .read_capabilities(&CapabilityRead {
+            role: "discussion".into(),
+            actor: "review-agent".into(),
+            host_instance: "github.com".into(),
+            repository: "acme/widget".into(),
+            credential_ref: None,
+            capabilities: vec!["comment_read".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        observation.statuses[0].support,
+        CapabilitySupport::Supported,
+        "the production declared surface answers comment_read as supported"
+    );
+    assert_eq!(
+        observation.statuses[0].grant,
+        CapabilityGrant::Allowed,
+        "the proven credential's read bit grants comment_read"
+    );
 }
 
 /// A name the host vocabulary knows but the adapter does not declare

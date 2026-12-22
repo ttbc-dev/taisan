@@ -18,6 +18,7 @@ use workloop_core::observation::*;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
 use workloop_github::adapter::GitHubAdapter;
+use workloop_github::api::{GitHubApi, RemoteIssueComment};
 use workloop_github::fixture::FixtureGithub;
 use workloop_github::gitlab_fixture::GitlabFixture;
 use workloop_github::sparse_fixture::SparseHost;
@@ -87,6 +88,22 @@ trait OutboxHost {
     fn issue_read(&self, _issue: &IssueRef) -> Option<(String, String, IssueState)> {
         None
     }
+    /// Seed one issue comment on a change for fixtures that declare
+    /// `comment_read`. Fixtures that do not declare it leave the default.
+    fn seed_comment(
+        &mut self,
+        _change: &ChangeRequestRef,
+        _comment_id: &str,
+        _body: &str,
+        _author: &str,
+    ) {
+    }
+    /// The scoped comment read, when this fixture declares
+    /// `comment_read`. `None` is an explicit unsupported/unavailable
+    /// read — never a fabricated empty stream.
+    fn comment_read(&mut self, _change: &ChangeRequestRef) -> Option<Vec<RemoteIssueComment>> {
+        None
+    }
 }
 
 impl OutboxHost for FixtureGithub {
@@ -121,6 +138,22 @@ impl OutboxHost for FixtureGithub {
         self.issue_read(issue)
             .map(|read| (read.source_revision, read.content_digest, read.state))
     }
+    fn seed_comment(
+        &mut self,
+        change: &ChangeRequestRef,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        let actor = HostActorRef {
+            host: host(),
+            actor: HostActorId::trusted(author),
+        };
+        FixtureGithub::seed_comment(self, change, comment_id, &actor, "conformance", body);
+    }
+    fn comment_read(&mut self, change: &ChangeRequestRef) -> Option<Vec<RemoteIssueComment>> {
+        Some(FixtureGithub::comment_read(self, change))
+    }
 }
 
 impl OutboxHost for GitlabFixture {
@@ -144,6 +177,18 @@ impl OutboxHost for GitlabFixture {
     }
     fn emit(&self, store: &SqliteStore, config: &WorkloopConfig, observation: Observation) {
         self.emit(store, config, observation, NOW).unwrap();
+    }
+    fn seed_comment(
+        &mut self,
+        change: &ChangeRequestRef,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        GitlabFixture::seed_comment(self, change, comment_id, body, author);
+    }
+    fn comment_read(&mut self, change: &ChangeRequestRef) -> Option<Vec<RemoteIssueComment>> {
+        Some(GitlabFixture::comment_read(self, change))
     }
 }
 
@@ -220,6 +265,26 @@ impl OutboxHost for GitHubAdapter<InMemoryGitHub> {
         self.client()
             .issue_read(issue)
             .map(|read| (read.source_revision, read.content_digest, read.state))
+    }
+    fn seed_comment(
+        &mut self,
+        change: &ChangeRequestRef,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        self.client_mut().seed_issue_comment(
+            &change.repository,
+            change.change_request.as_str(),
+            comment_id,
+            body,
+            author,
+        );
+    }
+    fn comment_read(&mut self, change: &ChangeRequestRef) -> Option<Vec<RemoteIssueComment>> {
+        self.client_mut()
+            .issue_comments(&change.repository, &change.change_request)
+            .ok()
     }
 }
 
@@ -536,6 +601,16 @@ fn assert_unsupported_capability(
             fixture.applied().len(),
             writes_before,
             "an unsupported capability never writes"
+        );
+    } else if capability == "comment_read" {
+        let change = ChangeRequestRef {
+            repository: repo(),
+            change_request: ChangeRequestId::trusted("conformance-unsupported"),
+            display_number: Some(1),
+        };
+        assert!(
+            fixture.comment_read(&change).is_none(),
+            "a fixture without comment_read must not fabricate an answered comment read"
         );
     } else if let Some(action) = unsupported_operation_action(capability) {
         let (work_id, _eid) = submit(store, config, &format!("unsupported-{capability}"));
@@ -1077,6 +1152,43 @@ fn issue_reads_are_scoped_and_revision_bound(
     );
 }
 
+/// HC-READ-02: an issue-comment read is scoped by repository and
+/// change-request identity — comments on one repository's change request
+/// are never returned for the same change-request id on another
+/// repository, and each row keeps the host-reported identity, stored
+/// body, and author.
+fn comment_reads_are_scoped_by_repository_and_change(
+    fixture: &mut dyn OutboxHost,
+    _store: &SqliteStore,
+    _config: &WorkloopConfig,
+) {
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("conformance-comment-change"),
+        display_number: Some(7),
+    };
+    fixture.seed_comment(&change, "comment-1", "discussion body", "commenter");
+    let read = fixture
+        .comment_read(&change)
+        .expect("a fixture declaring comment_read serves the read");
+    assert_eq!(read.len(), 1, "the seeded comment is read back");
+    assert_eq!(read[0].comment_id, "comment-1");
+    assert_eq!(read[0].body, "discussion body");
+    assert_eq!(read[0].author, "commenter");
+
+    let same_change_elsewhere = ChangeRequestRef {
+        repository: repo_b(),
+        ..change.clone()
+    };
+    assert!(
+        fixture
+            .comment_read(&same_change_elsewhere)
+            .unwrap_or_default()
+            .is_empty(),
+        "a comment read is scoped by repository and change-request identity"
+    );
+}
+
 /// HC-PERM-01: authorization loss is distinct from support: with
 /// `host_write` denied the intents stay `pending` — no write, and no
 /// fabricated failure or unsupported claim.
@@ -1557,6 +1669,11 @@ fn scenarios() -> Vec<Scenario> {
             run: issue_reads_are_scoped_and_revision_bound,
         },
         Scenario {
+            id: "HC-READ-02 comment read is scoped by repository and change-request identity",
+            requires: &["comment_read"],
+            run: comment_reads_are_scoped_by_repository_and_change,
+        },
+        Scenario {
             id: "HC-PERM-01 denied permission is not unsupported",
             requires: &[],
             run: denied_permission_is_not_unsupported,
@@ -1769,6 +1886,10 @@ fn sparse_host_runs_the_same_suite_within_its_declared_set() {
                 "issue_read"
             ),
             (
+                "HC-READ-02 comment read is scoped by repository and change-request identity",
+                "comment_read"
+            ),
+            (
                 "HC-OPT-01 approve review write stays explicitly unsupported",
                 "approve"
             ),
@@ -1798,7 +1919,7 @@ fn sparse_host_runs_the_same_suite_within_its_declared_set() {
             ),
         ]
     );
-    assert_eq!(covered_rows(&results).len(), scenarios().len() - 9);
+    assert_eq!(covered_rows(&results).len(), scenarios().len() - 10);
 }
 
 /// `GitlabFixture` — a remote model whose change-request identity is a
@@ -1812,7 +1933,7 @@ fn gitlab_fixture_runs_the_same_suite_within_its_declared_set() {
     let mut fixture = GitlabFixture::new();
     let results = run_suite(&mut fixture);
     for result in &results {
-        if result.row.starts_with("HC-OPT-") || result.row.starts_with("HC-READ-") {
+        if result.row.starts_with("HC-OPT-") || result.row.starts_with("HC-READ-01") {
             assert!(
                 matches!(result.outcome, MatrixOutcome::Unsupported { .. }),
                 "undeclared row is explicit-unsupported: {result:?}"
