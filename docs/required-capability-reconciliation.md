@@ -174,15 +174,19 @@ fully-passing `check --probe` refresh — and by nothing else: `init`
 keeps seeding `login`/`host_instance`/`repository`/
 `observed_unix_seconds` from explicit observations and does not mint
 probe evidence it never ran. `probe_binding` is a tagged SHA-256 over
-the role's bound actor, credential reference, canonical host instance
-and the resolved capability question set the probe asked (canonical
+the role's bound actor, host adapter id, canonical host instance, the
+pinned probed repository (`identity_evidence.<role>.repository`),
+credential reference and
+the resolved capability question set the probe asked (canonical
 names, sorted — aliases share one digest). A plain `check` now
 requires the marker per bound role at stage 2, reported
 `identity.probe_evidence_absent`
 ("init observed it once; a passing `check --probe` recorded it"),
 and recomputes the binding from the current configuration: a marker
 whose recorded binding is absent or differs is
-`identity.probe_evidence_stale` — editing the credential reference or
+`identity.probe_evidence_stale` — editing the host adapter (which
+routes the probe backend), the pinned probed repository, the
+credential reference or
 a required-capability floor after a passing probe never leaves
 `check` green on an unprobed configuration. A malformed binding (not
 a 64-hex digest) refuses at profile load.

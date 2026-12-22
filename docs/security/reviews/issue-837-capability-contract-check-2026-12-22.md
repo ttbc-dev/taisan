@@ -274,3 +274,34 @@ Residual noted: the binding covers the credential reference string
 and the capability question set, not the credential value behind the
 reference (which `check` never reads) — rotating the secret in place
 keeps the binding, matching the same-actor-renewal rule.
+
+## Follow-up round — shadow verdict f32ff8ec53d8 (0d673547a574)
+
+Two findings; both fixed:
+
+- **security — `probe_binding_digest` omitted the host adapter and the
+  probed repository** (preflight.rs). **Defect; fixed.** The probe
+  reads `repository` from `identity_evidence.<role>.repository` and routes
+  the probe backend by `hosts.<h>.adapter` (only a `github` host gets
+  `GithubProbe`), so changing either after a passing probe left `check`
+  green on an unprobed configuration. Fix: the binding digest now covers
+  every probe input — role, bound actor, host adapter id, canonical host
+  instance, pinned probed repository, credential reference and the
+  canonical sorted capability question set. The stale diagnostic names
+  the adapter / pinned repository as well as the credential reference
+  and floor. Tests: two new legs in
+  `plain_check_refuses_probe_evidence_recorded_for_a_different_configuration`
+  (adapter swap stales both roles; re-pointing the pinned repository
+  stales that role only) pin it.
+- **docs — the documented check-pass fixture had `probe_unix_seconds`
+  without `probe_binding`** (`fixtures/v0.3-doc/profile/config.toml`).
+  **Defect; fixed.** The fixture now carries `probe_binding` for all
+  three roles matching `probe_binding_digest` over its own
+  configuration, so a plain `check` on the documented fixture agrees
+  with `out-check-pass.json`. Pinned by
+  `the_v03_doc_fixture_profile_carries_matching_probe_bindings`; the
+  README provenance row notes the hand-seeded readiness evidence.
+
+No new credential, mount, env or file-write surface: the digest only
+extends its canonical input string, and the fixture change is record
+data.

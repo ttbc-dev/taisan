@@ -19,6 +19,7 @@ host_instance = "github.com"
 login = "example-publisher"
 observed_unix_seconds = 1795180769
 probe_unix_seconds = 1795180769
+probe_binding = "e4e429c14e842747da643cdab2f3ea9dd0e6e297af71a4d6fb01cbe96f808ec2"
 repository = "owner/reference-repository"
 
 [identity_evidence.publication]
@@ -26,6 +27,7 @@ host_instance = "github.com"
 login = "example-publisher"
 observed_unix_seconds = 1795180769
 probe_unix_seconds = 1795180769
+probe_binding = "edfb16487547d703f755c7ef591a11a523c2711b31fe1d65ecdf34608c03568b"
 repository = "owner/reference-repository"
 
 [identity_evidence.review]
@@ -33,6 +35,7 @@ host_instance = "github.com"
 login = "example-reviewer"
 observed_unix_seconds = 1795180769
 probe_unix_seconds = 1795180769
+probe_binding = "40f8652b2c3d03f700d166dccf67a61b159e82b75b1ce473a86789d689fef749"
 repository = "owner/reference-repository"
 
 [installation]

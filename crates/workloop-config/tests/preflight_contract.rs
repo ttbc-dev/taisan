@@ -143,6 +143,29 @@ fn env_present(name: &str) -> Option<OsString> {
     (name == TOKEN_ENV).then(|| OsString::from(TOKEN))
 }
 
+/// Replace the first occurrence of `from` with `to` inside the named
+/// TOML table section (the binding-input tests edit one role's
+/// evidence table without touching a sibling's).
+fn replace_in_section(text: &str, section: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_section = false;
+    let mut replaced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with('[') {
+            in_section = line.trim() == section;
+        }
+        if in_section && !replaced && line.contains(from) {
+            out.push_str(&line.replace(from, to));
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    assert!(replaced, "replaced '{from}' in [{section}]");
+    out
+}
+
 /// An environment with the publication credential slot revoked.
 fn env_missing(_name: &str) -> Option<OsString> {
     None
@@ -965,11 +988,18 @@ probe_binding = "{zeros}"
         "the non-slug id is named: {diagnostics:?}"
     );
 
-    // The same profile on the slug form passes the stage.
-    let slugged = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("0123456789", PUBLICATION_REPO);
-    std::fs::write(&config, slugged).unwrap();
+    // The same profile on the slug form passes the stage — its binding
+    // is recomputed over the slug-form repository (the pinned probed
+    // repository is part of the binding).
+    let slug_template = template.replace("0123456789", PUBLICATION_REPO);
+    let slug_placeholder = parse_profile(&slug_template).unwrap();
+    let slug_binding = probe_binding_digest(&slug_placeholder, "publication", None)
+        .expect("the bound role yields a binding digest");
+    std::fs::write(
+        &config,
+        slug_template.replace(&"0".repeat(64), &slug_binding),
+    )
+    .unwrap();
     let report = {
         let mut options = CheckOptions::new(&state);
         options.env_lookup = &env_present;
@@ -2868,6 +2898,63 @@ fn plain_check_refuses_probe_evidence_recorded_for_a_different_configuration() {
         "the capability-floor edit stales the review marker: {diagnostics:?}"
     );
 
+    // Changing the host adapter after the passing probe stales both
+    // bound roles: the adapter is what routes the probe backend, so a
+    // different adapter means a different probe surface.
+    let edited = base.replace("adapter = \"github\"", "adapter = \"test-sel\"");
+    assert_ne!(edited, base, "the adapter line exists");
+    std::fs::write(&setup.config, &edited).unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(
+        !report.success,
+        "an adapter swap is an unprobed configuration"
+    );
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    for role in ["publication", "review"] {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "identity.probe_evidence_stale"
+                    && diagnostic.key == format!("identity_evidence.{role}.probe_binding")
+            }),
+            "the adapter edit stales the {role} marker: {diagnostics:?}"
+        );
+    }
+
+    // Re-pointing the pinned probed repository at another declared
+    // repository stales that role's marker: the probe verified the
+    // repository context, not just a declared id.
+    let edited = replace_in_section(
+        &base,
+        "[identity_evidence.publication]",
+        &format!("repository = \"{PUBLICATION_REPO}\""),
+        &format!("repository = \"{SOURCE_REPO}\""),
+    );
+    std::fs::write(&setup.config, &edited).unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success, "the pinned-repository edit is unprobed");
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "identity.probe_evidence_stale"
+                && diagnostic.key == "identity_evidence.publication.probe_binding"
+        }),
+        "the repository edit stales the publication marker: {diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.key == "identity_evidence.review.probe_binding"),
+        "the sibling role stays current: {diagnostics:?}"
+    );
+
     // A marker carrying no binding at all is stale, never trusted.
     let stripped = base
         .lines()
@@ -3039,6 +3126,40 @@ fn a_malformed_probe_binding_refuses_at_load() {
         "the malformed binding is refused: {diagnostics:?}"
     );
     let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837 (shadow verdict f32ff8ec53d8): the documented check-pass
+/// fixture (`fixtures/v0.3-doc/profile/config.toml`) records a
+/// `probe_binding` for every bound role that matches the digest over
+/// the fixture's own configuration — so a plain `check` on the
+/// documented fixture agrees with the captured all-stages-pass
+/// envelope instead of reporting `identity.probe_evidence_stale`.
+#[test]
+fn the_v03_doc_fixture_profile_carries_matching_probe_bindings() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/v0.3-doc/profile/config.toml");
+    let text = std::fs::read_to_string(&path).expect("the fixture profile reads");
+    let profile = parse_profile(&text).expect("the fixture profile parses");
+    let mut checked = 0;
+    for role in ["publication", "review", "discussion"] {
+        let evidence = profile
+            .identity_evidence
+            .get(role)
+            .unwrap_or_else(|| panic!("the fixture carries identity evidence for {role}"));
+        assert!(
+            evidence.probe_unix_seconds.is_some(),
+            "the fixture records the readiness marker for {role}"
+        );
+        let expected =
+            probe_binding_digest(&profile, role, None).expect("a bound role yields a digest");
+        assert_eq!(
+            evidence.probe_binding.as_deref(),
+            Some(expected.as_str()),
+            "the fixture's probe_binding for {role} matches its own configuration"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 3, "all three fixture roles inspected");
 }
 
 /// #837: a required capability naming a contract operation with no

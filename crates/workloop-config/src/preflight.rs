@@ -844,9 +844,9 @@ fn stage_identity_tuples(
                     format!("{key}.probe_binding"),
                     format!(
                         "the recorded --probe evidence for bound role actor '{actor}' is stale — \
-                         the credential reference, host binding or required-capability floor \
-                         changed since the probe passed (or the marker carries no configuration \
-                         binding); re-run check --probe"
+                         the host adapter, pinned repository, credential reference or \
+                         required-capability floor changed since the probe passed (or the marker \
+                         carries no configuration binding); re-run check --probe"
                     ),
                 ));
             }
@@ -1841,17 +1841,21 @@ fn probe_question_set(
 }
 
 /// The configuration binding a passing `check --probe` verified for
-/// one bound role (#837 shadow verdict 76aec25c): a tagged SHA-256
-/// over the role's bound actor, credential reference (the reference
-/// string, never the value behind it), canonical host instance and
+/// one bound role (#837 shadow verdicts 76aec25c / 0d673547): a tagged
+/// SHA-256 over every input the probe read for that role — the role
+/// name, the bound actor, the host's adapter id (which routes the
+/// probe backend), the canonical host instance, the pinned probed
+/// repository (`identity_evidence.<role>.repository`), the credential
+/// reference (the reference string, never the value behind it) and
 /// the resolved capability question set (canonical names, sorted —
 /// alias spellings share one digest). Recorded as
 /// `identity_evidence.<role>.probe_binding` by the passing-run refresh;
 /// a plain `check` recomputes it from the current configuration and
 /// refuses readiness on a mismatch, so editing the credential
-/// reference or a required-capability floor after a probe can never
-/// leave `check` green on an unprobed configuration. `None` when the
-/// role's tuple is unresolved (stage 2 diagnoses that separately).
+/// reference, the host adapter, the pinned repository or a
+/// required-capability floor after a probe can never leave `check`
+/// green on an unprobed configuration. `None` when the role's tuple
+/// is unresolved (stage 2 diagnoses that separately).
 pub fn probe_binding_digest(
     profile: &Profile,
     role_name: &str,
@@ -1860,13 +1864,19 @@ pub fn probe_binding_digest(
     let role = profile.roles.get(role_name)?;
     let (host_name, actor) = bound_tuple(role_name, role).ok()?;
     let host = profile.hosts.get(host_name)?;
+    let adapter = host.adapter.as_deref().unwrap_or_default();
+    let repository = profile
+        .identity_evidence
+        .get(role_name)
+        .map(|evidence| evidence.repository.as_str())
+        .unwrap_or_default();
     let credential_ref = role.credential_ref.clone().unwrap_or_default();
     let mut capabilities =
         probe_question_set(role_name, &profile.capabilities.required, record_required);
     capabilities.sort();
     capabilities.dedup();
     let canonical = format!(
-        "role={role_name}\nactor={actor}\nhost_instance={}\ncredential_ref={credential_ref}\ncapabilities={}",
+        "role={role_name}\nadapter={adapter}\nactor={actor}\nhost_instance={}\nrepository={repository}\ncredential_ref={credential_ref}\ncapabilities={}",
         canonical_host_instance(host.endpoint.as_deref().unwrap_or_default()),
         capabilities.join(","),
     );
