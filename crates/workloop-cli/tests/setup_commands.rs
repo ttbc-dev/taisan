@@ -92,19 +92,34 @@ fn run(install: &Install, args: &[String]) -> Output {
     command(install, &refs).output().expect("taisan runs")
 }
 
-/// Seed `probe_unix_seconds` into every `[identity_evidence.*]` table
-/// — the readiness marker a passing `check --probe` records (#837).
-/// CLI tests cannot produce a real probe (the `gh` stub fails every
-/// call), so the marker is seeded the way the refresh would have
-/// written it, beside the seeded `observed_unix_seconds`.
+/// Seed `probe_unix_seconds` and its configuration binding
+/// (`probe_binding`, #837 shadow verdict 76aec25c) into every
+/// `[identity_evidence.*]` table — the readiness marker a passing
+/// `check --probe` records. CLI tests cannot produce a real probe
+/// (the `gh` stub fails every call), so the marker is seeded the way
+/// the refresh would have written it, beside the seeded
+/// `observed_unix_seconds`.
 fn seed_probe_evidence(config: &std::path::Path) {
     let text = std::fs::read_to_string(config).unwrap();
-    let mut seeded = String::with_capacity(text.len() + 64);
+    let profile = workloop_config::profile::parse_profile(&text).expect("profile parses");
+    let mut seeded = String::with_capacity(text.len() + 160);
+    let mut current_role: Option<String> = None;
     for line in text.lines() {
+        if let Some(role) = line.trim().strip_prefix("[identity_evidence.") {
+            current_role = Some(role.trim_end_matches(']').to_string());
+        } else if line.trim_start().starts_with('[') {
+            current_role = None;
+        }
         seeded.push_str(line);
         seeded.push('\n');
         if line.starts_with("observed_unix_seconds") {
             seeded.push_str("probe_unix_seconds = 1\n");
+            if let Some(role) = &current_role
+                && let Some(binding) =
+                    workloop_config::preflight::probe_binding_digest(&profile, role, None)
+            {
+                seeded.push_str(&format!("probe_binding = \"{binding}\"\n"));
+            }
         }
     }
     std::fs::write(config, seeded).unwrap();

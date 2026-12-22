@@ -722,16 +722,21 @@ fn bound_tuple<'a>(
 /// .probe_evidence_absent`) — deploy readiness rests on a recorded
 /// passing `--probe` (#837), never on init-time observation alone —
 /// while `check --probe` exempts the marker so the run that writes it
-/// can pass. A recorded marker is trusted only when no durable
-/// invalidation stands for the config (`invalidation`, precomputed
-/// from the state root): a probe run that could not maintain the
-/// evidence marked the contradiction there, so the plain check
-/// refuses readiness on the stale marker (`identity
+/// can pass. A recorded marker is trusted only when it is bound to the
+/// configuration the probe verified (`probe_binding_digest`: the
+/// actor, credential reference, host instance and capability question
+/// set) — a marker recorded for a different configuration, or one
+/// carrying no binding, is `identity.probe_evidence_stale` — and when
+/// no durable invalidation stands for the config (`invalidation`,
+/// precomputed from the state root): a probe run that could not
+/// maintain the evidence marked the contradiction there, so the plain
+/// check refuses readiness on the stale marker (`identity
 /// .probe_evidence_invalidated`).
 fn stage_identity_tuples(
     profile: &Profile,
     invalidation: Result<(), String>,
     probe_requested: bool,
+    record_required: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     if profile.roles.is_empty() {
@@ -824,6 +829,27 @@ fn stage_identity_tuples(
                      alone"
                 ),
             ));
+        }
+        if !probe_requested && evidence.probe_unix_seconds.is_some() {
+            // Readiness is bound to the configuration the probe
+            // verified: a pass recorded for a different credential
+            // reference, actor, host instance or capability floor (or
+            // a marker carrying no binding at all) is stale, never
+            // readiness — editing those after a passing probe can
+            // never leave check green on an unprobed configuration.
+            let expected = probe_binding_digest(profile, role_name, record_required);
+            if expected.is_none() || evidence.probe_binding.as_deref() != expected.as_deref() {
+                diagnostics.push(Diagnostic::new(
+                    "identity.probe_evidence_stale",
+                    format!("{key}.probe_binding"),
+                    format!(
+                        "the recorded --probe evidence for bound role actor '{actor}' is stale — \
+                         the credential reference, host binding or required-capability floor \
+                         changed since the probe passed (or the marker carries no configuration \
+                         binding); re-run check --probe"
+                    ),
+                ));
+            }
         }
         if !probe_requested
             && evidence.probe_unix_seconds.is_some()
@@ -1814,6 +1840,42 @@ fn probe_question_set(
     names
 }
 
+/// The configuration binding a passing `check --probe` verified for
+/// one bound role (#837 shadow verdict 76aec25c): a tagged SHA-256
+/// over the role's bound actor, credential reference (the reference
+/// string, never the value behind it), canonical host instance and
+/// the resolved capability question set (canonical names, sorted —
+/// alias spellings share one digest). Recorded as
+/// `identity_evidence.<role>.probe_binding` by the passing-run refresh;
+/// a plain `check` recomputes it from the current configuration and
+/// refuses readiness on a mismatch, so editing the credential
+/// reference or a required-capability floor after a probe can never
+/// leave `check` green on an unprobed configuration. `None` when the
+/// role's tuple is unresolved (stage 2 diagnoses that separately).
+pub fn probe_binding_digest(
+    profile: &Profile,
+    role_name: &str,
+    record_required: Option<&BTreeMap<String, Vec<String>>>,
+) -> Option<String> {
+    let role = profile.roles.get(role_name)?;
+    let (host_name, actor) = bound_tuple(role_name, role).ok()?;
+    let host = profile.hosts.get(host_name)?;
+    let credential_ref = role.credential_ref.clone().unwrap_or_default();
+    let mut capabilities =
+        probe_question_set(role_name, &profile.capabilities.required, record_required);
+    capabilities.sort();
+    capabilities.dedup();
+    let canonical = format!(
+        "role={role_name}\nactor={actor}\nhost_instance={}\ncredential_ref={credential_ref}\ncapabilities={}",
+        canonical_host_instance(host.endpoint.as_deref().unwrap_or_default()),
+        capabilities.join(","),
+    );
+    Some(workloop_core::domain::sha256_hex(
+        "taisan-probe-binding-v1",
+        canonical.as_bytes(),
+    ))
+}
+
 /// Stage (8), `--probe` only: read-only identity and capability reads
 /// for every bound actor on the pinned repository context. Order:
 /// identity reads for all bound roles (an unreadable probe is
@@ -2012,15 +2074,24 @@ fn stage_probe(
     }
     // Every remote read passed: persist the refreshed observed-identity
     // evidence (observations only — never a permission grant), including
-    // the `probe_unix_seconds` readiness marker stage 2 requires.
-    if diagnostics.is_empty()
-        && let Err(message) = refresh_identity_evidence(config_path, &observed_by_role, now)
-    {
-        return vec![Diagnostic::new(
-            "identity.evidence_refresh",
-            config_path.display().to_string(),
-            message,
-        )];
+    // the `probe_unix_seconds` readiness marker stage 2 requires and the
+    // configuration binding it is trusted against.
+    if diagnostics.is_empty() {
+        let mut bindings: BTreeMap<String, String> = BTreeMap::new();
+        for role_name in observed_by_role.keys() {
+            if let Some(binding) = probe_binding_digest(profile, role_name, record_required) {
+                bindings.insert(role_name.clone(), binding);
+            }
+        }
+        if let Err(message) =
+            refresh_identity_evidence(config_path, &observed_by_role, &bindings, now)
+        {
+            return vec![Diagnostic::new(
+                "identity.evidence_refresh",
+                config_path.display().to_string(),
+                message,
+            )];
+        }
     }
     diagnostics
 }
@@ -2046,10 +2117,15 @@ fn clear_probe_readiness(config_path: &Path) -> Result<(), String> {
         .and_then(toml::Value::as_table_mut)
     {
         for entry in evidence.iter_mut().map(|(_, entry)| entry) {
-            if let Some(entry_table) = entry.as_table_mut()
-                && entry_table.remove("probe_unix_seconds").is_some()
-            {
-                changed = true;
+            if let Some(entry_table) = entry.as_table_mut() {
+                if entry_table.remove("probe_unix_seconds").is_some() {
+                    changed = true;
+                }
+                // The binding travels with the marker it qualifies: a
+                // cleared marker leaves no stale binding behind.
+                if entry_table.remove("probe_binding").is_some() {
+                    changed = true;
+                }
             }
         }
     }
@@ -2070,16 +2146,23 @@ fn clear_probe_readiness(config_path: &Path) -> Result<(), String> {
 /// trusted. The state root is the surface stage (4) of that very run
 /// validated usable, so the contradiction outlives the run — a later
 /// plain `check` reads the marker and refuses readiness. The name is
-/// bound to the config path (a stable FNV-1a digest; the path is
+/// bound to the config's canonical path (a tagged SHA-256; the path is
 /// operator configuration, never secret material) so installations
-/// sharing a state root never cross-invalidate.
+/// sharing a state root never cross-invalidate and a symlink or
+/// another absolute spelling of the same config finds the same marker.
+fn canonical_config_path(config_path: &Path) -> PathBuf {
+    std::fs::canonicalize(config_path)
+        .or_else(|_| std::path::absolute(config_path))
+        .unwrap_or_else(|_| config_path.to_path_buf())
+}
+
 fn probe_invalidation_path(state_root: &Path, config_path: &Path) -> PathBuf {
-    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in config_path.display().to_string().as_bytes() {
-        digest ^= u64::from(*byte);
-        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    state_root.join(format!("probe-evidence-invalidated.{digest:016x}.json"))
+    let canonical = canonical_config_path(config_path);
+    let digest = workloop_core::domain::sha256_hex(
+        "taisan-probe-invalidated-v1",
+        canonical.display().to_string().as_bytes(),
+    );
+    state_root.join(format!("probe-evidence-invalidated.{digest}.json"))
 }
 
 /// Whether a durable invalidation stands for this config. `Ok(())`
@@ -2120,7 +2203,7 @@ fn write_probe_invalidation(path: &Path, config_path: &Path, now: i64) -> Result
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     let body = serde_json::json!({
-        "config": config_path.display().to_string(),
+        "config": canonical_config_path(config_path).display().to_string(),
         "invalidated_unix_seconds": now,
     })
     .to_string()
@@ -2160,6 +2243,7 @@ fn remove_probe_invalidation(path: &Path) -> Result<(), String> {
 fn refresh_identity_evidence(
     config_path: &Path,
     observed_by_role: &BTreeMap<String, ObservedIdentity>,
+    bindings: &BTreeMap<String, String>,
     now: i64,
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(config_path).map_err(|e| format!("config read: {e}"))?;
@@ -2218,6 +2302,19 @@ fn refresh_identity_evidence(
         if current_probe != now {
             entry_table.insert("probe_unix_seconds".into(), toml::Value::Integer(now));
             changed = true;
+        }
+        // The configuration binding the marker is trusted against:
+        // recorded alongside the marker so a plain `check` can refuse
+        // a marker that belongs to a different configuration.
+        if let Some(binding) = bindings.get(role_name) {
+            let current_binding = entry_table
+                .get("probe_binding")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            if current_binding != binding {
+                entry_table.insert("probe_binding".into(), toml::Value::String(binding.clone()));
+                changed = true;
+            }
         }
     }
     if !changed {
@@ -2340,6 +2437,7 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
                 Ok(()) // the probe run re-establishes the evidence itself
             },
             !matches!(options.probe, ProbeMode::Disabled),
+            record_required.as_ref(),
         ),
     ) {
         return finish(report, false);

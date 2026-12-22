@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use workloop_config::preflight::{
     CheckOptions, CheckReport, CheckStage, Diagnostic, InitHost, InitObservation, InitRepository,
     InitRole, InitSpec, ProbeMode, ProbeOperationKind, StageStatus, check, init,
+    probe_binding_digest,
 };
 use workloop_config::profile::parse_profile;
 use workloop_core::ports::{
@@ -915,10 +916,11 @@ fn github_repositories_bind_the_owner_name_slug() {
     // A profile carrying a numeric id (hand-written, or scaffolded
     // before this rule) fails check at the identity stage with the
     // typed diagnostic — the binding is coherent but unreachable.
-    std::fs::write(
-        &config,
-        format!(
-            r#"schema_version = 1
+    // The readiness marker carries its configuration binding
+    // (computed from the parsed profile) so stage 2 reaches the
+    // repository-id check instead of stopping on a stale marker.
+    let template = format!(
+        r#"schema_version = 1
 
 [hosts.h1]
 adapter = "github"
@@ -940,10 +942,14 @@ host_instance = "{ENDPOINT}"
 repository = "0123456789"
 observed_unix_seconds = 1763000000
 probe_unix_seconds = 1763000000
-"#
-        ),
-    )
-    .unwrap();
+probe_binding = "{zeros}"
+"#,
+        zeros = "0".repeat(64)
+    );
+    let placeholder = parse_profile(&template).unwrap();
+    let binding = probe_binding_digest(&placeholder, "publication", None)
+        .expect("the bound role yields a binding digest");
+    std::fs::write(&config, template.replace(&"0".repeat(64), &binding)).unwrap();
     let report = {
         let mut options = CheckOptions::new(&state);
         options.env_lookup = &env_present;
@@ -1571,9 +1577,28 @@ fn command_provider_slots_resolve_by_exit_status() {
         text.replace("command:/usr/bin/true", "command:/usr/bin/false"),
     )
     .unwrap();
+    // The credential reference changed after the passing probe, so
+    // the recorded marker is stale (stage 2 on a plain run). The
+    // probe run itself carries past stage 2 and reaches the slot
+    // resolution under test at stage 3.
     let report = {
         let mut options = CheckOptions::new(&state);
         options.env_lookup = &env_present;
+        check(&config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "identity.probe_evidence_stale"),
+        "the edited credential reference makes the marker stale: {diagnostics:?}"
+    );
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        options.probe = ProbeMode::Enabled(&mut probe);
         check(&config, &mut options)
     };
     assert!(!report.success);
@@ -1596,9 +1621,11 @@ fn command_provider_slots_resolve_by_exit_status() {
         ),
     )
     .unwrap();
+    let mut probe = ScriptedProbe::matching();
     let report = {
         let mut options = CheckOptions::new(&state);
         options.env_lookup = &env_present;
+        options.probe = ProbeMode::Enabled(&mut probe);
         check(&config, &mut options)
     };
     assert!(!report.success);
@@ -2761,6 +2788,257 @@ fn a_failed_probe_that_cannot_clear_the_marker_invalidates_readiness_durably() {
         "readiness rests on the fresh evidence: {report:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #837 (shadow verdict d97a4cd83670): the recorded readiness marker
+/// is bound to the configuration the probe verified — a plain `check`
+/// recomputes the binding from the current actor, credential
+/// reference, host instance and capability question set and refuses
+/// `identity.probe_evidence_stale` when the recorded binding is absent
+/// or differs, so editing those after a passing probe can never leave
+/// `check` green on an unprobed configuration.
+#[test]
+fn plain_check_refuses_probe_evidence_recorded_for_a_different_configuration() {
+    let setup = clean_setup("probe-binding", 1_763_000_000);
+    let base = std::fs::read_to_string(&setup.config).unwrap();
+
+    // The passing probe recorded a binding per bound role; a plain
+    // check with the configuration unchanged passes.
+    let profile = parse_profile(&base).unwrap();
+    for role in ["publication", "review"] {
+        assert!(
+            profile.identity_evidence[role].probe_binding.is_some(),
+            "the binding is recorded for {role}"
+        );
+    }
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(report.success, "current binding passes: {report:?}");
+
+    // Editing the credential reference after the passing probe makes
+    // that role's marker stale; the untouched sibling stays current.
+    let edited = base.replace(
+        "credential_ref = \"env:TAISAN_TEST_TOKEN\"",
+        "credential_ref = \"env:TAISAN_ROTATED_TOKEN\"",
+    );
+    assert_ne!(edited, base, "the credential reference line exists");
+    std::fs::write(&setup.config, &edited).unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success, "an unprobed configuration is never ready");
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "identity.probe_evidence_stale"
+                && diagnostic.key == "identity_evidence.publication.probe_binding"
+                && diagnostic.message.contains("re-run check --probe")
+        }),
+        "the stale marker for the edited role is named: {diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.key == "identity_evidence.review.probe_binding"),
+        "the untouched role stays current: {diagnostics:?}"
+    );
+
+    // Editing a required-capability floor makes the affected role's
+    // binding stale too.
+    let edited = base.replacen("review = [", "review = [\"push_ref\", ", 1);
+    assert_ne!(edited, base);
+    std::fs::write(&setup.config, &edited).unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "identity.probe_evidence_stale"
+                && diagnostic.key == "identity_evidence.review.probe_binding"
+        }),
+        "the capability-floor edit stales the review marker: {diagnostics:?}"
+    );
+
+    // A marker carrying no binding at all is stale, never trusted.
+    let stripped = base
+        .lines()
+        .filter(|line| !line.starts_with("probe_binding"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(!stripped.contains("probe_binding"));
+    std::fs::write(&setup.config, stripped).unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    for role in ["publication", "review"] {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "identity.probe_evidence_stale"
+                    && diagnostic.key == format!("identity_evidence.{role}.probe_binding")
+                    && diagnostic
+                        .message
+                        .contains("carries no configuration binding")
+            }),
+            "the unbound marker is stale for {role}: {diagnostics:?}"
+        );
+    }
+
+    // A fresh passing `check --probe` records the binding for the
+    // current configuration and the plain check passes again.
+    let edited = base.replacen("review = [", "review = [\"push_ref\", ", 1);
+    std::fs::write(&setup.config, &edited).unwrap();
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_800_000_100;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&setup.config, &mut options)
+    };
+    assert!(report.success, "the re-probe passes: {report:?}");
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(
+        report.success,
+        "the recorded binding matches the current configuration: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837 (shadow verdict d97a4cd83670): the durable invalidation
+/// marker is keyed by the canonical config path, so addressing the
+/// same config through a symlinked spelling still finds the standing
+/// invalidation — a plain `check` can never miss it by path spelling.
+#[test]
+fn the_invalidation_marker_is_keyed_by_the_canonical_config_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_root("probe-canonical-key");
+    review_token(&dir);
+    let config_dir = dir.join("cfg");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("config.toml");
+    let state = dir.join("state");
+    init(&config, &spec(&dir, 1_763_000_000)).expect("init publishes the setup");
+
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_763_000_000;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&config, &mut options)
+    };
+    assert!(report.success, "the seeded probe passes: {report:?}");
+
+    // An unwritable config directory forces the failed probe's clear to
+    // record the contradiction durably, keyed by the canonical path.
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut probe = ScriptedProbe::matching();
+    probe
+        .denied
+        .insert(("publication".into(), "push_ref".into()));
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_764_000_000;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&config, &mut options)
+    };
+    assert!(!report.success);
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        invalidation_markers(&state).len(),
+        1,
+        "one durable marker is recorded"
+    );
+
+    // Addressing the same config through a symlinked directory must
+    // find the same marker: the plain check refuses the invalidation
+    // instead of trusting the stale recorded marker.
+    let link = dir.join("cfg-link");
+    std::os::unix::fs::symlink(&config_dir, &link).unwrap();
+    let linked_config = link.join("config.toml");
+    assert!(linked_config.exists());
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        check(&linked_config, &mut options)
+    };
+    assert!(
+        !report.success,
+        "the standing invalidation is seen through the symlink"
+    );
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    for role in ["publication", "review"] {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "identity.probe_evidence_invalidated"
+                    && diagnostic.key == format!("identity_evidence.{role}")
+            }),
+            "the invalidation is named for {role} through the symlinked spelling: {diagnostics:?}"
+        );
+    }
+    // ... and the real spelling sees the same marker.
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        check(&config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "identity.probe_evidence_invalidated")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #837: a malformed configuration binding (not a 64-hex digest) is
+/// refused at profile load — the binding is a sealed-shape digest,
+/// never an arbitrary string compared as one.
+#[test]
+fn a_malformed_probe_binding_refuses_at_load() {
+    let setup = clean_setup("bad-probe-binding", 1_763_000_000);
+    let text = std::fs::read_to_string(&setup.config).unwrap();
+    let binding_line = text
+        .lines()
+        .find(|line| line.starts_with("probe_binding"))
+        .expect("the config carries a binding line")
+        .to_string();
+    let malformed = text.replacen(&binding_line, "probe_binding = \"not-a-digest\"", 1);
+    std::fs::write(&setup.config, malformed).unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::ConfigParse);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("must be a 64-hex digest")),
+        "the malformed binding is refused: {diagnostics:?}"
+    );
+    let _ = std::fs::remove_dir_all(&setup.dir);
 }
 
 /// #837: a required capability naming a contract operation with no

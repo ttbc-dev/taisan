@@ -79,13 +79,17 @@ is the readiness bootstrap and comes first: a bound `github` host
 gets a github probe backend (an installation binding no github host
 keeps the fail-closed `capability.unknown`), and a passing run
 records `probe_unix_seconds` for every bound role in the profile's
-`identity_evidence` — a refusal, never a fabricated pass. `check` is
+`identity_evidence` plus the configuration binding it is trusted
+against (`probe_binding` — actor, credential reference, host instance,
+capability question set) — a refusal, never a fabricated pass. `check` is
 the ordered offline preflight: exit 0 when every stage passes, exit 3
 at the first failing stage — including a profile carrying a non-slug
 github repository id. Run it after the probe: a plain `check`
 requires the recorded probe evidence and fails
 `identity.probe_evidence_absent` at stage 2 until a passing
-`check --probe` recorded it, and a probe run that could not maintain
+`check --probe` recorded it, and fails `identity.probe_evidence_stale`
+when the credential reference or a capability floor changed after the
+probe; a probe run that could not maintain
 the evidence leaves a durable invalidation a plain `check` refuses
 (`identity.probe_evidence_invalidated`). Setup commands are not
 replayable mutations: their envelopes carry `command: null`, and they

@@ -233,3 +233,44 @@ bounded state-root invalidation marker, written only when the config
 cannot carry the evidence update. It contains no secret material, is
 bounded to a fixed shape, is published by rename, and never turns a
 failing run into a pass.
+
+## Follow-up round — shadow verdict d97a4cd83670 (76aec25c22fe)
+
+Two findings, both fixed:
+
+- **bug — the readiness marker was not bound to the configuration the
+  probe verified** (preflight.rs, profile.rs). **Defect; fixed.** A
+  plain `check` trusted any recorded `probe_unix_seconds`, so editing
+  the credential reference or a required-capability floor after a
+  passing probe left `check` green on an unprobed configuration. Fix:
+  `identity_evidence.<role>.probe_binding` records a tagged SHA-256
+  (the repo's `workloop_core::domain::sha256_hex` convention) over
+  the role's bound actor, credential reference (the reference string,
+  never the value), canonical host instance and the resolved
+  capability question set (canonical names, sorted — alias spellings
+  share one digest). A plain `check` recomputes it from the current
+  configuration and refuses `identity.probe_evidence_stale` when the
+  recorded binding is absent or differs; a passing refresh writes it
+  alongside `probe_unix_seconds`; the failed-probe clear removes both;
+  the loader refuses a malformed binding (not a 64-hex digest). The
+  binding adds no secret material: the credential reference is the
+  operator-declared reference, never a resolved value, and the digest
+  is one-way. Tests
+  `plain_check_refuses_probe_evidence_recorded_for_a_different_configuration`
+  and `a_malformed_probe_binding_refuses_at_load` pin it.
+- **bug — the invalidation marker was keyed by the raw config path**
+  (preflight.rs). **Defect; fixed.** A symlinked or differently
+  spelled absolute config path hashed to a different marker name, so
+  a plain `check` could miss a standing invalidation. Fix:
+  `probe_invalidation_path` keys the marker by the canonicalized
+  config path (`std::fs::canonicalize`, falling back to the lexical
+  absolute path when the config cannot be resolved) and uses the
+  tagged SHA-256 instead of the ad-hoc FNV digest; the marker body
+  records the canonical path. Test
+  `the_invalidation_marker_is_keyed_by_the_canonical_config_path`
+  pins the symlink spelling finding the same standing invalidation.
+
+Residual noted: the binding covers the credential reference string
+and the capability question set, not the credential value behind the
+reference (which `check` never reads) — rotating the secret in place
+keeps the binding, matching the same-actor-renewal rule.

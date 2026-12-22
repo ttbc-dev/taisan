@@ -245,6 +245,19 @@ pub struct IdentityEvidence {
     /// probe, never on init-time observation alone.
     #[serde(default)]
     pub probe_unix_seconds: Option<i64>,
+    /// The configuration binding the probe verified (#837 shadow
+    /// verdict 76aec25c): a 64-hex tagged digest over the role's bound
+    /// actor, credential reference, canonical host instance and the
+    /// resolved capability question set the probe asked. Written only
+    /// by a passing `check --probe` refresh alongside
+    /// `probe_unix_seconds`; a plain `check` recomputes it from the
+    /// current configuration and refuses readiness
+    /// (`identity.probe_evidence_stale`) when the recorded binding is
+    /// absent or differs — editing the credential reference or a
+    /// required-capability floor after a passing probe never leaves
+    /// `check` green on an unprobed configuration.
+    #[serde(default)]
+    pub probe_binding: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -833,6 +846,16 @@ impl Profile {
             {
                 return Err(format!(
                     "identity_evidence.{name}.probe_unix_seconds: negative probe time {probed} is refused"
+                ));
+            }
+            if let Some(binding) = &evidence.probe_binding
+                && (binding.len() != 64
+                    || !binding
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            {
+                return Err(format!(
+                    "identity_evidence.{name}.probe_binding: must be a 64-hex digest"
                 ));
             }
         }

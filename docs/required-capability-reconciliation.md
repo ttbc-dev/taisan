@@ -168,23 +168,37 @@ refresh still requires a fully passing run.
 
 ### D-5 — Recorded probe evidence gates readiness
 
-`identity_evidence.<role>` gains `probe_unix_seconds`, written by a
+`identity_evidence.<role>` gains `probe_unix_seconds` and its
+configuration binding `probe_binding`, written by a
 fully-passing `check --probe` refresh — and by nothing else: `init`
 keeps seeding `login`/`host_instance`/`repository`/
 `observed_unix_seconds` from explicit observations and does not mint
-probe evidence it never ran. A plain `check` now requires the marker
-per bound role at stage 2, reported `identity.probe_evidence_absent`
-("init observed it once; a passing `check --probe` recorded it").
+probe evidence it never ran. `probe_binding` is a tagged SHA-256 over
+the role's bound actor, credential reference, canonical host instance
+and the resolved capability question set the probe asked (canonical
+names, sorted — aliases share one digest). A plain `check` now
+requires the marker per bound role at stage 2, reported
+`identity.probe_evidence_absent`
+("init observed it once; a passing `check --probe` recorded it"),
+and recomputes the binding from the current configuration: a marker
+whose recorded binding is absent or differs is
+`identity.probe_evidence_stale` — editing the credential reference or
+a required-capability floor after a passing probe never leaves
+`check` green on an unprobed configuration. A malformed binding (not
+a 64-hex digest) refuses at profile load.
 Bootstrap is ordered: `--probe` exempts the marker check so the run
 that produces it can pass, then subsequent plain `check` reads the
 recorded evidence. A `check --probe` run that reaches the probe stage
-and fails clears any recorded marker (only the marker — observed
-fields stay), so stale evidence from an earlier passing probe never
+and fails clears any recorded marker (`probe_unix_seconds` and its
+`probe_binding` — observed fields stay), so stale evidence from an
+earlier passing probe never
 survives a probe run that just contradicted it and a later plain
 `check` still refuses readiness — and the clear is never best-effort:
 when the clear (or a passing run's refresh) cannot be written to the
 config, the run records the contradiction durably in the state root
-(`probe-evidence-invalidated.<config>.json`, the surface stage 4
+(`probe-evidence-invalidated.<sha256-of-canonical-config-path>.json`,
+keyed by the canonical config path so a symlink or another absolute
+spelling of the same config finds the same marker, the surface stage 4
 validated usable in the same run) and a plain `check` refuses
 readiness while it stands (`identity.probe_evidence_invalidated`;
 an unreadable marker over a usable root reads as standing). A probe
@@ -242,6 +256,7 @@ capability diagnostics map to disposition:
 | `capability.denied` | Actor lacks the grant on the bound repository | Hold — re-grant or rebind an authorized actor |
 | `capability.unknown` | Read unreachable/unanswered/unserved host | Hold — never read as denied or supported; investigate the read path |
 | `identity.probe_evidence_absent` | No recorded passing `--probe` for the bound role | Hold — run `check --probe` first |
+| `identity.probe_evidence_stale` | Recorded `--probe` evidence was taken for a different configuration (credential reference / capability floor / binding) | Hold — re-run `check --probe` against the current configuration |
 | `identity.probe_evidence_invalidated` | A probe run could not maintain the recorded readiness evidence (durable state-root invalidation stands) | Hold — repair the config write path and re-run `check --probe` until it passes |
 | `credential.actor_mismatch` / `identity.context_mismatch` | Probe observed a different identity/context | Hold — never rebind silently |
 
