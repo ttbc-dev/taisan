@@ -1139,6 +1139,10 @@ impl Installation {
     /// validated against the closed host vocabulary at read, like
     /// `capabilities`: a misspelled requirement fails closed here,
     /// never silently drops out of the launch gate's question set.
+    /// A capability whose contract operation has no `HostAction`
+    /// variant fails the same way (#837): the requirement is
+    /// unsatisfiable on every transport, so it is a configuration
+    /// error at this boundary, not a per-launch refusal.
     pub fn capability_floor(
         &self,
         role: ActorRole,
@@ -1150,12 +1154,21 @@ impl Installation {
             .into_iter()
             .flatten()
         {
-            floor.insert(HostCapability::from_name(name).ok_or_else(|| {
+            let capability = HostCapability::from_name(name).ok_or_else(|| {
                 format!(
                     "installation capabilities_required.{}: unknown '{name}'",
                     role.name()
                 )
-            })?);
+            })?;
+            if let Some(operation) = capability.unimplemented_operation() {
+                return Err(format!(
+                    "installation capabilities_required.{}: '{name}' names contract operation \
+                     '{operation}', which has no HostAction variant — no transport can satisfy \
+                     the requirement",
+                    role.name()
+                ));
+            }
+            floor.insert(capability);
         }
         Ok(floor)
     }
@@ -1686,9 +1699,16 @@ impl Installation {
                 format!("installation capabilities_required: unknown role '{role_name}'")
             })?;
             for name in names {
-                HostCapability::from_name(name).ok_or_else(|| {
+                let capability = HostCapability::from_name(name).ok_or_else(|| {
                     format!("installation capabilities_required.{role_name}: unknown '{name}'")
                 })?;
+                if let Some(operation) = capability.unimplemented_operation() {
+                    return Err(format!(
+                        "installation capabilities_required.{role_name}: '{name}' names contract \
+                         operation '{operation}', which has no HostAction variant — no transport \
+                         can satisfy the requirement"
+                    ));
+                }
             }
         }
         // An installation file that pre-dates capability/actor
@@ -2787,5 +2807,33 @@ mod tests {
         assert!(err.contains("capabilities_required.discussion"), "{err}");
         assert!(err.contains("reddy"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A floor naming a contract operation with no `HostAction`
+    /// variant is unsatisfiable on every transport (#837): the record's
+    /// read refuses it by the operation name — a `run` startup
+    /// failure, not a per-launch refusal forever.
+    #[test]
+    fn a_record_floor_naming_an_unimplementable_operation_refuses_at_read() {
+        for (capability, operation) in [
+            ("inline_comment", "post_inline_comment"),
+            ("approve", "approve_change"),
+            ("request_changes", "request_changes"),
+        ] {
+            let (dir, mut installation) = installation("cap-floor-unsatisfiable");
+            installation.capabilities_required = [("review".into(), vec![capability.into()])]
+                .into_iter()
+                .collect();
+            let err = installation
+                .capability_floor(ActorRole::Review)
+                .unwrap_err();
+            assert!(err.contains("capabilities_required.review"), "{err}");
+            assert!(err.contains(capability), "{err}");
+            assert!(err.contains(operation), "{err}");
+            // The whole-map read refuses the same defect.
+            let err = installation.workloop_config().unwrap_err();
+            assert!(err.contains(operation), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

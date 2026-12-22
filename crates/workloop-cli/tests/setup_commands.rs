@@ -92,6 +92,39 @@ fn run(install: &Install, args: &[String]) -> Output {
     command(install, &refs).output().expect("taisan runs")
 }
 
+/// Seed `probe_unix_seconds` and its configuration binding
+/// (`probe_binding`, #837 shadow verdict 76aec25c) into every
+/// `[identity_evidence.*]` table — the readiness marker a passing
+/// `check --probe` records. CLI tests cannot produce a real probe
+/// (the `gh` stub fails every call), so the marker is seeded the way
+/// the refresh would have written it, beside the seeded
+/// `observed_unix_seconds`.
+fn seed_probe_evidence(config: &std::path::Path) {
+    let text = std::fs::read_to_string(config).unwrap();
+    let profile = workloop_config::profile::parse_profile(&text).expect("profile parses");
+    let mut seeded = String::with_capacity(text.len() + 160);
+    let mut current_role: Option<String> = None;
+    for line in text.lines() {
+        if let Some(role) = line.trim().strip_prefix("[identity_evidence.") {
+            current_role = Some(role.trim_end_matches(']').to_string());
+        } else if line.trim_start().starts_with('[') {
+            current_role = None;
+        }
+        seeded.push_str(line);
+        seeded.push('\n');
+        if line.starts_with("observed_unix_seconds") {
+            seeded.push_str("probe_unix_seconds = 1\n");
+            if let Some(role) = &current_role
+                && let Some(binding) =
+                    workloop_config::preflight::probe_binding_digest(&profile, role, None)
+            {
+                seeded.push_str(&format!("probe_binding = \"{binding}\"\n"));
+            }
+        }
+    }
+    std::fs::write(config, seeded).unwrap();
+}
+
 /// `init` then a plain `check`: both succeed, the config carries the
 /// allowlist, credential ref, and identities, and the check report is
 /// the per-run structured result with stage 8 `not_run`.
@@ -117,6 +150,29 @@ fn init_then_plain_check_round_trip() {
         "the emitted repository id is the slug: {profile}"
     );
 
+    // #837: init-seeded evidence alone is not readiness — a plain
+    // `check` refuses at the identity stage until a `--probe` run has
+    // been recorded. The CLI surface cannot produce a real probe here
+    // (no live adapter), so the marker is seeded the way a passing
+    // `--probe` refresh writes it.
+    let output = command(&install, &["check"]).output().expect("taisan runs");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let env = envelope(&output);
+    let stages = env["result"]["stages"].as_array().unwrap();
+    let identity = stages
+        .iter()
+        .find(|stage| stage["stage"] == "identity_tuples")
+        .expect("identity stage reported");
+    assert!(
+        identity["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "identity.probe_evidence_absent"),
+        "the absent probe evidence is named: {identity}"
+    );
+
+    seed_probe_evidence(&install.config);
     let output = command(&install, &["check"]).output().expect("taisan runs");
     assert!(
         output.status.success(),
@@ -167,6 +223,9 @@ fn check_ignores_db_for_record_resolution() {
         "init: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // Readiness evidence (#837): seed the recorded --probe marker so
+    // the run reaches the paths stage under test.
+    seed_probe_evidence(&install.config);
 
     let record_path = install.state.join("store.config.json");
     std::fs::create_dir_all(&install.state).unwrap();
@@ -323,14 +382,18 @@ fn check_probe_wires_the_github_backend_and_fails_closed_when_the_transport_cann
     for stage in stages.iter().take(7) {
         assert_eq!(stage["status"], "pass", "{stage}");
     }
-    // The backend is wired: the identity read under the bound role's
-    // credential slot was attempted and logged — every operation a
-    // read, never a write.
+    // The backend is wired: the bound role's identity and capability
+    // reads were attempted and logged — every operation a read, never
+    // a write. The failed identity read collects rather than stopping
+    // the stage (#837): the capability read still runs on its own axis.
     let operations = env["result"]["probe_operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 1, "{operations:?}");
+    assert_eq!(operations.len(), 2, "{operations:?}");
     assert_eq!(operations[0]["kind"], "read");
     assert_eq!(operations[0]["call"], "identity");
     assert_eq!(operations[0]["role"], "publication");
+    assert_eq!(operations[1]["kind"], "read");
+    assert_eq!(operations[1]["call"], "capabilities");
+    assert_eq!(operations[1]["role"], "publication");
     assert_eq!(env["result"]["remote_writes"], 0);
 
     let _ = std::fs::remove_dir_all(&install.root);
@@ -350,6 +413,9 @@ fn check_inspects_the_state_root_installation_record() {
         "init: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // Readiness evidence (#837): seed the recorded --probe marker so
+    // the run reaches the paths stage under test.
+    seed_probe_evidence(&install.config);
 
     let record_path = install.state.join("store.config.json");
     std::fs::create_dir_all(&install.state).unwrap();

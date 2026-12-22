@@ -95,10 +95,10 @@ const EXPECTED: &[Expected] = &[
     },
     Expected {
         row: "check",
-        exit: 0,
-        status: "accepted",
+        exit: 3,
+        status: "error",
         kind: "",
-        reason: "",
+        reason: "config",
     },
     Expected {
         row: "check --probe",
