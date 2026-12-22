@@ -573,6 +573,47 @@ fn an_applied_claim_without_the_matching_comment_effect_is_not_delivery() {
 }
 
 #[test]
+fn a_same_count_reseal_keeps_the_first_findings_body() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-5b");
+    grant_comment_write(&store);
+
+    let seal_with_summary = |key: &str, summary: &str| {
+        emit(
+            &store,
+            &work,
+            ObservationFact::Review {
+                target: target("head-1"),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![OccurrenceInput {
+                    source_key: key.into(),
+                    content_digest: None,
+                    severity: Some("high".into()),
+                    position: Some("file.rs:1".into()),
+                    thread_id: None,
+                    summary: Some(summary.into()),
+                    disposition: None,
+                }],
+            },
+        );
+    };
+    seal_with_summary("f-1", "first finding");
+    seal_with_summary("f-2", "second finding");
+
+    // The publication key is (change, head, verdict, findings_count) —
+    // unchanged by #845. A same-count re-seal with different content
+    // therefore keeps the first committed body rather than rewriting
+    // the row or minting a second vehicle.
+    let rows = publications(&store, &work);
+    assert_eq!(rows.len(), 1, "same tuple dedups on findings_count");
+    assert!(rows[0].body.contains("first finding"), "{}", rows[0].body);
+    assert!(!rows[0].body.contains("second finding"), "{}", rows[0].body);
+    assert_eq!(rows[0].attempts, 1);
+}
+
+#[test]
 fn an_identical_verdict_recommit_mints_nothing() {
     let store = store();
     let (work, _) = submit(&store, "pub-5");

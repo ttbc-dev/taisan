@@ -199,7 +199,7 @@ const MAX_FINDINGS_BLOCK_BYTES: usize = 4000;
 fn sanitize_finding_field(value: &str) -> String {
     let mut cleaned = String::with_capacity(value.len());
     for ch in value.chars() {
-        if ch.is_control() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
             cleaned.push(' ');
         } else {
             cleaned.push(ch);
@@ -274,13 +274,14 @@ fn findings_block(findings: &[FindingOccurrence]) -> Option<String> {
     let omitted = total - listed;
     if omitted > 0 {
         let note = omission_note(omitted);
-        // Header + note always fit the 4000-byte cap; guard anyway so
-        // the invariant cannot be violated by a future bound change.
-        if block.len() + note.len() <= MAX_FINDINGS_BLOCK_BYTES {
-            block.push_str(&note);
-        } else {
-            block = format!("\nfindings:{note}");
-        }
+        // The loop's per-line reservation is the exact note length for
+        // the final listed count (remaining_if_listed == total - listed
+        // on the last accepted line), and a break on the first line
+        // leaves only the 11-byte header, so the note always fits under
+        // the current bounds. Keep the listed findings unconditionally:
+        // never discard them to make room for the note.
+        debug_assert!(block.len() + note.len() <= MAX_FINDINGS_BLOCK_BYTES);
+        block.push_str(&note);
     }
     Some(block)
 }
@@ -1080,14 +1081,43 @@ mod tests {
     }
 
     #[test]
+    fn findings_block_never_discards_listed_findings_across_omitted_digit_boundaries() {
+        // Two max-size multibyte lines fit inside the 4000-byte cap and
+        // a third does not, so the block lists two findings and notes
+        // the rest. Totals 11 and 12 cross the omitted 9 -> 10
+        // digit-length boundary.
+        for (total, expected_omitted) in [(11usize, 9usize), (12, 10)] {
+            let p = publication(PublicationVerdict::Findings, total as u32);
+            let big = "あ".repeat(200);
+            let findings: Vec<_> = (0..total)
+                .map(|_| occurrence(Some(&big), Some(&big), Some(&big)))
+                .collect();
+            let body = artifact_body(&p, &findings);
+            let listed = body.lines().filter(|l| l.starts_with("- [")).count();
+            assert_eq!(listed, 2, "listed findings must never be discarded");
+            let block = body.split_once("\nfindings:").unwrap().1;
+            assert!("\nfindings:".len() + block.len() <= MAX_FINDINGS_BLOCK_BYTES);
+            let expected_note =
+                format!("\n… and {expected_omitted} more finding(s) (see taisan store)");
+            assert!(body.ends_with(&expected_note), "{body}");
+        }
+    }
+
+    #[test]
     fn finding_text_cannot_inject_markers_or_lines() {
         let p = publication(PublicationVerdict::Findings, 1);
         let findings = vec![occurrence(
             Some("high\nhead: spoofed"),
             Some("file.rs:1\nwork: evil"),
-            Some("bad <!-- wl-review-verdict-other -->\nhead: spoofed"),
+            Some(
+                "bad <!-- wl-review-verdict-other -->\nhead: spoofed\u{2028}head: line-sep\u{2029}para",
+            ),
         )];
         let body = artifact_body(&p, &findings);
+        // U+2028/U+2029 (Zl/Zp) are not Cc but can render as line
+        // breaks; they are collapsed to spaces too.
+        assert!(!body.contains('\u{2028}'));
+        assert!(!body.contains('\u{2029}'));
         assert!(!body.contains("<!--"));
         assert!(!body.contains("-->"));
         let start = body.lines().position(|l| l == "findings:").unwrap();

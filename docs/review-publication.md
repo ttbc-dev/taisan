@@ -93,8 +93,9 @@ verdict the body also carries a **bounded findings block** (#845):
   byte cap stops the list, the block ends with
   `… and N more finding(s) (see taisan store)` naming the omitted
   count;
-- finding text is host/user content rendered as plain text: newlines
-  and control characters collapse to spaces, and HTML comment
+- finding text is host/user content rendered as plain text: newlines,
+  control characters, and Unicode line/paragraph separators (U+2028 /
+  U+2029) collapse to spaces, and HTML comment
   delimiters (`<!--` / `-->`) are neutralized so the only HTML comment
   the posted comment carries is the obligation's own
   `<!-- wl-review-verdict-<publication_id> -->` marker envelope.
@@ -103,7 +104,11 @@ A `pass` or `inconclusive` verdict body carries no findings block and
 is byte-identical to the pre-#845 rendering. The dedup key
 `(repository, change_request, head, verdict, findings_count)` and its
 `publication_id` are unchanged — the findings block is derived from the
-same sealed round at commit time, never part of the key.
+same sealed round at commit time, never part of the key. Because the key
+carries the count and not the finding text, a same-head, same-count
+re-seal with different finding content addresses the existing row and
+keeps the first committed body; publishing changed finding content needs
+a changed count or head.
 
 Each obligation's
 idempotency marker is unique (`wl-review-verdict-<publication_id>`), so
