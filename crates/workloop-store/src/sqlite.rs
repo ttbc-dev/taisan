@@ -3400,7 +3400,7 @@ fn upsert_change_binding(
                  WHERE json_extract(CASE WHEN json_valid(repository) \
                      THEN repository END, '$.repository')=?1 \
                    AND change_request=?2 \
-                 ORDER BY recorded_seq"
+                 ORDER BY recorded_seq DESC"
             ),
             params![
                 binding.repository.repository.as_str(),
@@ -5124,14 +5124,17 @@ impl ReadView for Tx<'_> {
         // repository id and confirm the canonical ref after
         // deserialization, matching works_bound_to_change. `json_valid`
         // only proves syntax, so structurally malformed rows are skipped
-        // rather than failing the lookup.
+        // rather than failing the lookup. When several spellings of the
+        // same canonical change survive side by side, the newest write
+        // is the live row — the same latest-wins read
+        // `change_binding_for_work` already applies (#831).
         let candidates = self.query_some(
             &format!(
                 "SELECT {BINDING_COLS} FROM change_bindings \
                  WHERE json_extract(CASE WHEN json_valid(repository) \
                      THEN repository END, '$.repository')=?1 \
                    AND change_request=?2 \
-                 ORDER BY recorded_seq"
+                 ORDER BY recorded_seq DESC"
             ),
             params![repository.repository.as_str(), change_request],
             binding_from_row_or_skip,
@@ -5188,7 +5191,12 @@ impl ReadView for Tx<'_> {
         // repository id and confirm the canonical ref after
         // deserialization. `json_valid` only proves syntax, so
         // structurally malformed rows are skipped rather than failing
-        // the lookup.
+        // the lookup. Multiple open arms surviving under different
+        // spellings resolve to the newest — the live arm (#831).
+        // `pending` and `deferred` are both open and callers never
+        // distinguish them (ingest supersession re-targets whichever
+        // row this lookup returns, so the newest mint stays the live
+        // arm regardless of the state it holds).
         let candidates = self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
@@ -5196,7 +5204,7 @@ impl ReadView for Tx<'_> {
                      THEN repository END, '$.repository')=?1 \
                    AND change_request=?2 \
                    AND state IN ('pending','deferred') \
-                 ORDER BY recorded_seq"
+                 ORDER BY recorded_seq DESC"
             ),
             params![repository.repository.as_str(), change_request],
             arm_from_row_or_skip,

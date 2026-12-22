@@ -14192,6 +14192,176 @@ fn a_change_binding_upsert_converges_a_shadow_pair() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// 64c6745c1830: the host-insensitive fallbacks that resolve a single
+/// row among canonically-equal candidates must pick the newest
+/// recorded_seq — the latest write is the live state, matching
+/// `change_binding_for_work`'s DESC read. Covers `change_binding`,
+/// `open_arm`, and the `upsert_change_binding` legacy repair (the
+/// write repairs the same row the read resolves).
+#[test]
+fn a_legacy_fallback_resolves_the_newest_matching_row() {
+    let root = temp_root("legacy-fallback-newest");
+    let db = root.join("store.db");
+    let (old_work, new_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (old_work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-fallback-old"), NOW).unwrap(),
+        );
+        let (new_work, _e2) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-fallback-new"), NOW).unwrap(),
+        );
+        drop(store);
+        (old_work, new_work)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // Two pre-unification spellings canonicalizing to github.com:
+        // the older write names the superseded Work, the newer the
+        // live one.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', ?1, 'lane', 3)",
+            [&old_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"https://api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', ?1, 'lane', 8)",
+            [&new_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-multi-old', \
+                     '{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc1\"}', \
+                     'reconciler', 'pending', 1, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-multi-new', \
+                     '{\"host\":\"https://api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc2\"}', \
+                     'reconciler', 'deferred', 1, 8)",
+            [],
+        )
+        .unwrap();
+        // A different host sharing the repository id sits above both
+        // rows in DESC order: the canonical post-filter must skip it
+        // rather than adopt the newest candidate blindly.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.example.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', ?1, 'lane', 12)",
+            [&old_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-multi-other', \
+                     '{\"host\":\"github.example.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc3\"}', \
+                     'reconciler', 'pending', 1, 12)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo, "cr-multi"))
+        .unwrap()
+        .expect("the legacy rows resolve");
+    assert_eq!(
+        (binding.work_id.clone(), binding.recorded_seq),
+        (new_work.clone(), 8),
+        "the newest write is the live binding, not the oldest spelling"
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&repo, "cr-multi"))
+        .unwrap()
+        .expect("an open arm resolves");
+    assert_eq!(
+        arm.arm_id.as_str(),
+        "arm-multi-new",
+        "the newest open arm is the live one"
+    );
+    // The repair CAS must target the newest *canonical* row — the
+    // seq-12 github.example.com row is a different change under the
+    // shared repository id and stays out of scope.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-multi".to_string(),
+                    work_id: new_work.clone(),
+                    target_branch: Some("main".to_string()),
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 10,
+                },
+                expected_seq: 8,
+            })
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut hosts: Vec<String> = conn
+        .prepare(
+            "SELECT json_extract(repository, '$.host') FROM change_bindings \
+             WHERE change_request='cr-multi'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        ["github.com", "github.example.com"],
+        "the newest canonical row repaired in place and the older \
+         shadow was swept; the different-host row is out of scope"
+    );
+    drop(conn);
+    let repaired = SqliteStore::open(&db, 3)
+        .unwrap()
+        .transact(|tx| tx.change_binding(&repo, "cr-multi"))
+        .unwrap()
+        .expect("the repaired row re-resolves canonically");
+    assert_eq!(
+        (
+            repaired.work_id.clone(),
+            repaired.recorded_seq,
+            repaired.target_branch.as_deref()
+        ),
+        (new_work.clone(), 10, Some("main")),
+        "the repair landed on the resolved row, not the newest candidate"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// c2bf772ab077 follow-up: a `change_bindings` row superseded by a
 /// write under a different repository spelling (a shadow pair the
 /// pre-repair upsert could leave, or a re-bind to another Work) is
