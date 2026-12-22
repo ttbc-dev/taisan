@@ -5031,7 +5031,7 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<ReviewArm>, StoreError> {
-        if let Some(arm) = self.query_opt(
+        let exact = self.query_all_skipping_row_errors(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE repository=?1 AND change_request=?2 \
@@ -5039,7 +5039,8 @@ impl ReadView for Tx<'_> {
             ),
             params![json(repository)?, change_request],
             arm_from_row,
-        )? {
+        )?;
+        if let Some(arm) = exact.into_iter().next() {
             return Ok(Some(arm));
         }
         // Pre-unification rows may carry a raw host spelling in the
@@ -5070,7 +5071,7 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all(
+        self.query_all_skipping_row_errors(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
@@ -5081,7 +5082,7 @@ impl ReadView for Tx<'_> {
     }
 
     fn open_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all(
+        self.query_all_skipping_row_errors(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE state IN ('pending','deferred') ORDER BY recorded_seq"
@@ -5092,7 +5093,7 @@ impl ReadView for Tx<'_> {
     }
 
     fn arms_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all(
+        self.query_all_skipping_row_errors(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE bound_work_id=?1 ORDER BY recorded_seq"
@@ -5103,7 +5104,7 @@ impl ReadView for Tx<'_> {
     }
 
     fn dropped_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all(
+        self.query_all_skipping_row_errors(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE state='dropped' ORDER BY recorded_seq"

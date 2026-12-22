@@ -13413,6 +13413,111 @@ fn a_v40_store_tolerates_malformed_repository_json() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #831 follow-up: a malformed bound review_arms row must not make
+/// `arms_for_work` fail during a terminal settle — the wait predicate
+/// skips it and still opens the execution-less marker.
+#[test]
+fn a_settle_skips_malformed_bound_arm_rows() {
+    let root = temp_root("settle-malformed-bound-arm");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-bad-bound-arm"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-bad-bound', '{\"repository\":\"local-repo\"}', \
+                     'cr-bad-bound', '\"h-1\"', 'reconciler', 'pending', ?1, 1, 1)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-bad-exact', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-bad-exact', 'not-json', 'reconciler', 'pending', 1, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-bad-dropped', '{\"repository\":\"local-repo\"}', \
+                     'cr-bad-dropped', '\"h-1\"', 'reconciler', 'dropped', 1, 3)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-bad-bound-arm-cancel",
+            CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles despite the malformed bound arm row: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the malformed bound arm is skipped, so the wait marker opens"
+    );
+    let arms = store.transact(|tx| tx.arms_for_work(&work)).unwrap();
+    assert!(arms.is_empty(), "malformed bound arm rows are skipped");
+    let open = store.transact(|tx| tx.open_arms()).unwrap();
+    assert!(open.is_empty(), "malformed open arm rows are skipped");
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let exact = store
+        .transact(|tx| tx.open_arm(&canonical_repo, "cr-bad-exact"))
+        .unwrap();
+    assert!(
+        exact.is_none(),
+        "the malformed exact-match open arm row is skipped"
+    );
+    let by_change = store
+        .transact(|tx| tx.arms_for_change(&canonical_repo, "cr-bad-exact"))
+        .unwrap();
+    assert!(
+        by_change.is_empty(),
+        "the malformed arms_for_change row is skipped"
+    );
+    let dropped = store.transact(|tx| tx.dropped_arms()).unwrap();
+    assert!(
+        dropped.is_empty(),
+        "the malformed dropped arm row is skipped"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// #831 follow-up: `json_valid` only proves JSON syntax, not the
 /// `RepositoryRef` shape. A structurally malformed legacy row (missing
 /// host, or missing repository) must still be skipped by the tolerant
