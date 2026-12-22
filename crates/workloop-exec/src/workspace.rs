@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
@@ -91,6 +92,12 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// an unreachable or slow origin cannot consume more than this bound;
 /// `bounded::exchange` terminates the whole process group on expiry.
 const SOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Ceiling for the local git checks a refresh runs under its mirror
+/// lock (`cat-file`, `remote get-url`): they touch only the local
+/// mirror, so a hung git must not hold the lock for the general
+/// 120 s git ceiling.
+const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 const GIT_BOUNDS: ExchangeBounds = ExchangeBounds {
     max_stdin: 0,
@@ -1247,17 +1254,55 @@ fn gates(
     })
 }
 
-/// In-process serialization of source-mirror refreshes: two concurrent
-/// preparations on one mirror must not race `origin` ref/object
-/// updates. Multi-process contention remains git's own lock problem —
-/// the losing refresh fails closed into the existing refusal.
-fn source_refresh_lock() -> &'static Mutex<()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    &LOCK
+/// Per-mirror in-process serialization of source-mirror refreshes:
+/// two concurrent preparations on one mirror must not race `origin`
+/// ref/object updates, while an unrelated mirror never waits on a slow
+/// one. Multi-process contention remains git's own lock problem — the
+/// losing refresh fails closed into the existing refusal.
+fn source_refresh_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut guard = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+/// Acquire one mirror's refresh lock within a bounded wait — a holder
+/// is itself bounded by the local-check and fetch ceilings, and a
+/// waiter that cannot acquire in time fails closed without spending
+/// its fetch budget on the wait.
+fn acquire_refresh_lock(lock: &Mutex<()>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    let deadline = Instant::now() + SOURCE_REFRESH_TIMEOUT;
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
 }
 
 fn source_commit_present(dir: &Path, object: &str) -> bool {
-    matches!(git(dir, &["cat-file", "-t", object]), Ok(kind) if kind == "commit")
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["cat-file", "-t", object]);
+    matches!(
+        bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT),
+        Ok((kind, Some(0))) if kind == "commit"
+    )
+}
+
+fn source_origin_configured(dir: &Path) -> bool {
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["remote", "get-url", "origin"]);
+    matches!(
+        bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT),
+        Ok((_, Some(0)))
+    )
 }
 
 fn source_fetch(dir: &Path, args: &[&str], timeout: Duration) {
@@ -1305,14 +1350,10 @@ impl<'a> SourceRefresh<'a> {
         if !is_hex_sha1(object) {
             return;
         }
-        // The ceiling starts before waiting on the in-process refresh
-        // lock, so a queued preparation cannot extend the bound.
-        let deadline = *self
-            .deadline
-            .get_or_insert_with(|| Instant::now() + SOURCE_REFRESH_TIMEOUT);
-        let _guard = source_refresh_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = source_refresh_lock(&self.source.path);
+        let Some(_guard) = acquire_refresh_lock(&lock) else {
+            return;
+        };
         // Re-check under the lock: a concurrent preparation may already
         // have fetched the object.
         if source_commit_present(&self.source.path, object) {
@@ -1320,9 +1361,15 @@ impl<'a> SourceRefresh<'a> {
         }
         // A mirror with no configured `origin` cannot refresh; keep the
         // caller's refusal without spawning a doomed fetch.
-        if git(&self.source.path, &["remote", "get-url", "origin"]).is_err() {
+        if !source_origin_configured(&self.source.path) {
             return;
         }
+        // The fetch ceiling starts after the lock is held, so waiting
+        // for a same-mirror preparation never consumes this fetch's
+        // budget.
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + SOURCE_REFRESH_TIMEOUT);
         if !self.fetched_refs {
             self.fetched_refs = true;
             let remaining = deadline.saturating_duration_since(Instant::now());
