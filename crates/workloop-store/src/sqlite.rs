@@ -4952,6 +4952,17 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn change_bindings_for_work(&self, work_id: &WorkId) -> Result<Vec<ChangeBinding>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {BINDING_COLS} FROM change_bindings \
+                 WHERE work_id=?1 ORDER BY recorded_seq"
+            ),
+            params![work_id.0],
+            binding_from_row,
+        )
+    }
+
     fn open_arm(
         &self,
         repository: &workloop_core::identity::RepositoryRef,

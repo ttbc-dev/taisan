@@ -1480,6 +1480,61 @@ fn an_unbound_arms_skip_reopens_the_linked_works_wait() {
     );
 }
 
+/// #831: a Work may hold several `change_bindings` rows over its life.
+/// The wait predicate must consult every one: an older binding's open
+/// arm is still a durable machinery continuation even when the newest
+/// binding's change has no open arm, so the last Execution settling
+/// must not open the execution-less wait.
+#[test]
+fn an_older_bindings_open_arm_keeps_the_wait_closed() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-multi-bind");
+    let older = change("cr-older", 10);
+    let newest = change("cr-newest", 11);
+    // The older binding carries the open arm; the newer binding (the
+    // one `change_binding_for_work`'s latest-row read would return)
+    // carries none.
+    bind_change(&store, &work, &older);
+    insert_arm(
+        &store,
+        arm_row("arm-older-open", &older, &rev("h-1"), ArmState::Pending),
+    );
+    bind_change(&store, &work, &newest);
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-multi-bind-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the older binding's open arm can still mint — the wait is the machinery's"
+    );
+}
+
 fn read_execution_state(store: &SqliteStore, id: &ExecutionId) -> ExecutionState {
     store
         .transact(|tx| tx.execution(id))

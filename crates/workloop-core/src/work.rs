@@ -3890,7 +3890,10 @@ fn wait_ledger_effects(
 /// one going terminal now — still nonterminal in pre-commit reads), and
 /// no open (`pending`/`deferred`) arm is bound or bindable to the Work.
 /// An open arm's deferral is the machinery's wait, not the operator's;
-/// a live or `paused` Execution keeps its own accounting honest.
+/// a live or `paused` Execution keeps its own accounting honest. Every
+/// `change_bindings` row for the Work is consulted — a Work linked to
+/// several changes must not lose an older binding's open arm to the
+/// newest row's shadow (#831).
 fn execution_less_wait_opens(
     tx: &dyn ReadView,
     work_id: &WorkId,
@@ -3921,12 +3924,13 @@ fn execution_less_wait_opens(
     {
         return Ok(false);
     }
-    if let Some(binding) = tx.change_binding_for_work(work_id)?
-        && tx
+    for binding in tx.change_bindings_for_work(work_id)? {
+        if tx
             .open_arm(&binding.repository, &binding.change_request)?
             .is_some()
-    {
-        return Ok(false);
+        {
+            return Ok(false);
+        }
     }
     Ok(true)
 }

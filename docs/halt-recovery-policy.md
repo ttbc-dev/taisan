@@ -613,9 +613,12 @@ the same path to the Work-wide fix-invocation bound, shipping
   arm can still mint a successor — is durably classified
   human-decision waiting from the terminal commit onward (#831): only
   a human Command or a fresh external event can advance the Work, so
-  the wait stops accruing against the automatic-time bound, and it
-  folds into the recorded human-wait total when the next Execution is
-  minted.
+  the wait stops accruing against the automatic-time bound. The open
+  span folds into the recorded human-wait total and clears when the
+  wait ends: at the next Execution's mint, earlier if a linked review
+  arm opens and hands the wait back to the machinery
+  (`arm_review_tx`/gate `close_wait`), or at a settle re-check
+  (`settle_wait`), whichever comes first.
 - Budget expansion travels the existing explicitly-authorized
   Work-policy-change path: a recorded operator decision naming the
   actor, old and new limits, and rationale, preserving consumed

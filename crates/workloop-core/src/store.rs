@@ -1451,6 +1451,13 @@ pub trait ReadView {
         &self,
         work_id: &WorkId,
     ) -> Result<Option<crate::arm::ChangeBinding>, StoreError>;
+    /// Every change binding recorded against this Work, oldest first —
+    /// a Work may be bound to more than one change over its life, and
+    /// the execution-less wait predicate consults every one (#831).
+    fn change_bindings_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<crate::arm::ChangeBinding>, StoreError>;
 
     /// The single open (`pending`/`deferred`) arm for the pair, if any —
     /// enforced by the `one_open_arm_per_change` index.

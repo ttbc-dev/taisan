@@ -282,6 +282,12 @@ impl ReadView for FailingTx<'_> {
     ) -> Result<Option<ChangeBinding>, StoreError> {
         unimplemented!()
     }
+    fn change_bindings_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<ChangeBinding>, StoreError> {
+        unimplemented!()
+    }
     fn open_arm(
         &self,
         _repository: &RepositoryRef,
