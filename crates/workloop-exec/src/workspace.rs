@@ -97,7 +97,13 @@ const SOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 /// lock (`cat-file`, `remote get-url`): they touch only the local
 /// mirror, so a hung git must not hold the lock for the general
 /// 120 s git ceiling.
-const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded wait for one mirror's refresh lock. It exceeds the lock
+/// holder's worst-case hold time (two local checks plus one fetch
+/// ceiling: 5 + 5 + 30 = 40 s) so a waiter never times out before a
+/// healthy holder finishes and re-checks the fetched object.
+const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(45);
 
 const GIT_BOUNDS: ExchangeBounds = ExchangeBounds {
     max_stdin: 0,
@@ -1274,7 +1280,7 @@ fn source_refresh_lock(path: &Path) -> Arc<Mutex<()>> {
 /// waiter that cannot acquire in time fails closed without spending
 /// its fetch budget on the wait.
 fn acquire_refresh_lock(lock: &Mutex<()>) -> Option<std::sync::MutexGuard<'_, ()>> {
-    let deadline = Instant::now() + SOURCE_REFRESH_TIMEOUT;
+    let deadline = Instant::now() + SOURCE_REFRESH_LOCK_WAIT;
     loop {
         match lock.try_lock() {
             Ok(guard) => return Some(guard),

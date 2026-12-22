@@ -481,10 +481,11 @@ each):
   review mint is cured by `git -C <mirror> fetch origin` + `resume`.
   Local writer workspace preparation refreshes a missing base,
   produced commit, or conflict target from the mirror's `origin`
-  automatically (one bounded refresh pass sharing a 30 s ceiling,
-  #848), so conflict-repair Fix launches no longer need that manual
-  fetch; the remote export/review mint path still requires the mirror
-  to already carry the produced head.
+  automatically (one bounded refresh pass: 30 s fetch ceiling, 45 s
+  per-mirror lock wait, 5 s per local check, #848), so conflict-repair
+  Fix launches no longer need that manual fetch; the remote
+  export/review mint path still requires the mirror to already carry
+  the produced head.
 - On Endpoint A (the Lima guest) the executor is a manual process —
   restart `taisan-executor serve` on the staged binary before any
   guest-bound dispatch and note the fresh incarnation id.
