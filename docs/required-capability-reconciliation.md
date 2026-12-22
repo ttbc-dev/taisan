@@ -181,7 +181,15 @@ recorded evidence. A `check --probe` run that reaches the probe stage
 and fails clears any recorded marker (only the marker — observed
 fields stay), so stale evidence from an earlier passing probe never
 survives a probe run that just contradicted it and a later plain
-`check` still refuses readiness; a `--probe` run that fails an earlier
+`check` still refuses readiness — and the clear is never best-effort:
+when the clear (or a passing run's refresh) cannot be written to the
+config, the run records the contradiction durably in the state root
+(`probe-evidence-invalidated.<config>.json`, the surface stage 4
+validated usable in the same run) and a plain `check` refuses
+readiness while it stands (`identity.probe_evidence_invalidated`;
+an unreadable marker over a usable root reads as standing). A probe
+run that fully maintains the evidence lifts the marker; a `--probe`
+run that fails an earlier
 stage never consults the adapter and leaves the recorded marker
 standing (readiness is a setup-time claim the launch gate revalidates
 per dispatch, D-7). A bound role whose adapter has no probe backend
@@ -234,6 +242,7 @@ capability diagnostics map to disposition:
 | `capability.denied` | Actor lacks the grant on the bound repository | Hold — re-grant or rebind an authorized actor |
 | `capability.unknown` | Read unreachable/unanswered/unserved host | Hold — never read as denied or supported; investigate the read path |
 | `identity.probe_evidence_absent` | No recorded passing `--probe` for the bound role | Hold — run `check --probe` first |
+| `identity.probe_evidence_invalidated` | A probe run could not maintain the recorded readiness evidence (durable state-root invalidation stands) | Hold — repair the config write path and re-run `check --probe` until it passes |
 | `credential.actor_mismatch` / `identity.context_mismatch` | Probe observed a different identity/context | Hold — never rebind silently |
 
 ## 5. Verification plan (contract-derived)

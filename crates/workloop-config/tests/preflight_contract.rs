@@ -147,6 +147,28 @@ fn env_missing(_name: &str) -> Option<OsString> {
     None
 }
 
+/// The durable readiness-invalidation markers standing in a state
+/// root (#837 shadow verdict e7d42e33a178) — one file per config a
+/// failed probe run could not maintain.
+fn invalidation_markers(state: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(state)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .map(|name| {
+                            name.to_string_lossy()
+                                .starts_with("probe-evidence-invalidated.")
+                        })
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A scripted probe: identity answers (or failures) per role, a full
 /// support/grant answer per requested capability unless the scenario
 /// overrides it, and a call log the tests inspect for the read-only
@@ -2481,6 +2503,14 @@ fn a_failing_probe_clears_a_stale_readiness_marker() {
         "an unavailable probe clears the stale marker too"
     );
 
+    // A failing probe whose clear succeeded leaves no durable
+    // invalidation behind — the config carries no readiness evidence,
+    // so the next plain check refuses on the absent marker alone.
+    assert!(
+        invalidation_markers(&setup.state).is_empty(),
+        "a successful clear invalidates nothing durably"
+    );
+
     // A failing probe over a config carrying no marker leaves the file
     // byte-identical: the clear is a no-op, never a rewrite.
     let fresh = init_setup("probe-stale-nomarker", 1_763_000_000);
@@ -2539,7 +2569,9 @@ fn a_probe_run_failing_before_the_probe_stage_leaves_the_recorded_marker() {
     );
 
     // The plain check fails the same earlier stage, so the standing
-    // marker never carries a readiness claim on its own.
+    // marker never carries a readiness claim on its own, and the
+    // early-stage failure wrote no invalidation marker — the probe
+    // never ran, so nothing was contradicted.
     let report = {
         let mut options = CheckOptions::new(&setup.state);
         options.env_lookup = &env_missing;
@@ -2547,7 +2579,188 @@ fn a_probe_run_failing_before_the_probe_stage_leaves_the_recorded_marker() {
     };
     assert!(!report.success);
     assert_stage(&report, CheckStage::CredentialRefs, StageStatus::Fail);
+    assert!(
+        invalidation_markers(&setup.state).is_empty(),
+        "a run failing before the probe stage invalidates nothing"
+    );
     let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
+/// #837 (shadow verdict e7d42e33a178): readiness invalidation is never
+/// best-effort — when a failed `check --probe` cannot write the config
+/// to clear the stale readiness marker, the run records the
+/// contradiction durably in the state root (the surface stage (4)
+/// validated usable in that same run) and a later plain `check` refuses
+/// readiness on the stale marker with `identity.probe_evidence_invalidated`;
+/// a passing `check --probe` lifts the invalidation and the plain check
+/// passes again.
+#[test]
+fn a_failed_probe_that_cannot_clear_the_marker_invalidates_readiness_durably() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_root("probe-clear-fail");
+    review_token(&dir);
+    let config_dir = dir.join("cfg");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("config.toml");
+    let state = dir.join("state");
+    init(&config, &spec(&dir, 1_763_000_000)).expect("init publishes the setup");
+
+    // Record readiness evidence with a passing probe.
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_763_000_000;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&config, &mut options)
+    };
+    assert!(report.success, "the seeded probe passes: {report:?}");
+    let profile = parse_profile(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(
+        profile.identity_evidence["publication"].probe_unix_seconds,
+        Some(1_763_000_000)
+    );
+
+    // A read-only config directory: the failing probe's marker clear
+    // cannot be written, so the stale marker survives the run.
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut probe = ScriptedProbe::matching();
+    probe
+        .denied
+        .insert(("publication".into(), "push_ref".into()));
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_764_000_000;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::ProbeCapabilities);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "capability.denied"),
+        "the probe failure is named: {diagnostics:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "identity.evidence_refresh"
+                && diagnostic.message.contains("readiness-marker clear failed")),
+        "the failed maintenance is named, never swallowed: {diagnostics:?}"
+    );
+    let profile = parse_profile(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(
+        profile.identity_evidence["publication"].probe_unix_seconds,
+        Some(1_763_000_000),
+        "the stale marker survives in the config (the write failed)"
+    );
+    let markers = invalidation_markers(&state);
+    assert_eq!(
+        markers.len(),
+        1,
+        "the contradiction is recorded durably in the state root: {markers:?}"
+    );
+
+    // Even after the config becomes writable again, a plain check
+    // refuses readiness on the invalidated marker — the invalidation
+    // is not best-effort.
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        check(&config, &mut options)
+    };
+    assert!(
+        !report.success,
+        "the stale marker is not trusted: {report:?}"
+    );
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    for role in ["publication", "review"] {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "identity.probe_evidence_invalidated"
+                    && diagnostic.key == format!("identity_evidence.{role}")
+            }),
+            "the invalidated evidence is named for {role}: {diagnostics:?}"
+        );
+    }
+
+    // A failing probe whose clear succeeds lifts the invalidation:
+    // the config then carries no marker, so the plain check refuses on
+    // the absent marker alone, not on the invalidation.
+    let mut probe = ScriptedProbe::matching();
+    probe
+        .denied
+        .insert(("publication".into(), "push_ref".into()));
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_764_500_000;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&config, &mut options)
+    };
+    assert!(!report.success);
+    assert!(
+        invalidation_markers(&state).is_empty(),
+        "a successful clear lifts the invalidation"
+    );
+    let profile = parse_profile(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(
+        profile.identity_evidence["publication"].probe_unix_seconds,
+        None
+    );
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        check(&config, &mut options)
+    };
+    assert!(!report.success);
+    let diagnostics = failed(&report, CheckStage::IdentityTuples);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "identity.probe_evidence_absent"),
+        "the cleared config refuses on the absent marker: {diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "identity.probe_evidence_invalidated"),
+        "the lifted invalidation no longer refuses: {diagnostics:?}"
+    );
+
+    // A passing check --probe records fresh evidence and lifts the
+    // invalidation; the next plain check passes.
+    let mut probe = ScriptedProbe::matching();
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        options.now_unix_seconds = 1_765_000_000;
+        options.probe = ProbeMode::Enabled(&mut probe);
+        check(&config, &mut options)
+    };
+    assert!(report.success, "the repaired probe passes: {report:?}");
+    assert!(
+        invalidation_markers(&state).is_empty(),
+        "a fully maintained probe run lifts the invalidation"
+    );
+    let profile = parse_profile(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(
+        profile.identity_evidence["publication"].probe_unix_seconds,
+        Some(1_765_000_000)
+    );
+    let report = {
+        let mut options = CheckOptions::new(&state);
+        options.env_lookup = &env_present;
+        check(&config, &mut options)
+    };
+    assert!(
+        report.success,
+        "readiness rests on the fresh evidence: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #837: a required capability naming a contract operation with no

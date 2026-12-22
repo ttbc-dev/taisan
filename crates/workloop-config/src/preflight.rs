@@ -722,8 +722,17 @@ fn bound_tuple<'a>(
 /// .probe_evidence_absent`) — deploy readiness rests on a recorded
 /// passing `--probe` (#837), never on init-time observation alone —
 /// while `check --probe` exempts the marker so the run that writes it
-/// can pass.
-fn stage_identity_tuples(profile: &Profile, probe_requested: bool) -> Vec<Diagnostic> {
+/// can pass. A recorded marker is trusted only when no durable
+/// invalidation stands for the config (`invalidation`, precomputed
+/// from the state root): a probe run that could not maintain the
+/// evidence marked the contradiction there, so the plain check
+/// refuses readiness on the stale marker (`identity
+/// .probe_evidence_invalidated`).
+fn stage_identity_tuples(
+    profile: &Profile,
+    invalidation: Result<(), String>,
+    probe_requested: bool,
+) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     if profile.roles.is_empty() {
         diagnostics.push(Diagnostic::new(
@@ -800,7 +809,11 @@ fn stage_identity_tuples(profile: &Profile, probe_requested: bool) -> Vec<Diagno
         // live adapter. `check --probe` exempts the marker — this run
         // is the one that produces it — and a failed probe clears any
         // recorded marker (`clear_probe_readiness`), so the next plain
-        // `check` still refuses.
+        // `check` still refuses. When that clear (or a passing run's
+        // refresh) cannot be written, the probe run records a durable
+        // invalidation marker in the state root; a plain check refuses
+        // readiness while it stands — a recorded marker the latest
+        // probe run contradicted is never trusted again.
         if !probe_requested && evidence.probe_unix_seconds.is_none() {
             diagnostics.push(Diagnostic::new(
                 "identity.probe_evidence_absent",
@@ -809,6 +822,21 @@ fn stage_identity_tuples(profile: &Profile, probe_requested: bool) -> Vec<Diagno
                     "no recorded --probe evidence for bound role actor '{actor}' — a passing \
                      check --probe records it; readiness never rests on init-time observation \
                      alone"
+                ),
+            ));
+        }
+        if !probe_requested
+            && evidence.probe_unix_seconds.is_some()
+            && let Err(detail) = &invalidation
+        {
+            diagnostics.push(Diagnostic::new(
+                "identity.probe_evidence_invalidated",
+                &key,
+                format!(
+                    "recorded --probe evidence for bound role actor '{actor}' is invalidated \
+                     ({detail}) — a check --probe run contradicted the recorded readiness \
+                     evidence and could not maintain it; re-run check --probe until it passes \
+                     before claiming readiness"
                 ),
             ));
         }
@@ -2034,6 +2062,94 @@ fn clear_probe_readiness(config_path: &Path) -> Result<(), String> {
     replace_atomically(config_path, &rendered)
 }
 
+/// The durable readiness-invalidation marker a probe run leaves in
+/// the state root when it cannot leave the config's probe evidence in
+/// its intended written state (#837 shadow verdict): the config's
+/// `probe_unix_seconds` is stale the moment the run contradicted it,
+/// and a config the run cannot rewrite must not keep carrying it as
+/// trusted. The state root is the surface stage (4) of that very run
+/// validated usable, so the contradiction outlives the run — a later
+/// plain `check` reads the marker and refuses readiness. The name is
+/// bound to the config path (a stable FNV-1a digest; the path is
+/// operator configuration, never secret material) so installations
+/// sharing a state root never cross-invalidate.
+fn probe_invalidation_path(state_root: &Path, config_path: &Path) -> PathBuf {
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in config_path.display().to_string().as_bytes() {
+        digest ^= u64::from(*byte);
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    state_root.join(format!("probe-evidence-invalidated.{digest:016x}.json"))
+}
+
+/// Whether a durable invalidation stands for this config. `Ok(())`
+/// means no marker; `Err(detail)` names the standing marker or the
+/// read failure. A read that fails because the state root itself is
+/// unusable (unsearchable, or not a directory) defers to the paths
+/// stage — that stage refuses the run before readiness could be
+/// claimed, so the marker question is moot there. Over a usable root,
+/// an unreadable marker reads as standing — the readiness gate fails
+/// closed on anything but a clean absence.
+fn probe_evidence_invalidated(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            // The state root is stage (4)'s refusal, not a readiness
+            // claim: the run never gets past the paths stage.
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "invalidation marker {} is unreadable: {e}",
+            path.display()
+        )),
+        Ok(_) => Err(format!("invalidation marker {} stands", path.display())),
+    }
+}
+
+/// Record the contradiction durably: bounded fixed-shape content (the
+/// config path and the time — no secret material, nothing the config
+/// schema could refuse), written through a same-directory rename so a
+/// reader sees either no marker or a complete one.
+fn write_probe_invalidation(path: &Path, config_path: &Path, now: i64) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let body = serde_json::json!({
+        "config": config_path.display().to_string(),
+        "invalidated_unix_seconds": now,
+    })
+    .to_string()
+        + "\n";
+    let scratch = path.with_extension(format!("tmp.{}.{}", std::process::id(), now));
+    let result = std::fs::write(&scratch, body)
+        .map_err(|e| format!("invalidation marker scratch: {e}"))
+        .and_then(|()| {
+            std::fs::rename(&scratch, path).map_err(|e| format!("invalidation marker publish: {e}"))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&scratch);
+    }
+    result
+}
+
+/// Lift the invalidation once a probe run left the readiness evidence
+/// in its intended written state. An absent marker is already lifted.
+fn remove_probe_invalidation(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "invalidation marker {} removal: {e}",
+            path.display()
+        )),
+    }
+}
+
 /// Rewrite the observed-identity evidence for every bound role from a
 /// fully passing probe. Values are round-tripped through the same
 /// validator the loader uses; publication is an atomic replace under
@@ -2213,7 +2329,18 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
     if !advance(
         &mut report,
         CheckStage::IdentityTuples,
-        stage_identity_tuples(&profile, !matches!(options.probe, ProbeMode::Disabled)),
+        stage_identity_tuples(
+            &profile,
+            if matches!(options.probe, ProbeMode::Disabled) {
+                probe_evidence_invalidated(&probe_invalidation_path(
+                    &options.state_root,
+                    config_path,
+                ))
+            } else {
+                Ok(()) // the probe run re-establishes the evidence itself
+            },
+            !matches!(options.probe, ProbeMode::Disabled),
+        ),
     ) {
         return finish(report, false);
     }
@@ -2276,19 +2403,55 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
             record_required.as_ref(),
         ),
     };
-    let success = diagnostics.is_empty();
-    // A probe run that failed must not leave readiness evidence behind:
-    // a marker recorded by an earlier passing probe is stale the moment
-    // this run contradicts it, so clear it before reporting. The clear
-    // is a no-op on a config with no marker (a failed first probe writes
-    // nothing), and a clear failure is surfaced, never swallowed.
-    if !success && let Err(message) = clear_probe_readiness(config_path) {
+    let probe_success = diagnostics.is_empty();
+    // Evidence maintenance is never best-effort (#837 shadow verdict):
+    // a probe run must leave the readiness evidence in a written state —
+    // refreshed by a passing run, cleared by a failing one — and when
+    // the config cannot carry that state, the contradiction is recorded
+    // durably in the state root (validated usable at stage (4) of this
+    // very run) so a later plain `check` still refuses the stale marker
+    // the failed probe could not clear.
+    let invalidation_marker = probe_invalidation_path(&options.state_root, config_path);
+    let maintenance = if probe_success {
+        // A passing run already refreshed the config; the evidence is
+        // current, so any earlier invalidation is lifted.
+        remove_probe_invalidation(&invalidation_marker)
+    } else {
+        match clear_probe_readiness(config_path) {
+            // The clear is a no-op on a config with no marker (a failed
+            // first probe writes nothing); a cleared config carries no
+            // readiness evidence, so any earlier invalidation is lifted
+            // too (the next plain check refuses `probe_evidence_absent`).
+            Ok(()) => remove_probe_invalidation(&invalidation_marker),
+            Err(message) => {
+                // The clear could not be written: record the
+                // contradiction where this run can still write, and
+                // surface both facts.
+                match write_probe_invalidation(&invalidation_marker, config_path, now) {
+                    Ok(()) => Err(format!(
+                        "readiness-marker clear failed ({message}); the contradiction is \
+                         recorded at {}",
+                        invalidation_marker.display()
+                    )),
+                    Err(write_error) => Err(format!(
+                        "readiness-marker clear failed ({message}); invalidation marker \
+                         write also failed ({write_error})"
+                    )),
+                }
+            }
+        }
+    };
+    if let Err(message) = maintenance {
         diagnostics.push(Diagnostic::new(
             "identity.evidence_refresh",
             config_path.display().to_string(),
-            message,
+            format!(
+                "probe evidence maintenance failed: {message} — recorded readiness evidence must \
+                 not be trusted until check --probe passes again"
+            ),
         ));
     }
+    let success = diagnostics.is_empty();
     advance(&mut report, CheckStage::ProbeCapabilities, diagnostics);
     finish(report, success)
 }

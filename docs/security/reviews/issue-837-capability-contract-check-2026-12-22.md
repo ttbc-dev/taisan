@@ -181,3 +181,55 @@ Two documentation findings; both fixed with no behavior change:
   fix-round commits and #837 readiness-gate transcripts; it now
   records 2026-12-21 (the readiness-gate re-capture, matching the
   #837 incident date) and notes the initial capture date.
+
+## Follow-up round — shadow verdict e7d42e33a178 (0bae458690cc)
+
+Two findings; both fixed. The first is a behavior change on the
+probe-evidence surface, recorded here against the original round's
+invariants:
+
+- **security — the failed-probe readiness-marker clear was
+  best-effort** (preflight.rs). **Defect; fixed.** When the failing
+  run's `clear_probe_readiness` could not write the config (an
+  unwritable config directory, for example), the stale
+  `probe_unix_seconds` survived and a later plain `check` passed
+  readiness on the contradicted evidence. Fix: evidence maintenance
+  is never best-effort — a probe run that cannot leave the readiness
+  evidence in its intended written state records the contradiction
+  durably in the state root (`probe-evidence-invalidated.<config>
+  .json`, named by a stable digest of the config path; bounded
+  fixed-shape content — the config path and the time, no secret
+  material; published by a same-directory rename), and a plain
+  `check` refuses readiness per bound role while the marker stands
+  (`identity.probe_evidence_invalidated`). A probe run that fully
+  maintains the evidence (a passing refresh, or a failing run whose
+  clear succeeded) lifts the marker; a run failing before the probe
+  stage writes none. Read semantics stay stage-ordered: a marker the
+  run cannot inspect because the state root itself is unusable
+  (unsearchable, not a directory) defers to the paths stage's own
+  refusal, while an unreadable marker over a usable root reads as
+  standing. Test
+  `a_failed_probe_that_cannot_clear_the_marker_invalidates_readiness_durably`
+  pins the whole closure (read-only config dir → clear failure +
+  named diagnostic → durable marker → plain check refuses even after
+  the dir is writable again → passing probe lifts it → plain check
+  passes); `a_failing_probe_clears_a_stale_readiness_marker` and
+  `a_probe_run_failing_before_the_probe_stage_leaves_the_recorded_marker`
+  pin that a successful clear and an early-stage failure write no
+  marker. Residual: if the state root cannot be written either (disk
+  full), the marker cannot be recorded — the run still fails loudly
+  with `identity.evidence_refresh`.
+- **docs — the shipped skill's setup sequence listed plain `check`
+  before `check --probe`** (skills/taisan/SKILL.md). **Defect;
+  fixed.** The setup blocks now run `check --probe` (the readiness
+  bootstrap) first and show the plain `check` after it, with prose
+  noting the plain check fails `identity.probe_evidence_absent`
+  until the probe recorded evidence. The fenced command blocks are
+  unchanged in shape, so the skill-path argument parsing in
+  `skill_mapping.rs` / `u74_matrix.rs` is unaffected.
+
+New-surface note for this round: `check` gains one write — the
+bounded state-root invalidation marker, written only when the config
+cannot carry the evidence update. It contains no secret material, is
+bounded to a fixed shape, is published by rename, and never turns a
+failing run into a pass.

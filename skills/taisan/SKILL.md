@@ -64,29 +64,32 @@ taisan init --endpoint <ENDPOINT> --repo <REPO_ID:USE> --role <ROLE:ACTOR:CREDEN
 ```
 
 ```
-taisan check
+taisan check --probe
 ```
 
 ```
-taisan check --probe
+taisan check
 ```
 
 `init` scaffolds the profile from observed evidence — it never
 fabricates identity and never rewrites an existing config. On a
 `github` host the repository id is the `owner/name` slug (never the
-numeric repository id); `init` refuses any other form. `check` is
+numeric repository id); `init` refuses any other form. `check --probe`
+is the readiness bootstrap and comes first: a bound `github` host
+gets a github probe backend (an installation binding no github host
+keeps the fail-closed `capability.unknown`), and a passing run
+records `probe_unix_seconds` for every bound role in the profile's
+`identity_evidence` — a refusal, never a fabricated pass. `check` is
 the ordered offline preflight: exit 0 when every stage passes, exit 3
 at the first failing stage — including a profile carrying a non-slug
-github repository id. A plain `check` also requires recorded probe
-evidence for every bound role: stage 2 fails
-`identity.probe_evidence_absent` until a passing `check --probe`
-records `probe_unix_seconds` in the profile's `identity_evidence`.
-`check --probe` is the opt-in live read: a bound `github` host gets a
-github probe backend (an installation binding no github host keeps the
-fail-closed `capability.unknown`), a passing run records the readiness
-evidence, and a failing probe clears any recorded marker — a refusal,
-never a fabricated pass. Setup commands are not replayable mutations:
-their envelopes carry `command: null`, and they queue nothing.
+github repository id. Run it after the probe: a plain `check`
+requires the recorded probe evidence and fails
+`identity.probe_evidence_absent` at stage 2 until a passing
+`check --probe` recorded it, and a probe run that could not maintain
+the evidence leaves a durable invalidation a plain `check` refuses
+(`identity.probe_evidence_invalidated`). Setup commands are not
+replayable mutations: their envelopes carry `command: null`, and they
+queue nothing.
 
 ## Operations
 
