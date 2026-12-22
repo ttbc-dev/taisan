@@ -4033,8 +4033,9 @@ pub(crate) fn adoption_record_works(
 
 /// A binding write that re-points the change's live row at
 /// `live_work_id` stales every other linkage the change still carries:
-/// the superseded row's `prior_work_id` and any Work whose embedded
-/// `works.change_binding` adoption record still names the change.
+/// the superseded row's `prior_work_id`, any Work whose embedded
+/// `works.change_binding` adoption record still names the change, and
+/// any open arm whose `bound_work_id` no longer matches the live row.
 /// `wait_linked_works` excludes stale-linked Works from an arm
 /// transition's settle set by the same currency rule, so every
 /// binding-write seam re-checks their waits — a Work whose linkage a
@@ -4067,11 +4068,27 @@ pub(crate) fn settle_stale_change_links(
     // The adoption-record direction shares `wait_linked_works`'s
     // narrowing via `adoption_record_works` — on this direction the
     // stale set here is the exact complement of the live set arm
-    // transitions collect. The bound_work_id direction is settled
-    // only through `prior_work_id`: each rebind's stored prior row is
-    // what an earlier write made stale (#831).
+    // transitions collect.
     for work_id in adoption_record_works(tx, change)? {
         if work_id != *live_work_id && !stale.contains(&work_id) {
+            stale.push(work_id);
+        }
+    }
+    // The arm-bound direction: an open arm's `bound_work_id` is the
+    // gate's copy of the live row's work_id at bind time, and a rebind
+    // stales it by the same currency rule `wait_linked_works` applies
+    // (its first leg collects the bound Work only while the live row
+    // still names it). A Work linked only through a stale bound arm —
+    // linkage left by a store written before the settle coverage
+    // existed — is rechecked here in the same commit (#831).
+    for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
+        if !arm.state.is_open() {
+            continue;
+        }
+        if let Some(work_id) = arm.bound_work_id
+            && work_id != *live_work_id
+            && !stale.contains(&work_id)
+        {
             stale.push(work_id);
         }
     }
@@ -14388,14 +14405,21 @@ pub(crate) fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -
 /// what `close_wait_effects` will persist on the transition — never
 /// automatic usage. Saturating like the persisted fold; a `paused_since`
 /// ahead of the clock contributes nothing. Read-side only: the recorded
-/// row stays untouched.
-fn usage_charging_open_pause(
+/// row stays untouched. The charge applies only while the Execution is
+/// `paused` — a `cancelled` row deliberately retains `paused_since` for
+/// audit (#710) with the span already folded into the recorded total,
+/// so reading it again would double-charge the same waiting.
+/// `projection::supervision`'s runtime-leg truncation follows the same
+/// rule — keep the two in step if this ever changes.
+pub(crate) fn usage_charging_open_pause(
     usage: &WorkUsage,
     execution: &Execution,
     now_unix_seconds: i64,
 ) -> WorkUsage {
     let mut usage = usage.clone();
-    if let Some(paused_since) = execution.paused_since_unix_seconds {
+    if execution.state == ExecutionState::Paused
+        && let Some(paused_since) = execution.paused_since_unix_seconds
+    {
         usage.human_wait_seconds_total = usage
             .human_wait_seconds_total
             .saturating_add((now_unix_seconds - paused_since).max(0) as u64);

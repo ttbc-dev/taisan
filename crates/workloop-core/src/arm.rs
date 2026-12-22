@@ -516,9 +516,7 @@ pub(crate) fn arm_review_tx(
             "skipped",
             Some("reviewer_axis"),
         )?;
-        for work_id in wait_linked_works(tx, &arm)? {
-            crate::work::settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
-        }
+        settle_linked_works(tx, &arm, now_unix_seconds)?;
         return Ok(ArmOutcome::Skipped {
             arm_id,
             reason: "reviewer_axis".into(),
@@ -940,9 +938,7 @@ fn evaluate(
             // nothing able to act — the execution-less wait opens on
             // every Work the change names, bound or merely bindable
             // (#831).
-            for work_id in wait_linked_works(tx, arm)? {
-                crate::work::settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
-            }
+            settle_linked_works(tx, arm, now_unix_seconds)?;
         }
     }
     Ok(())
@@ -991,6 +987,29 @@ fn wait_linked_works(tx: &dyn ReadView, arm: &ReviewArm) -> Result<Vec<WorkId>, 
     Ok(ids)
 }
 
+/// The settle set at an arm close: every live-linked Work plus the
+/// arm's own `bound_work_id` even when stale. `wait_linked_works`
+/// excludes the stale bound Work because the machinery no longer
+/// continues it — but closing the arm erases the only evidence by
+/// which it could be found later, so its wait re-checks here in the
+/// same commit, predicate-consistent like every settle (#831).
+fn settle_linked_works(
+    tx: &mut dyn TxView,
+    arm: &ReviewArm,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let mut ids = wait_linked_works(tx, arm)?;
+    if let Some(bound) = &arm.bound_work_id
+        && !ids.contains(bound)
+    {
+        ids.push(bound.clone());
+    }
+    for work_id in ids {
+        crate::work::settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
+    }
+    Ok(())
+}
+
 fn drop_arm(
     tx: &mut dyn TxView,
     arm: &mut ReviewArm,
@@ -1007,9 +1026,7 @@ fn drop_arm(
     // a linked Work may hold nothing able to act — the execution-less
     // wait re-checks and opens on every Work the change names, bound
     // or merely bindable (#831).
-    for work_id in wait_linked_works(tx, arm)? {
-        crate::work::settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
-    }
+    settle_linked_works(tx, arm, now_unix_seconds)?;
     // Attention (D4): a bound drop rides the bound Work's recovery
     // ledger — a bound Work with no resolved Execution still anchors;
     // an unbound drop is a standing arm record the global attention
@@ -1082,7 +1099,11 @@ fn gate(
 
     // Binding resolution (§4): the durable change_binding, the
     // attribute_change fallback over intents/receipts/observations, or —
-    // for a positively-unowned change — adoption.
+    // for a positively-unowned change — adoption. `stale_links_settled`
+    // tracks whether the resolution's own write already re-settled the
+    // stale directions (including this arm's still-stored bound Work)
+    // so the previous-bound settle below doesn't repeat it.
+    let mut stale_links_settled = false;
     let binding =
         match tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())? {
             Some(b) => Some(b),
@@ -1116,6 +1137,7 @@ fn gate(
                         None,
                         now_unix_seconds,
                     )?;
+                    stale_links_settled = true;
                     Some(binding)
                 }
                 None => None,
@@ -1136,7 +1158,13 @@ fn gate(
                 });
             }
             match adopt_change(tx, config, arm, now_unix_seconds)? {
-                Some(b) => b,
+                // `adopt_change` writes the binding and settles stale
+                // links itself — its arm walk already re-checked this
+                // arm's stored bound Work.
+                Some(b) => {
+                    stale_links_settled = true;
+                    b
+                }
                 None => {
                     return Ok(Eval::Skipped {
                         reason: "capability".into(),
@@ -1145,6 +1173,19 @@ fn gate(
             }
         }
     };
+    // A bound_work_id pointing at a Work the live row no longer names
+    // is stale linkage evidence — residue a store written before the
+    // settle coverage existed can carry. Overwriting it here erases
+    // the only direction by which that Work could later be found, so
+    // its wait re-checks in the same commit, exactly like the stale
+    // set a binding write settles — unless the resolution's own
+    // binding write already did (#831).
+    if !stale_links_settled
+        && let Some(previous_bound) = &arm.bound_work_id
+        && *previous_bound != binding.work_id
+    {
+        crate::work::settle_wait(tx, previous_bound, None, None, now_unix_seconds)?;
+    }
     arm.bound_work_id = Some(binding.work_id.clone());
     let work = match tx.work(&binding.work_id)? {
         Some(w) => w,

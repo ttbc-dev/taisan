@@ -21535,6 +21535,166 @@ fn the_supervision_deadline_charges_only_in_window_waits() {
     );
 }
 
+/// #831 follow-up: the supervision deadline charges the Execution's
+/// still-open pause span as excluded waiting — the same derivation the
+/// ceiling gates read (`usage_charging_open_pause`) — so a paused
+/// Execution's reported deadline moves with the pause instead of
+/// pointing into the past while the ceiling itself still excludes the
+/// paused time.
+#[test]
+fn the_supervision_deadline_charges_the_open_pause_span() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sp1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The queued Execution never started — the recorded deadline is
+    // exactly the Work-wide ceiling.
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 300))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64),
+        "no pause span, no widening"
+    );
+    // Pause at NOW + 100: at NOW + 300 the open span is 200 seconds,
+    // all human-decision waiting, none of it automatic usage.
+    let from = read_execution(&store, &e1).state;
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution exists");
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW + 100);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 300))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 200),
+        "the open pause span widens the deadline by its elapsed wait"
+    );
+    // A later read at NOW + 500 charges the grown span (400 seconds).
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 500))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 400),
+        "the deadline tracks the pause as it keeps running"
+    );
+}
+
+/// #831 follow-up: a cancelled row deliberately retains `paused_since`
+/// (#710 — the span folds only into `human_wait_seconds_total`, and a
+/// dead row is never swept). The charge derivation therefore reads the
+/// open pause only while the Execution is `paused`: on the terminal
+/// row the recorded fold alone widens the deadline — the retained
+/// marker is never charged a second time (#831).
+#[test]
+fn a_dead_row_lingering_pause_span_is_not_recharged() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("pd1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW);
+            usage.human_wait_seconds_total = 200;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The designed terminal shape: `cancelled` retains `paused_since`
+    // for audit (#710) while the span sits folded in the usage total.
+    let from = read_execution(&store, &e1).state;
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution exists");
+            e.state = ExecutionState::Cancelled;
+            e.terminal_code = Some("cancelled".into());
+            e.paused_since_unix_seconds = Some(NOW + 400);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 500))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 200),
+        "the recorded fold alone widens the deadline — the lingering span is not recharged"
+    );
+    // The runtime leg obeys the same rule: a started-and-cancelled
+    // row's retained span never slides the reported deadline — the
+    // ceiling is widened past the runtime bound so the runtime leg
+    // drives the min.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution exists");
+            e.started_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Cancelled,
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&work_id)?.expect("work exists");
+            work.policy.automatic_time_limit_seconds = 100 * 3600;
+            let expected = work.version;
+            work.version += 1;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    let rlimit = config().budget.runtime_limit_seconds as i64;
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 500))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + rlimit),
+        "the retained span never slides the runtime leg either"
+    );
+}
+
 // ---- #769: extend-fix-budget — the recorded operator answer to fix_budget_exhausted ----
 
 fn extend_fix_budget(
