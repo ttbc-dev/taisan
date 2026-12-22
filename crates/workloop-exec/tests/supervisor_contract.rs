@@ -235,6 +235,26 @@ fn wait_for(mut pred: impl FnMut() -> bool, what: &str) {
     panic!("timed out waiting for {what}");
 }
 
+/// Drive supervisor passes until `pred` holds or a bounded wall-clock
+/// deadline expires. Real fixture-worker processes need wall-clock
+/// settle; a fixed pass count turns host load into a contract failure.
+fn drive_until<P: ProcessControlPort>(
+    sup: &Supervisor<P>,
+    store: &SqliteStore,
+    what: &str,
+    mut pred: impl FnMut() -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        sup.run_once(store, NOW).unwrap();
+        if pred() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {what}");
+}
+
 fn cancel(store: &SqliteStore, work_id: &WorkId, key: &str) {
     let version = store
         .transact(|tx| tx.work(work_id))
@@ -1688,15 +1708,15 @@ fn invariant_check_runs_as_its_own_invocation_before_publication() {
     let root = tmp_root("invcheck");
     let (_w, eid) = submit_and_admit(&store, "k-ic1");
     let sup = supervisor("clean-exit", root);
-    for _ in 0..60 {
-        sup.run_once(&store, NOW).unwrap();
-        let e = execution(&store, &eid);
-        if e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    drive_until(
+        &sup,
+        &store,
+        "publication waits for the invariant check HostWrite gate",
+        || {
+            let e = execution(&store, &eid);
+            e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
+        },
+    );
     let e = execution(&store, &eid);
     assert_eq!(
         e.waiting_reason,
@@ -1770,15 +1790,15 @@ fn invariant_check_runs_against_a_snapshot_never_the_producing_workspace() {
         vec![script.to_string_lossy().into_owned()],
         config(),
     );
-    for _ in 0..60 {
-        sup.run_once(&store, NOW).unwrap();
-        let e = execution(&store, &eid);
-        if e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    drive_until(
+        &sup,
+        &store,
+        "publication waits for the invariant check HostWrite gate",
+        || {
+            let e = execution(&store, &eid);
+            e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
+        },
+    );
     let e = execution(&store, &eid);
     assert_eq!(
         e.waiting_reason,

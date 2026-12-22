@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
 use workloop_core::identity::RepositoryRef;
@@ -85,6 +87,24 @@ impl From<std::io::Error> for PreparationError {
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Wall-clock ceiling for one preparation's source-mirror refresh
+/// (#848). Shared across every refresh fetch that preparation runs so
+/// an unreachable or slow origin cannot consume more than this bound;
+/// `bounded::exchange` terminates the whole process group on expiry.
+const SOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Ceiling for the local git checks a refresh runs under its mirror
+/// lock (`cat-file`, `remote get-url`): they touch only the local
+/// mirror, so a hung git must not hold the lock for the general
+/// 120 s git ceiling.
+const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded wait for one mirror's refresh lock. It exceeds the lock
+/// holder's worst-case hold time (two local checks plus one fetch
+/// ceiling: 5 + 5 + 30 = 40 s) so a waiter never times out before a
+/// healthy holder finishes and re-checks the fetched object.
+const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(45);
+
 const GIT_BOUNDS: ExchangeBounds = ExchangeBounds {
     max_stdin: 0,
     max_stdout: 4 * 1024 * 1024,
@@ -121,15 +141,77 @@ const GIT_CONFIG_ARGS: &[&str] = &[
     "core.alternateRefsCommand=/bin/false",
 ];
 
-fn bounded_run(
+/// Client config for a source-mirror refresh fetch (#848): the source
+/// mirror is trusted operator configuration, but the refresh still
+/// disables hooks/fsmonitor, clears lower-scope credential helpers and
+/// pins the operator's `gh auth git-credential` helper, and admits
+/// only the local and https transports. Never reused for Worker-side
+/// git invocations.
+const SOURCE_REFRESH_GIT_CONFIG_ARGS: &[&str] = &[
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "credential.helper=",
+    "credential.helper=!gh auth git-credential",
+    "protocol.allow=never",
+    "protocol.file.allow=always",
+    "protocol.https.allow=always",
+    "core.alternateRefsCommand=/bin/false",
+    "uploadpack.allowAnySHA1InWant=true",
+];
+
+/// Ambient variables a source-mirror refresh may inherit: tool lookup,
+/// the operator's gh configuration home, locale, and network/TLS
+/// environment. Credential and guard variables (`GH_TOKEN`,
+/// `GITHUB_TOKEN`, `TAISAN_*`, role providers) are deliberately absent;
+/// `gh auth git-credential` reads the operator's own gh session.
+const SOURCE_REFRESH_ENV_PASSTHROUGH: &[&str] = &[
+    "PATH",
+    "HOME",
+    "GH_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+fn source_refresh_env() -> WorkerEnv {
+    let mut vars: Vec<(String, String)> = SOURCE_REFRESH_ENV_PASSTHROUGH
+        .iter()
+        .filter_map(|name| std::env::var(name).ok().map(|v| ((*name).to_string(), v)))
+        .collect();
+    if !vars.iter().any(|(name, _)| name == "PATH") {
+        vars.push(("PATH".into(), "/usr/local/bin:/usr/bin:/bin".to_string()));
+    }
+    for (key, value) in [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ALLOW_PROTOCOL", "https:file"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ] {
+        vars.push((key.into(), value.into()));
+    }
+    WorkerEnv { vars }
+}
+
+fn bounded_run_with_env(
     argv: &[String],
     cwd: &Path,
+    env: &WorkerEnv,
     timeout: Duration,
 ) -> Result<(String, Option<i32>), PreparationError> {
     let detail = |reason: &str| PreparationError::Git {
         detail: format!("git invocation: {reason}"),
     };
-    match bounded::exchange(argv, cwd, &git_env(), &[], &GIT_BOUNDS, timeout) {
+    match bounded::exchange(argv, cwd, env, &[], &GIT_BOUNDS, timeout) {
         Ok(out) => Ok((
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
             out.exit_code,
@@ -143,17 +225,30 @@ fn bounded_run(
     }
 }
 
-fn git_run(dir: &Path, args: &[&str]) -> Result<(String, Option<i32>), PreparationError> {
+fn bounded_run(
+    argv: &[String],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<(String, Option<i32>), PreparationError> {
+    bounded_run_with_env(argv, cwd, &git_env(), timeout)
+}
+
+fn git_argv(dir: &Path, config: &[&str], args: &[&str]) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "git".into(),
         "-C".into(),
         dir.to_string_lossy().into_owned(),
     ];
-    for kv in GIT_CONFIG_ARGS {
+    for kv in config {
         argv.push("-c".into());
         argv.push((*kv).into());
     }
     argv.extend(args.iter().map(|a| (*a).to_string()));
+    argv
+}
+
+fn git_run(dir: &Path, args: &[&str]) -> Result<(String, Option<i32>), PreparationError> {
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, args);
     bounded_run(&argv, dir, GIT_TIMEOUT)
 }
 
@@ -1165,6 +1260,156 @@ fn gates(
     })
 }
 
+/// Per-mirror in-process serialization of source-mirror refreshes:
+/// two concurrent preparations on one mirror must not race `origin`
+/// ref/object updates, while an unrelated mirror never waits on a slow
+/// one. Multi-process contention remains git's own lock problem — the
+/// losing refresh fails closed into the existing refusal.
+fn source_refresh_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut guard = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+/// Acquire one mirror's refresh lock within a bounded wait — a holder
+/// is itself bounded by the local-check and fetch ceilings, and a
+/// waiter that cannot acquire in time fails closed without spending
+/// its fetch budget on the wait.
+fn acquire_refresh_lock(lock: &Mutex<()>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    let deadline = Instant::now() + SOURCE_REFRESH_LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+fn source_commit_present(dir: &Path, object: &str) -> bool {
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["cat-file", "-t", object]);
+    matches!(
+        bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT),
+        Ok((kind, Some(0))) if kind == "commit"
+    )
+}
+
+fn source_origin_configured(dir: &Path) -> bool {
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["remote", "get-url", "origin"]);
+    matches!(
+        bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT),
+        Ok((_, Some(0)))
+    )
+}
+
+fn source_fetch(dir: &Path, args: &[&str], timeout: Duration) {
+    if timeout.is_zero() {
+        return;
+    }
+    let argv = git_argv(dir, SOURCE_REFRESH_GIT_CONFIG_ARGS, args);
+    let _ = bounded_run_with_env(&argv, dir, &source_refresh_env(), timeout);
+}
+
+/// Bounded fetch-on-missing-object for the configured source mirror
+/// (#848). One preparation shares a single refresh ceiling across
+/// every absent object it checks: an advertised-ref refresh from
+/// `origin` first, then one raw-object fetch for the specific commit
+/// (a PR head not on a branch), then the caller re-checks presence
+/// once. Any failure falls back to the caller's original fail-closed
+/// `MissingBase` refusal — never a retry loop.
+struct SourceRefresh<'a> {
+    source: &'a RepositorySource,
+    deadline: Option<Instant>,
+    fetched_refs: bool,
+}
+
+impl<'a> SourceRefresh<'a> {
+    fn new(source: &'a RepositorySource) -> Self {
+        Self {
+            source,
+            deadline: None,
+            fetched_refs: false,
+        }
+    }
+
+    fn ensure_commit(&mut self, object: &str) -> bool {
+        if source_commit_present(&self.source.path, object) {
+            return true;
+        }
+        self.refresh(object);
+        source_commit_present(&self.source.path, object)
+    }
+
+    fn refresh(&mut self, object: &str) {
+        // Only a validated object id may reach the fetch argument list;
+        // the object comes from the durable request, never a remote URL
+        // or refspec.
+        if !is_hex_sha1(object) {
+            return;
+        }
+        let lock = source_refresh_lock(&self.source.path);
+        let Some(_guard) = acquire_refresh_lock(&lock) else {
+            return;
+        };
+        // Re-check under the lock: a concurrent preparation may already
+        // have fetched the object.
+        if source_commit_present(&self.source.path, object) {
+            return;
+        }
+        // A mirror with no configured `origin` cannot refresh; keep the
+        // caller's refusal without spawning a doomed fetch.
+        if !source_origin_configured(&self.source.path) {
+            return;
+        }
+        // The fetch ceiling starts after the lock is held, so waiting
+        // for a same-mirror preparation never consumes this fetch's
+        // budget.
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + SOURCE_REFRESH_TIMEOUT);
+        if !self.fetched_refs {
+            self.fetched_refs = true;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            source_fetch(
+                &self.source.path,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "origin",
+                ],
+                remaining,
+            );
+        }
+        if source_commit_present(&self.source.path, object) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        source_fetch(
+            &self.source.path,
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "origin",
+                object,
+            ],
+            remaining,
+        );
+    }
+}
+
 fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), PreparationError> {
     if !source.path.is_dir() {
         return Err(PreparationError::MissingBase {
@@ -1177,10 +1422,10 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
         });
     }
     check_ref(&source.path, &gate.branch)?;
+    let mut refresh = SourceRefresh::new(source);
     match &gate.predecessor {
         None => {
-            let object = git(&source.path, &["cat-file", "-t", &gate.base]).unwrap_or_default();
-            if object != "commit" {
+            if !refresh.ensure_commit(&gate.base) {
                 return Err(PreparationError::MissingBase {
                     detail: "base object is not present in the source".into(),
                 });
@@ -1212,9 +1457,9 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
                 // The bound target is a raw source revision the worker
                 // must merge; a bound-but-absent revision would stage a
                 // workspace that can never resolve it, so refuse before
-                // any tree exists.
-                let object = git(&source.path, &["cat-file", "-t", target]).unwrap_or_default();
-                if object != "commit" {
+                // any tree exists. A stale operator mirror refreshes
+                // from its configured origin once before refusing.
+                if !refresh.ensure_commit(target) {
                     return Err(PreparationError::MissingBase {
                         detail: "conflict target is not present in the source".into(),
                     });
@@ -1225,10 +1470,14 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
             // The adopted head is a commit in the source mirror (#382)
             // — the same presence and ancestry checks the handoff arm
             // applies, read against the mirror instead of the bare.
-            let object = git(&source.path, &["cat-file", "-t", &gate.head]).unwrap_or_default();
-            if object != "commit" {
+            if !refresh.ensure_commit(&gate.head) {
                 return Err(PreparationError::MissingBase {
                     detail: "produced object is not present in the source".into(),
+                });
+            }
+            if !refresh.ensure_commit(&gate.base) {
+                return Err(PreparationError::MissingBase {
+                    detail: "base object is not present in the source".into(),
                 });
             }
             if !is_ancestor(&source.path, &gate.base, &gate.head)? {
@@ -1236,13 +1485,12 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
                     detail: "produced does not descend from the request base".into(),
                 });
             }
-            if let Some(target) = &gate.conflict_target {
-                let object = git(&source.path, &["cat-file", "-t", target]).unwrap_or_default();
-                if object != "commit" {
-                    return Err(PreparationError::MissingBase {
-                        detail: "conflict target is not present in the source".into(),
-                    });
-                }
+            if let Some(target) = &gate.conflict_target
+                && !refresh.ensure_commit(target)
+            {
+                return Err(PreparationError::MissingBase {
+                    detail: "conflict target is not present in the source".into(),
+                });
             }
         }
     }

@@ -34,7 +34,7 @@ These decisions settle the boundaries above, not the exact retention defaults, s
 
 ## Detailed installation and authentication design
 
-[Installation configuration, credential references, and permission boundaries](installation-config.md) refines U2/U3 under #53. The owner selected a single versioned TOML `config.toml`, credential references resolved at the adapter boundary via `env:`/`file:`/`command:` providers, a three-role profile (publication/review/discussion) permitting one user token with reviewer separation recommended, an XDG installation layout, an ordered read-only fail-closed `check` preflight with opt-in `--probe`, and the same-actor-renewal / actor-replacement-is-a-binding-change rotation boundary. All installation-owned inventory targets are mapped in [installation requirements](installation-requirements.md). No credentials are installed and no live checks are claimed.
+[Installation configuration, credential references, and permission boundaries](installation-config.md) refines U2/U3 under #53. The owner selected a single versioned TOML `config.toml`, credential references resolved at the adapter boundary via `env:`/`file:`/`command:` providers, a three-role profile (publication/review/discussion) permitting one user token with reviewer separation recommended, an XDG installation layout, an ordered fail-closed `check` preflight with opt-in `--probe` (read-only apart from the probe stage's sanctioned evidence maintenance, #837), and the same-actor-renewal / actor-replacement-is-a-binding-change rotation boundary. All installation-owned inventory targets are mapped in [installation requirements](installation-requirements.md). No credentials are installed and no live checks are claimed.
 
 ## Detailed execution-loop design
 

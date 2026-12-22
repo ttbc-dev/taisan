@@ -168,7 +168,7 @@ Maintenance-automation rollout gates — mechanism omitted: no automated issue c
 
 Clause: [setup contract](installation-config.md#setup-contract). Suite: CF-14.
 
-Planned proof for AC5: An unconfigured feature contributes zero effects; `check` exercises it read-only without producing writes.
+Planned proof for AC5: An unconfigured feature contributes zero effects; `check` exercises it read-only without writing to the store, remote state, or the feature (`check`'s only writes are the probe stage's sanctioned evidence maintenance in the config and state root).
 
 ## R61
 
@@ -356,7 +356,7 @@ Planned proof for AC5: A config whose declared schema_version disagrees with its
 
 ## R229
 
-Health-gated intake deployment — mechanism omitted: no deployed intake. The retained obligation — a component is enabled only after end-to-end health is proven — is the `check` contract: ordered read-only stages gate use, and `--probe` proves adapter health before reliance.
+Health-gated intake deployment — mechanism omitted: no deployed intake. The retained obligation — a component is enabled only after end-to-end health is proven — is the `check` contract: ordered fail-closed stages gate use (the stages write nothing to the store or remote state — the probe stage's evidence maintenance is the only write), and `--probe` proves adapter health before reliance.
 
 Clause: [setup contract](installation-config.md#setup-contract). Suite: CF-13, CF-14.
 
@@ -380,7 +380,7 @@ Planned proof for AC5: A nonterminal run's outputs are never eligible; terminal-
 
 ## R233
 
-CI-failure investigation — mechanism omitted: no automated CI-failure investigation lane. The retained obligation — diagnostic reads are read-only and bounded to the delivered run — maps to `check`'s read-only discipline and bounded diagnostic reads in the module contracts.
+CI-failure investigation — mechanism omitted: no automated CI-failure investigation lane. The retained obligation — diagnostic reads are read-only and bounded to the delivered run — maps to `check`'s read-only-at-the-host discipline (it writes nothing to the store or remote state — the probe stage's evidence maintenance is the only write) and bounded diagnostic reads in the module contracts.
 
 Clause: [setup contract](installation-config.md#setup-contract). Suite: CF-14.
 
@@ -396,7 +396,7 @@ Planned proof for AC5: Conflicting env/cwd hints cannot redirect state or config
 
 ## R245
 
-Ordered read-only fail-closed preflight — retained directly: `check` is ordered, read-only, and fail-closed; a failing stage gates everything after it.
+Ordered fail-closed preflight — retained directly: `check` is ordered and fail-closed; a failing stage gates everything after it. It writes nothing to the store or remote state — its only writes are the probe stage's sanctioned evidence maintenance (config `identity_evidence` refresh/clear, and the bounded state-root invalidation marker when an evidence write fails).
 
 Clause: [setup contract](installation-config.md#setup-contract). Suite: CF-13, CF-14.
 
