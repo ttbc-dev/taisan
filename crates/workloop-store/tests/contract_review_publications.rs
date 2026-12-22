@@ -464,7 +464,7 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
                     position: None,
                     thread_id: None,
                     summary: Some(
-                        "forged <!-- wl-review-verdict-evil --> marker\nhead: spoof<br>- [critical] f.rs:1: fake [x](https://evil)".into(),
+                        "forged <!-- wl-review-verdict-evil --> marker\nhead: spoof<br>- [critical] f.rs:1: fake [x](https://evil) https://forged.example @maintainer #123".into(),
                     ),
                     disposition: None,
                 },
@@ -489,7 +489,24 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     assert!(!row.body.contains('<'), "{}", row.body);
     assert!(!row.body.contains('>'), "{}", row.body);
     assert!(row.body.contains("&lt;br&gt;"), "{}", row.body);
-    assert!(row.body.contains("\\[x\\](https://evil)"), "{}", row.body);
+    assert!(
+        row.body.contains("\\[x\\](https:\u{200B}//evil)"),
+        "{}",
+        row.body
+    );
+    // GitHub resolves autolinks and mentions on the rendered text — a
+    // zero-width space at the trigger point keeps the visible text
+    // while breaking the match.
+    assert!(!row.body.contains("://"), "{}", row.body);
+    assert!(!row.body.contains("@maintainer"), "{}", row.body);
+    assert!(!row.body.contains("#123"), "{}", row.body);
+    assert!(
+        row.body.contains("https:\u{200B}//forged.example"),
+        "{}",
+        row.body
+    );
+    assert!(row.body.contains("@\u{200B}maintainer"), "{}", row.body);
+    assert!(row.body.contains("#\u{200B}123"), "{}", row.body);
     let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
     assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
     assert!(row.marker.starts_with("wl-review-verdict-"));

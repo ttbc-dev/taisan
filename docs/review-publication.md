@@ -105,7 +105,14 @@ verdict the body also carries a **bounded findings block** (#845):
   ASCII punctuation GFM turns into inline constructs
   (`\` `` ` `` `*` `_` `[` `]` `~` — emphasis, code spans, links, images,
   strikethrough, escape sequences) is backslash-escaped so markup
-  displays literally instead of formatting the line.
+  displays literally instead of formatting the line. GitHub's autolinks
+  and mentions match on the rendered text, which escapes cannot defeat,
+  so a zero-width space is inserted at each trigger point — `@` before
+  an alphanumeric (user mentions and email autolinks), `#` before a
+  digit (issue autolinks), `:` before `//` (scheme URL autolinks), and
+  the `.` closing a `www.` prefix — keeping the visible text while
+  breaking the pattern, so field text can neither link to arbitrary
+  URLs or issues nor mention-notify users through the posted comment.
 
 A `pass` or `inconclusive` verdict body carries no findings block and
 is byte-identical to the pre-#845 rendering. The dedup key

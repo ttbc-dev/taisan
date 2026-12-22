@@ -240,9 +240,16 @@ fn forges_line_shape(c: char) -> bool {
 /// (emphasis, code spans, links, images, strikethrough, escape
 /// sequences) is backslash-escaped so markup displays literally instead
 /// of formatting the line.
+///
+/// GitHub's autolinks and mentions match on the *rendered* text, which
+/// escapes cannot defeat — a zero-width space at each trigger point
+/// (`@`+alnum, `#`+digit, `:`+`//`, `www.`) keeps the visible text while
+/// breaking the pattern, so field text can neither link to arbitrary
+/// URLs/issues nor mention-notify users through the posted comment.
 fn sanitize_finding_field(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
     let mut cleaned = String::with_capacity(value.len());
-    for ch in value.chars() {
+    for (i, &ch) in chars.iter().enumerate() {
         if forges_line_shape(ch) {
             cleaned.push(' ');
             continue;
@@ -254,6 +261,22 @@ fn sanitize_finding_field(value: &str) -> String {
             '\\' | '`' | '*' | '_' | '[' | ']' | '~' => {
                 cleaned.push('\\');
                 cleaned.push(ch);
+            }
+            '@' if chars.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric()) => {
+                cleaned.push('@');
+                cleaned.push('\u{200B}');
+            }
+            '#' if chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) => {
+                cleaned.push('#');
+                cleaned.push('\u{200B}');
+            }
+            ':' if chars.get(i + 1) == Some(&'/') && chars.get(i + 2) == Some(&'/') => {
+                cleaned.push(':');
+                cleaned.push('\u{200B}');
+            }
+            '.' if cleaned.ends_with("www") => {
+                cleaned.push('\u{200B}');
+                cleaned.push('.');
             }
             _ => cleaned.push(ch),
         }
@@ -1200,7 +1223,7 @@ mod tests {
         assert!(body.contains("&lt;details&gt;spoof&lt;/details&gt;"));
         // GFM inline constructs are backslash-escaped so markup renders
         // as literal text instead of active formatting.
-        assert!(body.contains("\\[l\\](https://evil)"));
+        assert!(body.contains("\\[l\\](https:\u{200B}//evil)"));
         assert!(body.contains("\\`code\\`"));
         assert!(body.contains("\\*\\*s\\*\\*"));
         assert!(body.contains("\\_e\\_"));
@@ -1209,7 +1232,7 @@ mod tests {
         // A field-authored entity decodes nothing: '&' escapes first.
         let findings = vec![occurrence(None, None, Some("&lt;br&gt; &amp; &#10;"))];
         let body = artifact_body(&p, &findings);
-        assert!(body.contains("&amp;lt;br&amp;gt; &amp;amp; &amp;#10;"));
+        assert!(body.contains("&amp;lt;br&amp;gt; &amp;amp; &amp;#\u{200B}10;"));
         // Bidi overrides and invisible format characters can reorder or
         // hide rendered text; they collapse to spaces like Cc.
         let findings = vec![occurrence(
@@ -1223,6 +1246,33 @@ mod tests {
             body.lines().nth(start + 1).unwrap(),
             "- [unspecified] (no position): safe forged text hid den"
         );
+    }
+
+    #[test]
+    fn finding_text_cannot_autolink_or_mention() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("high"),
+            Some("see https://evil.example/x and www.evil.example"),
+            Some("ping @victim and a@b.com; ref #123; also 10.0.0.1 x:y"),
+        )];
+        let body = artifact_body(&p, &findings);
+        // GitHub resolves autolinks/mentions on the rendered text, so
+        // escapes are useless against them; a zero-width space at the
+        // trigger point keeps the visible text while breaking the match.
+        assert!(!body.contains("://"));
+        assert!(!body.contains("www."));
+        assert!(!body.contains("@victim"));
+        assert!(!body.contains("a@b"));
+        assert!(!body.contains("#123"));
+        assert!(body.contains("https:\u{200B}//evil.example/x"));
+        assert!(body.contains("www\u{200B}.evil.example"));
+        assert!(body.contains("@\u{200B}victim"));
+        assert!(body.contains("a@\u{200B}b.com"));
+        assert!(body.contains("#\u{200B}123"));
+        // Non-trigger uses stay literal: no ZWSP inserted where no
+        // autolink/mention pattern can form.
+        assert!(body.contains("10.0.0.1 x:y"));
     }
 
     #[test]
