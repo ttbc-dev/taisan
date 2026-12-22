@@ -10,10 +10,10 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
-    ApiError, GitHubApi, PullState, RemoteCheckRun, RemoteComment, RemoteIssue, RemotePull,
-    RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+    ApiError, GitHubApi, PermissionEvidence, PullState, RemoteCheckRun, RemoteComment, RemoteIssue,
+    RemotePull, RemoteReview, RemoteReviewFinding, RepositoryPermissions,
 };
-use workloop_github::credential::{CredentialError, ResolvedCredential};
+use workloop_github::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
 /// One pull request the in-memory remote stores.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +109,7 @@ pub struct InMemoryGitHub {
     credential_seats: BTreeMap<String, HostActorRef>,
     /// The credential the adapter bound for the current intent —
     /// `viewer` answers its actor when set.
-    active_credential: Option<String>,
+    active_credential: Option<ResolvedCredential>,
     /// The canonical host instance `configured_host_instance`
     /// reports — github.com unless a test serves another endpoint.
     host_instance: Option<HostInstanceId>,
@@ -126,6 +126,15 @@ pub struct InMemoryGitHub {
     next_comment: u64,
 }
 
+/// Current unix time in seconds — the asserted-expiry floor the
+/// minted-envelope check applies, matching the real transport.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 impl InMemoryGitHub {
     pub fn new() -> Self {
         Self {
@@ -135,6 +144,7 @@ impl InMemoryGitHub {
             permissions: RepositoryPermissions {
                 push: true,
                 pull: true,
+                evidence: PermissionEvidence::Collaborator,
             },
             ..Default::default()
         }
@@ -160,7 +170,11 @@ impl InMemoryGitHub {
     /// Test control: narrow or widen the permission bits the
     /// capability report's authorization axis reads.
     pub fn set_permissions(&mut self, push: bool, pull: bool) {
-        self.permissions = RepositoryPermissions { push, pull };
+        self.permissions = RepositoryPermissions {
+            push,
+            pull,
+            evidence: PermissionEvidence::Collaborator,
+        };
     }
 
     /// Test control: the canonical host instance this remote serves —
@@ -532,8 +546,8 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("viewer") {
             return Err(err);
         }
-        if let Some(value) = &self.active_credential {
-            return match self.credential_seats.get(value) {
+        if let Some(credential) = &self.active_credential {
+            return match self.credential_seats.get(credential.expose()) {
                 // A credential is only provable on the host its seat
                 // names — the real transport's `api user` call hits
                 // the configured host, so a foreign-host seat is a
@@ -554,7 +568,7 @@ impl GitHubApi for InMemoryGitHub {
         if credential.is_none() {
             self.credential_resets += 1;
         }
-        self.active_credential = credential.map(|c| c.expose().to_string());
+        self.active_credential = credential;
     }
 
     fn set_read_deadline(&mut self, _deadline: Option<std::time::Instant>) {
@@ -571,7 +585,30 @@ impl GitHubApi for InMemoryGitHub {
             // this host does not recognize — unresolvable, the same
             // outcome `GhCliApi::authenticate` produces when the
             // configured host's `api user` rejects the value.
-            Some(actor) if actor.host == self.configured_host_instance() => Ok(actor.clone()),
+            Some(actor) if actor.host == self.configured_host_instance() => {
+                if let Some(assertion) = credential.installation_assertion() {
+                    // The real transport applies the asserted expiry
+                    // as a floor before spending a host call.
+                    if assertion
+                        .expires_at_unix
+                        .is_some_and(|expires_at| expires_at <= unix_now())
+                    {
+                        return Err(CredentialError::expired(
+                            "the minted token's asserted expiry has passed",
+                        ));
+                    }
+                    // And it checks a minted envelope's claimed actor
+                    // against the proven login — a mint that
+                    // disagrees with the token's identity is a
+                    // malformed credential.
+                    if assertion.actor != actor.actor.as_str() {
+                        return Err(CredentialError::unresolvable(
+                            "the mint's claimed actor disagrees with the credential's proven actor",
+                        ));
+                    }
+                }
+                Ok(actor.clone())
+            }
             _ => Err(CredentialError::unresolvable(
                 "the host does not recognize the credential",
             )),
@@ -587,7 +624,7 @@ impl GitHubApi for InMemoryGitHub {
 
     fn read_permissions(
         &mut self,
-        _repository: &RepositoryRef,
+        repository: &RepositoryRef,
     ) -> Result<RepositoryPermissions, ApiError> {
         if let Some(err) = self.take_refusal("read_permissions") {
             return Err(err);
@@ -595,7 +632,41 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("read_permissions") {
             return Err(err);
         }
-        Ok(self.permissions)
+        // The installation-token path the real transport takes when
+        // the bound credential is installation-class (#836): the
+        // repository must be reachable under the token — a seeded
+        // `main` is the fake's scope evidence — and the mint's
+        // asserted domains are the grant answer. No assertion means
+        // no provable grants.
+        let installation = self
+            .active_credential
+            .as_ref()
+            .filter(|credential| credential.is_installation_credential())
+            .map(|credential| credential.installation_assertion());
+        if let Some(assertion) = installation {
+            if self.branch_head(repository, "main").is_none() {
+                return Err(ApiError::Refused {
+                    reason: "the repository is outside the installation's scope".into(),
+                });
+            }
+            return Ok(match assertion {
+                Some(assertion) => {
+                    let domains = assertion.permissions.clone();
+                    RepositoryPermissions {
+                        push: domains
+                            .get("contents")
+                            .is_some_and(|level| *level >= AccessLevel::Write),
+                        pull: true,
+                        evidence: PermissionEvidence::Installation(domains),
+                    }
+                }
+                None => RepositoryPermissions {
+                    evidence: PermissionEvidence::InstallationUnproven,
+                    ..RepositoryPermissions::default()
+                },
+            });
+        }
+        Ok(self.permissions.clone())
     }
 
     fn read_branch(
@@ -778,7 +849,7 @@ impl GitHubApi for InMemoryGitHub {
             author: self
                 .active_credential
                 .as_ref()
-                .and_then(|credential| self.credential_seats.get(credential))
+                .and_then(|credential| self.credential_seats.get(credential.expose()))
                 .map(|actor| actor.actor.as_str().to_string())
                 .or_else(|| self.viewer_login.clone())
                 .unwrap_or_default(),

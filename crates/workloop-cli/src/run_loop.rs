@@ -1836,8 +1836,8 @@ mod tests {
     use workloop_core::store::{Effect, HostAction, HostActionIntent};
     use workloop_core::work::handle_command;
     use workloop_github::api::{
-        ApiError, GitHubApi, PullState, RemoteCheckRun, RemoteComment, RemoteIssue, RemotePull,
-        RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+        ApiError, GitHubApi, PermissionEvidence, PullState, RemoteCheckRun, RemoteComment,
+        RemoteIssue, RemotePull, RemoteReview, RemoteReviewFinding, RepositoryPermissions,
     };
 
     const NOW: i64 = 1_700_000_000;
@@ -4583,6 +4583,7 @@ mod tests {
                 permissions: RepositoryPermissions {
                     push: true,
                     pull: true,
+                    evidence: PermissionEvidence::Collaborator,
                 },
                 ..Default::default()
             }
@@ -4662,7 +4663,7 @@ mod tests {
                     ArmedFault::Refuse(e) | ArmedFault::Lose(e) => e,
                 });
             }
-            Ok(self.permissions)
+            Ok(self.permissions.clone())
         }
 
         fn read_branch(
