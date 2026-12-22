@@ -11264,13 +11264,7 @@ fn markdown_code_span(text: &str) -> String {
 /// title (#702: no trailing punctuation). A punctuation-only input
 /// strips to empty rather than retaining the trailing punctuation.
 fn trim_title_punctuation(s: &str) -> &str {
-    s.trim_end_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '.' | ',' | ';' | ':' | '!' | '?' | '。' | '、' | '！' | '？' | '；' | '：'
-            )
-    })
+    s.trim_end_matches(|c: char| c.is_whitespace() || is_title_punctuation(c))
 }
 
 /// Derive the stage-2 change-request title from the work intent's
@@ -11280,37 +11274,61 @@ fn trim_title_punctuation(s: &str) -> &str {
 /// exists) and append `…`.
 fn change_request_title(intent: &str) -> String {
     // Control characters that are not whitespace (ESC, NUL, BEL, …) would
-    // survive `split_whitespace`; flatten each line before deciding whether
-    // it is non-empty, so a line of only control characters is skipped
-    // rather than selected and then blanked (#702 review FIND-001, shadow
-    // review).
-    let collapsed = intent
+    // survive `split_whitespace`; flatten and punctuation-trim each line
+    // before deciding whether it is non-empty, so a line that collapses to
+    // empty (control-only or punctuation-only) is skipped rather than
+    // selected and then blanked (#702 review FIND-001, shadow review).
+    let trimmed = intent
         .lines()
         .map(|line| {
-            flatten_line_breaks(line.trim())
+            let collapsed = flatten_line_breaks(line.trim())
                 .split_whitespace()
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" ");
+            trim_title_punctuation(&collapsed).to_string()
         })
         .find(|line| !line.is_empty())
         .unwrap_or_default();
-    let trimmed = trim_title_punctuation(&collapsed);
     if trimmed.is_empty() {
         return String::new();
     }
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() <= MAX_CHANGE_REQUEST_TITLE_CHARS {
-        return trimmed.to_string();
+        return trimmed;
     }
     let prefix: String = chars[..MAX_CHANGE_REQUEST_TITLE_CHARS].iter().collect();
-    let base = match prefix.rfind(char::is_whitespace) {
-        Some(index) => trim_title_punctuation(&prefix[..index]),
-        None => trim_title_punctuation(&prefix),
-    };
-    if base.is_empty() {
-        return String::new();
+    let word_cut = prefix
+        .rfind(char::is_whitespace)
+        .map(|index| trim_title_punctuation(&prefix[..index]))
+        .unwrap_or("");
+    if !word_cut.is_empty() {
+        return format!("{word_cut}…");
     }
-    format!("{base}…")
+    let hard_cut = trim_title_punctuation(&prefix);
+    if !hard_cut.is_empty() {
+        return format!("{hard_cut}…");
+    }
+    // Pathological: the first 70 chars are only punctuation/whitespace.
+    // Skip that run and bound the remaining meaningful text.
+    let start = trimmed
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace() && !is_title_punctuation(*c))
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let suffix: String = trimmed[start..]
+        .chars()
+        .take(MAX_CHANGE_REQUEST_TITLE_CHARS)
+        .collect();
+    trim_title_punctuation(&suffix).to_string()
+}
+
+/// Characters stripped from a derived title's end (#702: no trailing
+/// punctuation).
+fn is_title_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | ';' | ':' | '!' | '?' | '。' | '、' | '！' | '？' | '；' | '：'
+    )
 }
 
 /// Render one source snapshot line: repository, display number/issue
@@ -15753,6 +15771,19 @@ mod lifecycle_tests {
         // to a bare ellipsis.
         assert_eq!(change_request_title("!!!"), "");
         assert_eq!(change_request_title(&"!".repeat(90)), "");
+        // A punctuation-only line is skipped in favor of a later title.
+        assert_eq!(change_request_title("...\nReal title"), "Real title");
+        assert_eq!(change_request_title("!!!\nReal title"), "Real title");
+        // A >70-char line whose only early whitespace follows a
+        // punctuation-only token still yields a non-empty title.
+        assert_eq!(
+            change_request_title(&format!("!!! {}", "w".repeat(80))),
+            format!("!!! {}…", "w".repeat(66))
+        );
+        assert_eq!(
+            change_request_title(&format!("{}word", "!".repeat(70))),
+            "word"
+        );
     }
 
     #[test]

@@ -87,14 +87,19 @@ work: <work_id>
   above are rendered — no secrets, store paths, or other internal state
   appear.
 
-**Title** is derived from the intent's first non-empty line:
+**Title** is derived from the intent's first line that is non-empty
+after normalization:
 
-1. Collapse whitespace runs to single spaces and trim trailing sentence
-   punctuation.
+1. Flatten control characters to spaces, collapse whitespace runs to
+   single spaces, and trim trailing sentence punctuation. A line that
+   collapses to empty (control-only or punctuation-only) is skipped; if
+   no line remains, the title is empty.
 2. If the result is at most 70 characters, use it as-is.
 3. Otherwise cut at the last whitespace within the first 70 characters
-   (hard-cut at 70 when no whitespace exists there), trim trailing
-   punctuation, and append `…`.
+   whose prefix trims to non-empty, else hard-cut at 70, trim trailing
+   punctuation, and append `…`. When the first 70 characters are only
+   punctuation/whitespace, leading punctuation is skipped and the
+   remaining text is bounded to 70 characters.
 
 The derivation is deterministic for an identical spec, so the action
 payload and its `payload_digest` stay stable across re-mints; dedup,
