@@ -15,7 +15,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
+use crate::domain::{
+    EventSequence, Execution, FindingOccurrence, Work, WorkId, canonical_json, sha256_hex,
+};
 use crate::identity::{
     ActorRole, ChangeRequestRef, CommitRevision, DiffTarget, HostCapability, RepositoryRef,
 };
@@ -182,9 +184,112 @@ fn publication_id(
     )
 }
 
+/// Bounds on the findings block the artifact carries (#845): at most
+/// 20 findings listed, each rendered field truncated to 200 chars, and
+/// the whole block capped at 4000 bytes.
+const MAX_LISTED_FINDINGS: usize = 20;
+const MAX_FINDING_FIELD_CHARS: usize = 200;
+const MAX_FINDINGS_BLOCK_BYTES: usize = 4000;
+
+/// Render one finding field as a single plain-text line: control
+/// characters (newlines included) collapse to spaces, and HTML comment
+/// delimiters are neutralized so finding text can neither break the
+/// one-line-per-finding format nor spoof the artifact's own
+/// `<!-- wl-review-verdict-... -->` marker envelope.
+fn sanitize_finding_field(value: &str) -> String {
+    let mut cleaned = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    cleaned.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+}
+
+/// Truncate one field to the per-field char bound, keeping the
+/// ellipsis inside the bound and never splitting a UTF-8 scalar.
+fn truncate_finding_field(value: &str) -> String {
+    let sanitized = sanitize_finding_field(value.trim());
+    if sanitized.chars().count() <= MAX_FINDING_FIELD_CHARS {
+        return sanitized;
+    }
+    let mut out: String = sanitized
+        .chars()
+        .take(MAX_FINDING_FIELD_CHARS - 1)
+        .collect();
+    out.push('…');
+    out
+}
+
+/// One finding line: `- [severity] position: summary`, with explicit
+/// placeholders when the occurrence recorded none of the fields.
+fn render_finding_line(finding: &FindingOccurrence) -> String {
+    let field = |value: Option<&str>, placeholder: &str| {
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(truncate_finding_field)
+            .unwrap_or_else(|| placeholder.to_string())
+    };
+    let severity = field(finding.severity.as_deref(), "unspecified");
+    let position = field(finding.position.as_deref(), "(no position)");
+    let summary = field(finding.summary.as_deref(), "(no summary)");
+    format!("- [{severity}] {position}: {summary}")
+}
+
+fn omission_note(omitted: usize) -> String {
+    format!("\n… and {omitted} more finding(s) (see taisan store)")
+}
+
+/// The bounded findings block for a `findings` verdict: one line per
+/// occurrence in recorded order, deterministically truncated to the
+/// count/char/byte bounds, with an explicit note naming how many
+/// findings the body omits. `None` when there is nothing to list.
+fn findings_block(findings: &[FindingOccurrence]) -> Option<String> {
+    if findings.is_empty() {
+        return None;
+    }
+    let total = findings.len();
+    let mut block = String::from("\nfindings:");
+    let mut listed = 0usize;
+    for finding in findings.iter().take(MAX_LISTED_FINDINGS) {
+        let line = format!("\n{}", render_finding_line(finding));
+        // Reserve the note for every finding still omitted if this
+        // line lands, so the cap holds for the final block including
+        // the note line.
+        let remaining_if_listed = total - (listed + 1);
+        let note_len = if remaining_if_listed > 0 {
+            omission_note(remaining_if_listed).len()
+        } else {
+            0
+        };
+        if block.len() + line.len() + note_len > MAX_FINDINGS_BLOCK_BYTES {
+            break;
+        }
+        block.push_str(&line);
+        listed += 1;
+    }
+    let omitted = total - listed;
+    if omitted > 0 {
+        let note = omission_note(omitted);
+        // Header + note always fit the 4000-byte cap; guard anyway so
+        // the invariant cannot be violated by a future bound change.
+        if block.len() + note.len() <= MAX_FINDINGS_BLOCK_BYTES {
+            block.push_str(&note);
+        } else {
+            block = format!("\nfindings:{note}");
+        }
+    }
+    Some(block)
+}
+
 /// The artifact body the vehicle posts: head SHA, verdict, and run
-/// identity per the acceptance criteria.
-fn artifact_body(publication: &ReviewPublication) -> String {
+/// identity per the acceptance criteria, plus the bounded findings
+/// block for `findings` verdicts (#845). `pass` and `inconclusive`
+/// bodies carry no findings block.
+fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
     let mut body = format!(
         "review verdict: {}\nhead: {}\nrun: {}\nwork: {}",
         publication.verdict.rendered(publication.findings_count),
@@ -194,6 +299,11 @@ fn artifact_body(publication: &ReviewPublication) -> String {
     );
     if let Some(round_id) = &publication.round_id {
         body.push_str(&format!("\nround: {round_id}"));
+    }
+    if publication.verdict == PublicationVerdict::Findings
+        && let Some(block) = findings_block(findings)
+    {
+        body.push_str(&block);
     }
     body
 }
@@ -298,6 +408,7 @@ pub(crate) fn commit_publication(
     target: &DiffTarget,
     verdict: PublicationVerdict,
     findings_count: u32,
+    findings: &[FindingOccurrence],
     run_id: &str,
     round_id: Option<&str>,
     execution: Option<&Execution>,
@@ -373,7 +484,7 @@ pub(crate) fn commit_publication(
         recorded_seq: 0,
         delivered_seq: None,
     };
-    publication.body = artifact_body(&publication);
+    publication.body = artifact_body(&publication, findings);
     upsert_publication(tx, &mut publication, 0)?;
     record_decision(tx, &publication_id, "committed", None)?;
     // #334 (docs/review-signals.md §2): the terminal verdict settling
@@ -817,5 +928,185 @@ fn service_one(
             }
             Ok(ServiceOutcome::Unchanged)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{
+        ChangeRequestId, ChangeRequestRef, CommitRevision, HostInstanceId, RepositoryId,
+        RepositoryRef,
+    };
+
+    fn occurrence(
+        severity: Option<&str>,
+        position: Option<&str>,
+        summary: Option<&str>,
+    ) -> FindingOccurrence {
+        FindingOccurrence {
+            id: "occ-1".into(),
+            round_id: "round-1".into(),
+            source_key: "f-1".into(),
+            content_digest: None,
+            severity: severity.map(str::to_string),
+            position: position.map(str::to_string),
+            thread_id: None,
+            summary: summary.map(str::to_string),
+            disposition: None,
+        }
+    }
+
+    fn publication(verdict: PublicationVerdict, findings_count: u32) -> ReviewPublication {
+        let repo = RepositoryRef::new(
+            HostInstanceId::trusted("test-host"),
+            RepositoryId::trusted("local-repo"),
+        );
+        let change = ChangeRequestRef {
+            repository: repo.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        ReviewPublication {
+            publication_id: "pub-test".into(),
+            work_id: WorkId("work-1".into()),
+            repository: repo.clone(),
+            change_request: "cr-1".into(),
+            change,
+            head: CommitRevision::new(repo, "head-1").unwrap(),
+            verdict,
+            findings_count,
+            run_id: "run-1".into(),
+            round_id: Some("round-1".into()),
+            marker: "wl-review-verdict-pub-test".into(),
+            body: String::new(),
+            action_id: None,
+            state: PublicationState::Pending,
+            attempts: 0,
+            last_failure: None,
+            recorded_seq: 0,
+            delivered_seq: None,
+        }
+    }
+
+    #[test]
+    fn findings_block_lists_multiple_severities_in_recorded_order() {
+        let p = publication(PublicationVerdict::Findings, 3);
+        let findings = vec![
+            occurrence(Some("high"), Some("src/a.rs:10"), Some("first issue")),
+            occurrence(Some("low"), None, Some("second issue")),
+            occurrence(None, Some("src/c.rs:3"), None),
+        ];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("findings: 3"));
+        let lines: Vec<&str> = body.lines().collect();
+        let start = lines.iter().position(|l| *l == "findings:").unwrap();
+        assert_eq!(
+            &lines[start + 1..],
+            &[
+                "- [high] src/a.rs:10: first issue",
+                "- [low] (no position): second issue",
+                "- [unspecified] src/c.rs:3: (no summary)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_summary_truncates_to_200_chars() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let long = "x".repeat(500);
+        let findings = vec![occurrence(Some("high"), Some("p"), Some(&long))];
+        let body = artifact_body(&p, &findings);
+        let line = body.lines().last().unwrap();
+        let summary = line.split_once(": ").unwrap().1;
+        assert_eq!(summary.chars().count(), 200);
+        assert!(summary.ends_with('…'));
+        assert!(!body.contains(&"x".repeat(201)));
+    }
+
+    #[test]
+    fn more_than_twenty_findings_lists_twenty_and_names_the_omitted_count() {
+        let p = publication(PublicationVerdict::Findings, 25);
+        let findings: Vec<_> = (0..25)
+            .map(|i| {
+                occurrence(
+                    Some("low"),
+                    Some(&format!("file:{i}")),
+                    Some(&format!("issue {i}")),
+                )
+            })
+            .collect();
+        let body = artifact_body(&p, &findings);
+        let lines: Vec<&str> = body.lines().collect();
+        let start = lines.iter().position(|l| *l == "findings:").unwrap();
+        let listed = lines[start + 1..]
+            .iter()
+            .filter(|l| l.starts_with("- "))
+            .count();
+        assert_eq!(listed, 20);
+        assert!(body.ends_with("\n… and 5 more finding(s) (see taisan store)"));
+        assert!(body.contains("- [low] file:19: issue 19"));
+        assert!(!body.contains("file:20"));
+    }
+
+    #[test]
+    fn findings_block_is_bounded_and_deterministic() {
+        let p = publication(PublicationVerdict::Findings, 20);
+        let multibyte = "あ".repeat(300);
+        let huge_severity = "S".repeat(1000);
+        let findings: Vec<_> = (0..20)
+            .map(|i| {
+                occurrence(
+                    Some(&huge_severity),
+                    Some(&format!("path/{i}.rs:1")),
+                    Some(&multibyte),
+                )
+            })
+            .collect();
+        let body = artifact_body(&p, &findings);
+        let block = body.split_once("\nfindings:").unwrap().1;
+        assert!("\nfindings:".len() + block.len() <= MAX_FINDINGS_BLOCK_BYTES);
+        assert_eq!(body, artifact_body(&p, &findings));
+        let line = body.lines().find(|l| l.starts_with("- [")).unwrap();
+        assert!(line.contains(&format!("{}…", "あ".repeat(199))));
+        assert!(!line.contains(&"あ".repeat(201)));
+        assert!(!body.contains(&"S".repeat(201)));
+        assert!(body.contains("more finding(s) (see taisan store)"));
+    }
+
+    #[test]
+    fn finding_text_cannot_inject_markers_or_lines() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("high\nhead: spoofed"),
+            Some("file.rs:1\nwork: evil"),
+            Some("bad <!-- wl-review-verdict-other -->\nhead: spoofed"),
+        )];
+        let body = artifact_body(&p, &findings);
+        assert!(!body.contains("<!--"));
+        assert!(!body.contains("-->"));
+        let start = body.lines().position(|l| l == "findings:").unwrap();
+        let finding_lines: Vec<_> = body.lines().skip(start + 1).collect();
+        assert_eq!(finding_lines.len(), 1);
+        assert_eq!(body.lines().filter(|l| l.starts_with("head: ")).count(), 1);
+        assert!(finding_lines[0].contains("&lt;!--"));
+        assert!(finding_lines[0].contains("--&gt;"));
+    }
+
+    #[test]
+    fn pass_and_inconclusive_bodies_are_unchanged() {
+        let pass = publication(PublicationVerdict::Pass, 0);
+        let expected_pass = "review verdict: pass (no findings)\nhead: test-host/local-repo@head-1\nrun: run-1\nwork: work-1\nround: round-1";
+        assert_eq!(artifact_body(&pass, &[]), expected_pass);
+        // Even if findings were handed in, a pass verdict carries no block.
+        assert_eq!(
+            artifact_body(&pass, &[occurrence(Some("high"), Some("p"), Some("s"))]),
+            expected_pass
+        );
+        let inconclusive = publication(PublicationVerdict::Inconclusive, 0);
+        assert_eq!(
+            artifact_body(&inconclusive, &[]),
+            "review verdict: inconclusive\nhead: test-host/local-repo@head-1\nrun: run-1\nwork: work-1\nround: round-1"
+        );
     }
 }

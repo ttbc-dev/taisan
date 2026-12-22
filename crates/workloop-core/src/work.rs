@@ -8434,7 +8434,6 @@ fn seal_round(
     };
     let finding_count = occurrences.len() as u32;
     let round_id = round.id.clone();
-    tx.apply(&Effect::InsertReviewRound { round, occurrences })?;
     if let Some(work) = tx.work(work_id)? {
         crate::publication::commit_publication(
             tx,
@@ -8442,6 +8441,7 @@ fn seal_round(
             target,
             publication_verdict,
             finding_count,
+            &occurrences,
             obs.subject_execution_id
                 .as_ref()
                 .map(|id| id.0.clone())
@@ -8451,6 +8451,7 @@ fn seal_round(
             None,
         )?;
     }
+    tx.apply(&Effect::InsertReviewRound { round, occurrences })?;
     // Evidence for the CURRENT diff target changed: bump the Work
     // version so every precondition on the old evidence surface is
     // stale. A round sealed for a superseded or not-yet-current target
@@ -12295,6 +12296,7 @@ fn park_review_failure(
         target,
         crate::publication::PublicationVerdict::Inconclusive,
         0,
+        &[],
         &execution.id.0,
         None,
         Some(execution),
@@ -13087,6 +13089,7 @@ fn assess_completion(
             &target,
             crate::publication::PublicationVerdict::Inconclusive,
             0,
+            &[],
             &execution.id.0,
             None,
             Some(execution),
@@ -13518,6 +13521,7 @@ fn assess_review_arm_discharge(
             &target,
             crate::publication::PublicationVerdict::Inconclusive,
             0,
+            &[],
             &execution.id.0,
             None,
             Some(execution),

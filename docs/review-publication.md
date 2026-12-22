@@ -79,7 +79,33 @@ casualty of a stale verdict, and an unproven head's vehicle lets its
 The artifact body carries the verdict spelling (`pass (no findings)` /
 `findings: N` / `inconclusive`), the examined head SHA, the run
 identity (the Execution whose verdict this is), the Work id, and the
-sealed round id when the verdict came from a round. Each obligation's
+sealed round id when the verdict came from a round. For a `findings`
+verdict the body also carries a **bounded findings block** (#845):
+
+- one line per finding occurrence in the round's recorded order,
+  `- [severity] position: summary`, with explicit placeholders
+  (`unspecified`, `(no position)`, `(no summary)`) when the occurrence
+  recorded none;
+- at most 20 findings listed, each rendered field truncated to 200
+  chars (an ellipsis is included in the bound), and the whole findings
+  block capped at 4000 bytes;
+- deterministic, explicit truncation: when findings are omitted or the
+  byte cap stops the list, the block ends with
+  `… and N more finding(s) (see taisan store)` naming the omitted
+  count;
+- finding text is host/user content rendered as plain text: newlines
+  and control characters collapse to spaces, and HTML comment
+  delimiters (`<!--` / `-->`) are neutralized so the only HTML comment
+  the posted comment carries is the obligation's own
+  `<!-- wl-review-verdict-<publication_id> -->` marker envelope.
+
+A `pass` or `inconclusive` verdict body carries no findings block and
+is byte-identical to the pre-#845 rendering. The dedup key
+`(repository, change_request, head, verdict, findings_count)` and its
+`publication_id` are unchanged — the findings block is derived from the
+same sealed round at commit time, never part of the key.
+
+Each obligation's
 idempotency marker is unique (`wl-review-verdict-<publication_id>`), so
 a retried vehicle's comment can only ever be adopted as this row's own
 delivery — never a duplicate post and never a foreign comment.

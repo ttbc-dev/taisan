@@ -376,6 +376,11 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     assert_eq!(row.run_id, execution.0);
     assert!(row.body.contains("pass (no findings)"));
     assert!(row.body.contains("head-1"));
+    assert!(
+        !row.body.contains("findings:"),
+        "a pass artifact carries no findings block: {}",
+        row.body
+    );
     let action_id = row
         .action_id
         .clone()
@@ -426,6 +431,62 @@ fn a_sealed_findings_verdict_renders_the_count() {
     assert_eq!(row.findings_count, 2);
     assert!(row.body.contains("findings: 2"));
     assert!(row.round_id.is_some());
+}
+
+#[test]
+fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-2b");
+    grant_comment_write(&store);
+
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![
+                OccurrenceInput {
+                    source_key: "f-1".into(),
+                    content_digest: None,
+                    severity: Some("high".into()),
+                    position: Some("crates/a.rs:12".into()),
+                    thread_id: None,
+                    summary: Some("first finding".into()),
+                    disposition: None,
+                },
+                OccurrenceInput {
+                    source_key: "f-2".into(),
+                    content_digest: None,
+                    severity: Some("low".into()),
+                    position: None,
+                    thread_id: None,
+                    summary: Some(
+                        "forged <!-- wl-review-verdict-evil --> marker\nhead: spoof".into(),
+                    ),
+                    disposition: None,
+                },
+            ],
+        },
+    );
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation")
+    };
+    assert_eq!(row.verdict, PublicationVerdict::Findings);
+    assert_eq!(row.findings_count, 2);
+    assert!(row.body.contains("findings: 2"));
+    assert!(row.body.contains("- [high] crates/a.rs:12: first finding"));
+    assert!(row.body.contains("- [low] (no position): forged"));
+    // Finding text is plain text: no comment delimiter from it can
+    // spoof the artifact's own marker envelope.
+    assert!(!row.body.contains("<!--"), "{}", row.body);
+    assert!(!row.body.contains("-->"), "{}", row.body);
+    let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
+    assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
+    assert!(row.marker.starts_with("wl-review-verdict-"));
 }
 
 #[test]
