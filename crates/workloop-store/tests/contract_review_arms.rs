@@ -1866,6 +1866,259 @@ fn an_applied_open_receipt_with_earlier_observation_time_does_not_fold_negative_
     );
 }
 
+/// #831: the receipt-path re-bind twin — an applied `open_change_request`
+/// receipt that re-binds the change's row to its lane Work re-checks the
+/// superseded Work's execution-less wait in the same commit. The stale
+/// row no longer names it, so its marker anchors at the receipt rather
+/// than leaking automatic time until an unrelated transition.
+#[test]
+fn an_applied_open_receipt_rebind_settles_the_superseded_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (old_work, e_old) = submit_work(&store, "k-rebind-old");
+    let owned = change("cr-rebind-wait", 16);
+    insert_arm(
+        &store,
+        arm_row("arm-rebind", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    // The change's row still names the old lane Work: its linkage
+    // holds that Work's wait closed through the terminal settle.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: owned.repository.clone(),
+                    change_request: owned.change_request.as_str().to_string(),
+                    work_id: old_work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-rebind-old-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: old_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        read_execution_state(&store, &e_old),
+        ExecutionState::Cancelled
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&old_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the change's linkage keeps the soon-superseded Work's wait closed"
+    );
+
+    // The lane Work's applied open receipt re-binds the row to it.
+    let (new_work, _e_new) = submit_work(&store, "k-rebind-new");
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", new_work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-rebind".into(),
+                    work_id: new_work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(new_work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-rebind".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.change_binding(&owned.repository, "cr-rebind-wait"))
+            .unwrap()
+            .map(|b| b.work_id),
+        Some(new_work.clone()),
+        "the receipt re-binds the row to its lane Work"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&old_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW + 100),
+        "the re-bind opens the superseded Work's wait marker at the receipt"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&new_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the bound Work's own Execution keeps its wait closed"
+    );
+}
+
+/// #831: the same re-bind while the superseded Work still carries a
+/// live Execution — its own accounting stays machinery-owned and the
+/// re-check opens no marker.
+#[test]
+fn an_applied_open_receipt_rebind_on_a_live_superseded_work_opens_no_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (old_work, _e_old) = submit_work(&store, "k-rebind-live-old");
+    let owned = change("cr-rebind-live", 17);
+    insert_arm(
+        &store,
+        arm_row("arm-rebind-live", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: owned.repository.clone(),
+                    change_request: owned.change_request.as_str().to_string(),
+                    work_id: old_work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (new_work, _e_new) = submit_work(&store, "k-rebind-live-new");
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", new_work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-rebind-live".into(),
+                    work_id: new_work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(new_work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-rebind-live".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.change_binding(&owned.repository, "cr-rebind-live"))
+            .unwrap()
+            .map(|b| b.work_id),
+        Some(new_work),
+        "the receipt re-binds the row to its lane Work"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&old_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the superseded Work's live Execution keeps its own accounting — no marker"
+    );
+}
+
 /// #831: a wait re-check carrying an older caller timestamp must not
 /// move an already-open marker backwards — the existing anchor stays
 /// put while the dropped arm's re-check runs.

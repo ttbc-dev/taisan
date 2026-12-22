@@ -14034,6 +14034,12 @@ fn a_stale_binding_row_cannot_hold_the_wait() {
     let (new_work, _e2) = accepted_with_execution(
         &handle_command(&store, &config(), &submit("u-stale-new"), NOW).unwrap(),
     );
+    let (lonely_work, _e3) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-lonely"), NOW).unwrap(),
+    );
+    let (paired_work, _e4) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-paired"), NOW).unwrap(),
+    );
     // The old Work still carries its embedded adoption record for the
     // change — stale the same way once the live binding names the new
     // Work.
@@ -14086,17 +14092,74 @@ fn a_stale_binding_row_cannot_hold_the_wait() {
         )
         .unwrap();
         // An open arm on the change — the machinery's continuation for
-        // the live binding, not for the superseded Work.
+        // the live binding, not for the superseded Work. Its
+        // bound_work_id still names the old Work (the gate re-resolves
+        // the column on the arm's next eval): stale linkage the same
+        // way the superseded binding row is.
         conn.execute(
             "INSERT INTO review_arms \
              (arm_id, repository, change_request, event_head, source, state, \
-              last_head_update_unix_seconds, recorded_seq) \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
              VALUES ('arm-rebound', \
                      '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
                      'cr-rebound', \
                      '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
-                     'reconciler', 'pending', 1, 1)",
-            [],
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&old_work.0],
+        )
+        .unwrap();
+        // An open arm bound to a Work whose change has no binding row
+        // at all — the bound_work_id linkage alone holds its wait.
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-lonely', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-lonely', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&lonely_work.0],
+        )
+        .unwrap();
+        // paired_work: a stale cr-orphan row (shadowed by the canonical
+        // row naming the new Work) alongside a live cr-paired row +
+        // open arm — the live linkage alone holds its wait; the stale
+        // one must not poison the hold.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-orphan', ?1, 'lane', 8)",
+            [&paired_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-orphan', ?1, 'lane', 11)",
+            [&new_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-paired', ?1, 'lane', 10)",
+            [&paired_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-paired', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-paired', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&paired_work.0],
         )
         .unwrap();
     }
@@ -14156,6 +14219,62 @@ fn a_stale_binding_row_cannot_hold_the_wait() {
     assert_eq!(
         usage.human_wait_open_since_unix_seconds, None,
         "the live binding still holds the bound Work's wait off"
+    );
+    // An arm whose bound_work_id names the Work on a change with no
+    // binding row is current linkage — it holds the wait off.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-stale-lonely-cancel",
+            CommandBody::Cancel {
+                work_id: lonely_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&lonely_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the bound_work_id arm with no binding row holds the Work's wait off"
+    );
+    // A Work carrying a stale row alongside a live binding + open arm
+    // keeps its wait closed — the live linkage holds it.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-stale-paired-cancel",
+            CommandBody::Cancel {
+                work_id: paired_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&paired_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "a live linkage on another change still holds the wait off"
     );
     drop(store);
     let _ = std::fs::remove_dir_all(&root);

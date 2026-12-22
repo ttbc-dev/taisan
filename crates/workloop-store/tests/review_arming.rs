@@ -1098,6 +1098,66 @@ fn an_adopt_rebinds_the_binding_row_to_the_live_work() {
         .unwrap();
 }
 
+/// An adopt that re-binds the change's row away from a superseded Work
+/// re-checks that Work's execution-less wait in the same commit: the
+/// binding row and the embedded adoption record that held it closed are
+/// stale linkage once the row names the new Work, so the marker anchors
+/// at the re-bind rather than leaking automatic time until an unrelated
+/// transition (#831).
+#[test]
+fn an_adopt_rebind_settles_the_superseded_works_wait() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-1", &head);
+    // An open arm on the bound head — the machinery continuation that,
+    // with the binding row and w-1's embedded adoption record, keeps
+    // its execution-less wait held closed.
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &head),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    // w-1's Execution goes terminal: with those linkages live the wait
+    // stays machinery-owned — no marker anchors.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the change's linkage keeps the soon-superseded Work's wait closed"
+    );
+    // adopt-2 re-binds the row to w-2; the same commit re-checks w-1's
+    // wait and the marker anchors at the re-bind.
+    let (w2, _e2, _seq2) = adopt(&store, "adopt-2", &head);
+    assert_eq!(bound_row(&store).work_id, w2);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the re-bind opens the superseded Work's wait marker"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w2))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the admitted Work's own Execution keeps its wait closed"
+    );
+}
+
 /// The row check carries the same `ineligible` shape when the bound
 /// Work is a live lane Work the `change_binding` column never carried
 /// (#599): adoption stays refused, naming the owner.

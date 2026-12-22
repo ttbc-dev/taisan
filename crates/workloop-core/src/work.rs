@@ -361,7 +361,22 @@ fn decide_attempts(
             },
             Err(e) => {
                 tx.revert_attempt()?;
-                return Err(e);
+                // A conflict raised inside decide (a decide_* helper
+                // applying its own writes, e.g. adopt's binding
+                // re-bind) converges the same way an apply-phase
+                // conflict does — retry, then judge once.
+                match conflict_rejection(tx, req, &e)? {
+                    Some(rejection) => return Ok(rejection),
+                    None if attempts < 3 => continue,
+                    None => {
+                        return Ok(rejected_now(
+                            tx,
+                            RejectionCode::Ineligible,
+                            req.body.work_id().cloned(),
+                            vec![e.to_string()],
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1202,6 +1217,7 @@ fn decide(
             verification_writable_paths,
             invariant_set.as_deref(),
             binding,
+            now_unix_seconds,
         ),
         CommandBody::ClaimResources {
             resources,
@@ -1517,6 +1533,7 @@ fn decide_adopt(
     verification_writable_paths: &[String],
     invariant_set: Option<&str>,
     adopt: &AdoptBinding,
+    now_unix_seconds: i64,
 ) -> Verdict {
     let AdoptBinding {
         change,
@@ -1940,7 +1957,15 @@ fn decide_adopt(
             .iter()
             .rev()
             .find_map(|arm| arm.target_revision.clone());
-        effects.push(Effect::UpsertChangeBinding {
+        // The binding write and the superseded Work's wait re-check
+        // must observe the admitted Work's row, so they apply inside
+        // the attempt rather than returning with the pending effects —
+        // the row's `work_id` is a foreign key into the `works` row
+        // the admission effects land.
+        apply_all(tx, &effects)?;
+        effects.clear();
+        let superseded = bound_row.as_ref().map(|b| b.work_id.clone());
+        tx.apply(&Effect::UpsertChangeBinding {
             binding: crate::arm::ChangeBinding {
                 repository: change.repository.clone(),
                 change_request: change.change_request.as_str().to_string(),
@@ -1951,8 +1976,16 @@ fn decide_adopt(
                 provenance: crate::arm::BindingProvenance::CliAdopted,
                 recorded_seq: *seq,
             },
-            expected_seq: bound_row.map(|b| b.recorded_seq).unwrap_or(0),
-        });
+            expected_seq: bound_row.as_ref().map(|b| b.recorded_seq).unwrap_or(0),
+        })?;
+        // The re-bound row no longer names the superseded Work: with
+        // no linkage left its execution-less wait is human-decision
+        // waiting from this commit — re-check it now so the marker
+        // anchors here instead of leaking automatic time until an
+        // unrelated transition (#831).
+        if let Some(superseded) = superseded.filter(|w| w != work_id) {
+            settle_wait(tx, &superseded, None, None, now_unix_seconds)?;
+        }
     }
     Ok((decision, effects))
 }
@@ -3910,11 +3943,20 @@ fn execution_less_wait_opens(
     {
         return Ok(false);
     }
-    if tx
-        .arms_for_work(work_id)?
-        .iter()
-        .any(|arm| arm.state.is_open())
-    {
+    for arm in tx.arms_for_work(work_id)? {
+        if !arm.state.is_open() {
+            continue;
+        }
+        // A `bound_work_id` naming this Work is stale linkage when the
+        // arm's change has re-bound to a different Work — the gate
+        // re-resolves the column on the arm's next eval, but until
+        // then the row still reads as bound here (#831).
+        if tx
+            .change_binding(&arm.change.repository, arm.change.change_request.as_str())?
+            .is_some_and(|live| live.work_id != *work_id)
+        {
+            continue;
+        }
         return Ok(false);
     }
     if let Some(work) = tx.work(work_id)?
@@ -8078,7 +8120,8 @@ fn reconcile_intent(
             {
                 let existing =
                     tx.change_binding(&change.repository, change.change_request.as_str())?;
-                let expected = existing.map(|b| b.recorded_seq).unwrap_or(0);
+                let superseded = existing.as_ref().map(|b| b.work_id.clone());
+                let expected = existing.as_ref().map(|b| b.recorded_seq).unwrap_or(0);
                 let seq = tx.alloc_seq()?;
                 tx.apply(&Effect::UpsertChangeBinding {
                     binding: crate::arm::ChangeBinding {
@@ -8093,6 +8136,13 @@ fn reconcile_intent(
                     },
                     expected_seq: expected,
                 })?;
+                // The re-bound row no longer names the superseded
+                // Work: re-check its execution-less wait now so the
+                // marker anchors at this receipt rather than leaking
+                // automatic time until an unrelated transition (#831).
+                if let Some(superseded) = superseded.filter(|w| w != &intent.work_id) {
+                    settle_wait(tx, &superseded, None, None, now_unix_seconds)?;
+                }
                 wrote_binding = true;
             }
         }
