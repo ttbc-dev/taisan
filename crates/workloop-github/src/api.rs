@@ -116,6 +116,10 @@ pub struct RemotePull {
     /// Whether GitHub reports the PR merged. Nothing in this adapter
     /// can set it: merge is a human/policy action outside the port.
     pub merged: bool,
+    /// The host's draft bit — the state `mark_ready` flips. `None`
+    /// means the transport cannot report it, an unknown answer, never
+    /// a guessed draft or ready verdict.
+    pub draft: Option<bool>,
     /// GitHub's `mergeable` tri-state. `None` means the host has not
     /// computed it yet (or the transport could not report it) — an
     /// unknown answer, never a clean or conflicted verdict.
@@ -229,6 +233,67 @@ pub struct RemoteComment {
     /// The workloop marker tag the posting intent carried, echoed by
     /// the host so a lost response can be reconciled by marker.
     pub marker: String,
+}
+
+/// One comment in a review thread as the host reports it. `body` is
+/// the stored text verbatim — a workloop reply's marker rides inside
+/// it as an HTML-comment envelope, never in a dedicated field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteThreadComment {
+    /// The host's stable comment identity.
+    pub reply_id: String,
+    /// The stored body, marker envelope included.
+    pub body: String,
+    /// The host-reported author login.
+    pub author: String,
+}
+
+/// Who the host attributes a pull's ready (non-draft) state to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadyAttribution {
+    /// The latest ready-for-review transition was performed by this login.
+    Actor(String),
+    /// No ready transition is recorded (e.g. the pull was created non-draft).
+    NoTransition,
+    /// The host reports a ready state without an attributable actor.
+    Unattributable,
+}
+
+/// One review thread as the host reports it: its stable identity, the
+/// change request it belongs to, its resolution state, and its
+/// comments — the read-back surface behind `thread_reply` and
+/// `thread_resolve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteReviewThread {
+    /// The host's stable thread identity — GraphQL node id on GitHub.
+    pub thread_id: String,
+    /// The stable change-request identity the thread belongs to.
+    pub change_id: String,
+    /// Whether the host reports the thread resolved.
+    pub resolved: bool,
+    /// The host-reported login that resolved the thread, when the
+    /// transport reports one. `None` is an unattributable resolution —
+    /// never a fabricated actor.
+    pub resolved_by: Option<String>,
+    /// The thread's comments in the host's order — the marker scan a
+    /// lost reply response reconciles against.
+    pub comments: Vec<RemoteThreadComment>,
+    /// Whether `comments` is the thread's complete comment listing.
+    /// `false` means the host truncated the page: a marker scan must
+    /// not treat a missing marker as a definite absence.
+    pub comments_complete: bool,
+}
+
+/// The ownership identity of one review thread — the lightweight read
+/// an existence/ownership pre-check needs without fetching the comment
+/// page (a long thread's truncated comments must not block a reply or
+/// resolve).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteThreadOwner {
+    /// The host's stable thread identity — GraphQL node id on GitHub.
+    pub thread_id: String,
+    /// The stable change-request identity the thread belongs to.
+    pub change_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,6 +469,92 @@ pub trait GitHubApi {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
     ) -> Result<Vec<RemoteReviewFinding>, ApiError>;
+
+    /// Publish one review feedback record bound to `head` — the
+    /// review-lane `COMMENT` event, never an approval or a
+    /// change-request decision. The adapter re-reads the change's head
+    /// immediately before calling; the returned review is the host's
+    /// stored read-back, `commit_sha` carrying the revision GitHub
+    /// bound the review to.
+    fn publish_review(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+        head: &str,
+        body: &str,
+    ) -> Result<RemoteReview, ApiError>;
+
+    /// Read one review thread by its stable thread identity — the
+    /// reconcile/read-back surface behind `thread_reply` and
+    /// `thread_resolve`. `Ok(None)` is a definite absence: the host
+    /// reports no such thread.
+    fn read_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<Option<RemoteReviewThread>, ApiError>;
+
+    /// Read only the thread's ownership identity — its stable thread id
+    /// and owning change request, bound to `repository` — without
+    /// fetching the comment page. Existence/ownership pre-checks use
+    /// this so a long thread's truncated comment listing never blocks a
+    /// reply or resolve. `Ok(None)` is definite absence.
+    fn read_thread_owner(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<Option<RemoteThreadOwner>, ApiError> {
+        Ok(self
+            .read_thread(repository, thread_id)?
+            .map(|thread| RemoteThreadOwner {
+                thread_id: thread.thread_id,
+                change_id: thread.change_id,
+            }))
+    }
+
+    /// Post one reply carrying `marker` on the identified thread —
+    /// the write half of `thread_reply`. The returned comment is the
+    /// host's stored read-back, `body` verbatim as stored (marker
+    /// envelope included).
+    fn reply_on_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteThreadComment, ApiError>;
+
+    /// Resolve the identified thread — the write half of
+    /// `thread_resolve`. The read-back observes the state through
+    /// `read_thread`; this call carries no receipt data.
+    fn resolve_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<(), ApiError>;
+
+    /// Mark the change request non-draft — the write half of
+    /// `mark_ready`. The read-back observes `draft` and the head
+    /// through `read_pull`; this call carries no receipt data.
+    fn mark_pull_ready(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<(), ApiError>;
+
+    /// The attribution the host reports for the pull's ready state:
+    /// the latest ready-for-review transition's actor, no transition
+    /// (the pull was created non-draft), or an unreported actor. A
+    /// transport that does not implement attribution answers
+    /// `Unattributable` — never a silent `None` that would bypass the
+    /// reviewer-actor check.
+    fn pull_ready_actor(
+        &mut self,
+        _repository: &RepositoryRef,
+        _change_id: &ChangeRequestId,
+    ) -> Result<ReadyAttribution, ApiError> {
+        Ok(ReadyAttribution::Unattributable)
+    }
 
     /// Whether `descendant`'s recorded ancestry contains `ancestor` —
     /// used to classify a push read-back (`Equal`/`Ancestor`/

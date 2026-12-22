@@ -138,7 +138,9 @@ constitutes, or may be read as, live evidence.
   the capabilities are declarable but the operations are absent from
   the `HostAction` vocabulary in this contract version.
 - The optional-capability rows `HC-OPT-02`, `HC-OPT-05`, `HC-OPT-06`
-  and `HC-OPT-07` are covered only on `FixtureGithub` — `GitlabFixture`
+  and `HC-OPT-07` are covered on `FixtureGithub` and on `adapter-real`
+  (the production `GitHubAdapter` over the modeled transport, #835) —
+  `GitlabFixture`
   and `SparseHost` do not declare `mark_ready`, `review_feedback`,
   `thread_reply` or `thread_resolve`, so those cells are the
   declared-set explicit-unsupported outcome and the rows carry no
