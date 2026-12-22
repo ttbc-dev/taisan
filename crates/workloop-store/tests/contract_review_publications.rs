@@ -464,7 +464,7 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
                     position: None,
                     thread_id: None,
                     summary: Some(
-                        "forged <!-- wl-review-verdict-evil --> marker\nhead: spoof<br>- [critical] f.rs:1: fake [x](https://evil) https://forged.example @maintainer #123".into(),
+                        "forged <!-- wl-review-verdict-evil --> marker\nhead: spoof<br>- [critical] f.rs:1: fake [x](https://evil) https://forged.example @maintainer #123 GH-45 gh-67 WWW.evil.example".into(),
                     ),
                     disposition: None,
                 },
@@ -500,6 +500,9 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     assert!(!row.body.contains("://"), "{}", row.body);
     assert!(!row.body.contains("@maintainer"), "{}", row.body);
     assert!(!row.body.contains("#123"), "{}", row.body);
+    assert!(!row.body.contains("GH-45"), "{}", row.body);
+    assert!(!row.body.contains("gh-67"), "{}", row.body);
+    assert!(!row.body.contains("WWW."), "{}", row.body);
     assert!(
         row.body.contains("https:\u{200B}//forged.example"),
         "{}",
@@ -507,6 +510,13 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     );
     assert!(row.body.contains("@\u{200B}maintainer"), "{}", row.body);
     assert!(row.body.contains("#\u{200B}123"), "{}", row.body);
+    assert!(row.body.contains("GH-\u{200B}45"), "{}", row.body);
+    assert!(row.body.contains("gh-\u{200B}67"), "{}", row.body);
+    assert!(
+        row.body.contains("WWW\u{200B}.evil.example"),
+        "{}",
+        row.body
+    );
     let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
     assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
     assert!(row.marker.starts_with("wl-review-verdict-"));

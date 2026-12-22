@@ -109,8 +109,10 @@ verdict the body also carries a **bounded findings block** (#845):
   and mentions match on the rendered text, which escapes cannot defeat,
   so a zero-width space is inserted at each trigger point — `@` before
   an alphanumeric (user mentions and email autolinks), `#` before a
-  digit (issue autolinks), `:` before `//` (scheme URL autolinks), and
-  the `.` closing a `www.` prefix — keeping the visible text while
+  digit (issue autolinks), `:` before `//` (scheme URL autolinks), the
+  `.` closing a `www.` prefix (matched case-insensitively), and `-`
+  between `GH` and a digit (`GH-<n>` issue references, also matched
+  case-insensitively) — keeping the visible text while
   breaking the pattern, so field text can neither link to arbitrary
   URLs or issues nor mention-notify users through the posted comment.
 

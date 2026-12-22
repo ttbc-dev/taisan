@@ -243,9 +243,11 @@ fn forges_line_shape(c: char) -> bool {
 ///
 /// GitHub's autolinks and mentions match on the *rendered* text, which
 /// escapes cannot defeat — a zero-width space at each trigger point
-/// (`@`+alnum, `#`+digit, `:`+`//`, `www.`) keeps the visible text while
-/// breaking the pattern, so field text can neither link to arbitrary
-/// URLs/issues nor mention-notify users through the posted comment.
+/// (`@`+alnum, `#`+digit, `:`+`//`, `www.`/`GH-`+digit case-insensitive)
+/// keeps the
+/// visible text while breaking the pattern, so field text can neither
+/// link to arbitrary URLs/issues nor mention-notify users through the
+/// posted comment.
 fn sanitize_finding_field(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     let mut cleaned = String::with_capacity(value.len());
@@ -270,11 +272,22 @@ fn sanitize_finding_field(value: &str) -> String {
                 cleaned.push('#');
                 cleaned.push('\u{200B}');
             }
+            '-' if cleaned
+                .get(cleaned.len().saturating_sub(2)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("gh"))
+                && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                cleaned.push('-');
+                cleaned.push('\u{200B}');
+            }
             ':' if chars.get(i + 1) == Some(&'/') && chars.get(i + 2) == Some(&'/') => {
                 cleaned.push(':');
                 cleaned.push('\u{200B}');
             }
-            '.' if cleaned.ends_with("www") => {
+            '.' if cleaned
+                .get(cleaned.len().saturating_sub(3)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("www")) =>
+            {
                 cleaned.push('\u{200B}');
                 cleaned.push('.');
             }
@@ -1254,7 +1267,9 @@ mod tests {
         let findings = vec![occurrence(
             Some("high"),
             Some("see https://evil.example/x and www.evil.example"),
-            Some("ping @victim and a@b.com; ref #123; also 10.0.0.1 x:y"),
+            Some(
+                "ping @victim and a@b.com; ref #123 GH-45 gh-89 Gh-12 x/y#67 WWW.evil.example; also 10.0.0.1 x:y",
+            ),
         )];
         let body = artifact_body(&p, &findings);
         // GitHub resolves autolinks/mentions on the rendered text, so
@@ -1265,11 +1280,21 @@ mod tests {
         assert!(!body.contains("@victim"));
         assert!(!body.contains("a@b"));
         assert!(!body.contains("#123"));
+        assert!(!body.contains("GH-45"));
+        assert!(!body.contains("gh-89"));
+        assert!(!body.contains("Gh-12"));
+        assert!(!body.contains("WWW."));
+        assert!(!body.contains("#67"));
         assert!(body.contains("https:\u{200B}//evil.example/x"));
         assert!(body.contains("www\u{200B}.evil.example"));
         assert!(body.contains("@\u{200B}victim"));
         assert!(body.contains("a@\u{200B}b.com"));
         assert!(body.contains("#\u{200B}123"));
+        assert!(body.contains("GH-\u{200B}45"));
+        assert!(body.contains("gh-\u{200B}89"));
+        assert!(body.contains("Gh-\u{200B}12"));
+        assert!(body.contains("WWW\u{200B}.evil.example"));
+        assert!(body.contains("x/y#\u{200B}67"));
         // Non-trigger uses stay literal: no ZWSP inserted where no
         // autolink/mention pattern can form.
         assert!(body.contains("10.0.0.1 x:y"));
