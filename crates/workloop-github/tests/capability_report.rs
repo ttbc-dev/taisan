@@ -155,9 +155,11 @@ fn refresh_reports_supported_authorized_capabilities_once() {
 fn a_declared_but_unimplemented_capability_reports_denied_support() {
     let store = SqliteStore::in_memory(1).unwrap();
     let mut config = config();
+    // `inline_comment` stays in the capability vocabulary but has no
+    // `HostAction` — the one declared name the adapter cannot back.
     config
         .declared_capabilities
-        .insert(HostCapability::MarkReady);
+        .insert(HostCapability::InlineComment);
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
     remote.set_host_instance("test-host");
@@ -167,10 +169,10 @@ fn a_declared_but_unimplemented_capability_reports_denied_support() {
         .unwrap();
     let reports = capability_reports(&store);
     assert_eq!(reports.len(), 1);
-    let mark_ready = entry(&reports[0], HostCapability::MarkReady);
-    assert_eq!(mark_ready.support, CapabilityState::Denied);
-    assert_eq!(mark_ready.authorization, CapabilityState::Authorized);
-    assert!(!mark_ready.usable());
+    let inline_comment = entry(&reports[0], HostCapability::InlineComment);
+    assert_eq!(inline_comment.support, CapabilityState::Denied);
+    assert_eq!(inline_comment.authorization, CapabilityState::Authorized);
+    assert!(!inline_comment.usable());
 }
 
 #[test]

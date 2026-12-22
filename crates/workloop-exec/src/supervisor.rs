@@ -1498,28 +1498,19 @@ pub struct Supervisor<P: ProcessControlPort> {
     incomplete_scans: Mutex<HashMap<String, u32>>,
 }
 
-/// The structural permission floor a Review-role launch must prove
-/// on the bound repository before its Invocation exists (#321) —
-/// what the review lane's effects mechanically require: read the
-/// repository and the change request, post the verdict, and work the
-/// review threads. The deployment's configured
-/// `[capabilities.required].review` floor composes on top — the
-/// launch gate checks the union.
-///
-/// `inline_comment` is deliberately absent: `post_inline_comment`
-/// has no `HostAction` variant (host-conformance HC-OPT-04), so no
-/// adapter can implement it and no lane effect can mint it — asking
-/// for it would refuse every launch on every adapter, fixture
-/// included. A deployment that needs it names it in
-/// `capabilities_required` and gets the same honest refusal until
-/// the operation exists.
-const REVIEW_REQUIRED_CAPABILITIES: [&str; 5] = [
-    "repository_read",
-    "branch_read",
-    "review_feedback",
-    "thread_reply",
-    "thread_resolve",
-];
+// The structural permission floor a Review-role launch must prove
+// on the bound repository before its Invocation exists (#321) is
+// `workloop_core::identity::REVIEW_LANE_STRUCTURAL_FLOOR` — the
+// single source `check --probe` composes its question set from
+// (#837; the probe adds both configured floors, which equals this
+// launch gate's union for a review/discussion role the record keys).
+// `inline_comment` is deliberately absent from it: `post_inline_comment`
+// has no `HostAction` variant (host-conformance HC-OPT-04), so no
+// adapter can implement it and no lane effect can mint it — asking
+// for it would refuse every launch on every adapter, fixture
+// included. A deployment that needs it names it in
+// `capabilities_required` and gets the same honest refusal until
+// the operation exists.
 
 impl<P: ProcessControlPort> Supervisor<P> {
     pub fn new(
@@ -3240,9 +3231,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // extends its requirement, never weakens what the lane's
         // effects need.
         let question_set = |role: ActorRole| -> Vec<String> {
-            let mut required: Vec<String> = REVIEW_REQUIRED_CAPABILITIES
+            let mut required: Vec<String> = workloop_core::identity::REVIEW_LANE_STRUCTURAL_FLOOR
                 .iter()
-                .map(|name| name.to_string())
+                .map(|capability| capability.name().to_string())
                 .collect();
             let floor = match role {
                 ActorRole::Review => &self.review_capability_floor,

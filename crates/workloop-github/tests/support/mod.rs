@@ -10,10 +10,11 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
-    ApiError, GitHubApi, PullState, RemoteCheckRun, RemoteComment, RemoteIssue, RemotePull,
-    RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+    ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteCheckRun,
+    RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview, RemoteReviewFinding,
+    RemoteReviewThread, RemoteThreadComment, RepositoryPermissions,
 };
-use workloop_github::credential::{CredentialError, ResolvedCredential};
+use workloop_github::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
 /// One pull request the in-memory remote stores.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,9 +29,16 @@ struct PullRecord {
     base_sha: String,
     state: PullState,
     merged: bool,
+    draft: bool,
     mergeable: Option<bool>,
     mergeable_state: String,
     conflicting_paths: Vec<String>,
+    /// The login credited with the latest ready transition, when one
+    /// was observed.
+    ready_actor: Option<String>,
+    /// Whether a ready transition was observed with no attributable
+    /// actor (e.g. a deleted-user actor).
+    ready_unattributable: bool,
 }
 
 impl PullRecord {
@@ -47,6 +55,7 @@ impl PullRecord {
             // Merge is not an adapter write; tests may seed the
             // remote's merged state to exercise read-side detection.
             merged: self.merged,
+            draft: Some(self.draft),
             mergeable: self.mergeable,
             mergeable_state: self.mergeable_state.clone(),
             base_sha: self.base_sha.clone(),
@@ -80,6 +89,11 @@ pub struct InMemoryGitHub {
     checks: Vec<(String, RemoteCheckRun)>,
     /// `(repository, change id)` → reviews, oldest first.
     reviews: BTreeMap<(String, String), Vec<RemoteReview>>,
+    /// `thread id` → the stored review thread: identity, owning
+    /// change, resolution state, and its comments (marker envelope
+    /// included in `body`, as the wire stores it). Thread identities
+    /// are host-global, like pull node ids.
+    threads: BTreeMap<String, RemoteReviewThread>,
     /// `(repository, issue id)` → the issue's current read — scoped
     /// identity, so a shared display number elsewhere is a different
     /// issue.
@@ -107,9 +121,14 @@ pub struct InMemoryGitHub {
     /// `credential value` → the actor the host reports for it — the
     /// `authenticate` surface the adapter-boundary binding checks.
     credential_seats: BTreeMap<String, HostActorRef>,
+    /// Test control: override the author/actor the host reports for
+    /// write responses/read-backs without changing the viewer gate.
+    write_author_override: Option<String>,
+    /// Test control: override the stored body a write response reports.
+    write_body_override: Option<String>,
     /// The credential the adapter bound for the current intent —
     /// `viewer` answers its actor when set.
-    active_credential: Option<String>,
+    active_credential: Option<ResolvedCredential>,
     /// The canonical host instance `configured_host_instance`
     /// reports — github.com unless a test serves another endpoint.
     host_instance: Option<HostInstanceId>,
@@ -124,6 +143,17 @@ pub struct InMemoryGitHub {
     /// the bounded loops must keep inside their per-pass budgets.
     pull_reads: usize,
     next_comment: u64,
+    next_review: u64,
+    next_reply: u64,
+}
+
+/// Current unix time in seconds — the asserted-expiry floor the
+/// minted-envelope check applies, matching the real transport.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl InMemoryGitHub {
@@ -135,6 +165,7 @@ impl InMemoryGitHub {
             permissions: RepositoryPermissions {
                 push: true,
                 pull: true,
+                evidence: PermissionEvidence::Collaborator,
             },
             ..Default::default()
         }
@@ -150,6 +181,67 @@ impl InMemoryGitHub {
         self.viewer_login = None;
     }
 
+    /// The login the current credential/viewer acts as, if any — the
+    /// attribution the in-memory remote records on writes.
+    fn current_login(&self) -> Option<String> {
+        self.active_credential
+            .as_ref()
+            .and_then(|credential| self.credential_seats.get(credential.expose()))
+            .map(|actor| actor.actor.as_str().to_string())
+            .or_else(|| self.viewer_login.clone())
+            .filter(|login| !login.is_empty())
+    }
+
+    /// The login attributed to writes/read-backs: a test override when
+    /// armed, else the current credential/viewer actor.
+    fn write_login(&self) -> Option<String> {
+        match &self.write_author_override {
+            Some(login) => Some(login.clone()).filter(|login| !login.is_empty()),
+            None => self.current_login(),
+        }
+    }
+
+    /// Test control: override the host-reported write author/actor for
+    /// post-write responses and read-backs.
+    pub fn set_write_author_override(&mut self, login: Option<&str>) {
+        self.write_author_override = login.map(str::to_string);
+    }
+
+    /// Test control: override the stored body the write response
+    /// reports (the remote still stores the posted body).
+    pub fn set_write_body_override(&mut self, body: Option<&str>) {
+        self.write_body_override = body.map(str::to_string);
+    }
+
+    /// Test control: credit `actor` with the change's ready transition
+    /// without issuing a write (models a racing foreign actor).
+    pub fn set_ready_actor(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &str,
+        actor: Option<&str>,
+    ) {
+        if let Some(pull) = self
+            .pulls
+            .get_mut(&(repository.to_string(), change_id.to_string()))
+        {
+            pull.ready_actor = actor.map(str::to_string);
+            pull.ready_unattributable = actor.is_none();
+        }
+    }
+
+    /// Test control: model a ready transition whose actor the host
+    /// reports as absent (e.g. a deleted user).
+    pub fn set_ready_unattributable(&mut self, repository: &RepositoryRef, change_id: &str) {
+        if let Some(pull) = self
+            .pulls
+            .get_mut(&(repository.to_string(), change_id.to_string()))
+        {
+            pull.ready_actor = None;
+            pull.ready_unattributable = true;
+        }
+    }
+
     /// Test control: the host recognizes `value` and reports `actor`
     /// for it — the `authenticate` outcome the adapter-boundary
     /// credential binding verifies against the intent's actor.
@@ -160,7 +252,11 @@ impl InMemoryGitHub {
     /// Test control: narrow or widen the permission bits the
     /// capability report's authorization axis reads.
     pub fn set_permissions(&mut self, push: bool, pull: bool) {
-        self.permissions = RepositoryPermissions { push, pull };
+        self.permissions = RepositoryPermissions {
+            push,
+            pull,
+            evidence: PermissionEvidence::Collaborator,
+        };
     }
 
     /// Test control: the canonical host instance this remote serves —
@@ -235,6 +331,28 @@ impl InMemoryGitHub {
                 body: body.to_string(),
                 author: author.to_string(),
                 marker: marker.to_string(),
+            },
+        ));
+    }
+
+    /// Test control: seed one issue comment with an explicit stable id
+    /// and author — the stored row the typed `comment_read` returns.
+    pub fn seed_issue_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &str,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        self.comments.push((
+            repository.to_string(),
+            change_id.to_string(),
+            RemoteComment {
+                comment_id: comment_id.to_string(),
+                body: body.to_string(),
+                author: author.to_string(),
+                marker: String::new(),
             },
         ));
     }
@@ -352,6 +470,47 @@ impl InMemoryGitHub {
                 producer: producer.to_string(),
             },
         ));
+    }
+
+    /// Test control: a review thread the remote already holds —
+    /// identity bound to the owning change. The conformance suite's
+    /// `seed_thread` reaches here.
+    pub fn add_thread(&mut self, _repository: &RepositoryRef, change_id: &str, thread_id: &str) {
+        self.threads.insert(
+            thread_id.to_string(),
+            RemoteReviewThread {
+                thread_id: thread_id.to_string(),
+                change_id: change_id.to_string(),
+                resolved: false,
+                resolved_by: None,
+                comments: vec![],
+                comments_complete: true,
+            },
+        );
+    }
+
+    /// Test control: model a thread whose comment page the host
+    /// truncated (more than one page of comments).
+    pub fn set_thread_comments_truncated(&mut self, thread_id: &str) {
+        if let Some(thread) = self.threads.get_mut(thread_id) {
+            thread.comments_complete = false;
+        }
+    }
+
+    /// Test control: the remote's draft bit for one pull — a PR
+    /// already marked ready reads `Some(false)`.
+    pub fn set_pull_draft(&mut self, repository: &RepositoryRef, change_id: &str, draft: bool) {
+        if let Some(pull) = self
+            .pulls
+            .get_mut(&(repository.to_string(), change_id.to_string()))
+        {
+            pull.draft = draft;
+        }
+    }
+
+    /// The stored review thread, for assertions on post-effect state.
+    pub fn thread(&self, thread_id: &str) -> Option<RemoteReviewThread> {
+        self.threads.get(thread_id).cloned()
     }
 
     /// Test control: seed a review whose `commit_id` is the exact
@@ -532,8 +691,8 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("viewer") {
             return Err(err);
         }
-        if let Some(value) = &self.active_credential {
-            return match self.credential_seats.get(value) {
+        if let Some(credential) = &self.active_credential {
+            return match self.credential_seats.get(credential.expose()) {
                 // A credential is only provable on the host its seat
                 // names — the real transport's `api user` call hits
                 // the configured host, so a foreign-host seat is a
@@ -554,7 +713,7 @@ impl GitHubApi for InMemoryGitHub {
         if credential.is_none() {
             self.credential_resets += 1;
         }
-        self.active_credential = credential.map(|c| c.expose().to_string());
+        self.active_credential = credential;
     }
 
     fn set_read_deadline(&mut self, _deadline: Option<std::time::Instant>) {
@@ -571,7 +730,30 @@ impl GitHubApi for InMemoryGitHub {
             // this host does not recognize — unresolvable, the same
             // outcome `GhCliApi::authenticate` produces when the
             // configured host's `api user` rejects the value.
-            Some(actor) if actor.host == self.configured_host_instance() => Ok(actor.clone()),
+            Some(actor) if actor.host == self.configured_host_instance() => {
+                if let Some(assertion) = credential.installation_assertion() {
+                    // The real transport applies the asserted expiry
+                    // as a floor before spending a host call.
+                    if assertion
+                        .expires_at_unix
+                        .is_some_and(|expires_at| expires_at <= unix_now())
+                    {
+                        return Err(CredentialError::expired(
+                            "the minted token's asserted expiry has passed",
+                        ));
+                    }
+                    // And it checks a minted envelope's claimed actor
+                    // against the proven login — a mint that
+                    // disagrees with the token's identity is a
+                    // malformed credential.
+                    if assertion.actor != actor.actor.as_str() {
+                        return Err(CredentialError::unresolvable(
+                            "the mint's claimed actor disagrees with the credential's proven actor",
+                        ));
+                    }
+                }
+                Ok(actor.clone())
+            }
             _ => Err(CredentialError::unresolvable(
                 "the host does not recognize the credential",
             )),
@@ -587,7 +769,7 @@ impl GitHubApi for InMemoryGitHub {
 
     fn read_permissions(
         &mut self,
-        _repository: &RepositoryRef,
+        repository: &RepositoryRef,
     ) -> Result<RepositoryPermissions, ApiError> {
         if let Some(err) = self.take_refusal("read_permissions") {
             return Err(err);
@@ -595,7 +777,41 @@ impl GitHubApi for InMemoryGitHub {
         if let Some(err) = self.take_lost("read_permissions") {
             return Err(err);
         }
-        Ok(self.permissions)
+        // The installation-token path the real transport takes when
+        // the bound credential is installation-class (#836): the
+        // repository must be reachable under the token — a seeded
+        // `main` is the fake's scope evidence — and the mint's
+        // asserted domains are the grant answer. No assertion means
+        // no provable grants.
+        let installation = self
+            .active_credential
+            .as_ref()
+            .filter(|credential| credential.is_installation_credential())
+            .map(|credential| credential.installation_assertion());
+        if let Some(assertion) = installation {
+            if self.branch_head(repository, "main").is_none() {
+                return Err(ApiError::Refused {
+                    reason: "the repository is outside the installation's scope".into(),
+                });
+            }
+            return Ok(match assertion {
+                Some(assertion) => {
+                    let domains = assertion.permissions.clone();
+                    RepositoryPermissions {
+                        push: domains
+                            .get("contents")
+                            .is_some_and(|level| *level >= AccessLevel::Write),
+                        pull: true,
+                        evidence: PermissionEvidence::Installation(domains),
+                    }
+                }
+                None => RepositoryPermissions {
+                    evidence: PermissionEvidence::InstallationUnproven,
+                    ..RepositoryPermissions::default()
+                },
+            });
+        }
+        Ok(self.permissions.clone())
     }
 
     fn read_branch(
@@ -603,6 +819,9 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         branch: &str,
     ) -> Result<Option<String>, ApiError> {
+        if let Some(err) = self.take_refusal("read_branch") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("read_branch") {
             return Err(err);
         }
@@ -661,6 +880,9 @@ impl GitHubApi for InMemoryGitHub {
         change_id: &ChangeRequestId,
     ) -> Result<RemotePull, ApiError> {
         self.pull_reads += 1;
+        if let Some(err) = self.take_refusal("read_pull") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("read_pull") {
             return Err(err);
         }
@@ -710,8 +932,14 @@ impl GitHubApi for InMemoryGitHub {
                 .unwrap_or_default(),
             state: PullState::Open,
             merged: false,
+            // `POST /pulls` omits `draft`, which GitHub creates
+            // non-draft — mirror production; tests exercising the
+            // mark_ready write path set draft explicitly.
+            draft: false,
             mergeable: Some(true),
             mergeable_state: "clean".into(),
+            ready_actor: None,
+            ready_unattributable: false,
             conflicting_paths: vec![],
         };
         let remote = record.remote();
@@ -778,7 +1006,7 @@ impl GitHubApi for InMemoryGitHub {
             author: self
                 .active_credential
                 .as_ref()
-                .and_then(|credential| self.credential_seats.get(credential))
+                .and_then(|credential| self.credential_seats.get(credential.expose()))
                 .map(|actor| actor.actor.as_str().to_string())
                 .or_else(|| self.viewer_login.clone())
                 .unwrap_or_default(),
@@ -797,6 +1025,31 @@ impl GitHubApi for InMemoryGitHub {
         Ok(comment)
     }
 
+    fn issue_comments(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<Vec<RemoteIssueComment>, ApiError> {
+        if let Some(err) = self.take_refusal("issue_comments") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_lost("issue_comments") {
+            return Err(err);
+        }
+        Ok(self
+            .comments
+            .iter()
+            .filter(|(repo, change, _)| {
+                repo == &repository.to_string() && change == change_id.as_str()
+            })
+            .map(|(_, _, comment)| RemoteIssueComment {
+                comment_id: comment.comment_id.clone(),
+                body: comment.body.clone(),
+                author: comment.author.clone(),
+            })
+            .collect())
+    }
+
     fn find_comment(
         &mut self,
         repository: &RepositoryRef,
@@ -804,6 +1057,9 @@ impl GitHubApi for InMemoryGitHub {
         marker: &str,
         author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError> {
+        if let Some(err) = self.take_refusal("find_comment") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("find_comment") {
             return Err(err);
         }
@@ -854,6 +1110,12 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         target_branch: &str,
     ) -> Result<Vec<RemotePull>, ApiError> {
+        if let Some(err) = self.take_refusal("list_open_pulls_on_base") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_lost("list_open_pulls_on_base") {
+            return Err(err);
+        }
         Ok(self
             .pulls
             .iter()
@@ -869,6 +1131,9 @@ impl GitHubApi for InMemoryGitHub {
         &mut self,
         repository: &RepositoryRef,
     ) -> Result<Vec<RemotePull>, ApiError> {
+        if let Some(err) = self.take_refusal("list_open_pull_requests") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("list_open_pull_requests") {
             return Err(err);
         }
@@ -888,6 +1153,9 @@ impl GitHubApi for InMemoryGitHub {
         source_branch: &str,
         head_sha: Option<&str>,
     ) -> Result<Vec<RemotePull>, ApiError> {
+        if let Some(err) = self.take_refusal("list_pulls_on_branch") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("list_pulls_on_branch") {
             return Err(err);
         }
@@ -926,6 +1194,9 @@ impl GitHubApi for InMemoryGitHub {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
     ) -> Result<Vec<RemoteReview>, ApiError> {
+        if let Some(err) = self.take_refusal("reviews") {
+            return Err(err);
+        }
         if let Some(err) = self.take_lost("reviews") {
             return Err(err);
         }
@@ -951,6 +1222,185 @@ impl GitHubApi for InMemoryGitHub {
             .filter(|(repo, change, _)| *repo == repository && change == change_id.as_str())
             .map(|(_, _, finding)| finding.clone())
             .collect())
+    }
+
+    fn publish_review(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+        head: &str,
+        body: &str,
+    ) -> Result<RemoteReview, ApiError> {
+        if let Some(err) = self.take_refusal("publish_review") {
+            return Err(err);
+        }
+        let key = Self::pull_key(repository, change_id);
+        if !self.pulls.contains_key(&key) {
+            return Err(ApiError::Refused {
+                reason: "pull request not found".into(),
+            });
+        }
+        self.next_review += 1;
+        let author = self.write_login().unwrap_or_default();
+        let stored = RemoteReview {
+            review_id: format!("rv-{}", self.next_review),
+            // The remote binds the review to the revision it was
+            // posted against — the `commit_id` the caller passed.
+            commit_sha: head.to_string(),
+            author: author.clone(),
+            body: body.to_string(),
+            changes_requested: false,
+        };
+        self.reviews.entry(key).or_default().push(stored.clone());
+        self.writes
+            .push(format!("publish_review_feedback:{repository}:{change_id}"));
+        if let Some(err) = self.take_lost("publish_review") {
+            return Err(err);
+        }
+        let response = RemoteReview {
+            body: self
+                .write_body_override
+                .clone()
+                .unwrap_or_else(|| stored.body.clone()),
+            author: match &self.write_author_override {
+                Some(login) => login.clone(),
+                None => author,
+            },
+            ..stored
+        };
+        Ok(response)
+    }
+
+    fn read_thread(
+        &mut self,
+        _repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<Option<RemoteReviewThread>, ApiError> {
+        if let Some(err) = self.take_refusal("read_thread") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_lost("read_thread") {
+            return Err(err);
+        }
+        Ok(self.threads.get(thread_id).cloned())
+    }
+
+    fn reply_on_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteThreadComment, ApiError> {
+        if let Some(err) = self.take_refusal("reply_on_thread") {
+            return Err(err);
+        }
+        let author = self.write_login().unwrap_or_default();
+        let Some(thread) = self.threads.get_mut(thread_id) else {
+            return Err(ApiError::Refused {
+                reason: "unknown thread".into(),
+            });
+        };
+        self.next_reply += 1;
+        let stored = RemoteThreadComment {
+            reply_id: format!("rp-{}", self.next_reply),
+            // The stored bytes carry the marker envelope — the same
+            // shape the wire keeps, so the adapter's marker scan
+            // reads what it would read live.
+            body: format!("{body}\n\n<!-- {marker} -->"),
+            author: author.clone(),
+        };
+        thread.comments.push(stored.clone());
+        self.writes
+            .push(format!("thread_reply:{repository}:{thread_id}"));
+        if let Some(err) = self.take_lost("reply_on_thread") {
+            return Err(err);
+        }
+        let response = RemoteThreadComment {
+            body: self
+                .write_body_override
+                .clone()
+                .unwrap_or_else(|| stored.body.clone()),
+            author: match &self.write_author_override {
+                Some(login) => login.clone(),
+                None => author,
+            },
+            ..stored
+        };
+        Ok(response)
+    }
+
+    fn resolve_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<(), ApiError> {
+        if let Some(err) = self.take_refusal("resolve_thread") {
+            return Err(err);
+        }
+        let login = self.write_login();
+        let Some(thread) = self.threads.get_mut(thread_id) else {
+            return Err(ApiError::Refused {
+                reason: "unknown thread".into(),
+            });
+        };
+        thread.resolved = true;
+        thread.resolved_by = login;
+        self.writes
+            .push(format!("resolve_thread:{repository}:{thread_id}"));
+        if let Some(err) = self.take_lost("resolve_thread") {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn mark_pull_ready(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<(), ApiError> {
+        if let Some(err) = self.take_refusal("mark_pull_ready") {
+            return Err(err);
+        }
+        let key = Self::pull_key(repository, change_id);
+        let login = self.write_login();
+        let Some(pull) = self.pulls.get_mut(&key) else {
+            return Err(ApiError::Refused {
+                reason: "pull request not found".into(),
+            });
+        };
+        pull.draft = false;
+        pull.ready_unattributable = login.is_none();
+        pull.ready_actor = login;
+        self.writes
+            .push(format!("mark_ready:{repository}:{change_id}"));
+        if let Some(err) = self.take_lost("mark_pull_ready") {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn pull_ready_actor(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<ReadyAttribution, ApiError> {
+        if let Some(err) = self.take_refusal("pull_ready_actor") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_lost("pull_ready_actor") {
+            return Err(err);
+        }
+        Ok(
+            match self.pulls.get(&Self::pull_key(repository, change_id)) {
+                Some(pull) if pull.ready_unattributable => ReadyAttribution::Unattributable,
+                Some(pull) => match &pull.ready_actor {
+                    Some(login) => ReadyAttribution::Actor(login.clone()),
+                    None => ReadyAttribution::NoTransition,
+                },
+                None => ReadyAttribution::NoTransition,
+            },
+        )
     }
 
     fn read_issue(&mut self, issue: &IssueRef) -> Result<RemoteIssue, ApiError> {

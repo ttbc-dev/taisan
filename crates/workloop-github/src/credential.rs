@@ -17,15 +17,82 @@
 //! enters argv, logs, exported environment variables, persisted
 //! intents, or evidence.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
 use workloop_core::credential::CredentialProvider;
-use workloop_core::identity::{ActorRole, CredentialRef, HostActorRef};
+use workloop_core::identity::{ActorRole, CredentialRef, HostActorId, HostActorRef};
 
 /// A bounded tail of provider output kept in a failure reason — a noisy
 /// provider cannot flood diagnostics.
 const STDERR_BOUND: usize = 160;
+
+/// The largest resolved value an app-installation envelope may occupy —
+/// the assertion carries a token plus a small permission map; anything
+/// past this bound is not the mint's shape.
+const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
+
+/// The permission-domain count a minted assertion may carry — GitHub's
+/// repository permission vocabulary is a closed set of a few dozen
+/// names, so a runaway map is a malformed claim, not a credential.
+const MAX_ASSERTION_DOMAINS: usize = 128;
+
+/// A GitHub repository-permission level as the App permission
+/// vocabulary names it. Ordered: `read < write < admin` — a grant
+/// satisfies any requirement at or below its level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AccessLevel {
+    Read,
+    Write,
+    Admin,
+}
+
+impl AccessLevel {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+}
+
+/// The mint's claim about the installation token it emitted — carried
+/// beside the secret inside [`ResolvedCredential`], never onto the wire
+/// or into logs (#836). An installation access token cannot
+/// introspect itself on REST (`/user` refuses it, the repository
+/// `permissions` object reports only collaborator bits), so the only
+/// no-side-effect grant evidence is what the mint observed when it
+/// exchanged the App JWT for the token — `access_tokens`'s own
+/// `permissions` answer is the token's effective grant set as the host
+/// minted it.
+///
+/// The trust relationship is stated plainly: the provider's stdout is
+/// already trusted secret material — a provider that could forge the
+/// assertion could mint an arbitrary token, so the claim adds no new
+/// trusted surface. What the claim is *not* trusted for is identity
+/// and scope: the probe proves the actor live (the GraphQL `viewer`
+/// login, which answers `<app-slug>[bot]` for installation tokens)
+/// and proves repository scope by reading the pinned repository under
+/// the token, and a claim that disagrees with the proven actor is a
+/// malformed credential, never a believed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationAssertion {
+    /// The actor the mint claims the token authenticates as —
+    /// `<app-slug>[bot]` by GitHub's convention. Cross-checked against
+    /// the proven identity at authentication; disagreement is
+    /// `credential.unresolvable`.
+    pub actor: String,
+    /// The token's effective permission domains as the mint observed
+    /// them, `domain → level`.
+    pub permissions: BTreeMap<String, AccessLevel>,
+    /// The mint-reported token expiry, unix seconds — a floor the
+    /// transport checks before spending an API call; the live read
+    /// remains authoritative past it.
+    pub expires_at_unix: Option<i64>,
+}
 
 /// The typed credential failure classes. `code()` is the stable
 /// `credential.*` token diagnostics and reports carry.
@@ -121,18 +188,57 @@ impl fmt::Display for CredentialError {
 
 impl std::error::Error for CredentialError {}
 
-/// A resolved secret value. `Debug` and `Display` redact; the value
+/// A resolved secret value plus, for GitHub App installation tokens,
+/// the mint's grant assertion. `Debug` and `Display` redact; the value
 /// leaves this type only through [`ResolvedCredential::expose`], which
 /// adapter-internal authentication machinery uses — the value is never
 /// persisted, logged, placed on argv, embedded in intents or receipts,
-/// or exported in evidence.
-pub struct ResolvedCredential(String);
+/// or exported in evidence. `expose` answers the bare token even for
+/// an envelope resolution: the assertion never rides an
+/// `Authorization` header.
+#[derive(Clone)]
+pub struct ResolvedCredential {
+    secret: String,
+    installation: Option<InstallationAssertion>,
+}
 
 impl ResolvedCredential {
+    /// A bare-token resolution — every credential class that is not a
+    /// minted app installation.
+    fn token(secret: String) -> Self {
+        Self {
+            secret,
+            installation: None,
+        }
+    }
+
+    /// An installation-token resolution carrying the mint's assertion.
+    fn installation_token(secret: String, assertion: InstallationAssertion) -> Self {
+        Self {
+            secret,
+            installation: Some(assertion),
+        }
+    }
+
     /// The live secret, for the adapter's own authentication calls.
     /// Callers must not persist, log, or display the returned value.
     pub fn expose(&self) -> &str {
-        &self.0
+        &self.secret
+    }
+
+    /// The mint's assertion when the resolved value is a minted
+    /// app-installation envelope; `None` for bare tokens.
+    pub fn installation_assertion(&self) -> Option<&InstallationAssertion> {
+        self.installation.as_ref()
+    }
+
+    /// Whether the resolved value is an App installation credential —
+    /// the mint's assertion says so, or the bare token carries the
+    /// `ghs_` installation-token prefix. The prefix is a routing hint
+    /// only: the API still has to prove the credential before it
+    /// authorizes anything.
+    pub fn is_installation_credential(&self) -> bool {
+        self.installation.is_some() || self.secret.starts_with("ghs_")
     }
 }
 
@@ -301,12 +407,109 @@ pub fn resolve_credential(
             "{kind}: resolved to an empty value"
         )));
     }
+    if value.trim_start().starts_with('{') {
+        return parse_installation_envelope(value.trim(), kind);
+    }
     if value.chars().any(char::is_whitespace) {
         return Err(CredentialError::unresolvable(format!(
             "{kind}: resolved value contains whitespace"
         )));
     }
-    Ok(ResolvedCredential(value.to_string()))
+    Ok(ResolvedCredential::token(value.to_string()))
+}
+
+/// The minted-envelope credential form (#836): a `command:`/`env:`/
+/// `file:` provider may answer a single JSON object instead of a bare
+/// token when the slot mints a GitHub App installation access token —
+/// the token alone cannot answer the probe's identity or grant
+/// questions (REST `/user` refuses it and its permission set is not
+/// introspectable), so the mint ships the grant set it observed along
+/// with the secret:
+///
+/// ```json
+/// {"kind":"github_app_installation","token":"ghs_…",
+///  "actor":"<app-slug>[bot]","permissions":{"pull_requests":"write",…},
+///  "expires_at":<unix-seconds>}
+/// ```
+///
+/// `kind` must name the installation class exactly — any other object
+/// is an unrecognized credential form, `credential.unresolvable`.
+/// `token` obeys the bare-token rules; `actor` must be a
+/// `[bot]`-suffixed actor (the form installation identities take);
+/// `permissions` maps a bounded set of domain names to
+/// `read`/`write`/`admin`; `expires_at` is an optional unix-seconds
+/// floor. An envelope that fails any of this is not repaired into a
+/// bare token — it claims the envelope form and fails honestly.
+fn parse_installation_envelope(
+    value: &str,
+    kind: &str,
+) -> Result<ResolvedCredential, CredentialError> {
+    if value.len() > MAX_ENVELOPE_BYTES {
+        return Err(CredentialError::unresolvable(format!(
+            "{kind}: resolved value exceeds the credential envelope bound"
+        )));
+    }
+    let malformed = || {
+        CredentialError::unresolvable(format!(
+            "{kind}: resolved value is not a recognized credential form"
+        ))
+    };
+    let parsed: serde_json::Value = serde_json::from_str(value).map_err(|_| malformed())?;
+    if parsed.get("kind").and_then(|v| v.as_str()) != Some("github_app_installation") {
+        return Err(malformed());
+    }
+    let token = parsed
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(malformed)?;
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return Err(malformed());
+    }
+    let actor = parsed
+        .get("actor")
+        .and_then(|v| v.as_str())
+        .ok_or_else(malformed)?;
+    // The claimed actor is checked for shape only — the proven actor
+    // the transport reads is what binds; a claim that fails to parse
+    // or lacks the `[bot]` suffix is not an installation identity.
+    if !actor.ends_with("[bot]") || HostActorId::new(actor).is_err() {
+        return Err(malformed());
+    }
+    let permissions = parsed
+        .get("permissions")
+        .and_then(|v| v.as_object())
+        .ok_or_else(malformed)?;
+    if permissions.len() > MAX_ASSERTION_DOMAINS {
+        return Err(malformed());
+    }
+    let mut granted = BTreeMap::new();
+    for (domain, level) in permissions {
+        let valid_domain = !domain.is_empty()
+            && domain.len() <= 64
+            && domain
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !valid_domain {
+            return Err(malformed());
+        }
+        let level = level
+            .as_str()
+            .and_then(AccessLevel::parse)
+            .ok_or_else(malformed)?;
+        granted.insert(domain.clone(), level);
+    }
+    let expires_at_unix = match parsed.get("expires_at") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or_else(malformed)?),
+    };
+    Ok(ResolvedCredential::installation_token(
+        token.to_string(),
+        InstallationAssertion {
+            actor: actor.to_string(),
+            permissions: granted,
+            expires_at_unix,
+        },
+    ))
 }
 
 /// Resolve a role's credential slot and bind it to the authorized
@@ -368,5 +571,74 @@ mod tests {
         assert_eq!(resolved.expose(), "s3ntinel-value");
         assert_eq!(format!("{resolved}"), "<redacted>");
         assert_eq!(format!("{resolved:?}"), "<redacted>");
+        assert!(!resolved.is_installation_credential());
+    }
+
+    fn resolve_env(value: &str) -> Result<ResolvedCredential, CredentialError> {
+        let providers = Seats {
+            env: [("TAISAN_TOK".into(), value.to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let reference = CredentialRef::trusted("env:TAISAN_TOK");
+        resolve_credential(Some(&reference), &providers)
+    }
+
+    /// A minted envelope resolves to the token as the secret plus the
+    /// mint's assertion — `expose` answers the bare token, never the
+    /// JSON.
+    #[test]
+    fn an_installation_envelope_resolves_to_token_plus_assertion() {
+        let resolved = resolve_env(
+            r#"{"kind":"github_app_installation","token":"ghs_live-token",
+               "actor":"taisan-review[bot]",
+               "permissions":{"contents":"write","pull_requests":"write","metadata":"read"},
+               "expires_at":1893456000}"#,
+        )
+        .unwrap();
+        assert_eq!(resolved.expose(), "ghs_live-token");
+        assert!(resolved.is_installation_credential());
+        let assertion = resolved.installation_assertion().unwrap();
+        assert_eq!(assertion.actor, "taisan-review[bot]");
+        assert_eq!(
+            assertion.permissions.get("pull_requests"),
+            Some(&AccessLevel::Write)
+        );
+        assert_eq!(assertion.expires_at_unix, Some(1893456000));
+    }
+
+    /// A bare `ghs_` token carries no assertion but still routes as an
+    /// installation credential — the prefix is the class hint the
+    /// transport then proves.
+    #[test]
+    fn a_bare_installation_token_carries_no_assertion() {
+        let resolved = resolve_env("ghs_bare-token").unwrap();
+        assert_eq!(resolved.expose(), "ghs_bare-token");
+        assert!(resolved.is_installation_credential());
+        assert!(resolved.installation_assertion().is_none());
+    }
+
+    /// A `{`-led value claims the envelope form: unknown kinds, broken
+    /// JSON, missing members, and invalid fields are all
+    /// `credential.unresolvable` — never repaired into a bare token.
+    #[test]
+    fn a_malformed_envelope_fails_closed() {
+        for value in [
+            r#"{"kind":"oauth","token":"gho_x","actor":"a[bot]","permissions":{}}"#,
+            r#"{"kind":"github_app_installation"}"#,
+            r#"{"kind":"github_app_installation","token":"ghs_x"}"#,
+            r#"{"kind":"github_app_installation","token":"ghs has space","actor":"a[bot]","permissions":{}}"#,
+            r#"{"kind":"github_app_installation","token":"ghs_x","actor":"plain-user","permissions":{}}"#,
+            r#"{"kind":"github_app_installation","token":"ghs_x","actor":"a[bot]","permissions":{"pull_requests":"execute"}}"#,
+            r#"{"kind":"github_app_installation","token":"ghs_x","actor":"a[bot]","permissions":{"Bad Domain":"read"}}"#,
+            r#"{"kind":"github_app_installation","token":"ghs_x","actor":"a[bot]","permissions":{},"expires_at":"soon"}"#,
+            "{not json",
+        ] {
+            let outcome = resolve_env(value);
+            assert!(
+                matches!(outcome, Err(CredentialError::Unresolvable { .. })),
+                "{value} must resolve unresolvable, got {outcome:?}"
+            );
+        }
     }
 }

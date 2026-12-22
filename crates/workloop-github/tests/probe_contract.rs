@@ -47,19 +47,33 @@ const DECLARED: &[&str] = &[
 ];
 
 /// An env-only provider book: `env:NAME` resolves to the seated value,
-/// `file:`/`command:` refs are unsupported in the probe tests.
-#[derive(Default)]
-struct EnvProviders(BTreeMap<String, String>);
+/// `file:`/`command:` refs are unsupported in the probe tests. The
+/// interior cell lets a test rotate a slot's value — the minted-token
+/// refresh path re-reads providers per resolution.
+#[derive(Default, Clone)]
+struct EnvProviders(std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>);
 
 impl EnvProviders {
     fn with(name: &str, value: &str) -> Self {
-        Self(BTreeMap::from([(name.to_string(), value.to_string())]))
+        Self(std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::from(
+            [(name.to_string(), value.to_string())],
+        ))))
+    }
+
+    /// Rotate a slot's value — a refreshed mint output.
+    fn rotate(&self, name: &str, value: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), value.to_string());
     }
 }
 
 impl CredentialProviders for EnvProviders {
     fn env(&self, name: &str) -> Result<String, CredentialError> {
         self.0
+            .lock()
+            .unwrap()
             .get(name)
             .cloned()
             .ok_or_else(|| CredentialError::unresolvable(format!("env: variable {name} is unset")))
@@ -398,6 +412,56 @@ fn the_production_declared_surface_is_the_adapter_implementation() {
             "{name} must resolve into the closed vocabulary"
         );
     }
+    assert!(
+        declared.contains(&"comment_read"),
+        "the documented discussion floor requires comment_read"
+    );
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("review-agent");
+    let mut probe = GithubProbe::new(remote, Box::new(EnvProviders::default()), declared);
+    let observation = probe
+        .read_capabilities(&CapabilityRead {
+            role: "discussion".into(),
+            actor: "review-agent".into(),
+            host_instance: "github.com".into(),
+            repository: "acme/widget".into(),
+            credential_ref: None,
+            capabilities: vec!["comment_read".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        observation.statuses[0].support,
+        CapabilitySupport::Supported,
+        "the production declared surface answers comment_read as supported"
+    );
+    assert_eq!(
+        observation.statuses[0].grant,
+        CapabilityGrant::Allowed,
+        "the proven credential's read bit grants comment_read"
+    );
+
+    // comment_read is read-class: pull alone must grant it. A write-class
+    // misclassification would pass the full-permission check above and
+    // still deny a read-only discussion credential.
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("review-agent");
+    remote.set_permissions(false, true);
+    let mut probe = GithubProbe::new(remote, Box::new(EnvProviders::default()), declared);
+    let observation = probe
+        .read_capabilities(&CapabilityRead {
+            role: "discussion".into(),
+            actor: "review-agent".into(),
+            host_instance: "github.com".into(),
+            repository: "acme/widget".into(),
+            credential_ref: None,
+            capabilities: vec!["comment_read".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        observation.statuses[0].grant,
+        CapabilityGrant::Allowed,
+        "comment_read is read-class: pull alone grants it"
+    );
 }
 
 /// A name the host vocabulary knows but the adapter does not declare
@@ -524,5 +588,287 @@ fn a_read_pinned_to_a_served_ghe_host_answers_normally() {
             .iter()
             .all(|s| s.support == CapabilitySupport::Unknown
                 && s.grant == CapabilityGrant::Unknown)
+    );
+}
+
+// -------------------------------------------------------------------
+// App-installation credentials (#836): a slot minting a `ghs_`
+// installation token carries the mint's assertion in the envelope
+// form; the probe's grant axis answers that map instead of the
+// collaborator bits the token cannot produce.
+// -------------------------------------------------------------------
+
+/// The bound reviewer identity an App installation token proves:
+/// the `<app-slug>[bot]` actor GitHub reports as the token's login.
+fn reviewer_bot() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("taisan-review[bot]"),
+    }
+}
+
+/// The capability read against the bot binding — same repository and
+/// capability set, the `[bot]` actor spelling.
+fn reviewer_bot_read(credential_ref: Option<&str>) -> CapabilityRead {
+    CapabilityRead {
+        role: "review".into(),
+        actor: "taisan-review[bot]".into(),
+        host_instance: "github.com".into(),
+        repository: "acme/widget".into(),
+        credential_ref: credential_ref.map(|r| r.to_string()),
+        capabilities: REVIEW_CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+    }
+}
+
+/// The minted-envelope value a `command:`/`env:` provider answers for
+/// an installation-token slot (#836).
+fn installation_envelope(token: &str, actor: &str, permissions: &str) -> String {
+    format!(
+        r#"{{"kind":"github_app_installation","token":"{token}","actor":"{actor}","permissions":{permissions}}}"#
+    )
+}
+
+/// A minted installation envelope proves the bot actor and answers
+/// its asserted domains: every review capability the App holds a
+/// domain for grants `allowed`.
+#[test]
+fn an_installation_envelope_reports_the_asserted_grant_set() {
+    let mut remote = InMemoryGitHub::new();
+    remote.seat_credential("ghs_review", reviewer_bot());
+    remote.seed_branch(&repository(), "main", "head-1");
+    let mut probe = GithubProbe::new(
+        remote,
+        Box::new(EnvProviders::with(
+            "TAISAN_REVIEW_CRED",
+            &installation_envelope(
+                "ghs_review",
+                "taisan-review[bot]",
+                r#"{"contents":"read","pull_requests":"write","issues":"read","metadata":"read"}"#,
+            ),
+        )),
+        DECLARED,
+    );
+
+    let observation = probe
+        .read_capabilities(&reviewer_bot_read(Some("env:TAISAN_REVIEW_CRED")))
+        .unwrap();
+    for status in &observation.statuses {
+        assert_eq!(
+            status.grant,
+            CapabilityGrant::Allowed,
+            "{} is granted under the installation's asserted domains",
+            status.capability
+        );
+    }
+}
+
+/// A restricted mint map splits the grants: read-held domains answer
+/// `allowed`, capabilities needing a write level the App lacks answer
+/// `denied` — a definitive absence, never unknown.
+#[test]
+fn a_restricted_installation_denies_unheld_write_domains() {
+    let mut remote = InMemoryGitHub::new();
+    remote.seat_credential("ghs_review", reviewer_bot());
+    remote.seed_branch(&repository(), "main", "head-1");
+    let mut probe = GithubProbe::new(
+        remote,
+        Box::new(EnvProviders::with(
+            "TAISAN_REVIEW_CRED",
+            &installation_envelope(
+                "ghs_review",
+                "taisan-review[bot]",
+                r#"{"contents":"read","pull_requests":"read","issues":"read","metadata":"read"}"#,
+            ),
+        )),
+        DECLARED,
+    );
+
+    let observation = probe
+        .read_capabilities(&reviewer_bot_read(Some("env:TAISAN_REVIEW_CRED")))
+        .unwrap();
+    for status in &observation.statuses {
+        let want = match status.capability.as_str() {
+            "repository_read" | "branch_read" => CapabilityGrant::Allowed,
+            _ => CapabilityGrant::Denied,
+        };
+        assert_eq!(
+            status.grant, want,
+            "pull_requests:read covers no write-class review capability: {}",
+            status.capability
+        );
+    }
+}
+
+/// A bare `ghs_` token — no mint assertion — still proves the bot
+/// identity but can answer no grant question: every capability reads
+/// `unknown`, never a guessed allow or deny.
+#[test]
+fn a_bare_installation_token_reports_unknown_grants() {
+    let mut remote = InMemoryGitHub::new();
+    remote.seat_credential("ghs_bare", reviewer_bot());
+    remote.seed_branch(&repository(), "main", "head-1");
+    let mut probe = GithubProbe::new(
+        remote,
+        Box::new(EnvProviders::with("TAISAN_REVIEW_CRED", "ghs_bare")),
+        DECLARED,
+    );
+
+    let observation = probe
+        .read_capabilities(&reviewer_bot_read(Some("env:TAISAN_REVIEW_CRED")))
+        .unwrap();
+    for status in &observation.statuses {
+        assert_eq!(
+            status.support,
+            CapabilitySupport::Supported,
+            "the support axis is unaffected by the grant evidence"
+        );
+        assert_eq!(
+            status.grant,
+            CapabilityGrant::Unknown,
+            "an unproven grant set is never a guessed permission: {}",
+            status.capability
+        );
+    }
+}
+
+/// An installation whose repository selection excludes the pinned
+/// repository refuses the scope read — the whole grant axis reports
+/// `unknown` rather than borrowing the mint's claims across scope.
+#[test]
+fn an_installation_outside_repo_scope_reports_unknown() {
+    let mut remote = InMemoryGitHub::new();
+    remote.seat_credential("ghs_review", reviewer_bot());
+    // No seeded `main`: the pinned repository is outside the
+    // installation's scope and the scope read refuses.
+    let mut probe = GithubProbe::new(
+        remote,
+        Box::new(EnvProviders::with(
+            "TAISAN_REVIEW_CRED",
+            &installation_envelope(
+                "ghs_review",
+                "taisan-review[bot]",
+                r#"{"contents":"write","pull_requests":"write","issues":"write"}"#,
+            ),
+        )),
+        DECLARED,
+    );
+
+    let observation = probe
+        .read_capabilities(&reviewer_bot_read(Some("env:TAISAN_REVIEW_CRED")))
+        .unwrap();
+    assert!(
+        observation
+            .statuses
+            .iter()
+            .all(|s| s.grant == CapabilityGrant::Unknown),
+        "an out-of-scope repository never authorizes on asserted domains"
+    );
+}
+
+/// An asserted expiry already past is `credential.expired` at
+/// authentication — the grants stay unproven.
+#[test]
+fn an_expired_installation_assertion_reports_unknown() {
+    let mut remote = InMemoryGitHub::new();
+    remote.seat_credential("ghs_review", reviewer_bot());
+    remote.seed_branch(&repository(), "main", "head-1");
+    // `expires_at` rides the same envelope; a past timestamp is the
+    // mint's own expiry report.
+    let envelope = r#"{"kind":"github_app_installation","token":"ghs_review","actor":"taisan-review[bot]","permissions":{"contents":"write"},"expires_at":1}"#;
+    let mut probe = GithubProbe::new(
+        remote,
+        Box::new(EnvProviders::with("TAISAN_REVIEW_CRED", envelope)),
+        DECLARED,
+    );
+
+    let observation = probe
+        .read_capabilities(&reviewer_bot_read(Some("env:TAISAN_REVIEW_CRED")))
+        .unwrap();
+    assert!(
+        observation
+            .statuses
+            .iter()
+            .all(|s| s.grant == CapabilityGrant::Unknown),
+        "an expired installation credential proves no grants"
+    );
+}
+
+/// A refreshed mint — a re-minted token carrying a wider assertion —
+/// changes the probe's answer at the next read: the slot's value is
+/// re-resolved per use, so rotation to a broader installation grant
+/// widens the reported grants without any probe state surviving.
+#[test]
+fn a_refreshed_installation_token_refreshes_the_reported_grants() {
+    let mut remote = InMemoryGitHub::new();
+    remote.seed_branch(&repository(), "main", "head-1");
+    remote.seat_credential("ghs_first", reviewer_bot());
+    remote.seat_credential("ghs_second", reviewer_bot());
+    let providers = EnvProviders::with(
+        "TAISAN_REVIEW_CRED",
+        &installation_envelope(
+            "ghs_first",
+            "taisan-review[bot]",
+            r#"{"contents":"read","pull_requests":"read","issues":"read","metadata":"read"}"#,
+        ),
+    );
+    let mut probe = GithubProbe::new(remote, Box::new(providers.clone()), DECLARED);
+    let read = reviewer_bot_read(Some("env:TAISAN_REVIEW_CRED"));
+
+    let first = probe.read_capabilities(&read).unwrap();
+    assert!(
+        first
+            .statuses
+            .iter()
+            .any(|s| s.grant == CapabilityGrant::Denied),
+        "the read-only mint denies the write-class capabilities"
+    );
+
+    providers.rotate(
+        "TAISAN_REVIEW_CRED",
+        &installation_envelope(
+            "ghs_second",
+            "taisan-review[bot]",
+            r#"{"contents":"write","pull_requests":"write","issues":"write","metadata":"read"}"#,
+        ),
+    );
+    let second = probe.read_capabilities(&read).unwrap();
+    assert!(
+        second
+            .statuses
+            .iter()
+            .all(|s| s.grant == CapabilityGrant::Allowed),
+        "the refreshed mint's wider assertion is the next read's answer"
+    );
+}
+
+/// A mint claiming a different app than the token's proven identity
+/// is a malformed credential — the grants stay unproven.
+#[test]
+fn a_mint_actor_disagreeing_with_the_seat_reports_unknown() {
+    let mut remote = InMemoryGitHub::new();
+    remote.seat_credential("ghs_review", reviewer_bot());
+    remote.seed_branch(&repository(), "main", "head-1");
+    let mut probe = GithubProbe::new(
+        remote,
+        Box::new(EnvProviders::with(
+            "TAISAN_REVIEW_CRED",
+            &installation_envelope(
+                "ghs_review",
+                "some-other-app[bot]",
+                r#"{"contents":"write","pull_requests":"write"}"#,
+            ),
+        )),
+        DECLARED,
+    );
+
+    let observation = probe
+        .read_capabilities(&reviewer_bot_read(Some("env:TAISAN_REVIEW_CRED")))
+        .unwrap();
+    assert!(
+        observation
+            .statuses
+            .iter()
+            .all(|s| s.grant == CapabilityGrant::Unknown),
+        "a mint claim disagreeing with the proven actor proves nothing"
     );
 }

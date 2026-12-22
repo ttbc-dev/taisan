@@ -636,12 +636,7 @@ fn live_lost_response_reconciles_by_marker() {
         .unwrap();
     let marker_count = comments
         .iter()
-        .filter(|comment| {
-            comment
-                .get("body")
-                .and_then(|body| body.as_str())
-                .is_some_and(|body| body.contains(&envelope))
-        })
+        .filter(|comment| comment.body.contains(&envelope))
         .count();
     assert_eq!(
         marker_count, 1,

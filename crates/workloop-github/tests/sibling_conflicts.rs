@@ -1904,6 +1904,7 @@ fn the_mergeability_verdict_never_guesses_a_conflict_from_the_tristate() {
         body: String::new(),
         state: PullState::Open,
         merged: false,
+        draft: None,
         mergeable,
         mergeable_state: state.into(),
         base_sha: "b".into(),

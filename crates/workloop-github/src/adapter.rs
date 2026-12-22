@@ -64,14 +64,15 @@ use workloop_core::store::{
 };
 use workloop_core::work::{
     IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+    reviewer_actor_mismatch_reason,
 };
 
 use crate::api::{
-    ApiError, GitHubApi, PullState, RemoteMergeability, RemotePull, RemoteReview,
-    RemoteReviewFinding, RepositoryPermissions,
+    ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteMergeability,
+    RemotePull, RemoteReview, RemoteReviewFinding, RepositoryPermissions,
 };
 use crate::credential::{
-    CredentialError, CredentialProviders, ResolvedCredential, resolve_credential,
+    AccessLevel, CredentialError, CredentialProviders, ResolvedCredential, resolve_credential,
 };
 
 /// Which credential a capability probe binds before reading
@@ -201,6 +202,48 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             .unwrap_or(stored)
     }
 
+    /// The host-reported login as the actor it names on this
+    /// transport's configured host. An empty or malformed login is
+    /// `None`: an effect whose producer the host does not attribute
+    /// cannot settle an intent.
+    fn observed_actor(&self, login: &str) -> Option<HostActorRef> {
+        HostActorId::new(login).ok().map(|actor| HostActorRef {
+            host: self.client.configured_host_instance(),
+            actor,
+        })
+    }
+
+    /// Whether the intent already records exactly this foreign-attributed
+    /// effect as its `<lane mismatch>` verdict. Reconcile receipts carry no
+    /// delivery identity, so re-ingesting the identical attribution on every
+    /// pass would append duplicate Observation rows; the fixture's reconcile
+    /// guards the same way.
+    fn already_recorded_mismatch(
+        intent: &HostActionIntent,
+        actor: &Option<HostActorRef>,
+        fact: &NormalizedEffectFact,
+    ) -> bool {
+        matches!(
+            &intent.status,
+            HostActionStatus::Unknown { reason }
+                if reason == reviewer_actor_mismatch_reason(intent)
+        ) && intent.authenticated_actor == *actor
+            && intent.effects.len() == 1
+            && intent.effects[0] == *fact
+    }
+
+    /// Whether a recorded unknown reason is a durable verdict class an
+    /// indeterminate or refused read must never overwrite: the
+    /// attribution mismatch classes, an unverifiable actor, or a
+    /// recorded read refusal. Alternating attribution/refusal/
+    /// indeterminate reads must not flip-flop the status or defeat the
+    /// duplicate-receipt guards.
+    fn protected_unknown_reason(intent: &HostActionIntent, reason: &str) -> bool {
+        reason.starts_with("read refused:")
+            || reason == reviewer_actor_mismatch_reason(intent)
+            || reason == "actor_unverifiable"
+    }
+
     /// The adapter-boundary credential gate — the same binding the
     /// fixture's book performs: the intent's recorded role binding
     /// resolves its credential slot at use time and the resolved value
@@ -296,9 +339,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             "change_request_read",
             "change_request_update",
             "comment_create",
+            "comment_read",
             "checks_read",
             "review_findings_read",
             "issue_read",
+            "review_feedback",
+            "thread_reply",
+            "thread_resolve",
+            "mark_ready",
         ]
     }
 
@@ -661,24 +709,26 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 fact,
                 observed_unix_seconds: now,
             };
-            let receipt = |status: HostActionStatus, effects: Vec<NormalizedEffectFact>| {
+            let receipt = |authenticated_actor: Option<HostActorRef>,
+                           status: HostActionStatus,
+                           effects: Vec<NormalizedEffectFact>| {
                 ObservationFact::HostActionResult {
                     action_id: action_id.clone(),
-                    // The reconciliation read does not authenticate an
-                    // actor; `None` records exactly that.
-                    authenticated_actor: None,
+                    authenticated_actor,
                     status,
                     effects,
                 }
             };
             match self.observe_effect(store, &intent)? {
-                RemoteEffect::Present { fact } => {
-                    self.ingest(
-                        store,
-                        config,
-                        obs(receipt(HostActionStatus::Applied, vec![*fact])),
-                        now,
-                    )?;
+                RemoteEffect::Present { actor, fact } => {
+                    if !Self::already_recorded_mismatch(&intent, &actor, &fact) {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(receipt(actor, HostActionStatus::Applied, vec![*fact])),
+                            now,
+                        )?;
+                    }
                 }
                 RemoteEffect::Absent { reason } => {
                     // Absence settles only an intent that already
@@ -691,7 +741,38 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         self.ingest(
                             store,
                             config,
-                            obs(receipt(HostActionStatus::Failed { reason }, vec![])),
+                            obs(receipt(None, HostActionStatus::Failed { reason }, vec![])),
+                            now,
+                        )?;
+                    }
+                }
+                RemoteEffect::Refused { reason } => {
+                    // A refused read does not prove the earlier write
+                    // failed (403/FORBIDDEN/INSUFFICIENT_SCOPES are
+                    // not evidence of absence): an unknown intent stays
+                    // outstanding with the refusal recorded as its
+                    // reason; a pending intent is left for the write
+                    // drain, whose own precondition read records the
+                    // definite refusal.
+                    let reason = format!("read refused: {reason}");
+                    // Record the refusal class once: the raw detail can
+                    // vary per pass (request ids, reset times), and a
+                    // fresh Observation per tick would grow the durable
+                    // log unboundedly. Never overwrite a durable
+                    // attribution verdict either: a flaky transport
+                    // alternating foreign-attribution and refused reads
+                    // must not grow the log or lose the class.
+                    let recorded_reason = match &intent.status {
+                        HostActionStatus::Unknown { reason } => Some(reason.as_str()),
+                        _ => None,
+                    };
+                    let protected = recorded_reason
+                        .is_some_and(|recorded| Self::protected_unknown_reason(&intent, recorded));
+                    if recorded_reason.is_some() && !protected {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(receipt(None, HostActionStatus::Unknown { reason }, vec![])),
                             now,
                         )?;
                     }
@@ -699,15 +780,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 RemoteEffect::Indeterminate { reason } => {
                     // Update the record when the read's explanation
                     // moved; an unchanged reason needs no new receipt,
-                    // and a `pending` intent stays untouched — the
-                    // write drain's pre-write read records `unknown`.
+                    // a `pending` intent stays untouched — the write
+                    // drain's pre-write read records `unknown` — and a
+                    // durable attribution/refusal class is never
+                    // overwritten (alternating mismatch/indeterminate
+                    // reads would grow the log and lose the class).
                     if let HostActionStatus::Unknown { reason: recorded } = &intent.status
                         && recorded != &reason
+                        && !Self::protected_unknown_reason(&intent, recorded)
                     {
                         self.ingest(
                             store,
                             config,
-                            obs(receipt(HostActionStatus::Unknown { reason }, vec![])),
+                            obs(receipt(None, HostActionStatus::Unknown { reason }, vec![])),
                             now,
                         )?;
                     }
@@ -1637,7 +1722,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         CapabilityState::Denied
                     },
                     authorization: if permissions.is_some() && scoped_refresh {
-                        capability_authorization(*capability, permissions)
+                        capability_authorization(*capability, permissions.as_ref())
                     } else if scoped_work.is_some() {
                         latest
                             .as_ref()
@@ -1647,7 +1732,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             .map(|entry| entry.authorization)
                             .unwrap_or(CapabilityState::Unknown)
                     } else {
-                        capability_authorization(*capability, permissions)
+                        capability_authorization(*capability, permissions.as_ref())
                     },
                 }
             })
@@ -3109,13 +3194,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     // the transport-bounded `retry` recovery intent —
                     // so the intent never stays `unknown` forever.
                     match self.observe_effect(store, &intent)? {
-                        RemoteEffect::Present { fact } => {
+                        RemoteEffect::Present { fact, .. } => {
                             terminal = record(self, HostActionStatus::Applied, vec![*fact])?;
                         }
                         RemoteEffect::Absent { reason } => {
                             terminal = record(self, HostActionStatus::Failed { reason }, vec![])?;
                         }
-                        RemoteEffect::Indeterminate { .. } => {}
+                        // A refused read proves nothing about the prior
+                        // write's outcome — the intent stays unknown.
+                        RemoteEffect::Refused { .. } | RemoteEffect::Indeterminate { .. } => {}
                     }
                 }
                 HostAction::PostComment {
@@ -3289,16 +3376,96 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         // and outstanding.
                     }
                 }
+                // The review-lane operations reconcile through the
+                // same read the pre-write check uses: presence settles
+                // `applied` with the observed fact, a definitive
+                // absence settles `failed`, and indeterminacy leaves
+                // the intent outstanding.
                 HostAction::PublishReviewFeedback { .. }
                 | HostAction::ReplyToThread { .. }
                 | HostAction::ResolveThread { .. }
-                | HostAction::MarkReady { .. } => {}
+                | HostAction::MarkReady { .. } => match self.observe_effect(store, &intent)? {
+                    RemoteEffect::Present { actor, fact } => {
+                        // The host-reported attribution authenticates
+                        // the receipt: a foreign-attributed effect is
+                        // recorded `unknown{<lane mismatch>}` by the
+                        // durable ingest path, never `applied`, and
+                        // stays outstanding — not a resolved intent.
+                        // An unchanged mismatch is not re-ingested.
+                        let attributed_to_intent =
+                            actor.as_ref().is_none_or(|a| a == &intent.actor);
+                        if !Self::already_recorded_mismatch(&intent, &actor, &fact) {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(ObservationFact::HostActionResult {
+                                    action_id: intent.action_id.clone(),
+                                    authenticated_actor: actor,
+                                    status: HostActionStatus::Applied,
+                                    effects: vec![*fact],
+                                }),
+                                now_unix_seconds,
+                            )?;
+                        }
+                        terminal = attributed_to_intent;
+                    }
+                    RemoteEffect::Absent { reason } => {
+                        terminal = record(self, HostActionStatus::Failed { reason }, vec![])?;
+                    }
+                    // A refused read proves nothing about the prior
+                    // write's outcome — the intent stays unknown.
+                    RemoteEffect::Refused { .. } | RemoteEffect::Indeterminate { .. } => {}
+                },
             }
             if terminal {
                 resolved.push(intent.action_id.clone());
             }
         }
         Ok(resolved)
+    }
+
+    /// The observed head of `change` and its relation to `bound` —
+    /// the shared read-back behind `thread_resolve`/`mark_ready`
+    /// receipts and their reconciliation. `Indeterminate` covers every
+    /// read that cannot establish `Equal`/`Ancestor`: an unreadable
+    /// pull, a failed ancestry check, or an observed head that does
+    /// not descend from the bound one.
+    fn observed_head_relation(
+        &mut self,
+        intent: &HostActionIntent,
+        change: &ChangeRequestRef,
+        bound: &CommitRevision,
+        not_on_ancestry: &str,
+    ) -> Result<HeadRelation, StoreError> {
+        let pull = match self
+            .client
+            .read_pull(&intent.repository, &change.change_request)
+        {
+            Ok(pull) => pull,
+            Err(_) => {
+                return Ok(HeadRelation::Indeterminate {
+                    reason: "the change head is not readable".into(),
+                });
+            }
+        };
+        if pull.head_sha == bound.object {
+            return Ok(HeadRelation::Equal(bound.clone()));
+        }
+        match self
+            .client
+            .contains_revision(&intent.repository, &bound.object, &pull.head_sha)
+        {
+            Ok(true) => Ok(HeadRelation::Ancestor(
+                CommitRevision::new(intent.repository.clone(), pull.head_sha)
+                    .map_err(|detail| StoreError::Internal { detail })?,
+            )),
+            Ok(false) => Ok(HeadRelation::Indeterminate {
+                reason: not_on_ancestry.to_string(),
+            }),
+            Err(_) => Ok(HeadRelation::Indeterminate {
+                reason: "ancestry read failed".into(),
+            }),
+        }
     }
 
     /// The read-only half of effect reconciliation and the pre-write
@@ -3328,7 +3495,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             } => {
                 let head = match self.client.read_branch(&intent.repository, branch) {
                     Ok(head) => head,
-                    Err(_) => {
+                    Err(ApiError::Refused { reason }) => {
+                        return Ok(RemoteEffect::Refused { reason });
+                    }
+                    Err(ApiError::Unknown { .. }) => {
                         return Ok(RemoteEffect::Indeterminate {
                             reason: "branch read failed".into(),
                         });
@@ -3341,6 +3511,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 };
                 if head == produced.object {
                     return Ok(RemoteEffect::Present {
+                        actor: None,
                         fact: Box::new(NormalizedEffectFact::RefPublished {
                             repository: intent.repository.clone(),
                             branch: branch.clone(),
@@ -3358,6 +3529,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         let observed = CommitRevision::new(intent.repository.clone(), head)
                             .map_err(|detail| StoreError::Internal { detail })?;
                         Ok(RemoteEffect::Present {
+                            actor: None,
                             fact: Box::new(NormalizedEffectFact::RefPublished {
                                 repository: intent.repository.clone(),
                                 branch: branch.clone(),
@@ -3422,7 +3594,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     },
                 ) {
                     Ok(pulls) => pulls,
-                    Err(_) => {
+                    Err(ApiError::Refused { reason }) => {
+                        return Ok(RemoteEffect::Refused { reason });
+                    }
+                    Err(ApiError::Unknown { .. }) => {
                         return Ok(RemoteEffect::Indeterminate {
                             reason: "change-request listing failed".into(),
                         });
@@ -3444,6 +3619,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             CommitRevision::new(intent.repository.clone(), pull.head_sha.clone())
                                 .map_err(|detail| StoreError::Internal { detail })?;
                         Ok(RemoteEffect::Present {
+                            actor: None,
                             fact: Box::new(NormalizedEffectFact::ChangeOpened {
                                 change,
                                 head,
@@ -3475,7 +3651,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .read_pull(&intent.repository, &change.change_request)
                 {
                     Ok(pull) => pull,
-                    Err(_) => {
+                    Err(ApiError::Refused { reason }) => {
+                        return Ok(RemoteEffect::Refused { reason });
+                    }
+                    Err(ApiError::Unknown { .. }) => {
                         return Ok(RemoteEffect::Indeterminate {
                             reason: "change-request read failed".into(),
                         });
@@ -3531,6 +3710,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     })),
                 );
                 Ok(RemoteEffect::Present {
+                    actor: None,
                     fact: Box::new(NormalizedEffectFact::MetadataUpdated {
                         change: change.clone(),
                         head: expected_head.clone(),
@@ -3550,7 +3730,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     marker,
                     None,
                 ) {
-                    Err(_) => Ok(RemoteEffect::Indeterminate {
+                    Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                    Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
                         reason: "comment listing failed".into(),
                     }),
                     // The marker is the idempotence key; a stored body
@@ -3576,6 +3757,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             })),
                         );
                         Ok(RemoteEffect::Present {
+                            actor: None,
                             fact: Box::new(NormalizedEffectFact::CommentPosted {
                                 change: change.clone(),
                                 comment_id: comment.comment_id,
@@ -3607,7 +3789,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     marker,
                     Some(intent.actor.actor.as_str()),
                 ) {
-                    Err(_) => Ok(RemoteEffect::Indeterminate {
+                    Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                    Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
                         reason: "comment listing failed".into(),
                     }),
                     Ok(Some(comment))
@@ -3623,6 +3806,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             })),
                         );
                         Ok(RemoteEffect::Present {
+                            actor: None,
                             fact: Box::new(NormalizedEffectFact::CommentPosted {
                                 change: change.clone(),
                                 comment_id: comment.comment_id,
@@ -3647,14 +3831,321 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }),
                 }
             }
-            // Outside the declared capability set: never attempted,
-            // so there is no remote effect to observe.
-            HostAction::PublishReviewFeedback { .. }
-            | HostAction::ReplyToThread { .. }
-            | HostAction::ResolveThread { .. }
-            | HostAction::MarkReady { .. } => Ok(RemoteEffect::Indeterminate {
-                reason: "operation has no remote read-back".into(),
-            }),
+            HostAction::PublishReviewFeedback { change, head, body } => match self
+                .client
+                .reviews(&intent.repository, &change.change_request)
+            {
+                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
+                    reason: "review listing failed".into(),
+                }),
+                // A review is bound to the revision it was posted
+                // against: a body-identical review on another head is
+                // not this intent's effect — only a record the remote
+                // binds to the intent's own head can settle it.
+                Ok(reviews) => {
+                    let candidates: Vec<&RemoteReview> = reviews
+                        .iter()
+                        .filter(|review| review.body == *body && review.commit_sha == head.object)
+                        .collect();
+                    match candidates.as_slice() {
+                        [] => Ok(RemoteEffect::Absent {
+                            reason: "reconciled: no review carries the recorded body on the \
+                                     bound head"
+                                .into(),
+                        }),
+                        [review] => {
+                            // Bind the host-reported author: an effect
+                            // the host attributes to somebody else (or
+                            // cannot attribute) must never settle this
+                            // intent — the receipt carries the observed
+                            // actor so the durable ingest records the
+                            // #321 `reviewer_actor_mismatch` class.
+                            let Some(actor) = self.observed_actor(&review.author) else {
+                                return Ok(RemoteEffect::Indeterminate {
+                                    reason: "the review's author is not attributable".into(),
+                                });
+                            };
+                            let body_digest = sha256_hex(
+                                "review-v1",
+                                &canonical_json(&serde_json::json!({
+                                    "body": review.body,
+                                })),
+                            );
+                            Ok(RemoteEffect::Present {
+                                actor: Some(actor),
+                                fact: Box::new(NormalizedEffectFact::ReviewPublished {
+                                    change: change.clone(),
+                                    review_id: review.review_id.clone(),
+                                    head: head.clone(),
+                                    body_digest,
+                                }),
+                            })
+                        }
+                        _ => Ok(RemoteEffect::Indeterminate {
+                            reason: "multiple reviews carry the recorded body on the bound head"
+                                .into(),
+                        }),
+                    }
+                }
+            },
+            HostAction::ReplyToThread {
+                change,
+                thread_id,
+                marker,
+                body,
+            } => match self.client.read_thread(&intent.repository, thread_id) {
+                // A definite refusal of the thread read (invalid id,
+                // NOT_FOUND, ...) is the same verdict the guarded
+                // write's own thread check records: a failed receipt,
+                // never an indeterminate read that skips the attempt.
+                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
+                    reason: "thread read failed".into(),
+                }),
+                // A missing thread — or one belonging to another
+                // change — is a definite absence: the recorded effect
+                // cannot live there.
+                Ok(None) => Ok(RemoteEffect::Absent {
+                    reason: "reconciled: no such thread".into(),
+                }),
+                Ok(Some(thread)) if thread.change_id != change.change_request.as_str() => {
+                    Ok(RemoteEffect::Absent {
+                        reason: "reconciled: the thread does not belong to the change".into(),
+                    })
+                }
+                Ok(Some(thread)) => {
+                    let envelope = format!("<!-- {marker} -->");
+                    let marked: Vec<_> = thread
+                        .comments
+                        .iter()
+                        .filter(|comment| comment.body.contains(&envelope))
+                        .collect();
+                    match marked.as_slice() {
+                        [] if !thread.comments_complete => {
+                            if pending {
+                                // `pending` means never attempted (the
+                                // attempt mark is committed before any
+                                // write), so a truncated listing cannot
+                                // hide this intent's own reply; proceed
+                                // to the guarded write.
+                                Ok(RemoteEffect::Absent {
+                                    reason: "reconciled: no reply in the fetched comment page \
+                                             (pending; listing truncated)"
+                                        .into(),
+                                })
+                            } else {
+                                // An unknown intent's marker may lie
+                                // beyond the first page — never treat a
+                                // partial prefix as definitive absence.
+                                Ok(RemoteEffect::Indeterminate {
+                                    reason: "the thread comment listing is truncated".into(),
+                                })
+                            }
+                        }
+                        [] => Ok(RemoteEffect::Absent {
+                            reason: "reconciled: no reply carries the recorded marker".into(),
+                        }),
+                        [reply]
+                            if Self::logical_comment_body(&reply.body, marker) == body.as_str() =>
+                        {
+                            // Bind the host-reported author: a reply the
+                            // host attributes to somebody else (or cannot
+                            // attribute) must never settle this intent —
+                            // the receipt carries the observed actor so
+                            // the durable ingest records the #321
+                            // `reviewer_actor_mismatch` class.
+                            let Some(actor) = self.observed_actor(&reply.author) else {
+                                return Ok(RemoteEffect::Indeterminate {
+                                    reason: "the reply's author is not attributable".into(),
+                                });
+                            };
+                            let body_digest = sha256_hex(
+                                "reply-v1",
+                                &canonical_json(&serde_json::json!({
+                                    "body": Self::logical_comment_body(
+                                        &reply.body,
+                                        marker,
+                                    ),
+                                })),
+                            );
+                            Ok(RemoteEffect::Present {
+                                actor: Some(actor),
+                                fact: Box::new(NormalizedEffectFact::ReplyPosted {
+                                    change: change.clone(),
+                                    thread_id: thread_id.clone(),
+                                    marker: marker.clone(),
+                                    reply_id: reply.reply_id.clone(),
+                                    body_digest,
+                                }),
+                            })
+                        }
+                        [_] => Ok(RemoteEffect::Indeterminate {
+                            reason: "the recorded marker carries a different stored body".into(),
+                        }),
+                        _ => Ok(RemoteEffect::Indeterminate {
+                            reason: "multiple replies carry the recorded marker".into(),
+                        }),
+                    }
+                }
+            },
+            HostAction::ResolveThread {
+                change,
+                thread_id,
+                head,
+            } => match self.client.read_thread(&intent.repository, thread_id) {
+                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
+                    reason: "thread read failed".into(),
+                }),
+                Ok(Some(thread))
+                    if thread.change_id == change.change_request.as_str() && thread.resolved =>
+                {
+                    // Bind the host-reported resolver: a thread resolved
+                    // by another actor (or with no attributable resolver)
+                    // never settles this intent — the receipt carries the
+                    // observed actor so the durable ingest records the
+                    // #321 `reviewer_actor_mismatch` class.
+                    let Some(actor) = thread
+                        .resolved_by
+                        .as_deref()
+                        .and_then(|login| self.observed_actor(login))
+                    else {
+                        return Ok(RemoteEffect::Indeterminate {
+                            reason: "the thread resolver is not attributable".into(),
+                        });
+                    };
+                    match self.observed_head_relation(
+                        intent,
+                        change,
+                        head,
+                        "thread resolved but the bound head is not on the observed ancestry",
+                    )? {
+                        HeadRelation::Equal(observed) | HeadRelation::Ancestor(observed) => {
+                            let relation = if observed.object == head.object {
+                                RefRelation::Equal
+                            } else {
+                                RefRelation::Ancestor
+                            };
+                            Ok(RemoteEffect::Present {
+                                actor: Some(actor),
+                                fact: Box::new(NormalizedEffectFact::ThreadResolved {
+                                    change: change.clone(),
+                                    thread_id: thread_id.clone(),
+                                    target: DiffTarget {
+                                        change: change.clone(),
+                                        head: head.clone(),
+                                        base: None,
+                                        target_revision: None,
+                                    },
+                                    observed,
+                                    relation,
+                                }),
+                            })
+                        }
+                        HeadRelation::Indeterminate { reason } => {
+                            Ok(RemoteEffect::Indeterminate { reason })
+                        }
+                    }
+                }
+                Ok(Some(thread)) if thread.change_id != change.change_request.as_str() => {
+                    Ok(RemoteEffect::Absent {
+                        reason: "reconciled: the thread does not belong to the change".into(),
+                    })
+                }
+                Ok(None) => Ok(RemoteEffect::Absent {
+                    reason: "reconciled: no such thread".into(),
+                }),
+                Ok(_) => Ok(RemoteEffect::Absent {
+                    reason: "reconciled: the thread is not resolved".into(),
+                }),
+            },
+            HostAction::MarkReady {
+                change,
+                expected_head,
+            } => match self
+                .client
+                .read_pull(&intent.repository, &change.change_request)
+            {
+                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
+                    reason: "change-request read failed".into(),
+                }),
+                // Non-draft is the effect itself: a fresh read showing
+                // it settles from the read — the contract's "already
+                // ready" postcondition, no second write needed.
+                Ok(pull) => match pull.draft {
+                    Some(true) => Ok(RemoteEffect::Absent {
+                        reason: "reconciled: the change is still a draft".into(),
+                    }),
+                    Some(false) => {
+                        // Bind the host-reported ready attribution when
+                        // the transport exposes one: a change marked ready
+                        // by a foreign actor must not settle this intent
+                        // `applied` with `authenticated_actor: None`.
+                        let ready_actor = match self
+                            .client
+                            .pull_ready_actor(&intent.repository, &change.change_request)
+                        {
+                            Ok(ReadyAttribution::Actor(login)) => {
+                                let Some(actor) = self.observed_actor(&login) else {
+                                    return Ok(RemoteEffect::Indeterminate {
+                                        reason: "the ready actor is not attributable".into(),
+                                    });
+                                };
+                                Some(actor)
+                            }
+                            // No ready transition (pull created non-draft):
+                            // the postcondition holds with no attributed
+                            // actor, matching the existing already-ready
+                            // reconcile contract.
+                            Ok(ReadyAttribution::NoTransition) => None,
+                            Ok(ReadyAttribution::Unattributable) => {
+                                return Ok(RemoteEffect::Indeterminate {
+                                    reason: "the ready actor is not attributable".into(),
+                                });
+                            }
+                            Err(ApiError::Refused { reason }) => {
+                                return Ok(RemoteEffect::Refused { reason });
+                            }
+                            Err(ApiError::Unknown { .. }) => {
+                                return Ok(RemoteEffect::Indeterminate {
+                                    reason: "ready attribution read failed".into(),
+                                });
+                            }
+                        };
+                        match self.observed_head_relation(
+                            intent,
+                            change,
+                            expected_head,
+                            "ready but the bound head is not on the observed ancestry",
+                        )? {
+                            HeadRelation::Equal(observed) | HeadRelation::Ancestor(observed) => {
+                                let relation = if observed.object == expected_head.object {
+                                    RefRelation::Equal
+                                } else {
+                                    RefRelation::Ancestor
+                                };
+                                Ok(RemoteEffect::Present {
+                                    actor: ready_actor,
+                                    fact: Box::new(NormalizedEffectFact::ReadyObserved {
+                                        change: change.clone(),
+                                        head: expected_head.clone(),
+                                        observed,
+                                        relation,
+                                    }),
+                                })
+                            }
+                            HeadRelation::Indeterminate { reason } => {
+                                Ok(RemoteEffect::Indeterminate { reason })
+                            }
+                        }
+                    }
+                    None => Ok(RemoteEffect::Indeterminate {
+                        reason: "the transport cannot report the draft state".into(),
+                    }),
+                },
+            },
         }
     }
 
@@ -3771,14 +4262,20 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 })
             })
         });
+        let result_as = |authenticated_actor: Option<HostActorRef>,
+                         action_id: String,
+                         status: HostActionStatus,
+                         effects: Vec<NormalizedEffectFact>| {
+            ObservationFact::HostActionResult {
+                action_id,
+                authenticated_actor,
+                status,
+                effects,
+            }
+        };
         let result =
             |action_id: String, status: HostActionStatus, effects: Vec<NormalizedEffectFact>| {
-                ObservationFact::HostActionResult {
-                    action_id,
-                    authenticated_actor: authenticated_actor.clone(),
-                    status,
-                    effects,
-                }
+                result_as(authenticated_actor.clone(), action_id, status, effects)
             };
 
         // Reconcile-before-write: an intent whose effect the remote
@@ -3787,20 +4284,38 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // discover whether it happened. An indeterminate read keeps
         // the intent outstanding rather than authorizing a second
         // write; only a definitive absence proceeds to the guarded
-        // write below. The read never authenticates an actor, so the
-        // receipt carries `authenticated_actor: None` — the same
-        // record `reconcile_outstanding` writes.
+        // write below. A read that exposes the effect's actor (the
+        // review-lane author) authenticates the receipt with it: a
+        // foreign-attributed effect is recorded as an actor mismatch
+        // and never settles `applied`.
         match self.observe_effect(store, &intent)? {
-            RemoteEffect::Present { fact } => {
+            RemoteEffect::Present { actor, fact } => {
                 self.ingest(
                     store,
                     config,
                     obs(ObservationFact::HostActionResult {
                         action_id: intent.action_id.clone(),
-                        authenticated_actor: None,
+                        authenticated_actor: actor,
                         status: HostActionStatus::Applied,
                         effects: vec![*fact],
                     }),
+                    now,
+                )?;
+                return Ok(AttemptOutcome::Attempted);
+            }
+            RemoteEffect::Refused { reason } => {
+                // A definite refusal of the precondition read is the
+                // promised failed receipt, exactly like the lower
+                // per-action `Err(ApiError::Refused)` branch — never an
+                // indeterminate skip that hides it.
+                self.ingest(
+                    store,
+                    config,
+                    obs(result(
+                        intent.action_id,
+                        HostActionStatus::Failed { reason },
+                        vec![],
+                    )),
                     now,
                 )?;
                 return Ok(AttemptOutcome::Attempted);
@@ -4628,13 +5143,754 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     }
                 }
             }
-            // Gated by the declared-set check above; kept exhaustive
-            // without a second, different claim about these
-            // operations.
-            HostAction::PublishReviewFeedback { .. }
-            | HostAction::ReplyToThread { .. }
-            | HostAction::ResolveThread { .. }
-            | HostAction::MarkReady { .. } => {}
+            HostAction::PublishReviewFeedback { change, head, body } => {
+                // Same immediate head re-read as the comment write:
+                // the review binds the revision it was posted against,
+                // so a moved head aborts before the write lands on a
+                // different revision than the receipt attests.
+                let fresh = match self
+                    .client
+                    .read_pull(&intent.repository, &change.change_request)
+                {
+                    Ok(pull) => pull,
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                };
+                if fresh.head_sha != head.object {
+                    self.ingest(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id,
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    let observed =
+                        CommitRevision::new(intent.repository.clone(), fresh.head_sha.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.ingest(
+                        store,
+                        config,
+                        obs(ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head: observed,
+                        }),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                match self.client.publish_review(
+                    &intent.repository,
+                    &change.change_request,
+                    &head.object,
+                    body,
+                ) {
+                    Ok(review) if review.commit_sha != head.object => {
+                        // The host bound the review to a different
+                        // revision than the guarded head — the effect
+                        // cannot be claimed as this intent's.
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown {
+                                    reason: "the host bound the review to a different revision"
+                                        .into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Ok(review) if review.body != *body => {
+                        // A normalized, mutated or missing response
+                        // body is not this intent's recorded payload —
+                        // never settle `applied` from it.
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown {
+                                    reason: "the review response body does not match the recorded payload"
+                                        .into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Ok(review) => {
+                        let Some(actor) = self.observed_actor(&review.author) else {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(result(
+                                    intent.action_id,
+                                    HostActionStatus::Unknown {
+                                        reason: "the review author is not attributable".into(),
+                                    },
+                                    vec![],
+                                )),
+                                now,
+                            )?;
+                            return Ok(AttemptOutcome::Attempted);
+                        };
+                        self.applied.push(format!(
+                            "publish_review_feedback:{}:{}",
+                            intent.repository, change.change_request
+                        ));
+                        // The digest covers the stored body verified
+                        // against the recorded payload.
+                        let body_digest = sha256_hex(
+                            "review-v1",
+                            &canonical_json(&serde_json::json!({
+                                "body": review.body,
+                            })),
+                        );
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result_as(
+                                Some(actor),
+                                intent.action_id,
+                                HostActionStatus::Applied,
+                                vec![NormalizedEffectFact::ReviewPublished {
+                                    change: change.clone(),
+                                    review_id: review.review_id,
+                                    head: head.clone(),
+                                    body_digest,
+                                }],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
+            HostAction::ReplyToThread {
+                change,
+                thread_id,
+                marker,
+                body,
+            } => {
+                // The thread must exist and belong to the recorded
+                // change — replying on a foreign or absent thread is a
+                // definite refusal, never a misplaced write. The
+                // ownership read carries no comment page, so a long
+                // thread's truncated listing never blocks the reply.
+                match self.client.read_thread_owner(&intent.repository, thread_id) {
+                    Ok(Some(owner)) if owner.change_id == change.change_request.as_str() => {}
+                    Ok(_) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed {
+                                    reason: "unknown thread".into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                match self
+                    .client
+                    .reply_on_thread(&intent.repository, thread_id, marker, body)
+                {
+                    Ok(reply)
+                        if !reply.body.ends_with(&format!("\n\n<!-- {marker} -->"))
+                            || Self::logical_comment_body(&reply.body, marker) != body.as_str() =>
+                    {
+                        // A normalized, mutated or missing stored body
+                        // (or a reply without the marker envelope) is
+                        // not this intent's recorded payload.
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown {
+                                    reason: "the reply response body does not match the recorded payload"
+                                        .into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Ok(reply) => {
+                        let Some(actor) = self.observed_actor(&reply.author) else {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(result(
+                                    intent.action_id,
+                                    HostActionStatus::Unknown {
+                                        reason: "the reply author is not attributable".into(),
+                                    },
+                                    vec![],
+                                )),
+                                now,
+                            )?;
+                            return Ok(AttemptOutcome::Attempted);
+                        };
+                        self.applied
+                            .push(format!("thread_reply:{}:{}", intent.repository, thread_id));
+                        // The receipt cites the remote-issued reply
+                        // identity on the exact thread; the digest
+                        // covers the logical body the marker envelope
+                        // decorates.
+                        let body_digest = sha256_hex(
+                            "reply-v1",
+                            &canonical_json(&serde_json::json!({
+                                "body": Self::logical_comment_body(&reply.body, marker),
+                            })),
+                        );
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result_as(
+                                Some(actor),
+                                intent.action_id,
+                                HostActionStatus::Applied,
+                                vec![NormalizedEffectFact::ReplyPosted {
+                                    change: change.clone(),
+                                    thread_id: thread_id.clone(),
+                                    marker: marker.clone(),
+                                    reply_id: reply.reply_id,
+                                    body_digest,
+                                }],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
+            HostAction::ResolveThread {
+                change,
+                thread_id,
+                head,
+            } => {
+                // Same belongs check as `thread_reply` — resolving a
+                // foreign or absent thread is a definite refusal. Uses
+                // the comment-free ownership read so a long thread's
+                // truncated comment page never blocks the resolve.
+                match self.client.read_thread_owner(&intent.repository, thread_id) {
+                    Ok(Some(owner)) if owner.change_id == change.change_request.as_str() => {}
+                    Ok(_) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed {
+                                    reason: "unknown thread".into(),
+                                },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                }
+                // The resolution is bound to the head the thread's
+                // findings were examined at: a moved head aborts
+                // before the write.
+                let fresh = match self
+                    .client
+                    .read_pull(&intent.repository, &change.change_request)
+                {
+                    Ok(pull) => pull,
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                };
+                if fresh.head_sha != head.object {
+                    self.ingest(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id,
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    let observed =
+                        CommitRevision::new(intent.repository.clone(), fresh.head_sha.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.ingest(
+                        store,
+                        config,
+                        obs(ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head: observed,
+                        }),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                match self.client.resolve_thread(&intent.repository, thread_id) {
+                    Ok(()) => {
+                        // Read-back: the receipt reports the thread
+                        // state and head a fresh read observes — a
+                        // racing actor may move the change across the
+                        // write/read gap. The resolver attribution
+                        // comes from the host-reported `resolvedBy`,
+                        // never the local viewer credential.
+                        let thread = self
+                            .client
+                            .read_thread(&intent.repository, thread_id)
+                            .ok()
+                            .flatten();
+                        let resolved = thread.as_ref().is_some_and(|thread| thread.resolved);
+                        let resolved_by = thread
+                            .as_ref()
+                            .and_then(|thread| thread.resolved_by.as_deref())
+                            .and_then(|login| self.observed_actor(login));
+                        let had_resolver = resolved_by.is_some();
+                        let observed_head = self
+                            .client
+                            .read_pull(&intent.repository, &change.change_request)
+                            .ok()
+                            .map(|pull| pull.head_sha);
+                        match (resolved, resolved_by, observed_head) {
+                            (true, Some(actor), Some(object)) => {
+                                self.applied.push(format!(
+                                    "resolve_thread:{}:{}",
+                                    intent.repository, thread_id
+                                ));
+                                let observed =
+                                    CommitRevision::new(intent.repository.clone(), object.clone())
+                                        .map_err(|detail| StoreError::Internal { detail })?;
+                                let relation = if object == head.object {
+                                    RefRelation::Equal
+                                } else {
+                                    match self.client.contains_revision(
+                                        &intent.repository,
+                                        &head.object,
+                                        &object,
+                                    ) {
+                                        Ok(true) => RefRelation::Ancestor,
+                                        Ok(false) => RefRelation::Diverged,
+                                        Err(_) => {
+                                            self.ingest(
+                                                store,
+                                                config,
+                                                obs(result(
+                                                    intent.action_id,
+                                                    HostActionStatus::Unknown {
+                                                        reason: "ancestry read failed".into(),
+                                                    },
+                                                    vec![],
+                                                )),
+                                                now,
+                                            )?;
+                                            return Ok(AttemptOutcome::Attempted);
+                                        }
+                                    }
+                                };
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result_as(
+                                        Some(actor),
+                                        intent.action_id,
+                                        HostActionStatus::Applied,
+                                        vec![NormalizedEffectFact::ThreadResolved {
+                                            change: change.clone(),
+                                            thread_id: thread_id.clone(),
+                                            target: DiffTarget {
+                                                change: change.clone(),
+                                                head: head.clone(),
+                                                base: None,
+                                                target_revision: None,
+                                            },
+                                            observed,
+                                            relation,
+                                        }],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                            // The write may have been undone by a
+                            // racing actor, or the resolver is not
+                            // host-attributed: unknown, never a
+                            // fabricated resolve.
+                            _ => {
+                                let reason = if resolved && !had_resolver {
+                                    "the thread resolver is not attributable"
+                                } else {
+                                    "thread not resolved at read-back"
+                                };
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Unknown {
+                                            reason: reason.into(),
+                                        },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                        }
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
+            HostAction::MarkReady {
+                change,
+                expected_head,
+            } => {
+                // The ready write is bound to the exact head the
+                // intent recorded — a moved head aborts before the
+                // write.
+                let fresh = match self
+                    .client
+                    .read_pull(&intent.repository, &change.change_request)
+                {
+                    Ok(pull) => pull,
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id.clone(),
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                        return Ok(AttemptOutcome::Attempted);
+                    }
+                    Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                };
+                if fresh.head_sha != expected_head.object {
+                    self.ingest(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id,
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                    let observed =
+                        CommitRevision::new(intent.repository.clone(), fresh.head_sha.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.ingest(
+                        store,
+                        config,
+                        obs(ObservationFact::ChangeHead {
+                            change: change.clone(),
+                            head: observed,
+                        }),
+                        now,
+                    )?;
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                    == IntentWriteGate::Resolve
+                {
+                    return Ok(AttemptOutcome::Attempted);
+                }
+                match self
+                    .client
+                    .mark_pull_ready(&intent.repository, &change.change_request)
+                {
+                    Ok(()) => {
+                        // Read-back: the ready state and head a fresh
+                        // read observes — not the attempted values.
+                        let observed = self
+                            .client
+                            .read_pull(&intent.repository, &change.change_request)
+                            .ok();
+                        match observed {
+                            Some(pull) if pull.draft == Some(false) => {
+                                // The ready attribution comes from the
+                                // host-reported ready transition, never
+                                // the local viewer credential.
+                                let ready_actor = match self
+                                    .client
+                                    .pull_ready_actor(&intent.repository, &change.change_request)
+                                {
+                                    Ok(ReadyAttribution::Actor(login)) => {
+                                        self.observed_actor(&login)
+                                    }
+                                    Ok(
+                                        ReadyAttribution::NoTransition
+                                        | ReadyAttribution::Unattributable,
+                                    )
+                                    | Err(_) => None,
+                                };
+                                let Some(actor) = ready_actor else {
+                                    self.ingest(
+                                        store,
+                                        config,
+                                        obs(result(
+                                            intent.action_id,
+                                            HostActionStatus::Unknown {
+                                                reason: "the ready actor is not attributable"
+                                                    .into(),
+                                            },
+                                            vec![],
+                                        )),
+                                        now,
+                                    )?;
+                                    return Ok(AttemptOutcome::Attempted);
+                                };
+                                self.applied.push(format!(
+                                    "mark_ready:{}:{}",
+                                    intent.repository, change.change_request
+                                ));
+                                let observed_revision = CommitRevision::new(
+                                    intent.repository.clone(),
+                                    pull.head_sha.clone(),
+                                )
+                                .map_err(|detail| StoreError::Internal { detail })?;
+                                let relation = if pull.head_sha == expected_head.object {
+                                    RefRelation::Equal
+                                } else {
+                                    match self.client.contains_revision(
+                                        &intent.repository,
+                                        &expected_head.object,
+                                        &pull.head_sha,
+                                    ) {
+                                        Ok(true) => RefRelation::Ancestor,
+                                        Ok(false) => RefRelation::Diverged,
+                                        Err(_) => {
+                                            self.ingest(
+                                                store,
+                                                config,
+                                                obs(result(
+                                                    intent.action_id,
+                                                    HostActionStatus::Unknown {
+                                                        reason: "ancestry read failed".into(),
+                                                    },
+                                                    vec![],
+                                                )),
+                                                now,
+                                            )?;
+                                            return Ok(AttemptOutcome::Attempted);
+                                        }
+                                    }
+                                };
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result_as(
+                                        Some(actor),
+                                        intent.action_id,
+                                        HostActionStatus::Applied,
+                                        vec![NormalizedEffectFact::ReadyObserved {
+                                            change: change.clone(),
+                                            head: expected_head.clone(),
+                                            observed: observed_revision,
+                                            relation,
+                                        }],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                            // The write may have been undone by a
+                            // racing actor, or the transport cannot
+                            // report the draft bit — unknown, never a
+                            // fabricated ready verdict.
+                            _ => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Unknown {
+                                            reason: "ready state not observed at read-back".into(),
+                                        },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                            }
+                        }
+                    }
+                    Err(ApiError::Refused { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Failed { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                    Err(ApiError::Unknown { reason }) => {
+                        self.ingest(
+                            store,
+                            config,
+                            obs(result(
+                                intent.action_id,
+                                HostActionStatus::Unknown { reason },
+                                vec![],
+                            )),
+                            now,
+                        )?;
+                    }
+                }
+            }
         }
         Ok(AttemptOutcome::Attempted)
     }
@@ -4724,24 +5980,46 @@ fn review_fact_token(completeness: &Completeness, occurrences: &[OccurrenceInput
 
 /// What one read-only comparison of an intent's recorded effect
 /// against the remote establishes — the tri-state every reconcile
-/// verdict and every pre-write check reduces to. Unlike the
-/// fixture's counterpart, the production read never authenticates
-/// an actor: receipts built from it carry
-/// `authenticated_actor: None`, exactly like
-/// [`GitHubAdapter::reconcile_outstanding`].
+/// verdict and every pre-write check reduces to. `Present` carries
+/// the host-reported attribution when the remote exposes one (the
+/// review-lane author), so a receipt built from the read authenticates
+/// the observed actor and the durable ingest can record an actor
+/// mismatch instead of adopting a foreign effect.
 enum RemoteEffect {
     /// The remote shows the effect the intent recorded, with the
-    /// normalized fact a receipt reports.
-    Present { fact: Box<NormalizedEffectFact> },
+    /// normalized fact a receipt reports and the host-reported actor
+    /// when the remote exposes an attribution for the effect.
+    Present {
+        actor: Option<HostActorRef>,
+        fact: Box<NormalizedEffectFact>,
+    },
     /// The remote definitively shows the effect did not land;
     /// `reason` is the `failed` receipt text an `unknown` intent
     /// settles with. A `pending` intent treats absence as
     /// "possibly never attempted" and proceeds to the guarded
     /// write instead.
     Absent { reason: String },
+    /// The read itself was definitively refused by the host (a typed
+    /// `ApiError::Refused`: invalid/unknown thread, NOT_FOUND, ...).
+    /// That is a terminal `failed` verdict, not an outage: the lower
+    /// per-action refusal branches would record exactly this receipt,
+    /// so the pre-write check must not swallow it as indeterminate.
+    Refused { reason: String },
     /// The read establishes neither presence nor absence — the
     /// intent stays outstanding rather than authorizing a blind
     /// second write.
+    Indeterminate { reason: String },
+}
+
+/// The relation one observed change head carries to an intent's
+/// bound head — the fact-side answer `ThreadResolved` and
+/// `ReadyObserved` receipts report.
+enum HeadRelation {
+    /// The observed head is the bound head.
+    Equal(CommitRevision),
+    /// The observed head descends from the bound head.
+    Ancestor(CommitRevision),
+    /// The reads cannot establish a relation the receipt may report.
     Indeterminate { reason: String },
 }
 
@@ -4892,43 +6170,98 @@ fn attribute_change(
 
 /// The permission bit a capability's `authorization` reads: the
 /// write-class capabilities need `push`, the read-class need `pull` —
-/// the repository permission model's coarse split.
+/// the repository permission model's coarse split. The class is
+/// derived from [`capability_permission_requirement`] so the two
+/// vocabularies can never drift: a capability whose App-permission
+/// requirement is `Write` or above is write-class.
 pub(crate) fn capability_needs_write(capability: &HostCapability) -> bool {
-    matches!(
-        capability,
-        HostCapability::PushRef
-            | HostCapability::ChangeRequestCreate
-            | HostCapability::ChangeRequestUpdate
-            | HostCapability::CommentWrite
-            | HostCapability::ChecksWrite
-            | HostCapability::InlineComment
-            | HostCapability::ReviewFeedback
-            | HostCapability::Approve
-            | HostCapability::RequestChanges
-            | HostCapability::ThreadReply
-            | HostCapability::ThreadResolve
-            | HostCapability::MarkReady
-    )
+    capability_permission_requirement(capability).1 >= AccessLevel::Write
+}
+
+/// The GitHub App permission domain and level an installation token
+/// must hold to grant `capability` (#836). The collaborator
+/// permission model collapses writes into `push`; the App model is
+/// per-domain, so every capability names the domain its operations
+/// need. `metadata` is never a requirement — the repository read that
+/// establishes scope already proves it, and GitHub grants it to every
+/// installation.
+pub(crate) fn capability_permission_requirement(
+    capability: &HostCapability,
+) -> (&'static str, AccessLevel) {
+    match capability {
+        HostCapability::RepositoryRead => ("contents", AccessLevel::Read),
+        HostCapability::RepositoryReadMetadata => ("metadata", AccessLevel::Read),
+        HostCapability::PullRead => ("pull_requests", AccessLevel::Read),
+        HostCapability::BranchRead => ("contents", AccessLevel::Read),
+        HostCapability::PushRef => ("contents", AccessLevel::Write),
+        HostCapability::ChangeRequestCreate => ("pull_requests", AccessLevel::Write),
+        HostCapability::ChangeRequestUpdate => ("pull_requests", AccessLevel::Write),
+        HostCapability::ChangeRequestRead => ("pull_requests", AccessLevel::Read),
+        HostCapability::ChangeRequestList => ("pull_requests", AccessLevel::Read),
+        HostCapability::ReviewRead => ("pull_requests", AccessLevel::Read),
+        HostCapability::ReviewFindingsRead => ("pull_requests", AccessLevel::Read),
+        // Pull-request conversation comments live on the issues API;
+        // review threads and review verdicts live on pull_requests.
+        HostCapability::CommentWrite => ("issues", AccessLevel::Write),
+        HostCapability::CommentRead => ("issues", AccessLevel::Read),
+        HostCapability::ThreadResolve => ("pull_requests", AccessLevel::Write),
+        HostCapability::IssueRead => ("issues", AccessLevel::Read),
+        HostCapability::IssueList => ("issues", AccessLevel::Read),
+        HostCapability::ChecksRead => ("checks", AccessLevel::Read),
+        HostCapability::ChecksWrite => ("checks", AccessLevel::Write),
+        HostCapability::InlineComment => ("pull_requests", AccessLevel::Write),
+        HostCapability::ReviewFeedback => ("pull_requests", AccessLevel::Write),
+        HostCapability::Approve => ("pull_requests", AccessLevel::Write),
+        HostCapability::RequestChanges => ("pull_requests", AccessLevel::Write),
+        HostCapability::ThreadReply => ("pull_requests", AccessLevel::Write),
+        HostCapability::MarkReady => ("pull_requests", AccessLevel::Write),
+    }
+}
+
+/// Whether the permission read grants `capability`: `Some(bool)` is a
+/// definitive answer, `None` is unproven — an installation credential
+/// with no grant assertion, or a capability the evidence cannot map.
+/// Callers report `None` as `unknown`, never as a guessed grant.
+pub(crate) fn capability_grant(
+    capability: &HostCapability,
+    permissions: &RepositoryPermissions,
+) -> Option<bool> {
+    match &permissions.evidence {
+        PermissionEvidence::Collaborator => Some(if capability_needs_write(capability) {
+            permissions.push
+        } else {
+            permissions.pull
+        }),
+        PermissionEvidence::InstallationUnproven => None,
+        PermissionEvidence::Installation(domains) => {
+            let (domain, level) = capability_permission_requirement(capability);
+            // `metadata` is implicit: GitHub grants it to every
+            // installation and the repository read that produced this
+            // evidence already proved it live.
+            if domain == "metadata" {
+                return Some(true);
+            }
+            // A domain the assertion does not name is a definitive
+            // absence — the mint's map is the token's whole grant
+            // set, so missing means denied, never unknown.
+            Some(domains.get(domain).is_some_and(|held| *held >= level))
+        }
+    }
 }
 
 /// One entry's authorization state: `unknown` when the permission
-/// read could not confirm the bits — unconfirmed is never granted.
+/// read could not confirm the grant — unconfirmed is never granted.
 fn capability_authorization(
     capability: HostCapability,
-    permissions: Option<RepositoryPermissions>,
+    permissions: Option<&RepositoryPermissions>,
 ) -> CapabilityState {
     let Some(permissions) = permissions else {
         return CapabilityState::Unknown;
     };
-    let granted = if capability_needs_write(&capability) {
-        permissions.push
-    } else {
-        permissions.pull
-    };
-    if granted {
-        CapabilityState::Authorized
-    } else {
-        CapabilityState::Denied
+    match capability_grant(&capability, permissions) {
+        Some(true) => CapabilityState::Authorized,
+        Some(false) => CapabilityState::Denied,
+        None => CapabilityState::Unknown,
     }
 }
 
