@@ -11354,17 +11354,24 @@ fn render_verification_line(argv: &[String]) -> String {
     if command.trim().is_empty() {
         return "- (empty command)".to_string();
     }
-    // Shrink the raw command text until its rendered code span fits the
-    // per-item bound: the fence length depends on the longest backtick
-    // run in the text, so a fixed raw cap is not enough.
-    let mut budget = MAX_BODY_ITEM_BYTES / 2;
+    // Start from the full per-item budget and shrink only when the
+    // rendered span (whose fence length depends on the longest backtick
+    // run) overflows, so commands that fit are never truncated early.
+    let mut budget = MAX_BODY_ITEM_BYTES;
     loop {
         let (bounded, _) = truncate_body_bytes(&command, budget);
         let line = format!("- {}", markdown_code_span(&bounded));
-        if line.len() <= MAX_BODY_ITEM_BYTES || budget <= 2 {
+        if line.len() <= MAX_BODY_ITEM_BYTES {
             return line;
         }
-        budget = (budget / 2).max(2);
+        let excess = line.len() - MAX_BODY_ITEM_BYTES;
+        if budget <= excess + 2 {
+            // Pathological backtick runs: fall back to the shortest
+            // renderable span rather than looping forever.
+            let (bounded, _) = truncate_body_bytes(&command, 2);
+            return format!("- {}", markdown_code_span(&bounded));
+        }
+        budget -= excess + 1;
     }
 }
 
@@ -15761,6 +15768,13 @@ mod lifecycle_tests {
             "- `a b`"
         );
         assert_eq!(render_verification_line(&[]), "- (empty command)");
+        let mid_command = "m".repeat(200);
+        let mid = render_verification_line(std::slice::from_ref(&mid_command));
+        assert!(
+            mid.contains(&mid_command) && !mid.contains('…'),
+            "a fitting command is never truncated: {mid}"
+        );
+        assert!(mid.len() <= MAX_BODY_ITEM_BYTES);
         let backticks = "`".repeat(400);
         let fenced = render_verification_line(&[backticks]);
         assert!(fenced.len() <= MAX_BODY_ITEM_BYTES);
