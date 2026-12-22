@@ -278,6 +278,22 @@ pub struct RemoteReviewThread {
     /// The thread's comments in the host's order — the marker scan a
     /// lost reply response reconciles against.
     pub comments: Vec<RemoteThreadComment>,
+    /// Whether `comments` is the thread's complete comment listing.
+    /// `false` means the host truncated the page: a marker scan must
+    /// not treat a missing marker as a definite absence.
+    pub comments_complete: bool,
+}
+
+/// The ownership identity of one review thread — the lightweight read
+/// an existence/ownership pre-check needs without fetching the comment
+/// page (a long thread's truncated comments must not block a reply or
+/// resolve).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteThreadOwner {
+    /// The host's stable thread identity — GraphQL node id on GitHub.
+    pub thread_id: String,
+    /// The stable change-request identity the thread belongs to.
+    pub change_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -477,6 +493,24 @@ pub trait GitHubApi {
         repository: &RepositoryRef,
         thread_id: &str,
     ) -> Result<Option<RemoteReviewThread>, ApiError>;
+
+    /// Read only the thread's ownership identity — its stable thread id
+    /// and owning change request, bound to `repository` — without
+    /// fetching the comment page. Existence/ownership pre-checks use
+    /// this so a long thread's truncated comment listing never blocks a
+    /// reply or resolve. `Ok(None)` is definite absence.
+    fn read_thread_owner(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<Option<RemoteThreadOwner>, ApiError> {
+        Ok(self
+            .read_thread(repository, thread_id)?
+            .map(|thread| RemoteThreadOwner {
+                thread_id: thread.thread_id,
+                change_id: thread.change_id,
+            }))
+    }
 
     /// Post one reply carrying `marker` on the identified thread —
     /// the write half of `thread_reply`. The returned comment is the

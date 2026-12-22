@@ -2201,12 +2201,73 @@ fi
         None,
         "a non-thread node is a definite absence, never our thread"
     );
+    let truncated = api
+        .read_thread(&repo, "th-truncated")
+        .unwrap()
+        .expect("a truncated thread still reports its identity and state");
+    assert!(
+        !truncated.comments_complete,
+        "the truncated comment listing is flagged incomplete"
+    );
+    assert!(truncated.resolved);
+    assert!(
+        truncated.comments.is_empty(),
+        "the truncated listing is never presented as the whole thread"
+    );
+}
+
+/// `read_thread_owner` returns only the thread's owning change
+/// identity, bound to the named repository and without fetching the
+/// comment page — a long thread's truncated listing cannot block it.
+#[test]
+fn read_thread_owner_reads_change_identity_without_comments() {
+    let dir = tempdir("thread-owner");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+if echo "$@" | grep -q 'id=th-live'; then
+  printf '%s\n' '{"data":{"node":{"id":"PRRT_1","pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}}}}}'
+elif echo "$@" | grep -q 'id=th-foreign'; then
+  printf '%s\n' '{"data":{"node":{"id":"PRRT_9","pullRequest":{"id":"PR_node_9","repository":{"owner":{"login":"other"},"name":"repo"}}}}}'
+elif echo "$@" | grep -q 'id=th-pages'; then
+  printf '%s\n' '{"data":{"node":{"id":"PRRT_1","pullRequest":{"id":"PR_node_1","repository":{"owner":{"login":"owner"},"name":"repo"}}}}}'
+else
+  echo '{"data":{"node":null}}'
+fi
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let repo = repository();
+    let owner = api
+        .read_thread_owner(&repo, "th-live")
+        .unwrap()
+        .expect("the ownership read resolves");
+    assert_eq!(owner.thread_id, "PRRT_1");
+    assert_eq!(owner.change_id, "PR_node_1");
+    assert!(
+        !calls(&dir).contains("comments(first"),
+        "the ownership read never fetches the comment page: {}",
+        calls(&dir)
+    );
+    assert_eq!(
+        api.read_thread_owner(&repo, "th-pages")
+            .unwrap()
+            .unwrap()
+            .change_id,
+        "PR_node_1"
+    );
+    assert_eq!(
+        api.read_thread_owner(&repo, "th-absent").unwrap(),
+        None,
+        "an absent node is definite absence"
+    );
     assert!(
         matches!(
-            api.read_thread(&repo, "th-truncated"),
-            Err(ApiError::Unknown { .. })
+            api.read_thread_owner(&repo, "th-foreign"),
+            Err(ApiError::Refused { .. })
         ),
-        "a truncated comment page is indeterminate, never a partial prefix"
+        "a foreign-repository node is refused"
     );
 }
 
@@ -2229,6 +2290,8 @@ case "$mode" in
   forbidden-in-message) echo 'gh: upstream said FORBIDDEN while retrying (INTERNAL)' >&2; exit 1 ;;
   not-found-in-message) echo 'gh: could not find NOT_FOUND cache entry (RATE_LIMITED)' >&2; exit 1 ;;
   internal) echo '{"errors":[{"type":"INTERNAL","message":"boom"}]}' ; exit 1 ;;
+  untyped-success) echo '{"errors":[{"message":"boom"}]}' ; exit 0 ;;
+  untyped-failure) echo '{"errors":[{"message":"boom"}]}' ; exit 1 ;;
   lost) echo 'gh: connection reset by peer' >&2; exit 1 ;;
 esac
 "#,
@@ -2277,6 +2340,22 @@ esac
             Err(ApiError::Unknown { .. })
         ),
         "a transient type is unknown — the effect cannot be ruled out"
+    );
+    fs::write(dir.join("mode.txt"), "untyped-success").unwrap();
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-1"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a typed-less errors body on a success exit is unclassifiable, never Ok"
+    );
+    fs::write(dir.join("mode.txt"), "untyped-failure").unwrap();
+    assert!(
+        matches!(
+            api.read_thread(&repo, "th-1"),
+            Err(ApiError::Unknown { .. })
+        ),
+        "a typed-less errors body on a failed exit is unknown, never Ok"
     );
     fs::write(dir.join("mode.txt"), "lost").unwrap();
     assert!(

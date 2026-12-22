@@ -232,6 +232,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             && intent.effects[0] == *fact
     }
 
+    /// Whether a recorded unknown reason is a durable verdict class an
+    /// indeterminate or refused read must never overwrite: the
+    /// attribution mismatch classes, an unverifiable actor, or a
+    /// recorded read refusal. Alternating attribution/refusal/
+    /// indeterminate reads must not flip-flop the status or defeat the
+    /// duplicate-receipt guards.
+    fn protected_unknown_reason(intent: &HostActionIntent, reason: &str) -> bool {
+        reason.starts_with("read refused:")
+            || reason == reviewer_actor_mismatch_reason(intent)
+            || reason == "actor_unverifiable"
+    }
+
     /// The adapter-boundary credential gate — the same binding the
     /// fixture's book performs: the intent's recorded role binding
     /// resolves its credential slot at use time and the resolved value
@@ -753,11 +765,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         HostActionStatus::Unknown { reason } => Some(reason.as_str()),
                         _ => None,
                     };
-                    let protected = recorded_reason.is_some_and(|recorded| {
-                        recorded.starts_with("read refused:")
-                            || recorded == reviewer_actor_mismatch_reason(&intent)
-                            || recorded == "actor_unverifiable"
-                    });
+                    let protected = recorded_reason
+                        .is_some_and(|recorded| Self::protected_unknown_reason(&intent, recorded));
                     if recorded_reason.is_some() && !protected {
                         self.ingest(
                             store,
@@ -770,10 +779,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 RemoteEffect::Indeterminate { reason } => {
                     // Update the record when the read's explanation
                     // moved; an unchanged reason needs no new receipt,
-                    // and a `pending` intent stays untouched — the
-                    // write drain's pre-write read records `unknown`.
+                    // a `pending` intent stays untouched — the write
+                    // drain's pre-write read records `unknown` — and a
+                    // durable attribution/refusal class is never
+                    // overwritten (alternating mismatch/indeterminate
+                    // reads would grow the log and lose the class).
                     if let HostActionStatus::Unknown { reason: recorded } = &intent.status
                         && recorded != &reason
+                        && !Self::protected_unknown_reason(&intent, recorded)
                     {
                         self.ingest(
                             store,
@@ -3906,6 +3919,27 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         .filter(|comment| comment.body.contains(&envelope))
                         .collect();
                     match marked.as_slice() {
+                        [] if !thread.comments_complete => {
+                            if pending {
+                                // `pending` means never attempted (the
+                                // attempt mark is committed before any
+                                // write), so a truncated listing cannot
+                                // hide this intent's own reply; proceed
+                                // to the guarded write.
+                                Ok(RemoteEffect::Absent {
+                                    reason: "reconciled: no reply in the fetched comment page \
+                                             (pending; listing truncated)"
+                                        .into(),
+                                })
+                            } else {
+                                // An unknown intent's marker may lie
+                                // beyond the first page — never treat a
+                                // partial prefix as definitive absence.
+                                Ok(RemoteEffect::Indeterminate {
+                                    reason: "the thread comment listing is truncated".into(),
+                                })
+                            }
+                        }
                         [] => Ok(RemoteEffect::Absent {
                             reason: "reconciled: no reply carries the recorded marker".into(),
                         }),
@@ -5244,9 +5278,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             } => {
                 // The thread must exist and belong to the recorded
                 // change — replying on a foreign or absent thread is a
-                // definite refusal, never a misplaced write.
-                match self.client.read_thread(&intent.repository, thread_id) {
-                    Ok(Some(thread)) if thread.change_id == change.change_request.as_str() => {}
+                // definite refusal, never a misplaced write. The
+                // ownership read carries no comment page, so a long
+                // thread's truncated listing never blocks the reply.
+                match self.client.read_thread_owner(&intent.repository, thread_id) {
+                    Ok(Some(owner)) if owner.change_id == change.change_request.as_str() => {}
                     Ok(_) => {
                         self.ingest(
                             store,
@@ -5348,9 +5384,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 head,
             } => {
                 // Same belongs check as `thread_reply` — resolving a
-                // foreign or absent thread is a definite refusal.
-                match self.client.read_thread(&intent.repository, thread_id) {
-                    Ok(Some(thread)) if thread.change_id == change.change_request.as_str() => {}
+                // foreign or absent thread is a definite refusal. Uses
+                // the comment-free ownership read so a long thread's
+                // truncated comment page never blocks the resolve.
+                match self.client.read_thread_owner(&intent.repository, thread_id) {
+                    Ok(Some(owner)) if owner.change_id == change.change_request.as_str() => {}
                     Ok(_) => {
                         self.ingest(
                             store,

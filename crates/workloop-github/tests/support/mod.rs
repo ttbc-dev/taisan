@@ -436,8 +436,17 @@ impl InMemoryGitHub {
                 resolved: false,
                 resolved_by: None,
                 comments: vec![],
+                comments_complete: true,
             },
         );
+    }
+
+    /// Test control: model a thread whose comment page the host
+    /// truncated (more than one page of comments).
+    pub fn set_thread_comments_truncated(&mut self, thread_id: &str) {
+        if let Some(thread) = self.threads.get_mut(thread_id) {
+            thread.comments_complete = false;
+        }
     }
 
     /// Test control: the remote's draft bit for one pull — a PR

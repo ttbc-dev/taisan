@@ -4156,6 +4156,178 @@ fn unattributable_ready_actor_is_indeterminate_not_present() {
     );
 }
 
+/// A thread with more than one page of comments still accepts a reply
+/// and a resolve: the pre-write ownership check carries no comment
+/// page, and truncation never blocks the guarded write.
+#[test]
+fn reply_and_resolve_apply_on_a_thread_with_truncated_comments() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "truncated-thread");
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter.client_mut().set_thread_comments_truncated("th-1");
+    let reply_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ReplyToThread {
+            change: change.clone(),
+            thread_id: "th-1".into(),
+            marker: "long-thread".into(),
+            body: "answered".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(intent_status(&store, &reply_id), HostActionStatus::Applied);
+    assert!(
+        adapter
+            .client()
+            .thread("th-1")
+            .unwrap()
+            .comments
+            .iter()
+            .any(|comment| comment.body.contains("<!-- long-thread -->")),
+        "the reply landed on the long thread"
+    );
+
+    let resolve_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ResolveThread {
+            change,
+            thread_id: "th-1".into(),
+            head,
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW + 1).unwrap();
+    assert_eq!(
+        intent_status(&store, &resolve_id),
+        HostActionStatus::Applied
+    );
+    assert!(adapter.client().thread("th-1").unwrap().resolved);
+}
+
+/// An unknown reply intent on a truncated thread is never settled on
+/// the partial comment prefix: the marker may lie beyond the page.
+#[test]
+fn unknown_reply_reconcile_with_truncated_comments_stays_unknown() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) =
+        push_and_open(&mut adapter, &store, &config, "truncated-unknown");
+    adapter
+        .client_mut()
+        .add_thread(&repo(), change.change_request.as_str(), "th-1");
+    adapter.client_mut().set_thread_comments_truncated("th-1");
+    let action_id = insert_intent(
+        &store,
+        &work_id,
+        HostAction::ReplyToThread {
+            change: change.clone(),
+            thread_id: "th-1".into(),
+            marker: "hidden".into(),
+            body: "answered".into(),
+        },
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: action_id.clone(),
+                status: HostActionStatus::Unknown {
+                    reason: "response lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })
+        })
+        .unwrap();
+    let resolved = adapter
+        .reconcile_outstanding(&store, &config, NOW + 1)
+        .unwrap();
+    assert!(
+        !resolved.contains(&action_id),
+        "a truncated listing never settles the unknown reply"
+    );
+    assert!(
+        matches!(
+            intent_status(&store, &action_id),
+            HostActionStatus::Unknown { .. }
+        ),
+        "the truncated listing keeps the reply intent outstanding"
+    );
+}
+
+/// Alternating foreign-attribution and indeterminate reads never
+/// overwrite the recorded attribution verdict or append duplicate
+/// Observation rows.
+#[test]
+fn indeterminate_reconcile_never_overwrites_attribution_verdict() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &config, "alt-mismatch");
+    adapter.client_mut().seed_changes_requested_review(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-foreign",
+        &head.object,
+        "foreign-actor",
+        "feedback",
+    );
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "feedback".into(),
+        },
+    );
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        }
+    );
+    let after_mismatch = observations(&store, &work_id).len();
+
+    // An indeterminate read (listing outage) must not clobber the
+    // attribution class or append a receipt.
+    adapter.client_mut().fail_next("reviews");
+    adapter
+        .reconcile_outbox_bounded(&store, &config, &mut || NOW + 1, None, None, usize::MAX)
+        .unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        },
+        "an indeterminate read never overwrites the attribution verdict"
+    );
+    assert_eq!(observations(&store, &work_id).len(), after_mismatch);
+
+    // Re-observing the foreign effect is still the same recorded
+    // mismatch: no duplicate receipt.
+    adapter
+        .reconcile_outbox_bounded(&store, &config, &mut || NOW + 2, None, None, usize::MAX)
+        .unwrap();
+    assert_eq!(observations(&store, &work_id).len(), after_mismatch);
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        }
+    );
+}
+
 /// Resolving a thread is head-bound: the receipt reports the resolved
 /// state and observed head a fresh read shows; a moved head aborts
 /// the write and leaves the thread unresolved.
