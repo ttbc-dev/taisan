@@ -97,16 +97,18 @@ repository data.
   --out out-replay
 ```
 
-Three bind families rebind the recording to this run:
+Four bind families rebind the recording to this run:
 `produced_head=gitref:<bare>:refs/heads/<work branch>` ties
 `{produced_head}` tokens to the commit the current run pushes into the
 local stand-in remote, `base_head=gitref:<bare>:refs/heads/<base>`
 ties `{base_head}` tokens to the seeded base ref the stand-in actually
 serves — so the fixture can never assert a captured base the replay
-did not stand up — and `work_branch`/`work_branch_url` literals
+did not stand up — `work_branch`/`work_branch_url` literals
 bind `{work_branch}` tokens to the branch the fresh coordinator
 actually submits — which is why no decoy works are needed to replay a
-`work/w-N` recording under a different number. A `gitref:` bind
+`work/w-N` recording under a different number — and the `work_id`
+literal binds `{work_id}` tokens in the rendered change-request body's
+trailing `work: w-N` line to that same submitted work id. A `gitref:` bind
 resolves lazily on first use and is cached for the rest of the run:
 the recorded contract is one push per bound ref, so a scenario that
 force-updates the work branch mid-run is outside what the replay can
