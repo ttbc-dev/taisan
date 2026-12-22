@@ -14188,7 +14188,8 @@ pub(crate) fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -
     // Only waiting recorded inside the window counts: the baseline is
     // the total at first dispatch, so pre-dispatch waiting (a queued
     // Work's execution-less wait folded on the mint) never charges
-    // against it (#831).
+    // against it (#831). A legacy row without a baseline reads 0 and
+    // keeps the pre-#831 derivation (no retroactive correction).
     let waits = usage
         .human_wait_seconds_total
         .saturating_sub(usage.human_wait_seconds_at_first_dispatch.unwrap_or(0))

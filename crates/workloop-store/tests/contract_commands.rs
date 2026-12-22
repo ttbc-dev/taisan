@@ -12925,6 +12925,96 @@ fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #831: a v40 row already dispatched before the baseline column
+/// existed may already carry a pre-dispatch pause span (#710) in
+/// `human_wait_seconds_total`. The upgrade leaves
+/// `human_wait_seconds_at_first_dispatch` NULL (read as 0) — the
+/// pre-dispatch share cannot be reconstructed, and #831 forbids a
+/// retroactive usage correction — so the pre-#831 derivation
+/// (`elapsed - human_wait_seconds_total`) is preserved.
+#[test]
+fn a_v40_store_keeps_the_legacy_first_dispatch_baseline() {
+    let root = temp_root("upgrade-v40-legacy-baseline");
+    let db = root.join("store.db");
+    let (work_id, e1, limit) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work_id, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-legacy-base"), NOW).unwrap(),
+        );
+        let limit = store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .expect("work exists")
+            .policy
+            .automatic_time_limit_seconds;
+        // A dispatched Work with 500s of pre-dispatch pause waiting
+        // already folded into the total, as #710 recorded it before the
+        // baseline field existed.
+        store
+            .transact(|tx| {
+                let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+                usage.first_dispatch_unix_seconds = Some(NOW - (limit as i64 + 1000));
+                usage.human_wait_seconds_total = 500;
+                usage.human_wait_seconds_at_first_dispatch = Some(500);
+                tx.apply(&Effect::UpdateWorkUsage { usage })
+            })
+            .unwrap();
+        drop(store);
+        (work_id, e1, limit)
+    };
+    // Reshape into a faithful v40 file: the baseline and marker columns
+    // absent. The queued Execution keeps the upgrade backfill from
+    // anchoring the execution-less wait marker.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_at_first_dispatch, None,
+        "the legacy row keeps a NULL baseline rather than an invented one"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 500,
+        "the recorded pre-dispatch wait is preserved verbatim"
+    );
+    // The preserved legacy derivation still subtracts the whole
+    // recorded total from elapsed: at elapsed = limit + 1000 the
+    // refusal names limit + 500 used, not limit + 1000 (a retroactive
+    // baseline of 500 would have charged the full elapsed figure).
+    force_state(&store, &e1, ExecutionState::Failed);
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd(
+            "u-legacy-base-retry",
+            &work_id,
+            work_version(&store, &work_id),
+            &e1,
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    let used = limit + 500;
+    assert!(
+        evidence.contains(&format!("{used} s used of {limit} s limit")),
+        "the legacy derivation is preserved: {evidence}"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// #831 follow-up: a store stamped before v23 genuinely lacks
 /// `works.change_binding` — the v41 backfill reads that column for the
 /// adoption-record arm path, so it must run only after the v23 ALTER

@@ -181,7 +181,8 @@ CREATE TABLE IF NOT EXISTS work_usage (
     -- human_wait_seconds_total at the first-dispatch anchor (#831):
     -- the automatic window starts at dispatch, so waiting recorded
     -- before it is never subtracted from it. Null on rows written
-    -- before the column existed — the baseline then reads 0.
+    -- before the column existed — the baseline then reads 0 and the
+    -- pre-#831 derivation is preserved (no retroactive correction).
     human_wait_seconds_at_first_dispatch INTEGER,
     last_progress_basis TEXT,
     merge_check_services TEXT,

@@ -3560,9 +3560,11 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
         // execution-less wait simply reads unset, as before the field
         // existed.
         human_wait_open_since_unix_seconds: row.get(12)?,
-        // NULL on rows migrated from a pre-#831 store — pre-dispatch
-        // waiting had no recording channel, so the baseline reads as
-        // before: zero.
+        // NULL on rows migrated from a pre-#831 store: a pre-dispatch
+        // pause span (#710) may already sit in human_wait_seconds_total,
+        // but the baseline cannot be reconstructed for an already-
+        // dispatched row — it reads as 0, preserving the pre-#831
+        // derivation (no retroactive usage correction).
         human_wait_seconds_at_first_dispatch: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
     })
 }

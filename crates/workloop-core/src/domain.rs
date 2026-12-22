@@ -620,9 +620,11 @@ pub struct WorkUsage {
     /// automatic window starts at first dispatch, so waiting recorded
     /// before it — a queued Work's execution-less wait folded on the
     /// next mint — is not subtracted from it. `None` on rows written
-    /// before the field existed: pre-dispatch waiting then had no
-    /// recording channel, so the baseline reads `0` and the derivation
-    /// is unchanged.
+    /// before the field existed: pre-dispatch pause spans (#710) may
+    /// already sit in `human_wait_seconds_total`, but the pre-dispatch
+    /// share cannot be reconstructed for an already-dispatched row, so
+    /// the baseline reads `0` and the pre-#831 derivation is preserved
+    /// — no retroactive usage correction for existing Works.
     #[serde(default)]
     pub human_wait_seconds_at_first_dispatch: Option<u64>,
     /// The "last serviced" record for each recorded change on the Work

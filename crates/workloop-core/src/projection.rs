@@ -1792,7 +1792,8 @@ pub fn supervision(
         // waiting recorded inside the window counts — the same
         // exclusion `automatic_seconds_used` derives (#831): the total
         // minus the first-dispatch baseline, plus the still-open
-        // execution-less wait span.
+        // execution-less wait span. A legacy row without a baseline
+        // reads 0 and keeps the pre-#831 derivation.
         let open_wait = usage
             .human_wait_open_since_unix_seconds
             .map_or(0, |since| (now_unix_seconds - since).max(0) as u64);
