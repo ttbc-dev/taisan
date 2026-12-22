@@ -2903,6 +2903,114 @@ fn an_older_recheck_never_moves_the_wait_marker_backwards() {
     );
 }
 
+/// #831: a settle re-check on an already-open marker folds the elapsed
+/// span exactly once and re-anchors the marker at the re-check instant —
+/// not at the original anchor — so repeated settles tile the wait
+/// without ever counting a span both folded and still-open.
+#[test]
+fn a_later_recheck_moves_the_wait_anchor_forward_without_double_counting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-later-recheck");
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-later-recheck-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the terminal settle opens the wait"
+    );
+
+    // A spent bound drops the pending arm at a service pass whose clock
+    // is newer than the marker anchor — the re-check folds the elapsed
+    // span once and moves the anchor to its own timestamp.
+    let owned = change("cr-later-recheck", 17);
+    bind_change(&store, &work, &owned);
+    insert_arm(
+        &store,
+        arm_row("arm-spent-later", &owned, &rev("h-0"), ArmState::Armed),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-open-later", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    let mut config = config();
+    config.policy.max_review_arms_per_change = 1;
+    let later = NOW + DEBOUNCE as i64;
+    service(&store, &config, later);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the spent bound drops the pending arm: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total,
+        (later - NOW) as u64,
+        "the elapsed span folds exactly once"
+    );
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(later),
+        "the marker re-anchors at the re-check instant, not the original anchor"
+    );
+
+    // A second re-check folds only the span since the last anchor: the
+    // recorded total plus the still-open span equals the whole wait —
+    // repeated settles never inflate the excluded human waiting.
+    insert_arm(
+        &store,
+        arm_row("arm-open-later-2", &owned, &rev("h-2"), ArmState::Pending),
+    );
+    let later_2 = later + DEBOUNCE as i64;
+    service(&store, &config, later_2);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the second pending arm drops too: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total,
+        (later_2 - NOW) as u64,
+        "the second fold covers only the span since the last anchor"
+    );
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(later_2),
+        "the anchor advances with each re-check — total + open span tiles the wait"
+    );
+}
+
 /// #831: an arm skipped *before* binding resolution still holds
 /// `bound_work_id = None` — the death re-check must reach the linked
 /// Work through the change binding, not only through the bound slot.
