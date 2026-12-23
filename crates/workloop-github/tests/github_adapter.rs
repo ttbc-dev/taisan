@@ -1161,6 +1161,144 @@ fn a_delivery_post_read_records_the_close_for_a_closed_pull() {
     );
 }
 
+/// Insert one raw observation for the Work at a chosen stamp — used to
+/// reproduce out-of-order delayed deliveries (older stamp, later row).
+fn insert_observation(store: &SqliteStore, work_id: &WorkId, at: i64, fact: ObservationFact) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact,
+                    observed_unix_seconds: at,
+                },
+            })
+        })
+        .unwrap();
+}
+
+fn close_stamps(store: &SqliteStore, work_id: &WorkId, change: &ChangeRequestRef) -> Vec<i64> {
+    observations(store, work_id)
+        .into_iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::ChangeClosed { change: c } if c == change => {
+                Some(o.observed_unix_seconds)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Round-11 finding: `change_currently_closed` ranks lifecycle
+/// evidence by `(observed_unix_seconds, index)` with max-accumulation,
+/// never last-inserted assignment. Here the true newest live head
+/// (+40) is recorded before a close (+30), then a delayed stale head
+/// (+10) lands last at the highest index. Under last-inserted the
+/// stale head makes the reopened change look closed and the next
+/// `ChangeClosed` read is silently deduplicated away.
+#[test]
+fn a_delayed_stale_head_never_masks_the_next_close_read() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "stale-head-close");
+
+    insert_observation(
+        &store,
+        &work_id,
+        NOW + 40,
+        ObservationFact::ChangeHead {
+            change: change.clone(),
+            head: rev("head-live-2"),
+        },
+    );
+    insert_observation(
+        &store,
+        &work_id,
+        NOW + 30,
+        ObservationFact::ChangeClosed {
+            change: change.clone(),
+        },
+    );
+    insert_observation(
+        &store,
+        &work_id,
+        NOW + 10,
+        ObservationFact::ChangeHead {
+            change: change.clone(),
+            head: rev("head-stale"),
+        },
+    );
+
+    adapter
+        .client_mut()
+        .set_pull_closed(&repo(), change.change_request.as_str());
+    adapter
+        .refresh_change(&store, &config, &change, NOW + 50)
+        .unwrap();
+
+    assert_eq!(
+        close_stamps(&store, &work_id, &change),
+        vec![NOW + 30, NOW + 50],
+        "the fresh close read is new evidence — a stale head never masks it"
+    );
+}
+
+/// The symmetric direction: a delayed duplicate close (+10) lands last
+/// after the true newest close (+40) and a live-head read in between
+/// (+30). Under last-inserted the change looks live and the steady
+/// closed pull re-records a duplicate close on every refresh; under
+/// the max rule the newest evidence is terminal and the refresh
+/// deduplicates.
+#[test]
+fn a_delayed_stale_close_never_makes_a_closed_change_look_reopened() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, _head) = push_and_open(&mut adapter, &store, &config, "stale-close");
+
+    insert_observation(
+        &store,
+        &work_id,
+        NOW + 40,
+        ObservationFact::ChangeClosed {
+            change: change.clone(),
+        },
+    );
+    insert_observation(
+        &store,
+        &work_id,
+        NOW + 10,
+        ObservationFact::ChangeClosed {
+            change: change.clone(),
+        },
+    );
+    insert_observation(
+        &store,
+        &work_id,
+        NOW + 30,
+        ObservationFact::ChangeHead {
+            change: change.clone(),
+            head: rev("head-between"),
+        },
+    );
+
+    adapter
+        .client_mut()
+        .set_pull_closed(&repo(), change.change_request.as_str());
+    adapter
+        .refresh_change(&store, &config, &change, NOW + 50)
+        .unwrap();
+
+    assert_eq!(
+        close_stamps(&store, &work_id, &change),
+        vec![NOW + 40, NOW + 10],
+        "the newest evidence is terminal — the steady close deduplicates"
+    );
+}
+
 #[test]
 fn head_mismatch_aborts_both_head_bound_writes_and_never_reissues() {
     let store = SqliteStore::in_memory(1).unwrap();

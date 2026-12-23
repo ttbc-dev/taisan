@@ -4170,10 +4170,10 @@ pub(crate) fn change_currently_closed(
             | ObservationFact::ChangeMerged { change: c, .. }
                 if c == change =>
             {
-                live = Some((o.observed_unix_seconds, index));
+                live = live.max(Some((o.observed_unix_seconds, index)));
             }
             ObservationFact::ChangeClosed { change: c } if c == change => {
-                closed = Some((o.observed_unix_seconds, index));
+                closed = closed.max(Some((o.observed_unix_seconds, index)));
             }
             _ => {}
         }
