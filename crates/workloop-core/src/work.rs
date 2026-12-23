@@ -619,7 +619,7 @@ enum PublishClaim {
 fn minted_claim_conflict(
     tx: &dyn ReadView,
     work: &Work,
-    execution: &Execution,
+    execution_id: &ExecutionId,
     minted: &str,
     now_unix_seconds: i64,
 ) -> Result<Option<ResourceReservation>, StoreError> {
@@ -633,7 +633,8 @@ fn minted_claim_conflict(
         Some(existing)
             if matches!(
                 &existing.holder,
-                ReservationHolder::Execution { execution_id } if *execution_id == execution.id
+                ReservationHolder::Execution { execution_id: holder }
+                    if holder == execution_id
             ) =>
         {
             None
@@ -693,7 +694,9 @@ fn retarget_publish_reservation(
         repository: work.binding.repository.clone(),
         branch: minted.to_string(),
     };
-    if let Some(existing) = minted_claim_conflict(tx, work, execution, minted, now_unix_seconds)? {
+    if let Some(existing) =
+        minted_claim_conflict(tx, work, &execution.id, minted, now_unix_seconds)?
+    {
         return Ok(PublishClaim::Conflict(existing));
     }
     match tx.reservation(&resource.key())? {
@@ -779,7 +782,9 @@ fn retarget_publish_reservation(
 /// upgraded in-flight Execution in an operator-repair pause (#470).
 /// True only for the Work's own legacy ref, held unexpired by this
 /// Execution on the bound repository, when the demanded branch is
-/// exactly the namespaced derivation the mint moved to — every other
+/// exactly the namespaced derivation the mint moved to and no live
+/// foreign reservation claims that demanded ref — a live foreign
+/// claim is a conflict the shortcut must not paper over. Every other
 /// shape fails closed as before.
 pub fn legacy_hold_covers(
     tx: &dyn ReadView,
@@ -806,7 +811,7 @@ pub fn legacy_hold_covers(
         repository: work.binding.repository.clone(),
         branch: legacy,
     };
-    Ok(match tx.reservation(&legacy_resource.key())? {
+    let legacy_held = match tx.reservation(&legacy_resource.key())? {
         Some(r) => {
             matches!(
                 &r.holder,
@@ -816,7 +821,15 @@ pub fn legacy_hold_covers(
                 .is_some_and(|e| e <= now_unix_seconds)
         }
         None => false,
-    })
+    };
+    if !legacy_held {
+        return Ok(false);
+    }
+    // The migration shortcut covers the namespaced demand only while
+    // no live foreign claim excludes that ref: a conflicting holder
+    // refuses the launch as `ReservationConflict`, never launches
+    // over a claim the republish mint would refuse (#470).
+    Ok(minted_claim_conflict(tx, work, execution_id, demanded, now_unix_seconds)?.is_none())
 }
 
 /// The branch the next publish-chain intent targets: the adopted
@@ -10938,7 +10951,9 @@ fn mint_republish_push(
     // dispatch recheck applies — checked read-only before the
     // capability gate so the conflict priority is unchanged and no
     // reservation moves on either refused path (#470).
-    if let Some(existing) = minted_claim_conflict(tx, work, execution, &branch, now_unix_seconds)? {
+    if let Some(existing) =
+        minted_claim_conflict(tx, work, &execution.id, &branch, now_unix_seconds)?
+    {
         return Ok(RepublishMint::ClaimConflict(existing));
     }
     // No live foreign claim blocks the mint now: drop an earlier

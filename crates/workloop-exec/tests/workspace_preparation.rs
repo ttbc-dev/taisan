@@ -2537,6 +2537,161 @@ fn preparation_accepts_the_namespaced_ref_under_a_still_held_legacy_claim() {
     );
 }
 
+/// #470 (shadow review): the migration shortcut never papers over a
+/// live foreign claim on the demanded namespaced ref. The still-held
+/// legacy claim covers the demand only while no other holder excludes
+/// the namespaced ref; a live foreign claim refuses preparation with
+/// `ReservationConflict`, and an expired claim forfeits exclusion the
+/// same way the republish mint's conflict check treats it.
+#[test]
+fn preparation_refuses_the_namespaced_ref_under_a_live_foreign_claim() {
+    let root = tmp_root("foreign-ref");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-foreign", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+
+    let install = store.transact(|tx| tx.store_id()).unwrap();
+    let namespaced = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}/{}", install.as_str(), w.0),
+    };
+    let legacy = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}", w.0),
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-dead-push-foreign".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: HostActorRef {
+                        host: host(),
+                        actor: HostActorId::trusted("pub-agent"),
+                    },
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: CommitRevision::new(repo(), "produced-legacy").unwrap(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "stale_head".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })?;
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![namespaced.key()],
+                holder: ReservationHolder::Execution {
+                    execution_id: e.clone(),
+                },
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: legacy.key(),
+                    resource: legacy.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: namespaced.key(),
+                    resource: namespaced.clone(),
+                    holder: ReservationHolder::External {
+                        actor_id: "other".into(),
+                    },
+                    expires_at_unix_seconds: Some(NOW + 3600),
+                },
+            })
+        })
+        .unwrap();
+
+    let err = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert!(
+        matches!(err, PreparationError::ReservationConflict { .. }),
+        "{err:?}"
+    );
+    assert!(
+        !ws_path(&root, &w).exists(),
+        "no filesystem mutation happened"
+    );
+
+    // A live claim held by a foreign Execution is the same conflict
+    // branch as an external holder: the own-holder exemption is
+    // scoped to this demanding Execution's id.
+    let foreign_execution = ExecutionId("e-other".into());
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![namespaced.key()],
+                holder: ReservationHolder::External {
+                    actor_id: "other".into(),
+                },
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: namespaced.key(),
+                    resource: namespaced.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: foreign_execution.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            })
+        })
+        .unwrap();
+    let err = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert!(
+        matches!(err, PreparationError::ReservationConflict { .. }),
+        "{err:?}"
+    );
+    assert!(
+        !ws_path(&root, &w).exists(),
+        "no filesystem mutation happened"
+    );
+
+    // An expired foreign claim forfeits exclusion: the still-held
+    // legacy claim covers the demand and preparation accepts.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![namespaced.key()],
+                holder: ReservationHolder::Execution {
+                    execution_id: foreign_execution.clone(),
+                },
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: namespaced.key(),
+                    resource: namespaced.clone(),
+                    holder: ReservationHolder::External {
+                        actor_id: "other".into(),
+                    },
+                    expires_at_unix_seconds: Some(NOW - 1),
+                },
+            })
+        })
+        .unwrap();
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    assert_eq!(prepared.path, ws_path(&root, &w));
+}
+
 #[test]
 fn a_cancelled_execution_fails_closed() {
     let root = tmp_root("cancelled");
