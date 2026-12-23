@@ -234,10 +234,11 @@ func classify(path, repo string) *class {
 
 // publishRefShape reports whether head is a publish-ref shape the
 // coordinator mints — the namespaced `work/<install-id>/<work-id>`
-// (#470) or the legacy `work/<work-id>` recordings predate it. The
-// work-id component always carries the `w-` prefix, so a `work/*`
-// branch that is not a publish ref (a maintenance ref, another tool's
-// name) is not adopted as the run's own branch.
+// (#470) or the legacy `work/<work-id>` recordings predate it. Both
+// components carry the coordinator's own mint shape (a git-ref-valid
+// install-id component and the store's `w-<digits>` work id), so a
+// `work/*` branch that is not a publish ref (a maintenance ref,
+// another tool's name) is not adopted as the run's own branch.
 func publishRefShape(head string) bool {
 	rest, ok := strings.CutPrefix(head, "work/")
 	if !ok {
@@ -253,27 +254,49 @@ func publishRefShape(head string) bool {
 	return false
 }
 
-// workIDShape reports whether s looks like a Work id — the `w-`
-// prefix every publish ref ends in.
+// workIDShape reports whether s is a Work id — the store's
+// `alloc_id("w")` mint, `w-` followed by a decimal counter. A foreign
+// `w-*` name is not a publish ref.
 func workIDShape(s string) bool {
-	return strings.HasPrefix(s, "w-") && len(s) > len("w-")
-}
-
-// refComponent reports whether s is a nonempty path-safe ref
-// component — the install-id slot in a namespaced publish ref.
-func refComponent(s string) bool {
-	if s == "" {
+	rest, ok := strings.CutPrefix(s, "w-")
+	if !ok || rest == "" {
 		return false
 	}
-	for _, c := range s {
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// refComponent reports whether s is a git-ref-valid component — the
+// install-id slot in a namespaced publish ref. It mirrors the gate
+// scenario.sh applies to the store's install id
+// (^[A-Za-z0-9][A-Za-z0-9._-]*$) plus the git ref-component rules that
+// gate does not spell out: no `..` sequence, no trailing `.`, and no
+// `.lock` suffix.
+func refComponent(s string) bool {
+	if s == "" || strings.Contains(s, "..") ||
+		strings.HasSuffix(s, ".") || strings.HasSuffix(s, ".lock") {
+		return false
+	}
+	if !asciiAlnum(s[0]) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
-			c == '.', c == '_', c == '-':
+		case asciiAlnum(c), c == '.', c == '_', c == '-':
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+func asciiAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 // ownedBranch reads the head branch named by the pull-request create

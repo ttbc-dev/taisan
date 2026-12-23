@@ -810,6 +810,24 @@ func TestProducedShaValidation(t *testing.T) {
 	}
 }
 
+// Both minted publish-ref generations are adopted: the legacy
+// `work/w-<digits>` and the namespaced `work/<install-id>/w-<digits>`
+// where the install-id slot may carry the same `.`/`_`/`-` charset the
+// scenario's store_id gate admits after an alphanumeric lead.
+func TestPublishRefShapeAcceptedShapes(t *testing.T) {
+	for _, head := range []string{
+		"work/w-1",
+		"work/w-145",
+		"work/store-abc123/w-1",
+		"work/store.abc_1/w-42",
+		"work/A0/w-7",
+	} {
+		if !publishRefShape(head) {
+			t.Fatalf("publishRefShape(%q) = false, want true", head)
+		}
+	}
+}
+
 // The namespaced publish ref `work/<install-id>/<work-id>` (#470) is a
 // volatile branch name all the same — sanitize must tokenize both
 // generations of the publish-ref shape, and a pull create whose head
@@ -899,6 +917,18 @@ func TestSanitizeNonPublishWorkPrefixedHeadRefused(t *testing.T) {
 		"work//w-1",
 		"work/a/b/w-1",
 		"work/",
+		// git-ref-invalid install-id slots: a `..` sequence, a
+		// leading dot, a trailing dot, a `.lock` suffix.
+		"work/../w-1",
+		"work/.hidden/w-1",
+		"work/foo.lock/w-1",
+		"work/a..b/w-1",
+		"work/store./w-1",
+		"work/a./w-1",
+		// a foreign `w-*` work id — the store mints `w-<digits>` only.
+		"work/w-any",
+		"work/store-abc123/w-1x",
+		"work/w-",
 	} {
 		raw := recording{
 			Version:    1,
