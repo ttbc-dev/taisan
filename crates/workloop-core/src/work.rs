@@ -9374,6 +9374,12 @@ fn settle_after_writer_gone(
         execution_id: execution.id.clone(),
     })?;
     if release_reservations {
+        // A terminal Execution is never a deferred one: any stale stall
+        // explanation recorded against it would otherwise keep
+        // surfacing on the `capacity` Query after settlement.
+        tx.apply(&Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        })?;
         tx.apply(&Effect::DeleteReservations {
             resource_keys: resources_keys_of(tx, execution)?,
             holder: ReservationHolder::Execution {

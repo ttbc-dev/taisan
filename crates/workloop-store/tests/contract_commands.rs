@@ -6608,6 +6608,43 @@ fn stopping_with_unresolved_writer_is_not_settled_by_sweep_864() {
     assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
 }
 
+/// #864 data finding: a terminal writerless settle must clear a stale
+/// deferral row exactly like `fail_terminal` and the other terminal
+/// settles — a terminal Execution is never a deferred one, and the
+/// capacity Query must not keep surfacing the old stall explanation.
+#[test]
+fn writerless_terminal_settle_clears_stale_deferral_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) = writerless_stopping_fixture(&store, "wl864def");
+    apply_effects(
+        &store,
+        &[Effect::RecordDeferral {
+            execution_id: e1.clone(),
+            reason: "capacity_exhausted".into(),
+            diagnostic: "stale stall explanation".into(),
+        }],
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e1)
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.terminal_failures, 1, "{report:?}");
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .all(|d| d.execution_id != e1),
+        "a terminal Execution is never a deferred one"
+    );
+}
+
 /// #816: a `fail` stop intent recorded without a cause — a row
 /// predating `stop_cause`, or a `stopping` record that never named one
 /// — still settles `failed`, but the terminal code keeps `stopped`,

@@ -1,7 +1,9 @@
 # Per-change security review — issue #864 (writerless stopping Execution settle)
 
-- **Reviewed head**: `f60e8512a2046f90f6498df111db803ca1642451`; this
-  record file itself is the only content not covered by that pin.
+- **Reviewed head**: `0ae262a31ef0ffec7d3f8776b61197d41c540c8d`,
+  plus the follow-up fix commit carrying this record update (the
+  `ClearDeferral` terminal-settle fix and its regression test); this
+  record file itself is the only content not covered by the pin.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, restricted to the diff surfaces.
 - **Scope**: `crates/workloop-core/src/work.rs` (`settle_writerless_stop`,
@@ -53,13 +55,21 @@ commit.
 - **Level-triggered and idempotent.** A settled Execution is terminal and
   absent from `nonterminal_executions`, so the following pass is a no-op;
   a failed terminal settle is counted once in
-  `SweepReport.terminal_failures` (`work.rs:14844-14851`). Tests
+  `SweepReport.terminal_failures` (`work.rs:14851-14859`). Tests
   `writerless_stopping_execution_settles_on_drive_stops_864`,
   `writerless_stopping_execution_settles_on_sweep_864`,
   `writerless_stopping_with_pending_request_is_not_settled_864`,
   `writerless_stopping_settles_defer_on_blocking_outbox_864` and
   `stopping_with_unresolved_writer_is_not_settled_by_sweep_864` pin the
   behavior.
+- **A terminal settle leaves no stale deferral.** `settle_after_writer_gone`
+  now emits `ClearDeferral` on its terminal branch (the same commit as the
+  reservation/claim release, `work.rs:9376-9382`); paused outcomes stay
+  nonterminal and keep their existing deferral treatment. `fail_terminal`
+  and the completion path already cleared deferrals, so a Failed/Cancelled
+  Execution settled through any path is no longer surfaced as deferred by
+  the capacity Query. Pinned by
+  `writerless_terminal_settle_clears_stale_deferral_864`.
 - **No credential, launch, containment, egress or untrusted-input surface
   changes.** The diff adds no process spawn, mount, environment, frame,
   credential or worker-output read; stop-proof process inspection and
@@ -72,5 +82,13 @@ commit.
   record is added in the branch's next commit.
 - **Shadow-review finding (style) — PR title/description not in English,
   violating AGENTS.md. Resolved** — PR title and body rewritten in English.
-- No security invariant finding from the self-review pass; no residual
-  finding requiring a waiver.
+- **Shadow-review verdict `d52959ee73cc` (data) — the new writerless
+  terminal settle reused `settle_after_writer_gone`, which never emitted
+  `ClearDeferral`, so a terminal Failed/Cancelled Execution could retain a
+  stale deferral surfaced by the capacity Query. Resolved** —
+  `settle_after_writer_gone` now clears the deferral on its terminal
+  branch (`work.rs:9376-9382`), with regression test
+  `writerless_terminal_settle_clears_stale_deferral_864`; the other
+  terminal settle seams (`fail_terminal`, completion) already cleared it.
+- No other security-invariant finding from the self-review pass; no
+  residual finding requiring a waiver.
