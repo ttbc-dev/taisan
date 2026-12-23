@@ -12536,6 +12536,249 @@ fn moved_target_reassessment_does_not_mint_duplicate_review() {
     assert_eq!(e.state, ExecutionState::Waiting);
 }
 
+/// #860 review: once a fresh Review is bound to the current target, a
+/// stale same-head round's undispositioned findings must not preempt the
+/// fresh review's deterministic failure park on every waiting pass.
+#[test]
+fn moved_target_stale_findings_pause_does_not_preempt_review_failure() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-df"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(
+        &store,
+        &config(),
+        &work_id,
+        &moved_target("h1", "r1"),
+        &["f1"],
+    );
+    // The producing writer is Done so the failure taxonomy past the
+    // produce lane's early gate is reachable.
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: format!("{}:inv:0", e1.0),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: format!("{}:inv:0", e1.0),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("coding-860".into()),
+                    request_id: format!("{}:inv:0", e1.0),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    // A fresh Review Invocation bound to the current target resolved
+    // with a deterministic refusal while the Execution waits again.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    let request_id = "e-1:inv:review-860";
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.into(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: request_id.into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-860-fail".into()),
+                    request_id: request_id.into(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        request_id,
+        "review-860-fail",
+        "h1",
+        "r2",
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("review-860-fail".into()),
+                request_id: request_id.into(),
+                classification: ReportClassification::Unavailable,
+                reason_code: Some("missing_required_input".into()),
+                detail: Some("the provider refused the request deterministically".into()),
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "review_refused"),
+        "the deterministic review failure parks under its own class: {decisions:?}"
+    );
+    let latest = decisions
+        .iter()
+        .max_by_key(|d| d.seq)
+        .expect("a decision is recorded");
+    assert_eq!(
+        latest.classification, "review_refused",
+        "the stale findings gate must not re-assert over the fresh review failure"
+    );
+}
+
+/// #860 review: a transiently failed Review after a target-branch move
+/// re-enters the review lane instead of wedging behind stale-head
+/// coverage that misclassifies the head as covered.
+#[test]
+fn moved_target_transient_review_failure_retries_fresh_review() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-tr"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config(), &work_id, &moved_target("h1", "r1"), &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let first = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the first Review request minted");
+    apply_effects(
+        &store,
+        &[
+            Effect::MarkRequestConsumed {
+                request_id: first.request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-860-tr1".into()),
+                    request_id: first.request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &first.request_id,
+        "review-860-tr1",
+        "h1",
+        "r2",
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("review-860-tr1".into()),
+                request_id: first.request_id.clone(),
+                classification: ReportClassification::Failure {
+                    code: "internal_error".into(),
+                },
+                reason_code: None,
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(
+        e.review_rounds_used, 2,
+        "the transient retry charges a fresh review round"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_ne!(pending[0].request_id, first.request_id);
+}
+
 /// Regression (acceptance): a `ChangeOpened` receipt for a different
 /// repository is never adopted as the Work's change — repository
 /// identity, not receipt shape, binds a change to the Work.

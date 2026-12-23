@@ -12958,6 +12958,31 @@ fn pause_for_undispositioned_findings(
             None => return Ok(false),
         },
     };
+    // A fresh review attempt bound to the current target owns the lane
+    // from the first pause onward: the stale round's findings can never
+    // receive a current-target judgment, so re-asserting the old-target
+    // gate on every waiting pass would preempt the fresh review's own
+    // failure/limit settlement and auto-requeue loops (#860 review).
+    if moved_target {
+        let attached = tx
+            .pending_requests()?
+            .iter()
+            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
+        let mut bound = false;
+        if !attached {
+            for invocation in tx.invocations_for_execution(&execution.id)? {
+                if invocation.role == InvocationRole::Review
+                    && review_binds_target(tx, &invocation, &target)?
+                {
+                    bound = true;
+                    break;
+                }
+            }
+        }
+        if attached || bound {
+            return Ok(false);
+        }
+    }
     if round.completeness == "complete"
         && !tx.occurrences(&round.id)?.is_empty()
         && tx.judgment_for_round(&round.id)?.is_none()
@@ -13193,28 +13218,44 @@ fn assess_completion(
         && latest_round_for_target(tx, &work.id, &target)?.is_none()
         && let Some(moved_round) = latest_complete_round_for_moved_target(tx, &work.id, &target)?
     {
-        // The caller above already ran the moved-target disposition gate;
-        // if any undispositioned occurrence is still owed (for example a
-        // future reordering of this pass), never mint past it — the
-        // disposition gate (or census) owns the state instead.
-        let disposition_owed = !tx.occurrences(&moved_round.id)?.is_empty()
-            && tx.judgment_for_round(&moved_round.id)?.is_none();
-        if disposition_owed {
-            return Ok(());
-        }
-        let mut already_bound = tx
+        let pending_review = tx
             .pending_requests()?
             .iter()
             .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
-        if !already_bound {
+        let mut bound_current = false;
+        if !pending_review {
             for i in &invocations {
                 if i.role == InvocationRole::Review && review_binds_target(tx, i, &target)? {
-                    already_bound = true;
+                    bound_current = true;
                     break;
                 }
             }
         }
-        if !already_bound {
+        // A resolved transient failure bound to the current target is
+        // retry-eligible under the Work-wide retry account — the normal
+        // path relies on coverage re-arming, which a stale same-head
+        // complete round would misclassify as covered (#860 review).
+        // Mint the retry here; exhaustion falls through to the failure
+        // taxonomy's named park.
+        let transient_retry_owed = bound_current
+            && matches!(
+                newest_review_report(tx, &execution.id, &invocations, &target)?,
+                Some((ref classification, ref reason_code, _))
+                    if classify_review_failure(classification, reason_code.as_deref())
+                        == Some(ReviewFailureClass::Transient)
+            )
+            && review_transient_results(tx, &work.id)? <= work.policy.unavailable_retries;
+        let already_bound = pending_review || bound_current;
+        // The caller above already ran the moved-target disposition gate;
+        // if any undispositioned occurrence is still owed (for example a
+        // future reordering of this pass), never mint past it — the
+        // disposition gate (or census) owns the state instead. Once a
+        // fresh review attempt exists, the stale round's occurrences no
+        // longer hold the current-target obligation.
+        let disposition_owed = !already_bound
+            && !tx.occurrences(&moved_round.id)?.is_empty()
+            && tx.judgment_for_round(&moved_round.id)?.is_none();
+        if !disposition_owed && (!already_bound || transient_retry_owed) {
             admit_queued_role(
                 tx,
                 config,

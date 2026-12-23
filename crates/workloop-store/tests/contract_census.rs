@@ -355,6 +355,17 @@ fn pause_execution(store: &SqliteStore, execution_id: &ExecutionId, reason: &str
         .unwrap();
 }
 
+fn apply_effects_for_test(store: &SqliteStore, effects: &[Effect]) {
+    store
+        .transact(|tx| {
+            for effect in effects {
+                tx.apply(effect)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn set_waiting(store: &SqliteStore, execution_id: &ExecutionId, reason: WaitingReason) {
     store
         .transact(|tx| {
@@ -1145,6 +1156,65 @@ fn waiting_review_lane_wedge_surfaces_in_judgment_waits() {
         before,
         store.transact(|tx| tx.last_seq()).unwrap(),
         "the wedge detector is read-only"
+    );
+}
+
+/// #860 review: an old armed review arm whose request resolved and
+/// whose Execution carries no `next_role = Review` continuation is not
+/// a live arm — it must not suppress the target-move wedge.
+#[test]
+fn waiting_review_lane_wedge_surfaces_despite_resolved_old_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "wso");
+    record_done_invocation(&store, &eid);
+    apply_effects_for_test(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: "review-860-old".into(),
+                    work_id: work_id.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: "review-860-old".into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-860-old-inv".into()),
+                    request_id: "review-860-old".into(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    insert_review_arm(
+        &store,
+        &work_id,
+        ArmState::Armed,
+        Some("review-860-old"),
+        Some(&eid),
+    );
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+        )),
+        "a resolved old arm without a Review continuation must not hide the wedge: {c:?}"
     );
 }
 
