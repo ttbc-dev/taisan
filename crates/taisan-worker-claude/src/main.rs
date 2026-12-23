@@ -61,7 +61,9 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use workloop_core::describe_budget::{DESCRIBE_INNER_BUDGET, DESCRIBE_SUBPROBE_KILL_GRACE};
+use workloop_core::describe_budget::{
+    DESCRIBE_INNER_BUDGET, DESCRIBE_SUBPROBE_DRAIN_GRACE, DESCRIBE_SUBPROBE_KILL_GRACE,
+};
 use workloop_core::{
     domain::{VerificationExitContract, canonical_json, sha256_hex, verification_outcome_contract},
     executor::{HandoffArtifact, HandoffRepository, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
@@ -342,7 +344,7 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
             // contract's "first non-empty stdout line" may still be in
             // flight behind it.
             let mut out = Vec::new();
-            let collect_until = Instant::now() + Duration::from_millis(500);
+            let collect_until = Instant::now() + DESCRIBE_SUBPROBE_DRAIN_GRACE;
             while Instant::now() < collect_until && !has_non_empty_line(&out) {
                 match rx.try_recv() {
                     Ok(b) => out.extend_from_slice(&b),

@@ -20,7 +20,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use workloop_core::describe_budget::{
-    DESCRIBE_PROBE_ATTEMPTS, DESCRIBE_PROBE_RETRY_DELAY, DESCRIBE_PROBE_TIMEOUT,
+    DESCRIBE_ATTEMPT_WORST_BOUND, DESCRIBE_PROBE_ATTEMPTS, DESCRIBE_PROBE_RETRY_DELAY,
+    DESCRIBE_PROBE_TIMEOUT,
 };
 use workloop_core::domain::{WorkerAdapterBinding, canonical_json, sha256_hex};
 use workloop_core::identity::AdapterId;
@@ -199,10 +200,16 @@ const DESCRIBE_STDERR_DETAIL_BYTES: usize = 200;
 /// times with `DESCRIBE_PROBE_RETRY_DELAY` between attempts, all
 /// inside the caller's single bound: a retry re-asks the effect-free
 /// question with whatever budget is left, never a replenished one
-/// (the v0.3 contract's "no bound is replenished by a retry"). An
-/// attempt that elapsed the bound leaves nothing for a retry to
-/// spend, so aggregate probe runtime stays `timeout` — plus at most
-/// the port's one bounded post-signal reap
+/// (the v0.3 contract's "no bound is replenished by a retry"). A
+/// retry only starts while the remainder after the retry delay still
+/// covers a full worst-case shim attempt (`DESCRIBE_ATTEMPT_WORST_BOUND`
+/// — inner sub-probe budget plus bounded teardown), so a fresh shim is
+/// never launched with more inner budget than the endpoint will let it
+/// report and then killed as an opaque whole-describe timeout (#862
+/// FIND-004); a slow failing attempt exhausts as its own specific
+/// failure. An attempt that elapsed the bound leaves nothing for a
+/// retry to spend, so aggregate probe runtime stays `timeout` — plus
+/// at most the port's one bounded post-signal reap
 /// (`PROBE_BOUND_REAP_GRACE`, the `Bounded` arm's teardown) — and a
 /// wedged worker can never hold a dispatch pass open past that. A
 /// probe that answers is never retried — what it declared (or
@@ -245,11 +252,13 @@ fn run_probe_argv(
         };
         failures.push(failure);
         // A retry is worthwhile only while the bound still has room
-        // for the delay plus some of a probe — otherwise the bound is
-        // spent and the verdict is the failures already seen.
-        let spent =
-            deadline.saturating_duration_since(Instant::now()) <= DESCRIBE_PROBE_RETRY_DELAY;
-        if attempt >= DESCRIBE_PROBE_ATTEMPTS || spent {
+        // for the delay plus a full worst-case shim attempt — a retry
+        // starting with less would launch a shim whose own inner
+        // budget the endpoint then kills opaque (#862 FIND-004).
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let retry_fits = remaining > DESCRIBE_PROBE_RETRY_DELAY
+            && remaining - DESCRIBE_PROBE_RETRY_DELAY >= DESCRIBE_ATTEMPT_WORST_BOUND;
+        if attempt >= DESCRIBE_PROBE_ATTEMPTS || !retry_fits {
             return Err(describe_attempts_exhausted(&failures));
         }
         std::thread::sleep(DESCRIBE_PROBE_RETRY_DELAY);
@@ -939,6 +948,54 @@ mod tests {
         }
     }
 
+    /// A port whose probe consumes `delay` and then reports a
+    /// non-zero exit — the slow-failure shape that must not be
+    /// retried into an opaque timeout (#862 FIND-004).
+    struct SlowFailure {
+        calls: std::cell::Cell<usize>,
+        delay: Duration,
+    }
+
+    impl ProcessControlPort for SlowFailure {
+        fn spawn(
+            &self,
+            _: &[String],
+            _: &Path,
+            _: &WorkerEnv,
+        ) -> Result<ProcessIdentity, SpawnError> {
+            unimplemented!()
+        }
+        fn snapshot_descendants(&self, _: i32) -> Result<Vec<ProcessIdentity>, String> {
+            unimplemented!()
+        }
+        fn group_members(&self, _: i32) -> Result<Vec<ProcessIdentity>, String> {
+            unimplemented!()
+        }
+        fn inspect(&self, _: &ProcessIdentity) -> ProcessEvidence {
+            unimplemented!()
+        }
+        fn signal_verified(&self, _: &ProcessIdentity, _: i32) -> SignalOutcome {
+            unimplemented!()
+        }
+        fn signal_group(&self, _: i32, _: i32) -> SignalOutcome {
+            unimplemented!()
+        }
+        fn reap(&self, _: i32) -> Option<i32> {
+            None
+        }
+        fn run_probe(
+            &self,
+            _: &[String],
+            _: &Path,
+            _: &WorkerEnv,
+            _: Duration,
+        ) -> Result<ProbeOutcome, SpawnError> {
+            self.calls.set(self.calls.get() + 1);
+            std::thread::sleep(self.delay);
+            exited_failure(7, "slow transient failure")
+        }
+    }
+
     const DECL_BODY: &str = r#"{"adapter":"adapter-a","adapter_version":"1.0.0",
         "runtime_version":"1.0.0","capabilities":["workspace_write"]}"#;
 
@@ -1031,6 +1088,43 @@ mod tests {
         assert!(
             started.elapsed() < DESCRIBE_PROBE_TIMEOUT,
             "the declaration must land inside the shared outer bound: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #862 FIND-004: a retry only starts while the remaining outer
+    /// budget covers a full worst-case shim attempt (inner + teardown).
+    /// A slow first failure therefore exhausts as its own specific
+    /// failure instead of launching a fresh shim whose 10 s inner
+    /// deadline the endpoint then kills as an opaque timeout.
+    #[test]
+    fn a_slow_failure_is_not_retried_into_an_opaque_timeout() {
+        let port = SlowFailure {
+            calls: std::cell::Cell::new(0),
+            delay: Duration::from_secs(3),
+        };
+        let started = Instant::now();
+        let why = observe_worker_declaration(
+            &port,
+            &["worker".into()],
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+        )
+        .expect_err("a slow failing probe is not selectable");
+        assert_eq!(
+            port.calls.get(),
+            1,
+            "a retry without room for a full shim attempt must not start"
+        );
+        assert!(
+            why.contains("describe exited non-zero (exit 7)"),
+            "the specific first failure is reported: {why}"
+        );
+        assert!(!why.contains("did not answer within"), "{why}");
+        assert!(!why.contains("attempts exhausted"), "{why}");
+        assert!(
+            started.elapsed() < DESCRIBE_PROBE_TIMEOUT,
+            "the slow failure stays inside the outer bound: {:?}",
             started.elapsed()
         );
     }

@@ -15,8 +15,13 @@
 //! `issue_862_outer_bound_covers_post_deadline_teardown`):
 //!
 //! ```text
-//! outer >= inner + retry_budget + teardown_budget + overhead_margin
+//! outer >= inner + teardown_budget + retry_budget + overhead_margin
 //! ```
+//!
+//! A retry is only started while the remainder covers a full worst-case
+//! shim attempt (`DESCRIBE_ATTEMPT_WORST_BOUND`) plus the retry delay, so a
+//! fresh shim with its own 10 s inner deadline is never launched and then
+//! killed as an opaque whole-describe timeout (#862 FIND-004).
 
 use std::time::Duration;
 
@@ -58,18 +63,21 @@ pub const DESCRIBE_SUBPROBE_DRAIN_GRACE_MILLIS: u64 = 500;
 pub const DESCRIBE_TEARDOWN_BUDGET_MILLIS: u64 =
     DESCRIBE_SUBPROBE_KILL_GRACE_SECONDS * 1000 + DESCRIBE_SUBPROBE_DRAIN_GRACE_MILLIS;
 
-/// Margin for endpoint-side work outside the shim's own sub-probe
-/// budget and teardown — process spawn, containment setup, parse — so
-/// the outer bound can never cut off a shim that used its full inner
-/// budget and bounded teardown.
-pub const DESCRIBE_OUTER_MARGIN_MILLIS: u64 = 1000;
+/// The worst-case runtime of one bounded shim `describe` attempt: the
+/// inner sub-probe budget plus the bounded post-deadline teardown.
+pub const DESCRIBE_ATTEMPT_WORST_BOUND_MILLIS: u64 =
+    DESCRIBE_INNER_BUDGET_SECONDS * 1000 + DESCRIBE_TEARDOWN_BUDGET_MILLIS;
+
+/// Margin for endpoint-side work around a shim attempt — process spawn,
+/// containment setup, parse — so the outer bound can never cut off a
+/// shim that used its full inner budget and bounded teardown.
+pub const DESCRIBE_OUTER_MARGIN_MILLIS: u64 = 2000;
 
 /// The endpoint's outer bound for one bounded `describe` attempt
-/// sequence: the inner budget plus the retry budget plus the teardown
-/// budget plus the overhead margin.
-pub const DESCRIBE_PROBE_TIMEOUT_MILLIS: u64 = DESCRIBE_INNER_BUDGET_SECONDS * 1000
+/// sequence: one worst-case shim attempt plus the retry budget plus the
+/// overhead margin.
+pub const DESCRIBE_PROBE_TIMEOUT_MILLIS: u64 = DESCRIBE_ATTEMPT_WORST_BOUND_MILLIS
     + DESCRIBE_RETRY_BUDGET_MILLIS
-    + DESCRIBE_TEARDOWN_BUDGET_MILLIS
     + DESCRIBE_OUTER_MARGIN_MILLIS;
 
 /// The shims' total `describe` sub-probe budget.
@@ -93,6 +101,10 @@ pub const DESCRIBE_SUBPROBE_DRAIN_GRACE: Duration =
 /// The worst-case post-deadline teardown budget.
 pub const DESCRIBE_TEARDOWN_BUDGET: Duration =
     Duration::from_millis(DESCRIBE_TEARDOWN_BUDGET_MILLIS);
+
+/// The worst-case runtime of one bounded shim `describe` attempt.
+pub const DESCRIBE_ATTEMPT_WORST_BOUND: Duration =
+    Duration::from_millis(DESCRIBE_ATTEMPT_WORST_BOUND_MILLIS);
 
 /// The endpoint's outer `describe` probe bound.
 pub const DESCRIBE_PROBE_TIMEOUT: Duration = Duration::from_millis(DESCRIBE_PROBE_TIMEOUT_MILLIS);
@@ -135,14 +147,16 @@ mod tests {
             DESCRIBE_TEARDOWN_BUDGET,
             DESCRIBE_SUBPROBE_KILL_GRACE + DESCRIBE_SUBPROBE_DRAIN_GRACE
         );
+        assert_eq!(
+            DESCRIBE_ATTEMPT_WORST_BOUND,
+            DESCRIBE_INNER_BUDGET + DESCRIBE_TEARDOWN_BUDGET
+        );
         assert!(
-            DESCRIBE_PROBE_TIMEOUT
-                >= DESCRIBE_INNER_BUDGET + DESCRIBE_RETRY_BUDGET + DESCRIBE_TEARDOWN_BUDGET,
-            "outer {:?} must cover inner {:?} + retry {:?} + teardown {:?}",
+            DESCRIBE_PROBE_TIMEOUT >= DESCRIBE_ATTEMPT_WORST_BOUND + DESCRIBE_RETRY_BUDGET,
+            "outer {:?} must cover worst attempt {:?} + retry {:?}",
             DESCRIBE_PROBE_TIMEOUT,
-            DESCRIBE_INNER_BUDGET,
-            DESCRIBE_RETRY_BUDGET,
-            DESCRIBE_TEARDOWN_BUDGET
+            DESCRIBE_ATTEMPT_WORST_BOUND,
+            DESCRIBE_RETRY_BUDGET
         );
     }
 }
