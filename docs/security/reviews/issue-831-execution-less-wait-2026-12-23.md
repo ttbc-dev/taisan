@@ -5,8 +5,10 @@
   lands in the commit carrying this record: the `supervisor.rs` retry
   unification for malformed `ps` rows (`reading_table`,
   `descendants_from_table`, `command_table_rows`,
-  `same_user_pids_from_table`) and this record file. The delta changes
-  no other behavior.
+  `same_user_pids_from_table`) and this record file. Follow-up verdict
+  `769f6f01df46` on `58901beadbef` adds the store-side open-arm
+  spelling convergence (`close_shadow_open_arms` in `sqlite.rs`) and
+  its regression pin; that delta changes no trust-boundary behavior.
 - **Verdict**: **pass** — every finding across the shadow-review rounds
   on this PR is resolved with a code fix plus regression pin, is a
   false duplicate-suppression match against the status comment, or is
@@ -17,7 +19,8 @@
   `8dff0fd0244f`, `0c03c9c89313`, `f23ed33a2b3d`, `5a2d617cdb34`,
   `2d16116a496c`, `3a962018c9ec`, `7268ad6062bc`, `572a089b4e63`,
   `b035c43867d7`, `b70f49e0e39d`, `6dd1349723ac`, `f47fd93beb32`,
-  `a378b6b39371`, `ffcf14e63099`) — dispositions recorded below.
+  `a378b6b39371`, `ffcf14e63099`, `769f6f01df46`) — dispositions
+  recorded below.
 - **Scope**: `crates/workloop-core/src/{work,arm,domain,projection,store}.rs`,
   `crates/workloop-store/src/{sqlite.rs,schema.sql}`,
   `crates/workloop-exec/src/supervisor.rs`,
@@ -81,7 +84,11 @@ does not turn a healthy stop proof into `Unknown`.
   host-insensitive repository id and confirm the canonical ref after
   deserialization (`sqlite.rs:5161-5280`), skipping only the
   malformed-legacy class; every spelling competes on `recorded_seq` so
-  the newest row is the live one.
+  the newest row is the live one. An open arm write closes any other
+  canonically-equal open row (any stored spelling) as `superseded`
+  before writing canonical repository text, so the textual
+  `one_open_arm_per_change` index never wedges the live arm
+  (`close_shadow_open_arms`).
 - **A transient `ps` read or malformed row never weakens a stop proof,
   and a persistent one still fails closed.** Every table read and parse
   pair runs inside one bounded retry layer
@@ -101,6 +108,16 @@ does not turn a healthy stop proof into `Unknown`.
 
 ## Findings and dispositions
 
+- **Verdict `769f6f01df46` (data) — an open arm write rewrote the
+  arm's repository spelling to canonical text while a canonically-equal
+  open row survived under another spelling, violating the textual
+  `one_open_arm_per_change` unique index and wedging the arm**
+  (`sqlite.rs:5217`). **Resolved** — `upsert_review_arm` closes
+  canonically-equal open siblings as `superseded` (keeping their
+  stored spelling and rows/decisions intact) before the canonical
+  write; regression pin
+  `contract_review_arms.rs::an_arm_write_converges_open_rows_across_spellings`
+  also pins that a same-repository-id row on another host is untouched.
 - **Verdict `ffcf14e63099` (docs) — missing per-change security review
   record for the trust-boundary diff** (`supervisor.rs:97`).
   **Resolved** — this file is the record.

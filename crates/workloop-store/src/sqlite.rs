@@ -3559,10 +3559,66 @@ fn delete_shadow_binding_rows(tx: &Tx<'_>, binding: &ChangeBinding) -> Result<()
     Ok(())
 }
 
+/// Close every other open arm row canonically naming the same change —
+/// the residue of pre-unification spellings coexisting with a
+/// canonical row, which the textual `one_open_arm_per_change` index
+/// permits. The incoming open write is the live arm and converges its
+/// stored `repository` text to the canonical spelling; leaving a
+/// canonical-equivalent sibling open would make that UPDATE collide
+/// with the unique index and wedge the arm. The sibling is history
+/// (superseded), so its original spelling stays in place and no
+/// foreign-key-referenced row is deleted (#831).
+///
+/// No wait re-evaluation runs for the closed sibling: the incoming
+/// write keeps the same logical change open (a newer arm row), so a
+/// Work held through the shared binding or adoption linkage stays
+/// held, while a Work linked only through a stale `bound_work_id` was
+/// already settled at the re-bind seam (INV-012) and is excluded by
+/// the predicate's live-binding currency rule — closing the sibling
+/// cannot change any Work's wait outcome.
+fn close_shadow_open_arms(tx: &Tx<'_>, arm: &ReviewArm) -> Result<(), StoreError> {
+    if !arm.state.is_open() {
+        return Ok(());
+    }
+    let shadows = tx.query_some(
+        "SELECT arm_id, repository FROM review_arms \
+         WHERE json_extract(CASE WHEN json_valid(repository) \
+             THEN repository END, '$.repository')=?1 \
+           AND change_request=?2 AND state IN ('pending','deferred') \
+           AND arm_id != ?3",
+        params![
+            arm.change.repository.repository.as_str(),
+            arm.change.change_request.as_str(),
+            arm.arm_id,
+        ],
+        |row| {
+            let arm_id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            let same = de_row::<workloop_core::identity::RepositoryRef>(&raw)
+                .ok()
+                .is_some_and(|r| r == arm.change.repository);
+            Ok(same.then_some(arm_id))
+        },
+    )?;
+    for arm_id in shadows {
+        tx.exec(
+            "UPDATE review_arms SET state='superseded', \
+             closed_reason='duplicate_spelling' \
+             WHERE arm_id=?1 AND state IN ('pending','deferred')",
+            params![arm_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Version-guarded upsert of one deferred-arm ledger row: absent inserts,
 /// existing updates only against the `recorded_seq` the caller read.
 fn upsert_review_arm(tx: &Tx<'_>, arm: &ReviewArm, expected_seq: i64) -> Result<(), StoreError> {
     let repo = json(&arm.change.repository)?;
+    // Converge canonical-equivalent open spellings before the write so
+    // the canonical `repository` text never collides with a sibling
+    // under the textual partial unique index (#831).
+    close_shadow_open_arms(tx, arm)?;
     let exists: bool = tx
         .tx
         .query_row(

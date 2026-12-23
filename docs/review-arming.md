@@ -204,7 +204,7 @@ detail; the contract is the record's semantics:
 | Field | Rule |
 | --- | --- |
 | `arm_id` | install-scoped opaque id |
-| `(repository, change_request)` | the arm's identity; at most one **open** row per pair |
+| `(repository, change_request)` | the arm's identity, compared under the canonical `RepositoryRef` identity; at most one **open** row per pair — an open write supersedes any canonically-equal open row stored under a pre-unification raw-host spelling before converging its own row to canonical text |
 | `event_head` | the head the producer's observation asserted — recorded as claim-stamped `ChangeHead` evidence (§4); never itself the dispatch target |
 | `resolved_head` | the verified live head at arm time (`None` until arming resolves it) |
 | `source` | `webhook` \| `lane_emit` \| `reconciler` — the producer identity, never rewritten by later transitions; propagated to the minted request so per-source latency is measurable (event `emitted_at` vs request `created_seq`) |

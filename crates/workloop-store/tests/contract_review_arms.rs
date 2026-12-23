@@ -3520,3 +3520,145 @@ fn a_partial_review_observation_classifies_incomplete() {
         "the scan re-arms under the bound: {row:?}"
     );
 }
+
+/// #831 (verdict 769f6f01df46): a store can carry open arms for the
+/// same logical change under different repository spellings (a
+/// pre-unification raw-host row beside a canonical one, and multiple
+/// raw spellings). The host-insensitive `open_arm` resolves the newest
+/// as the live arm, and the arm write converges that row's stored
+/// repository text to the canonical spelling. Every other open spelling
+/// must be closed in the same write, or the canonicalizing UPDATE
+/// collides with the textual `one_open_arm_per_change` unique index and
+/// wedges the arm.
+#[test]
+fn an_arm_write_converges_open_rows_across_spellings() {
+    let root = std::env::temp_dir().join(format!(
+        "workloop-issue831-arm-spelling-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let raw_repo = RepositoryRef::new(
+        HostInstanceId::trusted("api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let raw_scheme_repo = RepositoryRef::new(
+        HostInstanceId::trusted("https://api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let owned = ChangeRequestRef {
+        repository: canonical_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-spell-converge"),
+        display_number: Some(9),
+    };
+    let raw_change = ChangeRequestRef {
+        repository: raw_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-spell-converge"),
+        display_number: Some(9),
+    };
+    let raw_scheme_change = ChangeRequestRef {
+        repository: raw_scheme_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-spell-converge"),
+        display_number: Some(9),
+    };
+    let other_host_change = ChangeRequestRef {
+        repository: RepositoryRef::new(
+            HostInstanceId::trusted("github.example.com"),
+            RepositoryId::trusted("local-repo"),
+        ),
+        change_request: ChangeRequestId::trusted("cr-spell-converge"),
+        display_number: Some(9),
+    };
+    let old_head = CommitRevision::new(canonical_repo.clone(), "h-1").unwrap();
+    insert_arm(
+        &store,
+        arm_row("arm-spell-canonical", &owned, &old_head, ArmState::Pending),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-spell-raw", &raw_change, &old_head, ArmState::Pending),
+    );
+    insert_arm(
+        &store,
+        arm_row(
+            "arm-spell-raw-scheme",
+            &raw_scheme_change,
+            &old_head,
+            ArmState::Pending,
+        ),
+    );
+    insert_arm(
+        &store,
+        arm_row(
+            "arm-spell-other-host",
+            &other_host_change,
+            &old_head,
+            ArmState::Pending,
+        ),
+    );
+
+    let new_head = CommitRevision::new(canonical_repo, "h-2").unwrap();
+    let outcome = arm_review(&store, &config(), &request(&owned, &new_head), NOW + 10)
+        .expect("the arm write converges instead of colliding on the unique index");
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the emit re-targets the live arm: {outcome:?}"
+    );
+    let arms = arms_of(&store, &owned);
+    assert_eq!(
+        arms.len(),
+        3,
+        "all canonically-equal rows remain as history"
+    );
+    let open: Vec<_> = arms.iter().filter(|a| a.state.is_open()).collect();
+    assert_eq!(open.len(), 1, "one logical open arm remains: {arms:?}");
+    assert_eq!(
+        open[0].arm_id.as_str(),
+        "arm-spell-raw-scheme",
+        "the newest row is the live arm"
+    );
+    assert_eq!(open[0].event_head.object, "h-2");
+    for closed_id in ["arm-spell-canonical", "arm-spell-raw"] {
+        let closed = arms.iter().find(|a| a.arm_id == closed_id).unwrap();
+        assert_eq!(
+            closed.state,
+            ArmState::Superseded,
+            "the older spelling {closed_id} is superseded residue"
+        );
+    }
+    let other_host = store
+        .transact(|tx| tx.review_arms())
+        .unwrap()
+        .into_iter()
+        .find(|a| a.arm_id == "arm-spell-other-host")
+        .expect("the different-host arm exists");
+    assert_eq!(
+        other_host.state,
+        ArmState::Pending,
+        "a same-repository-id row on another host is not converged"
+    );
+    drop(store);
+    // Closed siblings keep their original stored spelling (the helper
+    // updates only state/closed_reason); the live arm's repository
+    // text converged to canonical.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let stored_host = |arm_id: &str| -> String {
+        conn.query_row(
+            "SELECT json_extract(repository, '$.host') FROM review_arms WHERE arm_id=?1",
+            [arm_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(stored_host("arm-spell-canonical"), "github.com");
+    assert_eq!(stored_host("arm-spell-raw"), "api.github.com");
+    assert_eq!(stored_host("arm-spell-raw-scheme"), "github.com");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
