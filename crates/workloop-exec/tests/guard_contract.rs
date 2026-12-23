@@ -219,6 +219,65 @@ fn a_shell_option_value_is_not_the_script_operand() {
 }
 
 #[test]
+fn clustered_shell_options_keep_the_dash_c_string_evaluated() {
+    let root = Root::new("shell-option-cluster");
+    let policy = guard_policy(root.path(), &["cat"], &["secret"]);
+
+    // `sh -euo pipefail -c ...`: the trailing `o` in the cluster consumes
+    // `pipefail` as its option name. Misreading `pipefail` as the script
+    // operand ends option scanning and leaves the `-c` string unchecked.
+    for command in [
+        "sh -euo pipefail -c 'cat secret/file'",
+        "bash -euo pipefail -c 'cat secret/file'",
+        "dash -euo pipefail -c 'cat secret/file'",
+        "zsh -euo pipefail -c 'cat secret/file'",
+        "bash +euo pipefail -c 'cat secret/file'",
+        "bash -euO extglob -c 'cat secret/file'",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} bypassed the shell deny"));
+        assert!(
+            matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+            "{command:?}: {refusal:?}"
+        );
+    }
+    for command in [
+        "sh -euo pipefail -c 'cat public/file'",
+        "bash -euo pipefail -c 'cat public/file'",
+        "bash +euo pipefail -c 'cat public/file'",
+        "bash -euO extglob -c 'cat public/file'",
+    ] {
+        assert!(evaluate_command(command, &policy).is_ok(), "{command}");
+    }
+
+    // A cluster with a value-taking option before the end of the word
+    // parses differently across shells; it refuses instead of skipping
+    // a `-c` that might follow the next word.
+    for command in [
+        "bash -oeu pipefail -c 'cat secret/file'",
+        "zsh -oshwordsplit -c 'cat secret/file'",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} must refuse the ambiguous cluster"));
+        assert!(
+            matches!(
+                refusal.reason,
+                RefusalReason::UnevaluableShellOptionCluster { .. }
+            ),
+            "{command:?}: {refusal:?}"
+        );
+    }
+
+    // The trailing-`c` plus form also opens the inline command.
+    let refusal = evaluate_command("bash +c 'cat secret/file'", &policy)
+        .expect_err("`+c` opens an inline command like `-c`");
+    assert!(matches!(
+        refusal.reason,
+        RefusalReason::ForbiddenPath { .. }
+    ));
+}
+
+#[test]
 fn an_empty_quoted_word_is_a_real_argv_element() {
     let root = Root::new("empty-word");
     let policy = guard_policy(root.path(), &["cat"], &["secret"]);

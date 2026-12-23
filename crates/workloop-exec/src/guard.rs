@@ -130,6 +130,13 @@ pub enum RefusalReason {
     /// An inline-command form — a shell `-c`/`--command`, `eval`, or
     /// `trap` — carried no command to evaluate.
     ShellHasNoCommand { shell: String },
+    /// A shell option cluster mixes a value-consuming option
+    /// (`-o`/`-O`) with other flags in the same word. Supported shells
+    /// parse the tail differently (bash consumes the next word and
+    /// keeps the tail as flags; zsh reads the tail as the option
+    /// name), so the position of a later `-c` string cannot be decided
+    /// safely; the cluster refuses rather than skip it.
+    UnevaluableShellOptionCluster { shell: String, cluster: String },
     /// A non-unwrappable executor was used without an allowlist entry for
     /// its own identity.
     ExecutorNotAllowed { executor: String },
@@ -194,6 +201,10 @@ impl fmt::Display for RefusalReason {
             Self::ShellHasNoCommand { shell } => {
                 write!(f, "shell '{shell}' -c form has no inline command")
             }
+            Self::UnevaluableShellOptionCluster { shell, cluster } => write!(
+                f,
+                "shell '{shell}' option cluster '{cluster}' mixes a value-taking option with other flags and is not statically evaluable"
+            ),
             Self::ExecutorNotAllowed { executor } => write!(
                 f,
                 "non-unwrappable executor '{executor}' is not in the allowlist (default deny)"
@@ -921,6 +932,17 @@ fn evaluate_segment(
                     RefusalReason::ShellHasNoCommand { shell: name },
                 ));
             }
+            ShellCommand::UnevaluableCluster(cluster) => {
+                return Err(refusal(
+                    segment,
+                    segment_index,
+                    name.clone(),
+                    RefusalReason::UnevaluableShellOptionCluster {
+                        shell: name,
+                        cluster: cluster.to_string(),
+                    },
+                ));
+            }
             ShellCommand::Inline(inline) => {
                 return evaluate_inline_command(
                     inline,
@@ -1391,6 +1413,7 @@ enum ShellCommand<'a> {
     NotRequested,
     Missing,
     Inline(&'a str),
+    UnevaluableCluster(&'a str),
 }
 
 fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
@@ -1406,43 +1429,80 @@ fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
                 None => ShellCommand::Missing,
             };
         }
-        if arg.starts_with('-')
-            && !arg.starts_with("--")
-            && let Some(offset) = arg[1..].find('c')
-        {
-            // The first `c` in a single-dash cluster opens `-c`; the
-            // rest of the same word is its attached argument
-            // (`-ccat f`, `-xclocal`), and only a trailing `c` takes
-            // the next argv word. Reading the next word either way
-            // would evaluate the command's $0 while the attached
-            // string — the command the shell actually runs — goes
-            // unchecked.
-            let attached = &arg[offset + 2..];
-            return if attached.is_empty() {
-                match args.get(index + 1) {
-                    Some(inline) => ShellCommand::Inline(inline),
-                    None => ShellCommand::Missing,
-                }
-            } else {
-                ShellCommand::Inline(attached)
-            };
-        }
         if let Some(inline) = arg.strip_prefix("--command=") {
             return ShellCommand::Inline(inline);
         }
-        // Options that consume the next word as their value — `-o`/`+o`
-        // set-option names, `-O`/`+O` bash shopt names, bash's
-        // `--init-file`/`--rcfile`, and zsh's `--emulate` emulation
+        // Options that consume the next word as their value — bash's
+        // `--init-file`/`--rcfile` and zsh's `--emulate` emulation
         // name. Skipping only the option would misread its value as
         // the script operand — option parsing ends there and a later
         // `-c` is never evaluated — so the pair is consumed together.
         // The `=`-glued spellings carry their own value and fall
         // through to the single-token advance.
-        if matches!(
-            arg.as_str(),
-            "-o" | "+o" | "-O" | "+O" | "--init-file" | "--rcfile" | "--emulate"
-        ) {
+        if matches!(arg.as_str(), "--init-file" | "--rcfile" | "--emulate") {
             index += 2;
+            continue;
+        }
+        // Short option clusters carry both `-` and `+` forms: `+c`
+        // opens an inline command like `-c`, and `+o name` is `-o`'s
+        // twin. Parse the cluster rather than only the exact one-letter
+        // spellings so a clustered value-taking option cannot shift the
+        // next word into the operand position and hide a later `-c`.
+        let cluster = if let Some(rest) = arg.strip_prefix('-') {
+            if arg.starts_with("--") || rest.is_empty() {
+                None
+            } else {
+                Some(rest)
+            }
+        } else if let Some(rest) = arg.strip_prefix('+') {
+            if rest.is_empty() { None } else { Some(rest) }
+        } else {
+            None
+        };
+        if let Some(cluster) = cluster {
+            if let Some(offset) = cluster.find('c') {
+                // The first `c` in the cluster opens `-c`; the rest of
+                // the same word is its attached argument (`-ccat f`,
+                // `-xclocal`), and only a trailing `c` takes the next
+                // argv word. Reading the next word either way would
+                // evaluate the command's $0 while the attached string
+                // — the command the shell actually runs — goes
+                // unchecked.
+                let attached = &cluster[offset + 1..];
+                return if attached.is_empty() {
+                    match args.get(index + 1) {
+                        Some(inline) => ShellCommand::Inline(inline),
+                        None => ShellCommand::Missing,
+                    }
+                } else {
+                    ShellCommand::Inline(attached)
+                };
+            }
+            // `o`/`O` consume an option name. When the letter ends the
+            // cluster (`-euo pipefail`), the next argv word is that
+            // value. When flags follow it in the same word (`-oeu`),
+            // the supported shells disagree: bash consumes the next
+            // word and keeps the tail as flags, while zsh reads the
+            // tail as the option name. Skipping the next word would let
+            // zsh's attached spelling hide a later `-c`; not skipping
+            // it would let bash's cluster hide the value. Refuse the
+            // cluster instead of guessing.
+            let mut consumes_next = false;
+            for (position, ch) in cluster.char_indices() {
+                if ch != 'o' && ch != 'O' {
+                    continue;
+                }
+                if position + ch.len_utf8() == cluster.len() {
+                    consumes_next = true;
+                } else {
+                    return ShellCommand::UnevaluableCluster(arg);
+                }
+            }
+            if consumes_next {
+                index += 2;
+            } else {
+                index += 1;
+            }
             continue;
         }
         // The first non-option operand is the script name: option
