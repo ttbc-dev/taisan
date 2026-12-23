@@ -22,7 +22,10 @@ binding stay on the model-assessment path byte-for-byte.
 
 **Authority.** Proof authority lives in Core/Supervisor only. A durable
 `VerificationResult` row — written solely by `Effect::InsertVerificationResult`
-from `handoff.rs`/`remote_verify.rs` — is the only proof source. Worker
+from `handoff.rs`/`remote_verify.rs` — is the only proof source. Only a
+`Pass` row satisfies a binding; the typed exit-contract classes
+`Insufficient` and `InfrastructureError` (#854) are terminal non-verdicts
+that are neither proof nor a violation. Worker
 self-report, log text, model verdicts, bare exit codes, and CI statuses are
 not mechanical proof. The bound dimensions are work, spec, invariant-set
 digest, artifact, produced commit, requirement, and argv.
@@ -73,6 +76,7 @@ and produced commit, so nothing lands after a terminal.
 | Item carries no `proof` | Semantic — model path only | unchanged |
 | Every named requirement's newest bound row is `Pass` with a resolved (non-marker) `environment_digest` | **Positive** — refs = the proving evidence records | machine |
 | Any named requirement's newest bound row is `Fail` | **Negative** — refs include the failing record | machine |
+| Any named requirement's newest bound row is `Insufficient` or `InfrastructureError` under a resolved environment | **Unresolved** — machine-owned; lifecycle-classified as `Insufficient` / `InfrastructureError` below (never proof, never a violation) | none |
 | Otherwise (inconclusive/marker/pending/absent/argv-mismatch) | **Unresolved** — machine-owned; no claim can settle it — and *lifecycle-classified* per the table below | none |
 
 Multi-requirement coverage is conjunctive: `pass∧pass` proves, any `fail`
@@ -100,13 +104,18 @@ each named requirement that carries no `Pass`/`Fail`:
 | Local `Inconclusive` row with the deadline bound marker | **Unproven** — the run bound spent before verification started |
 | Local `Inconclusive` row with the recomputed refused-enforcement digest | **Unavailable** — enforcement refused; toolchain/egress repair owed |
 | Local `Inconclusive` row under a real resolved environment | **Unproven** — the command concluded inconclusively |
+| Any placement, newest bound row is `Insufficient` (typed exit code 2) under a resolved environment | **Insufficient** — repair owed (`invariant_verification_insufficient`), never a violation and never unproven |
+| Any placement, newest bound row is `InfrastructureError` (typed exit code 3) under a resolved environment | **InfrastructureError** — repair owed (`invariant_verification_infrastructure_error`), never a violation |
+| Any placement, newest bound row is a terminal verdict (`Pass`/`Fail`/`Insufficient`/`InfrastructureError`) | Settled — no retry is owed even when remote attempts remain; the row class stands (a `Pass` resolves the item, `Fail` is negative, typed non-verdicts map to their repair class) |
 | Requirement index absent from `spec.verification_argv`, or the slot's argv is empty | **Unsupported** — no verification path can ever satisfy it |
 | The assessed artifact is an adopted-head row (`adopted:`) | **Classified like a handoff** (#664 supersedes D-2): the supervisor's adopted sweep establishes custody, pins placement on the provenance row, and writes results/runs keyed on the adopted artifact id — every row above applies unchanged |
 
 An unresolved *item* is **Pending** when any named requirement is Pending;
 otherwise it carries the **highest-precedence** unresolved class, never
-the declaration-order first: `Contested > Unavailable > Unsupported >
-Unproven` (Stage D, §8i — the repair-owed classes all settle the same
+the declaration-order first: `Contested > Unavailable > InfrastructureError >
+Insufficient > Unsupported > Unproven` (Stage D, §8i; #854 inserts the two
+typed verifier-repair classes between environment unavailability and
+unsupported — the repair-owed classes all settle the same
 `pause_for_repair` + `OperatorDecision` shape and always outrank the
 honest-exhaustion terminal, so a repairable state is never hidden behind
 `Unproven`; among themselves the ranking only names the recorded reason
@@ -130,7 +139,7 @@ failed model pass.
 | Any declared item Negative | Settle `invariant_violation` — a `pause_for_repair` on the produced artifact authorizes its own continuation (#713): the recorded prerequisite is `AutomaticRequeue` (not `OperatorDecision`) with `next_role: fix`, so the already-scheduled `requeue` intent fires without an operator Command unless a recorded `conflict_unresolvable` escalation on the current queueing still holds it. The bounded fix admission mints a `review` origin when the current target's latest sealed round carries a judgment with Fix dispositions, otherwise a `prepublication` origin carrying the stored verify output verbatim as failed evidence; the operative bound is the Work-wide `recovery.max_fix_invocations` account, which re-pauses on `operator_decision` when spent — equivalent-failure suppression does not reach this path (its streak counts required-check observations only, never `VerificationResult` rows). No produced artifact keeps the `OperatorDecision` hold. The minted fact carries the negative item once the produced commit is the accepted target head, the same binding the positive settle applies. When a base-revision verification baseline exists for the artifact's pinned verify environment (#693) it refines the pause: every item-bound failure the unmodified base already exhibited settles `invariant_base_degradation` instead — an operator hold, the change is not the defect — and a partial split keeps `invariant_violation` naming both sets | No publication; no model re-judgment of the failed item |
 | Any bound item **Pending** (and none Negative / not all Positive) | **Hold**: no new `invariant_check` Invocation is minted this pass; existing recorded dispositions (negative assessment, unproven, failure-class reports) still apply; a bound `Pass`/`Fail`/`Ok(true)` evidence path stays closed. The hold's wait event is the supervisor pass that drives the verify machinery; its end conditions are evidence landing, run terminalization, attempt exhaustion, artifact supersession, or Work cancellation — never marker existence alone (Stage B, D-1) | No LLM re-evaluation minted while machine evidence is in flight; no unbounded wait on markers |
 | Artifact-level machine evidence **Pending** (a remote-placed assessed artifact with a live or bounded-retryable verification run, whether or not a `proof:` item names the slots) | **Hold the `invariant_unproven` terminals only** (#738): the checker binds the artifact's `verification_argv` rows as staged `verification_evidence`, so the pending signal suppresses the unproven settle — both in the named-nonpositive row below and in a complete assessment carrying inconclusive items — under the same D-1 precedence. It suppresses nothing else: the check mint, rechecks, and every other disposition proceed; a bound-marker row is not settled evidence (D-7) and falls through to the run's lifecycle | No `invariant_unproven` terminal while a run can still land the verdict; no mint suppression |
-| Every bound item unresolved and none Pending, none Negative | **Named nonpositive settle, no model call**: `Unproven` → `invariant_unproven` terminal fail naming the items (#575's vocabulary, honestly-complete-but-unproven); `Unavailable` → `invariant_verification_unavailable` repair pause + `OperatorDecision`; `Unsupported` → `invariant_verification_unsupported` repair pause + `OperatorDecision`; `Contested` → `invariant_verification_conflict` repair pause + `OperatorDecision`. Mixed nonpositive classes resolve by the precedence `Contested > Unavailable > Unsupported > Unproven` — within an item over its unresolved requirements, and across items the highest-precedence class names the settle (ties take the first item in declared order); a repair-owed class is never hidden by the pure `Unproven` terminal (Stage D, §8i) | No semantic fallback; no empty check minted |
+| Every bound item unresolved and none Pending, none Negative | **Named nonpositive settle, no model call**: `Unproven` → `invariant_unproven` terminal fail naming the items (#575's vocabulary, honestly-complete-but-unproven); `Unavailable` → `invariant_verification_unavailable` repair pause + `OperatorDecision`; `Insufficient` → `invariant_verification_insufficient` repair pause + `OperatorDecision`; `InfrastructureError` → `invariant_verification_infrastructure_error` repair pause + `OperatorDecision`; `Unsupported` → `invariant_verification_unsupported` repair pause + `OperatorDecision`; `Contested` → `invariant_verification_conflict` repair pause + `OperatorDecision`. Mixed nonpositive classes resolve by the precedence `Contested > Unavailable > InfrastructureError > Insufficient > Unsupported > Unproven` — within an item over its unresolved requirements, and across items the highest-precedence class names the settle (ties take the first item in declared order); a repair-owed class is never hidden by the pure `Unproven` terminal (Stage D, §8i) | No semantic fallback; no empty check minted |
 | Any declared item Semantic and no bound item Pending/Negative | **Checker path unchanged**: mint/await the check; binder merges — resolved items record machine verdicts, semantic items need exactly one claim each, unresolved bound items accept no claim | Claim on a resolved item is rejected coverage (complete:false → bounded recheck → pause) |
 | No stamped set (pre-change spec) | Legacy checker path | Live config is never consulted for the gate — only the stamped set counts |
 | Lane disabled | No lane work at all | Unchanged |
@@ -403,7 +412,10 @@ the drive and the gate, never aliased through an exit code.
 
 | Producer event | Recorded class | Lifecycle |
 | --- | --- | --- |
-| Command exits 0 / nonzero | `Pass` / `Fail` under the real env digest | proven / negative |
+| Legacy command exits 0 / nonzero | `Pass` / `Fail` under the real env digest | proven / negative |
+| Typed-contract command exits 0 / 1 | `Pass` / `Fail` under the real env digest | proven / negative |
+| Typed-contract command exits 2 / 3 | `Insufficient` / `InfrastructureError` under the real env digest | `Insufficient` / `InfrastructureError` repair pause |
+| Typed-contract command exits any other nonzero | `Inconclusive` under the real env digest | `Unproven` (honest; out-of-contract exit) |
 | Timeout, signal kill | `Inconclusive` under the real env digest | `Unproven` (honest) |
 | Enforcement never resolves (missing toolchain/cache, denied egress) | `Inconclusive` under `refused_verification_env_digest` | `Unavailable` |
 | Enforcement resolved, then: spawn failure, worktree/git failure, containment refusal, egress-relay infrastructure failure (`TAISAN-RELAY-STATUS:*`) | `Inconclusive` under `bound-marker-v1:operational:` | `Unavailable` |
@@ -432,11 +444,16 @@ Endpoint wire compatibility: `VerifyCommandEvidence.outcome` carries
 `"unavailable"` for `SpawnFailed`/`Refused`/relay-status failures — a
 member of the closed wire set (contract §6), admitted by the
 validator and recorded by the collector under the operational marker.
-Mixed-version peers fail closed: an older collector parses the same
-format version with the narrower three-value set and refuses the body
-with a typed `verify_result.invalid` — a bounded, operator-visible
-refusal, never a silent read or a fabricated verdict; a newer
-collector accepts everything an older endpoint emits.
+#854 adds `"insufficient"` and `"infrastructure_error"` to the same
+closed set; the collector records them as the distinct
+`VerificationOutcome::{Insufficient,InfrastructureError}` variants
+under the parsed resolved `environment_digest` (never an operational
+marker). Mixed-version peers fail closed: an older collector parses
+the same format version with the narrower outcome set and refuses the
+body with a typed `verify_result.invalid` — a bounded, operator-visible
+refusal (the collection acknowledge still releases the endpoint per
+§8j), never a silent read or a fabricated verdict; a newer collector
+accepts everything an older endpoint emits.
 
 ### 8f. Conflicting terminal verdicts under one binding (M11)
 
@@ -680,6 +697,86 @@ level-triggered; wedge-free upgrade needs only the ordering rule.
    `unavailable` remains unacknowledged" (already-acknowledged runs
    need nothing: their result rows are durable and re-parse under
    the old code).
+
+### 8m. Typed exit-code contract (#854)
+
+**Invariant.** A verifier's own input/target insufficiency (exit 2) and
+its verification-infrastructure failure (exit 3) are distinct terminal
+classes from an invariant violation (exit 1), from a requested-signal/
+timeout/spawn/refusal `Inconclusive`, and from `Pass` (exit 0). Only
+`Pass` satisfies `proof.mechanical`; neither new class is ever a
+violation or an auto-pass.
+
+**Opt-in grammar.** A declared verification argv opts in iff its exact
+first element is `taisan-verify-exit-contract=v1`. The element is
+stripped before execution on both runners (local contained/hygiene and
+endpoint verifier, before any bwrap/relay wrapping); the declared argv
+including the marker stays verbatim in the spec slot, command-set and
+argv digests, proof requirement binding, `VerifyTaskV1.argv`,
+`VerifyResultV1.results[].argv`, and `FailedEvidenceBody` /
+`VerificationEvidenceBody`. Every argv without the exact leading marker
+keeps the legacy contract (`0` → `Pass`, any nonzero → `Fail`). A task
+whose marker is the only element is refused `verify_task.invalid`; a
+direct local call records `Inconclusive`.
+
+| Declared contract | Exit 0 | Exit 1 | Exit 2 | Exit 3 | Other nonzero | Signal/timeout/spawn/refusal |
+| --- | --- | --- | --- | --- | --- | --- |
+| Legacy (no marker) | `Pass` | `Fail` | `Fail` | `Fail` | `Fail` | `Inconclusive` |
+| Typed v1 (leading marker) | `Pass` | `Fail` | `Insufficient` | `InfrastructureError` | `Inconclusive` | `Inconclusive` |
+
+**Storage/wire.** `VerificationOutcome` adds `Insufficient` and
+`InfrastructureError` (snake_case `insufficient` / `infrastructure_error`),
+which are terminal for the guarded `record_verification_result` write
+path: a same-binding contradiction among any terminal verdicts contests
+the slot, terminal rows are not retried/overwritten by `Inconclusive`
+or bound markers, and `sequence`/binding checks are unchanged. The
+endpoint `VerifyCommandEvidence.outcome` closed set adds the same two
+tokens; the collector maps them to the enum under the resolved
+`environment_digest` (`unavailable` still maps to `Inconclusive` under
+`bound-marker-v1:operational:`). A base-revision baseline treats
+`Insufficient`/`InfrastructureError`/`Inconclusive` as unusable base
+verdicts (`Degraded`) and records `known_base_failures` only for `Fail`.
+
+**Assessment.** `mechanical_item_verdict` and the binder's
+`mechanically_proven` still accept only a resolved-environment `Pass`.
+`Fail` remains conclusive negative (`invariant_violation`). The
+unresolved requirement lifecycle classifies newest-row
+`Insufficient` → `Insufficient` → `invariant_verification_insufficient`
+repair pause and `InfrastructureError` → `InfrastructureError` →
+`invariant_verification_infrastructure_error` repair pause; a recorded
+resolved-environment terminal row is settled even when remote attempts
+remain or a live run awaits its acknowledge (a terminal row under a
+bound marker stays non-evidence and follows the marker lifecycle). Precedence:
+`Contested > Unavailable > InfrastructureError > Insufficient >
+Unsupported > Unproven`.
+
+**Compatibility and rollout.** Legacy argv is behavior-identical on both
+peers. An old endpoint does not know the marker: it executes the marker
+as argv[0], fails to spawn, and records `unavailable` — fail-closed
+non-proof (never a pass, violation, or typed class), so typed semantics
+require endpoints upgraded **before** a coordinator configures a typed
+argv. An old collector receiving the new wire tokens refuses the body
+`verify_result.invalid` and settles bounded terminal-inconclusive
+markers after acknowledging the collection (§8j) — safe, no fabricated
+verdict; upgrade coordinator/collector first or endpoints first only
+with that bounded refusal accepted. Durable rows carrying the new
+outcome variants are not decodable by a pre-#854 binary: rollback order
+is endpoints first (stop emitting), then ensure no live/needed
+`verification_results` rows carry the new variants before downgrading
+the coordinator; retain the new binary if such rows must be readable.
+Config rollout binding a concrete verifier argv and proof item is a
+separate issue.
+
+**Verification.** `verify_cmd.rs` settle matrix for both contracts;
+`verify_result_accepts_typed_exit_contract_outcomes_and_rejects_unknown`;
+`a_typed_exit_contract_marker_is_stripped_and_exit_2_3_record_distinct_outcomes`;
+`typed_non_verdict_outcomes_degrade_the_base_baseline`;
+`typed_exit_contract_outcomes_record_distinct_rows_on_the_collector`;
+`only_a_pass_satisfies_mechanical_proof_and_new_classes_never_violate`;
+`insufficient_and_infrastructure_outcomes_settle_distinct_repairs_without_violation`;
+`a_taisan_generated_request_carries_the_typed_contract_to_the_recorded_result`;
+`insufficient_terminal_row_contests_a_conflicting_pass_and_resists_inconclusive_overwrite`;
+`insufficient_collector_row_resists_inconclusive_overwrite_and_contests_pass`.
 
 ## 9. Open dispositions and bounds
 

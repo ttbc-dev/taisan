@@ -3629,6 +3629,166 @@ fn an_unavailable_outcome_records_the_operational_marker_and_keeps_siblings() {
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
 
+/// #854: the collector records the typed exit-contract outcomes as
+/// distinct terminal rows under the parsed resolved environment
+/// digest — never as `Fail`, never under the operational marker —
+/// while `unavailable` keeps the operational marker.
+#[test]
+fn typed_exit_contract_outcomes_record_distinct_rows_on_the_collector() {
+    let argv = vec![
+        vec![
+            workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.into(),
+            "sh".into(),
+            "-c".into(),
+            "exit 2".into(),
+        ],
+        vec![
+            workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.into(),
+            "sh".into(),
+            "-c".into(),
+            "exit 3".into(),
+        ],
+        vec![
+            workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.into(),
+            "sh".into(),
+            "-c".into(),
+            "exit 0".into(),
+        ],
+    ];
+    let fixture = fixture("typed-outcomes", argv.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let raw = verify_result(&verification_id, aid, &fixture.produced, &argv, "pass");
+    let mut proof = VerifyResultV1::parse(&raw, 64).unwrap();
+    proof.results[0].outcome = "insufficient".into();
+    proof.results[0].exit_code = Some(2);
+    proof.results[1].outcome = "infrastructure_error".into();
+    proof.results[1].exit_code = Some(3);
+    proof.result_set_digest = verify_result_set_digest(&proof.results).unwrap();
+    let evidence = proof.to_canonical_bytes().unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+        acknowledged(),
+    ]);
+    drive(&fixture, &drive_with(&fixture, driver));
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "acknowledged", "{run:?}");
+    let parsed = VerifyResultV1::parse(&evidence, 64).unwrap();
+    for (requirement, expected) in [
+        ("verification_argv[0]", VerificationOutcome::Insufficient),
+        (
+            "verification_argv[1]",
+            VerificationOutcome::InfrastructureError,
+        ),
+        ("verification_argv[2]", VerificationOutcome::Pass),
+    ] {
+        let row = result_for(&fixture, requirement).unwrap();
+        assert_eq!(row.result, expected, "{requirement}");
+        assert_eq!(
+            row.environment_digest, parsed.environment_digest,
+            "{requirement}: a typed outcome binds the resolved environment"
+        );
+        assert!(!is_bound_marker(&row.environment_digest));
+    }
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// #854 (review FIND-001): the collector's guarded write keeps the
+/// new terminal outcomes final too — an incoming Inconclusive for the
+/// same binding is preserved, and a contradicting Pass contests the
+/// slot under the conflict marker.
+#[test]
+fn insufficient_collector_row_resists_inconclusive_overwrite_and_contests_pass() {
+    let argv = vec![
+        vec![
+            workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.into(),
+            "sh".into(),
+            "-c".into(),
+            "exit 2".into(),
+        ],
+        vec!["cargo".into(), "test".into()],
+        vec!["cargo".into(), "check".into()],
+    ];
+    let fixture = fixture("typed-collector-finality", argv.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let produce = |attempt: &str, outcomes: [&str; 3]| {
+        let raw = verify_result(attempt, aid, &fixture.produced, &argv, "pass");
+        let mut proof = VerifyResultV1::parse(&raw, 64).unwrap();
+        for (item, outcome) in proof.results.iter_mut().zip(outcomes) {
+            item.outcome = outcome.into();
+            item.exit_code = match outcome {
+                "pass" => Some(0),
+                "fail" => Some(1),
+                "insufficient" => Some(2),
+                "infrastructure_error" => Some(3),
+                _ => None,
+            };
+        }
+        proof.result_set_digest = verify_result_set_digest(&proof.results).unwrap();
+        proof.to_canonical_bytes().unwrap()
+    };
+    let first = produce(
+        &format!("verify/{aid}"),
+        ["insufficient", "inconclusive", "inconclusive"],
+    );
+    let second = produce(
+        &format!("verify/{aid}/1"),
+        ["inconclusive", "pass", "inconclusive"],
+    );
+    let third = produce(&format!("verify/{aid}/2"), ["pass", "pass", "pass"]);
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &first),
+        acknowledged(),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    assert_eq!(
+        result_for(&fixture, "verification_argv[0]").unwrap().result,
+        VerificationOutcome::Insufficient
+    );
+
+    factory.feed(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-2", &second),
+        acknowledged(),
+    ]);
+    drive(&fixture, &remote);
+    assert_eq!(
+        result_for(&fixture, "verification_argv[0]").unwrap().result,
+        VerificationOutcome::Insufficient,
+        "an incoming Inconclusive never overwrites the recorded terminal class"
+    );
+    assert_eq!(
+        result_for(&fixture, "verification_argv[1]").unwrap().result,
+        VerificationOutcome::Pass
+    );
+
+    factory.feed(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-3", &third),
+        acknowledged(),
+    ]);
+    drive(&fixture, &remote);
+    let contested = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(contested.result, VerificationOutcome::Inconclusive);
+    assert!(
+        is_conflict_bound_marker(&contested.environment_digest),
+        "a contradicting Pass contests the slot: {contested:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
 /// A durably recorded collection body that can never parse still
 /// terminates bounded (#602 Stage D, W1): rejecting the body and
 /// ending the collection are separate contracts — the run

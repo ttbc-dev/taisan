@@ -1655,13 +1655,67 @@ pub struct ArtifactHandoff {
 
 /// What one declared verification argv did on the handed-off commit.
 /// `Inconclusive` is a runner/environment failure — distinct from a
-/// check that ran and failed.
+/// check that ran and failed. `Insufficient` and `InfrastructureError`
+/// are the typed exit-contract classes (#854): a verifier whose own
+/// input/target was insufficient (exit 2) or whose verification
+/// infrastructure failed (exit 3) is neither an invariant violation
+/// (`Fail`) nor a retried `Inconclusive`, and never satisfies proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationOutcome {
     Pass,
     Fail,
     Inconclusive,
+    Insufficient,
+    InfrastructureError,
+}
+
+impl VerificationOutcome {
+    /// A settled verdict row: final under its binding (a contradicting
+    /// terminal contests), never retried like `Inconclusive`. Only
+    /// `Pass` is proof; `Fail` is a violation; the two typed exit
+    /// classes are non-proof, non-violation terminal classes.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Pass | Self::Fail | Self::Insufficient | Self::InfrastructureError
+        )
+    }
+
+    /// The only outcome that satisfies `proof.mechanical`.
+    pub fn satisfies_proof(&self) -> bool {
+        matches!(self, Self::Pass)
+    }
+}
+
+/// The exact reserved leading argv element that opts a declared
+/// verification command into the typed exit-code contract v1 (#854).
+/// The element is stripped before execution on both the local and the
+/// remote runner while the declared argv (marker included) stays
+/// verbatim in the command-set digest, proof binding, and evidence.
+/// Every argv without this exact first element keeps the legacy
+/// semantics: exit 0 = `Pass`, any nonzero = `Fail`.
+pub const VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN: &str = "taisan-verify-exit-contract=v1";
+
+/// Which exit-code contract a declared verification argv opted into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationExitContract {
+    /// Exit 0 = `Pass`, any other exit code = `Fail`.
+    Legacy,
+    /// Exit 0 = `Pass`, 1 = `Fail`, 2 = `Insufficient`,
+    /// 3 = `InfrastructureError`, any other nonzero exit = `Inconclusive`.
+    TypedV1,
+}
+
+/// Split a declared argv into its exit-code contract and the argv the
+/// runner executes. Only the exact reserved element at index 0 opts
+/// in; it is never passed to the executable.
+pub fn verification_outcome_contract(argv: &[String]) -> (VerificationExitContract, &[String]) {
+    if argv.first().map(String::as_str) == Some(VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN) {
+        (VerificationExitContract::TypedV1, &argv[1..])
+    } else {
+        (VerificationExitContract::Legacy, argv)
+    }
 }
 
 /// What a base-revision verification baseline row records

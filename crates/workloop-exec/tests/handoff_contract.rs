@@ -808,6 +808,89 @@ fn verification_runs_on_the_handed_off_commit() {
     );
 }
 
+/// #854: the typed exit-code contract opt-in is honored by the local
+/// runner — the reserved marker is stripped before execution, exits
+/// 0/1/2/3/4 record Pass/Fail/Insufficient/InfrastructureError/
+/// Inconclusive, the declared argv stays verbatim, and a non-verdict
+/// class on the base degrades the baseline rather than mislabeling
+/// inherited failures.
+#[test]
+fn typed_non_verdict_outcomes_degrade_the_base_baseline() {
+    let root = tmp_root("typed-exit-local");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-typed");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-typed");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    let typed = |code: &str| {
+        vec![
+            VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("exit {code}"),
+        ]
+    };
+    let declared = vec![
+        typed("0"),
+        typed("1"),
+        typed("2"),
+        typed("3"),
+        vec!["sh".to_string(), "-c".to_string(), "exit 3".to_string()],
+    ];
+    s.verification_argv = declared.clone();
+
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(h.state, HandoffState::Acknowledged);
+    let results = store.transact(|tx| tx.verification_results(&aid)).unwrap();
+    assert_eq!(results.len(), declared.len());
+    let by_req: std::collections::HashMap<_, _> = results
+        .iter()
+        .map(|r| (r.requirement.as_str(), r))
+        .collect();
+    for (i, expected) in [
+        VerificationOutcome::Pass,
+        VerificationOutcome::Fail,
+        VerificationOutcome::Insufficient,
+        VerificationOutcome::InfrastructureError,
+        VerificationOutcome::Fail,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = by_req[format!("verification_argv[{i}]").as_str()];
+        assert_eq!(r.result, expected, "slot {i}: {r:?}");
+        assert_eq!(r.produced, produced);
+        assert_eq!(
+            r.argv, declared[i],
+            "the declared argv stays verbatim, marker included"
+        );
+        assert!(
+            !is_bound_marker(&r.environment_digest),
+            "a real command resolution binds a resolved environment: {r:?}"
+        );
+    }
+    // Typed 2/3 leave the base verdict unknown (legacy exit 3 is a
+    // conclusive Fail), so the baseline degrades rather than
+    // classifying inherited failures.
+    let baselines = store
+        .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+        .unwrap();
+    assert_eq!(baselines.len(), 1);
+    assert_eq!(baselines[0].state, VerificationBaselineState::Degraded);
+    assert!(
+        baselines[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("baseline_inconclusive"),
+        "{:?}",
+        baselines[0]
+    );
+}
+
 /// #672: a spec declaring writable output areas under a hygiene-only
 /// runner refuses as environment evidence — the read-only tracked
 /// guarantee cannot be honored, so the command never runs and the

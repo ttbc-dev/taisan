@@ -563,10 +563,8 @@ fn persist_subject_pin(store: &impl Store, subject: &mut VerifySubject) -> Resul
 /// row under this exact argv and produced commit — anything else
 /// owes a run.
 fn requirement_settled(r: &VerificationResult, argv: &[String], produced: Option<&str>) -> bool {
-    (matches!(
-        r.result,
-        VerificationOutcome::Pass | VerificationOutcome::Fail
-    ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+    (r.result.is_terminal()
+        || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
         && r.argv == argv
         && produced == Some(r.produced.as_str())
 }
@@ -663,10 +661,7 @@ pub(crate) fn run_verifications(
                                 r.environment_digest
                                     == workloop_core::domain::deferred_bound_marker(class, executor)
                             })
-                        || matches!(
-                            r.result,
-                            VerificationOutcome::Pass | VerificationOutcome::Fail
-                        ))
+                        || r.result.is_terminal())
             });
             if already_settled {
                 continue;
@@ -1134,7 +1129,12 @@ fn ensure_verification_baseline(
             // Machinery failure on base is not a known failure — an
             // inconclusive command says nothing about what the work
             // inherited.
-            if operational || outcome == VerificationOutcome::Inconclusive {
+            if operational
+                || !matches!(
+                    outcome,
+                    VerificationOutcome::Pass | VerificationOutcome::Fail
+                )
+            {
                 inconclusive += 1;
                 continue;
             }
@@ -2625,6 +2625,19 @@ fn execute_verification_command(
     timeout: Duration,
     output_cap: u64,
 ) -> (VerificationOutcome, String, bool) {
+    // #854: a declared argv may opt into the typed exit-code
+    // contract with a reserved leading element. It is stripped before
+    // any execution path — the declared argv stays verbatim in the
+    // caller's evidence/digest binding — so the executable never sees
+    // the marker.
+    let (contract, exec_argv) = verification_outcome_contract(argv);
+    if !argv.is_empty() && exec_argv.is_empty() {
+        return (
+            VerificationOutcome::Inconclusive,
+            "verification argv has no executable after the exit-contract marker".into(),
+            false,
+        );
+    }
     let worktree = scratch.join(format!("verify-{tag}"));
     let log_path = scratch.join(format!("verify-out-{tag}.log"));
     let _ = std::fs::create_dir_all(scratch);
@@ -2688,7 +2701,7 @@ fn execute_verification_command(
                             ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
                         ],
                     };
-                    run_verification_command(argv, &worktree, &log_path, &env, timeout)
+                    run_verification_command(exec_argv, &worktree, &log_path, &env, timeout)
                 }
                 Enforcement::Contained(ctx) => {
                     // #672: mount points materialize host-side in
@@ -2780,7 +2793,7 @@ fn execute_verification_command(
                         Ok(tree_binds) => run_verification_contained(
                             ctx,
                             layout,
-                            argv,
+                            exec_argv,
                             &worktree,
                             &gitdir,
                             &log_path,
@@ -2813,7 +2826,7 @@ fn execute_verification_command(
                 VerificationRun::Finished(s) if s.code().is_some_and(|c| c != 0)
             ) && (crate::egress::relay_status(&captured).is_some()
                 || crate::containment::bwrap_setup_failure(&captured)));
-            let (outcome, output) = settle_outcome(run, &captured, timeout);
+            let (outcome, output) = settle_outcome(run, &captured, timeout, contract);
             // An operational failure is never a verdict: the
             // machinery could not run the command, so the outcome
             // is `Inconclusive` under the marker — the same shape
