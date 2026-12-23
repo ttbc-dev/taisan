@@ -1741,6 +1741,15 @@ fn shadow_read_only_proof_rollout_examples_load() {
             ],
         ]
     );
+    // #855 shadow-review round 2: the intake binding and the installation
+    // record's selector section are the two admission paths for the same
+    // rollout — they must declare one writable-path grant, and that grant
+    // is the fail-closed #672 read-only default (empty).
+    assert_eq!(
+        selector.verification_writable_paths,
+        Vec::<String>::new(),
+        "intake.selector must stay read-only like the record selector"
+    );
 
     let installation: workloop_config::Installation = serde_json::from_str(
         &std::fs::read_to_string(docs.join("workloop.config.json"))
@@ -1798,6 +1807,11 @@ fn shadow_read_only_proof_rollout_examples_load() {
             ],
         ]
     );
+    assert_eq!(
+        policy.verification_writable_paths, selector.verification_writable_paths,
+        "both rollout admission paths must declare the same writable grant"
+    );
+    assert_eq!(policy.verification_writable_paths, Vec::<String>::new());
 
     // Rollback example: rev3 semantic shadow-read-only remains valid.
     let rollback: workloop_config::Installation = serde_json::from_str(
@@ -1813,6 +1827,18 @@ fn shadow_read_only_proof_rollout_examples_load() {
     assert_eq!(rollback_set.items.len(), 2);
     assert_eq!(rollback_set.items[1].id(), "shadow-read-only");
     assert!(rollback_set.items[1].proof().is_none());
+    // Same grant rule as the current record: the rollback path's own
+    // selector section must stay on the read-only default too.
+    let (rollback_adapter, rollback_policy) = rollback
+        .selection_policy()
+        .expect("rollback selector policy validates")
+        .expect("rollback selector configured");
+    assert_eq!(rollback_adapter.as_str(), "public-issue-selector");
+    assert_eq!(
+        rollback_policy.verification_writable_paths,
+        Vec::<String>::new(),
+        "rollback selector must stay read-only like the rollout record"
+    );
 
     // A malformed selector tail refuses at the selector boundary
     // with a bounded config error naming the key.

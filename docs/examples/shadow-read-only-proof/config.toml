@@ -88,5 +88,9 @@ additional_verification_argv = [
   ["npm", "test"],
   ["npm", "run", "verify:shadow-read-only"],
 ]
-verification_writable_paths = ["dist"]
+# #672: keep verification read-only (empty) — the same grant as the
+# installation record's [selector] section, so both admission paths
+# mint specs with one declaration; no rollout command writes an output
+# area.
+verification_writable_paths = []
 required_permissions = []

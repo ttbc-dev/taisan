@@ -108,8 +108,14 @@ additional_verification_argv = [
   ["npm", "test"],
   ["npm", "run", "verify:shadow-read-only"],
 ]
-verification_writable_paths = ["dist"]
+verification_writable_paths = []
 ```
+
+Both admission paths declare the same `verification_writable_paths`
+grant — empty here, matching the installation record's `selector`
+section, so `propose` and `intake` mint specs with one declaration
+(#672 read-only verification; no rollout command writes an output
+area).
 
 ```json
 "selector": {

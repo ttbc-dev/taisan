@@ -1,9 +1,16 @@
 # Per-change security review — PR #859 (shadow-read-only proof binding, #855)
 
-- **Reviewed head**: `6edfdae1` (branch `issue-855-agent`) plus the
-  shadow-review verdict `2c4cebd` convergence fixes applied on top of
-  it (uncommitted at review time; they land with this branch's
-  follow-up commit).
+- **Reviewed head**: `27e8991c2db9` (branch `issue-855-agent`) — the
+  commit that contains the shadow-review verdict `2c4cebd`
+  convergence fixes, so every code surface this record's invariants
+  examine is in that pin. The second-round corrections for verdict
+  `1aa6e5df` land with the follow-up commit that carries this
+  record: the example/doc grant alignment, this record's form, and
+  the regression assertions added to
+  `shadow_read_only_proof_rollout_examples_load`
+  (`crates/workloop-config/tests/profile_contract.rs`) that pin the
+  writable-path grant — the pin itself carries no uncommitted code
+  state.
 - **Reviewer**: implementation-session self-review against
   `docs/security/audit-checklist.md` scope, restricted to the surfaces
   the diff touches.
@@ -23,6 +30,8 @@
   touches normative security text (`docs/installation-config.md`) and
   adds a new selector wire member (`additional_verification_argv`) on
   the untrusted adapter protocol.
+- **Verdict**: converged — every posted finding across the review
+  rounds is resolved in-change; accepted residues recorded below.
 
 ## New attack surface introduced
 
@@ -112,6 +121,25 @@
   `2c4cebd`, 🔵 docs): required tier triggered by the normative
   `docs/installation-config.md` change and the new selector wire
   member. **Resolved in-change** by this record.
+- **Record form/citation defects** (shadow-review verdict `1aa6e5df`,
+  🔵 docs): the first revision pinned an unreproducible reviewed head
+  (`6edfdae1` plus convergence fixes "uncommitted at review time")
+  and carried no explicit Verdict element, against `review-policy.md`
+  Record-keeping. **Resolved in-change** — the pin names `27e8991`, a
+  commit containing all reviewed code, and a Verdict element is
+  present (the same record-form class issue-455's review resolved).
+- **Rollout example grant disagreement** (shadow-review verdict
+  `1aa6e5df`, 🔵 docs): the intake profile example declared
+  `verification_writable_paths = ["dist"]` while both installation
+  record examples declared `[]` on their `selector` sections, so the
+  two documented admission paths for the same rollout minted specs
+  with different writable grants. **Resolved in-change** — the intake
+  example and the rollout doc's TOML snippet declare the same
+  fail-closed read-only grant (empty, the #672 default) as the
+  records; pinned by
+  `shadow_read_only_proof_rollout_examples_load`
+  (`crates/workloop-config/tests/profile_contract.rs`), which also
+  pins the rollback record's selector grant to the read-only default.
 - **Residual risk**: the TOML profile and the installation record are
   separate files, so the intake cross-check compares the two at the
   CLI boundary — the manual `intake` command reads the record budget
