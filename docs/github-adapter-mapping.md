@@ -117,6 +117,7 @@ idempotency, and reconciliation behavior are unchanged.
 | Reviews / findings | `GET …/pulls/{n}/reviews`, `…/pulls/{n}/comments`, GraphQL review threads | Findings keep their review target and source availability; empty findings are meaningful only with an available source |
 | Review thread | GraphQL `node(id:)` on `PullRequestReviewThread` | The thread read binds its owning pull's node id — a foreign thread is a definite absence; a comment listing past the first page is indeterminate, never a truncated prefix reported as whole |
 | Issue content | `GET /repos/{owner}/{repo}/issues/{n}` | Admission input: allowlisted issue identity, content revision token (`updated_at` plus content digest), and provenance |
+| Issue comments | `GET /repos/{owner}/{repo}/issues/{n}/comments` | Scoped to the repository and stable change-request identity; returns typed comment identities, stored bodies, and host-reported authors (`GitHubApi::issue_comments`, `RemoteIssueComment`) |
 
 ## Capability mapping
 
@@ -140,6 +141,7 @@ leaves intents `pending`, never a fabricated failure.
 | `review_read` | `GET …/pulls/{n}/reviews` | Review state for the examined head only |
 | `review_findings_read` | reviews + review comments + threads | Preserves old-head evidence and source availability: a complete round is claimed only after the findings surface answered (a review that requests changes counts as a finding); an unread surface records the review `unavailable`, never a clean empty round; an empty review stream with that surface answered is the complete-empty round for the head it examined |
 | `comment_create` | `POST …/issues/{n}/comments` | Head-bound write; contract baseline names this `comment_write` — same operation, one mapping |
+| `comment_read` | `GET …/issues/{n}/comments` | Mandatory baseline read; typed read-model row `GitHubApi::issue_comments` returning `RemoteIssueComment` rows, declared by `GitHubAdapter::declared_capabilities()`; covered by HC-READ-02 on fixtures declaring `comment_read` and on `adapter-real` |
 | `review_feedback` | `POST …/pulls/{n}/reviews` event `COMMENT` with `commit_id` | Executable as `publish_review_feedback` (`HostAction::PublishReviewFeedback`); head-bound; covered by HC-OPT-05 on fixtures declaring it and on `adapter-real` |
 | `thread_reply` | GraphQL `addPullRequestReviewThreadReply` | Executable as `reply_to_thread` (`HostAction::ReplyToThread`); the marker envelope reconciles a lost response; covered by HC-OPT-06 on fixtures declaring it and on `adapter-real` |
 | `thread_resolve` | GraphQL `resolveReviewThread` | Executable as `resolve_thread` (`HostAction::ResolveThread`); head-bound; covered by HC-OPT-07 on fixtures declaring it and on `adapter-real` |
@@ -164,7 +166,12 @@ ResolveThread, MarkReady}` and the matching `HostCapability` names are
 in the vocabulary, `GhCliApi` implements them (#835 — the review-lane
 writes `reviewer_preflight` requires), and the `HC-OPT-*` matrix rows
 cover them on fixtures that declare them and on `adapter-real` — see
-the conformance matrix. The rows that
+the conformance matrix. `comment_read` also left this table: the
+`HostCapability` name exists, the typed read-model row
+`GitHubApi::issue_comments` returns `RemoteIssueComment` rows,
+`GitHubAdapter::declared_capabilities()` declares it, and the
+`HC-READ-02` matrix row covers it on fixtures that declare it and on
+`adapter-real`; reads have no `HostAction` by design. The rows that
 remain stay explicit-unsupported: an accepted Work requiring them
 cannot weaken them into a comment or a review submission (HC-CAP-03).
 
@@ -173,7 +180,6 @@ cannot weaken them into a comment or a review submission (HC-CAP-03).
 | `inline_comment` | optional extension | `POST …/pulls/{n}/comments` at a validated diff position | `HostAction` variant and `HostCapability` name | Not in vocabulary — position validation against an immutable diff snapshot belongs to the adapter that implements it |
 | `approve` | optional extension | `POST …/pulls/{n}/reviews` event `APPROVE` | `HostAction` variant and `HostCapability` name | Not in vocabulary — requires independently observable evidence and actor-eligibility proof |
 | `request_changes` | optional extension | `POST …/pulls/{n}/reviews` event `REQUEST_CHANGES` | `HostAction` variant and `HostCapability` name | Not in vocabulary — host-native decision, not ordinary criticism |
-| `comment_read` | mandatory baseline, not optional | `GET …/issues/{n}/comments` | `HostCapability` name and typed read-model rows — reads have no `HostAction` by design | Baseline capability outside the executable set; the typed read-model rows are an uncovered matrix gap (HC-READ-01), tracked separately |
 
 ## Identity scoping
 
