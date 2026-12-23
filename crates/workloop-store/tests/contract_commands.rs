@@ -14550,10 +14550,40 @@ fn a_change_binding_upsert_converges_a_shadow_pair() {
         .unwrap()
         .transact(|tx| tx.change_binding(&repo, "cr-shadow2"))
         .unwrap()
-        .expect("the canonical row resolves first");
+        .expect("the surviving pair resolves");
     assert_eq!(
-        resolved.recorded_seq, 10,
-        "reads prefer the canonical row of the surviving pair"
+        resolved.recorded_seq, 99,
+        "the newer raw-host row is the live write, not the older canonical row"
+    );
+    // The write after that read takes the live row's recorded_seq as
+    // its CAS and converges the pair: the older canonical residue is
+    // superseded and the live raw row becomes the canonical row.
+    let store = SqliteStore::open(&db, 3).unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-shadow2".to_string(),
+                    work_id: work.clone(),
+                    target_branch: Some("next".to_string()),
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 100,
+                },
+                expected_seq: 99,
+            })
+        })
+        .unwrap();
+    let converged = store
+        .transact(|tx| tx.change_binding(&repo, "cr-shadow2"))
+        .unwrap()
+        .expect("the converged row resolves");
+    assert_eq!(
+        (converged.recorded_seq, converged.target_branch.as_deref()),
+        (100, Some("next")),
+        "the live raw row repaired in place after the older canonical residue was superseded"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -14725,6 +14755,96 @@ fn a_legacy_fallback_resolves_the_newest_matching_row() {
         (new_work.clone(), 10, Some("main")),
         "the repair landed on the resolved row, not the newest candidate"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// a378b6b39371: the host-insensitive resolution must consider every
+/// canonical-equivalent row, not short-circuit on an exact canonical
+/// match — a newer raw-host spelling coexisting beside an older
+/// canonical row is the live write for both `change_binding` and
+/// `open_arm`.
+#[test]
+fn an_older_canonical_row_does_not_shadow_a_newer_raw_host_row() {
+    let root = temp_root("canonical-older-raw-newer");
+    let db = root.join("store.db");
+    let (old_work, new_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (old_work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-coexist-old"), NOW).unwrap(),
+        );
+        let (new_work, _e2) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-coexist-new"), NOW).unwrap(),
+        );
+        drop(store);
+        (old_work, new_work)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', ?1, 'lane', 3)",
+            [&old_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', ?1, 'lane', 8)",
+            [&new_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-coexist-canonical', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc1\"}', \
+                     'reconciler', 'pending', 1, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-coexist-raw', \
+                     '{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc2\"}', \
+                     'reconciler', 'deferred', 1, 8)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo, "cr-coexist"))
+        .unwrap()
+        .expect("the coexisting rows resolve");
+    assert_eq!(
+        (binding.work_id.clone(), binding.recorded_seq),
+        (new_work.clone(), 8),
+        "the newer raw-host binding write is the live row"
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&repo, "cr-coexist"))
+        .unwrap()
+        .expect("an open arm resolves");
+    assert_eq!(
+        arm.arm_id.as_str(),
+        "arm-coexist-raw",
+        "the newer raw-host open arm is the live arm"
+    );
+    drop(store);
     let _ = std::fs::remove_dir_all(&root);
 }
 

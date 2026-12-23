@@ -3421,25 +3421,12 @@ fn upsert_change_binding(
         delete_shadow_binding_rows(tx, binding)?;
         return Ok(());
     }
-    let exists: bool = tx
-        .tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM change_bindings \
-             WHERE repository=?1 AND change_request=?2)",
-            params![repo, binding.change_request],
-            |r| r.get(0),
-        )
-        .map_err(map_err)?;
-    if exists {
-        return Err(StoreError::ConstraintConflict {
-            detail: "change_binding recorded_seq conflict".into(),
-        });
-    }
     // Pre-unification rows may carry a raw host spelling in the stored
     // RepositoryRef JSON that the exact key cannot match; resolve the
-    // row host-insensitively the way `change_binding` does and repair
-    // it in place — inserting the canonical key would shadow it with a
-    // second row and leave the stale row's Work linkage live
+    // row host-insensitively the way `change_binding` does (newest
+    // recorded_seq among canonically-equal rows) and repair it in place
+    // — inserting the canonical key would shadow it with a second row
+    // and leave the stale row's Work linkage live
     // (`change_bindings_for_work`, #831).
     let legacy = tx
         .query_some(
@@ -3466,7 +3453,14 @@ fn upsert_change_binding(
         }
         // The stored repository text converges to the canonical
         // spelling — the row's PK text — so the ledger keeps one row
-        // per change.
+        // per change. An older canonical-text row is stale residue
+        // that would collide on that key once the live raw row
+        // converges, so it is superseded first.
+        tx.exec(
+            "DELETE FROM change_bindings \
+             WHERE repository=?1 AND change_request=?2 AND recorded_seq < ?3",
+            params![repo, binding.change_request, expected_seq],
+        )?;
         let n = tx.exec(
             &format!(
                 "UPDATE change_bindings SET repository=?1, work_id=?3, provenance=?4, \
@@ -5169,24 +5163,14 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<ChangeBinding>, StoreError> {
-        if let Some(binding) = self.query_opt(
-            &format!(
-                "SELECT {BINDING_COLS} FROM change_bindings \
-                 WHERE repository=?1 AND change_request=?2"
-            ),
-            params![json(repository)?, change_request],
-            binding_from_row,
-        )? {
-            return Ok(Some(binding));
-        }
         // Pre-unification rows may carry a raw host spelling in the
         // stored RepositoryRef JSON; narrow on the host-insensitive
         // repository id and confirm the canonical ref after
         // deserialization, matching works_bound_to_change. `json_valid`
         // only proves syntax, so structurally malformed rows are skipped
-        // rather than failing the lookup. When several spellings of the
-        // same canonical change survive side by side, the newest write
-        // is the live row — the same latest-wins read
+        // rather than failing the lookup. Every matching spelling —
+        // canonical or raw — competes on recorded_seq: the newest write
+        // is the live row, the same latest-wins read
         // `change_binding_for_work` already applies (#831).
         let candidates = self.query_some(
             &format!(
@@ -5235,26 +5219,16 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<ReviewArm>, StoreError> {
-        if let Some(arm) = self.query_opt(
-            &format!(
-                "SELECT {ARM_COLS} FROM review_arms \
-                 WHERE repository=?1 AND change_request=?2 \
-                 AND state IN ('pending','deferred')"
-            ),
-            params![json(repository)?, change_request],
-            arm_from_row,
-        )? {
-            return Ok(Some(arm));
-        }
         // Pre-unification rows may carry a raw host spelling in the
         // stored RepositoryRef JSON; narrow on the host-insensitive
         // repository id and confirm the canonical ref after
         // deserialization. `json_valid` only proves syntax, so
         // structurally malformed rows are skipped rather than failing
-        // the lookup. Multiple open arms surviving under different
-        // spellings resolve to the newest — the live arm (#831).
-        // `pending` and `deferred` are both open and callers never
-        // distinguish them (ingest supersession re-targets whichever
+        // the lookup. Every matching spelling — canonical or raw —
+        // competes on recorded_seq; multiple open arms surviving under
+        // different spellings resolve to the newest, the live arm
+        // (#831). `pending` and `deferred` are both open and callers
+        // never distinguish them (ingest supersession re-targets whichever
         // row this lookup returns, so the newest mint stays the live
         // arm regardless of the state it holds).
         let candidates = self.query_some(

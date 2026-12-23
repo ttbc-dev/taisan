@@ -104,14 +104,16 @@ fn retry_transient<T>(mut call: impl FnMut() -> std::io::Result<T>) -> std::io::
     }
 }
 
+fn ps_output_once(args: &[&str]) -> std::io::Result<String> {
+    let out = Command::new("ps").args(args).env("LC_ALL", "C").output()?;
+    checked_ps_output(out, args.contains(&"-p"))
+}
+
 pub(crate) fn ps_output(args: &[&str]) -> std::io::Result<String> {
     // The row/lstart parsers below are written for the C locale's ctime
     // format; a localized `ps` renders different field text (e.g. a CJK
     // weekday), which must not read back as an incomplete table row.
-    retry_transient(|| {
-        let out = Command::new("ps").args(args).env("LC_ALL", "C").output()?;
-        checked_ps_output(out, args.contains(&"-p"))
-    })
+    retry_transient(|| ps_output_once(args))
 }
 
 fn checked_ps_output(out: Output, allows_absence: bool) -> std::io::Result<String> {
@@ -205,6 +207,41 @@ fn parse_table_row<const N: usize>(line: &str) -> Result<Option<([i32; N], Strin
             .map_err(|_| format!("invalid process-table row: {line}"))?;
     }
     Ok(Some((fields, normalize_lstart(&lstart))))
+}
+
+fn group_members_from_table(pgid: i32, table: &str) -> std::io::Result<Vec<ProcessIdentity>> {
+    let mut out = Vec::new();
+    for line in table.lines() {
+        // Same variable-width lstart handling as
+        // `snapshot_descendants`: pid/pgid are numeric prefixes,
+        // everything after is the start time.
+        let Some(([pid, g], lstart)) = parse_table_row::<2>(line).map_err(std::io::Error::other)?
+        else {
+            continue;
+        };
+        if g == pgid {
+            out.push(ProcessIdentity {
+                pid,
+                started_at: lstart,
+                pgid: Some(g),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// One bounded retry layer covers both a failed `ps` read and a
+/// malformed table row: the closure is the only retried unit, so a
+/// persistent failure stays at `PS_RETRIES + 1` attempts rather than
+/// multiplying an outer retry over an inner one.
+fn group_members_reading(
+    pgid: i32,
+    mut read_table: impl FnMut() -> std::io::Result<String>,
+) -> std::io::Result<Vec<ProcessIdentity>> {
+    retry_transient(|| {
+        let table = read_table()?;
+        group_members_from_table(pgid, &table)
+    })
 }
 
 /// One `ps`-based lstart lookup, keeping "the process is gone" separate
@@ -1041,30 +1078,11 @@ impl ProcessControlPort for PosixProcessControl {
         // snapshot cannot give once the leader is gone. A malformed
         // table row from a vanished process also rides the bounded
         // transient retry: an incomplete table is never proof, but one
-        // transient read gap must not poison a healthy stop proof.
-        retry_transient(|| {
-            let table = ps_output(&["-Ao", "pid=,pgid=,lstart="])?;
-            let mut out = Vec::new();
-            for line in table.lines() {
-                // Same variable-width lstart handling as
-                // `snapshot_descendants`: pid/pgid are numeric prefixes,
-                // everything after is the start time.
-                let Some(([pid, g], lstart)) =
-                    parse_table_row::<2>(line).map_err(std::io::Error::other)?
-                else {
-                    continue;
-                };
-                if g == pgid {
-                    out.push(ProcessIdentity {
-                        pid,
-                        started_at: lstart,
-                        pgid: Some(g),
-                    });
-                }
-            }
-            Ok(out)
-        })
-        .map_err(|e| format!("group enumeration failed: {e}"))
+        // transient read gap must not poison a healthy stop proof. The
+        // one-shot read keeps the whole path to PS_RETRIES + 1 attempts
+        // rather than multiplying an outer retry over ps_output's own.
+        group_members_reading(pgid, || ps_output_once(&["-Ao", "pid=,pgid=,lstart="]))
+            .map_err(|e| format!("group enumeration failed: {e}"))
     }
 
     fn matching_processes(&self, command: &str) -> Result<Vec<ProcessMatch>, String> {
@@ -7752,6 +7770,37 @@ mod tests {
         .expect_err("persistent failures still surface, never an empty table");
         assert_eq!(exhausted, PS_RETRIES + 1);
         assert!(error.to_string().contains("process table unavailable"));
+    }
+
+    #[test]
+    fn group_member_retry_is_a_single_bounded_layer() {
+        let mut attempts = 0;
+        let error = group_members_reading(7, || {
+            attempts += 1;
+            Err(std::io::Error::other("process table unavailable"))
+        })
+        .expect_err("persistent failures surface, never an empty group");
+        assert_eq!(
+            attempts,
+            PS_RETRIES + 1,
+            "a failed ps read is retried by one layer, not nested over ps_output"
+        );
+        assert!(error.to_string().contains("process table unavailable"));
+
+        let mut attempts = 0;
+        let members = group_members_reading(7, || {
+            attempts += 1;
+            if attempts <= PS_RETRIES {
+                Ok("not-a-pid 7 Sat Oct 4 06:14:00 2026".to_string())
+            } else {
+                Ok("42 7 Sat Oct 4 06:14:00 2026".to_string())
+            }
+        })
+        .expect("a transient malformed row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].pid, 42);
+        assert_eq!(members[0].pgid, Some(7));
     }
 
     #[test]
