@@ -6340,7 +6340,9 @@ pub fn handle_observation(
                     obs.observed_unix_seconds,
                     tx.next_counter("poll-service")?,
                 );
+                usage.clear_poll_enqueue(&PollTarget::MergeCheck(change.clone()));
                 tx.write_merge_check_services(work_id, &usage.merge_check_services)?;
+                tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
             }
             Ok(IngestReceipt::Recorded)
         });
@@ -6366,7 +6368,9 @@ pub fn handle_observation(
                     obs.observed_unix_seconds,
                     tx.next_counter("poll-service")?,
                 );
+                usage.clear_poll_enqueue(&PollTarget::Issue(issue.clone()));
                 tx.write_source_refresh_services(work_id, &usage.source_refresh_services)?;
+                tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
             }
             Ok(IngestReceipt::Recorded)
         });
@@ -6391,7 +6395,9 @@ pub fn handle_observation(
                     obs.observed_unix_seconds,
                     tx.next_counter("poll-service")?,
                 );
+                usage.clear_poll_enqueue(&PollTarget::ChangePoll(change.clone()));
                 tx.write_change_poll_services(work_id, &usage.change_poll_services)?;
+                tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
             }
             Ok(IngestReceipt::Recorded)
         });

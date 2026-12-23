@@ -2572,19 +2572,9 @@ impl FixtureGithub {
             let bound = members
                 .get(change_id)
                 .expect("every owned change carries its member list");
-            let key = bound
-                .iter()
-                .map(|member| {
-                    latest_recorded_merge_check(store, member, change)
-                        .map(|record| record.unwrap_or((i64::MIN, 0)))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .min()
-                .unwrap_or((i64::MIN, 0));
             let live_bound = bound.iter().any(|member| live.contains(member));
             tasks.push(FixturePollTask {
-                position: key,
+                position: (i64::MIN, 0),
                 live: live_bound,
                 kind: 2,
                 body: FixturePollTaskBody::Merge {

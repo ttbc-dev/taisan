@@ -2759,3 +2759,106 @@ fn a_failing_change_poll_stamps_its_cursor_and_rotates() {
         "both pairs were polled within two windows: {observed:?}"
     );
 }
+
+/// #852: when a merge-detection read discovers a merge but the deadline
+/// closes before the scan starts, the consumed detection slot must
+/// still stamp the pair's durable service cursor so the candidate
+/// rotates behind the deferred tail instead of leading again forever.
+#[test]
+fn a_merge_detected_but_deferred_scan_stamps_its_cursor_and_rotates() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "main", "main-base");
+    let mut works = Vec::new();
+    let mut changes = Vec::new();
+    for i in 0..2 {
+        let key = format!("detect-defer-{i}");
+        let work = submit(&store, &config, &key);
+        let branch = format!("work/{key}");
+        let head = format!("detect-defer-head-{i}");
+        api.seed_branch(&repo(), &branch, &head);
+        let pull = api.open_pull(&repo(), &branch, "main", &key, "").unwrap();
+        let change = change(&pull.id);
+        record_change(&store, &work, &change);
+        ingest_head(&store, &config, &work, &change, &head);
+        finish_execution(&store, &work);
+        works.push(work);
+        changes.push(change);
+    }
+    // The first pair's pull is merged: its detection read consumes the
+    // window and discovers the merge, but the scan check then expires.
+    api.set_pull_merged(&repo(), changes[0].change_request.as_str());
+    let mut adapter = GitHubAdapter::new(api);
+    let mut calls = 0i64;
+    let first = adapter
+        .refresh_sources(
+            &store,
+            &config,
+            &mut || {
+                calls += 1;
+                NOW + calls
+            },
+            Some(NOW + 3),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        first.merge_detections, 1,
+        "one detection read consumed the window: {first:?}"
+    );
+    assert_eq!(
+        adapter.client().pull_reads(),
+        1,
+        "only the detection read was issued"
+    );
+    let first_usage = store
+        .transact(|tx| tx.work_usage(&works[0]))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !first_usage.merge_check_services.is_empty(),
+        "the consumed detection stamped the cursor even though the scan deferred"
+    );
+    let second_usage = store
+        .transact(|tx| tx.work_usage(&works[1]))
+        .unwrap()
+        .unwrap();
+    assert!(
+        second_usage.merge_check_services.is_empty(),
+        "the deferred pair consumed no slot"
+    );
+
+    // Second window: the unserviced pair holds the old enqueue position
+    // and leads; the merged pair is deferred behind it rather than
+    // re-leading and repeating its detection.
+    let mut calls = 0i64;
+    let second = adapter
+        .refresh_sources(
+            &store,
+            &config,
+            &mut || {
+                calls += 1;
+                NOW + calls
+            },
+            Some(NOW + 3),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        second.merge_detections, 1,
+        "the other pair was serviced next: {second:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.work_usage(&works[1]))
+            .unwrap()
+            .is_some_and(|usage| !usage.merge_check_services.is_empty()),
+        "the previously deferred pair advanced"
+    );
+    assert_eq!(
+        adapter.client().pull_reads(),
+        2,
+        "the stamped merged pair rotated behind instead of re-reading"
+    );
+}

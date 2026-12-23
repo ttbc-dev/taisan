@@ -633,7 +633,8 @@ pub struct WorkUsage {
     #[serde(default)]
     pub change_poll_services: Vec<ChangePollService>,
     /// The durable arrival position for poll targets the source-refresh
-    /// scheduler has sighted — one immutable entry per target. A newly
+    /// scheduler has sighted — one entry per target awaiting its first
+    /// service, removed when the service cursor is stamped. A newly
     /// added target joins the queue at its arrival position instead of
     /// jumping ahead of every serviced target every pass, so continuous
     /// target additions cannot permanently block existing targets
@@ -836,6 +837,12 @@ impl WorkUsage {
             observed_unix_seconds,
             enqueued_seq,
         });
+    }
+
+    /// Drop a target's arrival position once its service cursor lands —
+    /// the service cursor is then the authoritative ordering key.
+    pub fn clear_poll_enqueue(&mut self, target: &PollTarget) {
+        self.poll_enqueues.retain(|e| e.target != *target);
     }
 
     /// The change pair's least-recently-serviced key
