@@ -158,6 +158,16 @@ fn git_source(root: &Path) -> (PathBuf, String, String) {
     (dir, base, newer)
 }
 
+fn has_commit(dir: &Path, object: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "-t", object])
+        .output()
+        .map(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "commit")
+        .unwrap_or(false)
+}
+
 fn spec_digest(store: &SqliteStore, work_id: &WorkId) -> String {
     store
         .transact(|tx| tx.spec(work_id, Some(1)))
@@ -1456,6 +1466,478 @@ fn a_conflict_target_absent_from_the_source_refuses_before_a_workspace() {
     assert!(
         matches!(err, PreparationError::MissingBase { .. }),
         "{err:?}"
+    );
+    assert!(!ws_path(&root, &w).exists());
+}
+
+/// Fixture for #848: the source mirror carries base + produced, a
+/// separate origin repository carries the target commit, and the
+/// mirror's `origin` remote points at it. The mirror is stale until a
+/// refresh brings the target in.
+fn stale_conflict_fixture(
+    root: &Path,
+    store: &SqliteStore,
+    key: &str,
+) -> (
+    WorkId,
+    ExecutionId,
+    String,
+    PathBuf,
+    String,
+    String,
+    String,
+    String,
+) {
+    let (w, e, _rid0) = admit(store, key);
+    let (src, base, _n) = git_source(root);
+    std::fs::write(src.join("fix.txt"), "fix").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "produced"]);
+    let produced = git(&src, &["rev-parse", "HEAD"]);
+
+    let origin = root.join("origin");
+    git(
+        root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            src.to_str().unwrap(),
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    std::fs::write(origin.join("target.txt"), "target").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "post-merge target"]);
+    let target = git(&origin, &["rev-parse", "HEAD"]);
+    git(&src, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    assert!(
+        !has_commit(&src, &target),
+        "fixture: target must be absent from the stale mirror"
+    );
+
+    let rid = format!("{}:inv:1", e.0);
+    insert_request_row(store, &w, &e, &rid, InvocationRole::Fix);
+    let request = v2_request(
+        store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Fix,
+        &base,
+        conflict_fix_task("art-1", "m-1", &produced, &target),
+    );
+    insert_body(store, &request);
+    (w, e, rid, src, base, produced, target, "art-1".into())
+}
+
+#[test]
+fn a_missing_conflict_target_is_refreshed_from_origin_and_prepared() {
+    let root = tmp_root("fix-conflict-refresh");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, rid, src, base, produced, target, aid) =
+        stale_conflict_fixture(&root, &store, "p-conflict-refresh");
+    let (sup, layout) = supervisor(&root);
+    acknowledge_predecessor(&store, &layout, &src, &w, &e, &aid, &produced, &base, "m-1");
+
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .expect("a stale mirror refreshes the bound conflict target");
+
+    assert_eq!(prepared.head, produced);
+    assert_eq!(
+        git(&prepared.path, &["cat-file", "-t", &target]),
+        "commit",
+        "the prepared workspace carries the refreshed conflict target"
+    );
+    assert!(
+        has_commit(&src, &target),
+        "the source mirror was refreshed from origin"
+    );
+    assert_clean_pinned(&prepared.path, &format!("work/{}", w.0), &base, &produced);
+}
+
+#[test]
+fn a_conflict_target_on_a_non_head_ref_is_refreshed_by_object_id() {
+    let root = tmp_root("fix-conflict-refresh-pull");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, _rid0) = admit(&store, "p-conflict-refresh-pull");
+    let (src, base, _n) = git_source(&root);
+    std::fs::write(src.join("fix.txt"), "fix").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "produced"]);
+    let produced = git(&src, &["rev-parse", "HEAD"]);
+
+    // The target exists only on a pull ref, not on any branch: the
+    // configured-refspec fetch cannot see it, so the refresh falls
+    // back to fetching the bound object id itself.
+    let origin = root.join("origin");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            src.to_str().unwrap(),
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    git(&origin, &["checkout", "-b", "pr-tmp"]);
+    std::fs::write(origin.join("target.txt"), "target").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "post-merge target"]);
+    let target = git(&origin, &["rev-parse", "HEAD"]);
+    git(
+        &origin,
+        &["update-ref", "refs/pull/582/head", target.as_str()],
+    );
+    git(&origin, &["checkout", "main"]);
+    git(&origin, &["branch", "-D", "pr-tmp"]);
+    git(
+        &origin,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+    git(&src, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    assert!(!has_commit(&src, &target));
+
+    let rid = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid, InvocationRole::Fix);
+    let request = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Fix,
+        &base,
+        conflict_fix_task("art-1", "m-1", &produced, &target),
+    );
+    insert_body(&store, &request);
+    let (sup, layout) = supervisor(&root);
+    acknowledge_predecessor(
+        &store, &layout, &src, &w, &e, "art-1", &produced, &base, "m-1",
+    );
+
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .expect("a PR-head conflict target is fetched by object id");
+    assert_eq!(
+        git(&prepared.path, &["cat-file", "-t", &target]),
+        "commit",
+        "the workspace resolves the refreshed PR-head target"
+    );
+}
+
+#[test]
+fn a_missing_conflict_target_with_a_failing_refresh_keeps_the_refusal() {
+    let root = tmp_root("fix-conflict-refresh-fail");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, _rid0) = admit(&store, "p-conflict-refresh-fail");
+    let (src, base, _n) = git_source(&root);
+    std::fs::write(src.join("fix.txt"), "fix").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "produced"]);
+    let produced = git(&src, &["rev-parse", "HEAD"]);
+    // A configured remote whose path does not exist: the refresh spawns
+    // and fails, and the launch keeps the exact existing refusal. The
+    // URL carries a secret-shaped token to prove the refusal never
+    // echoes the mirror's remote configuration.
+    let missing_origin = "file:///nonexistent/secret-token-origin";
+    git(&src, &["remote", "add", "origin", missing_origin]);
+    let absent = "1".repeat(40);
+    let rid = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid, InvocationRole::Fix);
+    let request = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Fix,
+        &base,
+        conflict_fix_task("art-1", "m-1", &produced, &absent),
+    );
+    insert_body(&store, &request);
+    let (sup, layout) = supervisor(&root);
+    acknowledge_predecessor(
+        &store, &layout, &src, &w, &e, "art-1", &produced, &base, "m-1",
+    );
+
+    let err = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "missing base: conflict target is not present in the source",
+        "the failing refresh preserves the existing typed refusal detail"
+    );
+    assert!(
+        !err.to_string().contains("secret-token-origin"),
+        "the refusal never echoes the mirror's remote URL"
+    );
+    assert!(!ws_path(&root, &w).exists());
+    let ws_root = root.join("ws");
+    let has_staging = std::fs::read_dir(&ws_root)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().starts_with("staging-"));
+    assert!(
+        !has_staging,
+        "a failed preparation leaves no staging directory"
+    );
+}
+
+#[test]
+fn a_conflict_target_absent_from_a_reachable_origin_keeps_the_refusal() {
+    let root = tmp_root("fix-conflict-refresh-absent");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, _rid0) = admit(&store, "p-conflict-refresh-absent");
+    let (src, base, _n) = git_source(&root);
+    std::fs::write(src.join("fix.txt"), "fix").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "produced"]);
+    let produced = git(&src, &["rev-parse", "HEAD"]);
+    // Origin is reachable and the refresh succeeds, but the target is
+    // genuinely absent there too — still the same bounded refusal.
+    let origin = root.join("origin");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            src.to_str().unwrap(),
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(&src, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    let absent = "1".repeat(40);
+    let rid = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid, InvocationRole::Fix);
+    let request = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Fix,
+        &base,
+        conflict_fix_task("art-1", "m-1", &produced, &absent),
+    );
+    insert_body(&store, &request);
+    let (sup, layout) = supervisor(&root);
+    acknowledge_predecessor(
+        &store, &layout, &src, &w, &e, "art-1", &produced, &base, "m-1",
+    );
+
+    let err = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "missing base: conflict target is not present in the source"
+    );
+    assert!(!ws_path(&root, &w).exists());
+}
+
+#[test]
+fn a_missing_coding_base_is_refreshed_from_origin_and_prepared() {
+    let root = tmp_root("coding-base-refresh");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    std::fs::write(origin.join("origin.txt"), "origin base").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "origin base"]);
+    let base = git(&origin, &["rev-parse", "HEAD"]);
+    git(&src, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    assert!(!has_commit(&src, &base));
+
+    let (w, _e, rid, _request) =
+        coding_fixture(&store, "p-coding-refresh", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .expect("a stale mirror refreshes the Coding base");
+    assert_eq!(prepared.head, base);
+    assert_clean_pinned(&prepared.path, &format!("work/{}", w.0), &base, &base);
+    assert!(has_commit(&src, &base), "the mirror refreshed the base");
+}
+
+#[test]
+fn a_missing_adopted_produced_is_refreshed_from_origin_and_prepared() {
+    let root = tmp_root("adopted-produced-refresh");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, _rid0) = admit(&store, "p-adopted-produced-refresh");
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    std::fs::write(origin.join("base.txt"), "base").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "base"]);
+    let base = git(&origin, &["rev-parse", "HEAD"]);
+    let src = root.join("source");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(origin.join("produced.txt"), "produced").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "produced"]);
+    let produced = git(&origin, &["rev-parse", "HEAD"]);
+    assert!(has_commit(&src, &base));
+    assert!(!has_commit(&src, &produced));
+
+    let aid = format!("adopted/{}/{}", w.0, produced);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: AdoptedArtifact {
+                    artifact_id: aid.clone(),
+                    work_id: w.clone(),
+                    produced: produced.clone(),
+                    base: base.clone(),
+                    verification_placement: None,
+                    manifest_digest: "m-1".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid, InvocationRole::Fix);
+    let request = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Fix,
+        &base,
+        fix_task(&aid, "m-1", &produced),
+    );
+    insert_body(&store, &request);
+    let (sup, _layout) = supervisor(&root);
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .expect("a stale mirror refreshes the adopted produced commit");
+    assert_eq!(prepared.head, produced);
+    assert_clean_pinned(&prepared.path, &format!("work/{}", w.0), &base, &produced);
+    assert!(has_commit(&src, &produced));
+}
+
+#[test]
+fn a_missing_adopted_base_is_refreshed_before_the_ancestry_refusal() {
+    let root = tmp_root("adopted-base-refresh");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, _rid0) = admit(&store, "p-adopted-base-refresh");
+    let (src, _base0, _newer) = git_source(&root);
+    let produced = git(&src, &["rev-parse", "HEAD"]);
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    std::fs::write(origin.join("unrelated.txt"), "unrelated").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "unrelated base"]);
+    let base = git(&origin, &["rev-parse", "HEAD"]);
+    git(&src, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    assert!(!has_commit(&src, &base));
+
+    let aid = format!("adopted/{}/{}", w.0, produced);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: AdoptedArtifact {
+                    artifact_id: aid.clone(),
+                    work_id: w.clone(),
+                    produced: produced.clone(),
+                    base: base.clone(),
+                    verification_placement: None,
+                    manifest_digest: "m-1".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid, InvocationRole::Fix);
+    let request = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Fix,
+        &base,
+        fix_task(&aid, "m-1", &produced),
+    );
+    insert_body(&store, &request);
+    let (sup, _layout) = supervisor(&root);
+    let err = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert!(
+        matches!(err, PreparationError::InvalidPredecessor { .. }),
+        "the base was refreshed before the ancestry check: {err:?}"
+    );
+    assert!(has_commit(&src, &base), "the mirror refreshed the base");
+    assert!(!ws_path(&root, &w).exists());
+}
+
+#[test]
+fn a_missing_adopted_produced_without_a_refreshable_origin_keeps_the_refusal() {
+    let root = tmp_root("adopted-produced-missing");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, _rid0) = admit(&store, "p-adopted-produced-missing");
+    let (src, base, _newer) = git_source(&root);
+    let produced = "1".repeat(40);
+    let aid = format!("adopted/{}/{}", w.0, produced);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: AdoptedArtifact {
+                    artifact_id: aid.clone(),
+                    work_id: w.clone(),
+                    produced: produced.clone(),
+                    base: base.clone(),
+                    verification_placement: None,
+                    manifest_digest: "m-1".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request_row(&store, &w, &e, &rid, InvocationRole::Fix);
+    let request = v2_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Fix,
+        &base,
+        fix_task(&aid, "m-1", &produced),
+    );
+    insert_body(&store, &request);
+    let (sup, _layout) = supervisor(&root);
+    let err = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "missing base: produced object is not present in the source"
     );
     assert!(!ws_path(&root, &w).exists());
 }
