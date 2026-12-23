@@ -1015,9 +1015,13 @@ mod tests {
         // The sub-probe failure returns only after the bounded teardown
         // (SIGTERM grace elapsed, then SIGKILL) and still inside the
         // endpoint's single-source outer bound.
+        // Surviving SIGTERM costs the full inner budget plus the kill
+        // grace; an immediate TERM death would return at ~budget only.
         assert!(
-            started.elapsed() >= workloop_core::describe_budget::DESCRIBE_SUBPROBE_KILL_GRACE,
-            "the fixture must survive SIGTERM and use the kill grace: {:?}",
+            started.elapsed()
+                >= budget + workloop_core::describe_budget::DESCRIBE_SUBPROBE_KILL_GRACE
+                    - Duration::from_millis(200),
+            "the fixture must survive SIGTERM and use the kill grace after the full budget: {:?}",
             started.elapsed()
         );
         assert!(

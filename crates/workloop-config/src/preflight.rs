@@ -1427,8 +1427,8 @@ fn stage_worker_runtime(profile: &Profile, options: &CheckOptions) -> Vec<Diagno
                 "runtime.version_unknown",
                 "worker.runtime_version",
                 format!(
-                    "the runtime did not answer --version within the {}s preflight bound",
-                    PREFLIGHT_VERSION_PROBE_TIMEOUT.as_secs()
+                    "the runtime did not answer --version within the {:?} preflight bound",
+                    PREFLIGHT_VERSION_PROBE_TIMEOUT
                 ),
             )];
         }
