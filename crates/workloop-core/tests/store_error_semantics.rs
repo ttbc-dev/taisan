@@ -214,6 +214,13 @@ impl ReadView for FailingTx<'_> {
     fn works(&self) -> Result<Vec<Work>, StoreError> {
         unimplemented!()
     }
+    fn works_bound_to_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<Work>, StoreError> {
+        unimplemented!()
+    }
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError> {
         unimplemented!()
     }
@@ -275,6 +282,12 @@ impl ReadView for FailingTx<'_> {
     ) -> Result<Option<ChangeBinding>, StoreError> {
         unimplemented!()
     }
+    fn change_bindings_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<ChangeBinding>, StoreError> {
+        unimplemented!()
+    }
     fn open_arm(
         &self,
         _repository: &RepositoryRef,
@@ -308,6 +321,9 @@ impl ReadView for FailingTx<'_> {
         unimplemented!()
     }
     fn rounds_for_work(&self, _work_id: &WorkId) -> Result<Vec<ReviewRound>, StoreError> {
+        unimplemented!()
+    }
+    fn finding_decisions(&self, _round_id: &str) -> Result<Vec<FindingDecisionRecord>, StoreError> {
         unimplemented!()
     }
     fn occurrences(&self, _round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError> {
@@ -391,6 +407,27 @@ impl TxView for FailingTx<'_> {
         &mut self,
         _work_id: &WorkId,
         _services: &[MergeCheckService],
+    ) -> Result<(), StoreError> {
+        Err(self.fail.clone())
+    }
+    fn write_source_refresh_services(
+        &mut self,
+        _work_id: &WorkId,
+        _services: &[SourceRefreshService],
+    ) -> Result<(), StoreError> {
+        Err(self.fail.clone())
+    }
+    fn write_change_poll_services(
+        &mut self,
+        _work_id: &WorkId,
+        _services: &[ChangePollService],
+    ) -> Result<(), StoreError> {
+        Err(self.fail.clone())
+    }
+    fn write_poll_enqueues(
+        &mut self,
+        _work_id: &WorkId,
+        _enqueues: &[PollEnqueue],
     ) -> Result<(), StoreError> {
         Err(self.fail.clone())
     }

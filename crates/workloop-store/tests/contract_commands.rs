@@ -194,6 +194,18 @@ fn release_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
         .collect()
 }
 
+/// The `claim_slot` records `event_log` holds for `id`, in commit order
+/// — each claiming the execution took a slot row.
+fn claim_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
+    store
+        .events("effect")
+        .unwrap()
+        .iter()
+        .map(|p| serde_json::from_str::<Effect>(p).expect("effect record parses"))
+        .filter(|e| matches!(e, Effect::ClaimSlot { execution_id } if execution_id == id))
+        .collect()
+}
+
 /// Move an Execution to a target state through the store's guarded update.
 fn force_state(store: &SqliteStore, id: &ExecutionId, to: ExecutionState) {
     let from = read_execution(store, id).state;
@@ -341,6 +353,7 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -2871,8 +2884,13 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
     );
     assert_eq!(
         e.repair_prerequisites,
-        vec![RepairPrerequisite::OperatorDecision],
-        "the pause is a human-decision repair, not an automatic retry"
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "no unjudged findings stand on h2 — the stale seal resolves without an operator command"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "the recorded continuation seals a fresh round on the moved head"
     );
     let (slots, requests) = store
         .transact(|tx| Ok((tx.slot_holders()?.len(), tx.pending_requests()?.len())))
@@ -2918,7 +2936,298 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
     );
 }
 
-// ---- Judgment-gate reachability (issues #573, #574) ----
+// ---- Mechanical stale-seal auto-resolution (#784) ----
+
+/// Seed the judged-fix-moved-head setup shared by the #784 tests: a
+/// judgment with a `fix` disposition released on h1, then the produced
+/// head observed as h2 while the Execution waits queued — the exact
+/// stale seal w-148/e-2178 hit.
+fn seed_stale_seal(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(store, &config(), &submit(key), NOW).unwrap());
+    seed_change(store, &work_id, "h1", NOW);
+    seal_review(store, &work_id, "h1", &["f1"]);
+    force_state(store, &e1, ExecutionState::Paused);
+    accepted(
+        &handle_command(
+            store,
+            &config(),
+            &judge_request(
+                store,
+                &format!("{key}-j"),
+                &work_id,
+                2,
+                "h1",
+                FindingChoice::Fix,
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            store,
+            &config(),
+            &release_request(&format!("{key}-r"), &work_id, 3, "h1"),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(store, &e1).state, ExecutionState::Queued);
+    seed_head(store, &work_id, "h2", NOW + 10);
+    (work_id, e1)
+}
+
+/// #784: a stale seal with no unjudged findings on the moved head is
+/// mechanical, not a judgment call — the pause records an automatic
+/// requeue with a `Review` continuation, the scheduled intent fires
+/// without any operator command, and the resolved mint seals the round
+/// the next judgment binds. Findings on that fresh round still pause
+/// for a human disposition.
+#[test]
+fn a_stale_seal_pause_auto_resolves_into_a_fresh_review_round() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar1");
+
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none(),
+                "the writer mint holds for the uncovered moved head"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "a mechanical stale seal authorizes its own continuation"
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    // The resolution is recorded as an attributed automatic event —
+    // which act (the admission gate's stale-seal resolution), against
+    // which head, on whose authority.
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded = decisions
+        .iter()
+        .find(|d| d.classification == "target_moved_after_judgment")
+        .expect("the pause records its recovery decision");
+    assert_eq!(
+        recorded.prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert!(
+        recorded.detail.contains("h2") && recorded.detail.contains("automatic requeue"),
+        "the record names the moved head and the automatic authority: {}",
+        recorded.detail
+    );
+
+    // No operator command: the scheduled requeue intent fires, and the
+    // resolved Review mints the round for the moved head.
+    fire_due_recovery(&store, NOW + 30);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 40)?.is_some(),
+                "the resolved Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Review),
+        "the re-review request is minted without an operator command"
+    );
+
+    // The fresh round's findings still pause for a human disposition —
+    // auto-resolution never decides a finding.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seal_review(&store, &work_id, "h2", &["f2"]);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "undispositioned occurrences on the new round hold for judge-findings"
+    );
+}
+
+/// #784: a complete sealed round already covering the moved head with
+/// no undispositioned occurrences resolves the stale seal on the spot —
+/// the writer admits without an operator command, and the ledger
+/// records the attributed automatic event exactly once.
+#[test]
+fn a_complete_round_covering_the_moved_head_releases_the_stale_seal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar2");
+    seal_review(&store, &work_id, "h2", &[]);
+
+    let covering = store
+        .transact(|tx| workloop_core::work::latest_round_for_target(tx, &work_id, &target("h2")))
+        .unwrap()
+        .expect("the clean h2 round sealed");
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_some(),
+                "the clean covering round resolves the seal — the writer admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded: Vec<_> = decisions
+        .iter()
+        .filter(|d| d.classification == "stale_seal_auto_resolved")
+        .collect();
+    assert_eq!(recorded.len(), 1, "one attributed automatic resolution");
+    assert!(
+        recorded[0].detail.contains("h2")
+            && recorded[0].detail.contains(&covering.id)
+            && recorded[0].detail.contains("lane's authority"),
+        "the record names head, covering round, and authority: {}",
+        recorded[0].detail
+    );
+
+    // A repeated admission under the same staleness re-resolves
+    // silently — the ledger does not append a duplicate event.
+    force_state(&store, &e1, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 30)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.classification == "stale_seal_auto_resolved")
+            .count(),
+        1,
+        "the resolution dedupes on (execution, judgment, covering round)"
+    );
+}
+
+/// #784: a manual `resume` issued ahead of the automatic resolution
+/// stays valid — it fires the authorized continuation early — and the
+/// scheduled intent then retires instead of double-resolving the pause.
+#[test]
+fn a_manual_resume_ahead_of_the_automatic_resolution_is_idempotent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar3");
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    // The operator's resume lands first: the automatic requeue is
+    // already authorized, so the Command is eligible.
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "ar3-resume",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
+                    work_id: work_id.clone(),
+                    expected_work_version: 4,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW + 30,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+
+    // The scheduled intent observes the resolved pause and retires —
+    // it does not requeue a second time.
+    fire_due_recovery(&store, NOW + 40);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Queued,
+        "the retired intent does not re-fire the resolved pause"
+    );
+    let intents = store.transact(|tx| tx.recovery_intents()).unwrap();
+    assert!(
+        intents.iter().all(|i| {
+            !(i.execution_id.as_ref() == Some(&e1)
+                && i.kind == "requeue"
+                && i.state == RecoveryIntentState::Pending)
+        }),
+        "no requeue intent stays pending past the manual resolution: {intents:?}"
+    );
+}
+
+/// #784: undispositioned occurrences on the moved head's covering round
+/// are a real judgment pause, never an automatic resolution — the
+/// writer gate keeps the operator hold.
+#[test]
+fn undispositioned_findings_on_the_moved_head_keep_the_operator_hold() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar4");
+    // A complete round seals on h2 with occurrences and no judgment —
+    // the level-triggered findings gate may already have parked the
+    // Execution; force the queued mint to exercise the writer gate.
+    seal_review(&store, &work_id, "h2", &["f2"]);
+    force_state(&store, &e1, ExecutionState::Queued);
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "unjudged occurrences on the current target keep the human hold"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("sealed target")),
+        "the stale-seal pause reason is recorded: {:?}",
+        e.pause_reason
+    );
+
+    // The scheduled requeue intent holds on the operator prerequisite —
+    // firing changes nothing.
+    fire_due_recovery(&store, NOW + 30);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the operator hold never resolves automatically"
+    );
+}
 
 /// A 40-hex commit object spelling — the adopt binding pins exact
 /// objects, so bound heads/bases are hex-shaped. `tag` is a hex digit;
@@ -3388,6 +3697,7 @@ fn all_dismiss_judgment_still_mints_when_the_judged_round_is_incomplete() {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 }],
             })?;
             tx.apply(&Effect::InsertRoundJudgment {
@@ -3468,6 +3778,7 @@ fn all_dismiss_judgment_still_admits_a_retry_successors_owed_produce() {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 }],
             })?;
             tx.apply(&Effect::InsertRoundJudgment {
@@ -3648,6 +3959,7 @@ fn seal_review_for_target(
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -4144,11 +4456,14 @@ fn a_cancelled_paused_execution_releases_its_capacity_slot() {
 }
 
 /// #710: cancelling while `paused` deliberately does NOT fold the open
-/// pause span — the terminal row keeps `paused_since` recorded and
-/// `paused_seconds_total` untouched, mirroring `human_wait_seconds_total`
-/// (which is likewise not charged on cancel). A cancelled row is never
-/// swept, so the open marker can never leak into a later active-time
-/// check.
+/// pause span on the Execution row — the terminal row keeps
+/// `paused_since` recorded and `paused_seconds_total` untouched. A
+/// cancelled row is never swept, so the open marker can never leak into
+/// a later active-time check. The Work-side ledger closes differently
+/// (#831): the wait the span recorded was human-decision waiting, and
+/// `cancelled` ends it — the same commit folds the span into
+/// `human_wait_seconds_total` and opens the execution-less wait marker,
+/// since nothing remains that could still mint a successor.
 #[test]
 fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -4160,7 +4475,7 @@ fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
             &req(
                 "cpn2",
                 CommandBody::Cancel {
-                    work_id,
+                    work_id: work_id.clone(),
                     expected_work_version: 1,
                     execution_id: None,
                 },
@@ -4178,7 +4493,23 @@ fn a_cancelled_paused_execution_keeps_its_open_pause_span_unfolded() {
     );
     assert_eq!(
         e.paused_seconds_total, 0,
-        "cancel does not fold the pause span"
+        "cancel does not fold the pause span on the Execution row"
+    );
+    // The Work-side ledger closes what the row leaves open: the ended
+    // pause span joins human-decision waiting and the execution-less
+    // wait marker opens at the settle instant (#831).
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total, 3600,
+        "the ended pause span folds into human wait at cancel"
+    );
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW + 3600),
+        "nothing left to act — the execution-less wait opens"
     );
     // A terminal row is never re-evaluated: sweeping past the wall
     // deadline leaves it cancelled, not failed.
@@ -4255,14 +4586,14 @@ fn a_terminal_update_records_the_release_it_performs() {
     );
 }
 
-/// #593: a decide path that also pushes `Effect::ReleaseSlot` records the
-/// release exactly once — the release bound to the terminal
-/// `UpdateExecution` and the pushed effect must never mint two records
-/// for the one release the commit performed.
+/// #593/#324: a settle path that also pushes `Effect::ReleaseSlot`
+/// records the release exactly once — the release bound to the
+/// non-holding `UpdateExecution` and the pushed effect must never mint
+/// two records for the one release the commit performed.
 #[test]
 fn a_decide_emitted_release_is_not_double_recorded() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) =
+    let (_work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("dr1"), NOW).unwrap());
     store
         .transact(|tx| {
@@ -4270,35 +4601,46 @@ fn a_decide_emitted_release_is_not_double_recorded() {
             Ok(())
         })
         .unwrap();
-    // Carry the held row into `paused` — the #593 shape — so the cancel
-    // has a real release to perform alongside its pushed ReleaseSlot.
-    force_state(&store, &e1, ExecutionState::Paused);
+    // Carry the held row into `stopping` — a holding state, so the row
+    // stays — and give the settle its recorded writer; the
+    // `ProcessState::Exited` fact then drives `settle_after_writer_gone`,
+    // which emits `UpdateExecution` plus the pushed `ReleaseSlot` in the
+    // same commit.
+    force_state(&store, &e1, ExecutionState::Stopping);
     assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
-
-    accepted(
-        &handle_command(
-            &store,
-            &config(),
-            &req(
-                "dr2",
-                CommandBody::Cancel {
-                    work_id,
-                    expected_work_version: 1,
-                    execution_id: None,
-                },
-            ),
-            NOW,
-        )
-        .unwrap(),
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-dr1"),
+        }],
     );
 
-    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-dr1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
     assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
     let releases = release_records(&store, &e1);
     assert_eq!(
         releases.len(),
         1,
-        "the transition emitted UpdateExecution + ReleaseSlot but the one release it performed is recorded once: {releases:?}"
+        "the settle emitted UpdateExecution + ReleaseSlot but the one release it performed is recorded once: {releases:?}"
     );
 }
 
@@ -4316,7 +4658,9 @@ fn a_release_before_a_terminal_update_is_recorded_once() {
             Ok(())
         })
         .unwrap();
-    force_state(&store, &e1, ExecutionState::Paused);
+    // `stopping` is the holding state that carries the row into the
+    // commit — `paused`/`queued` can never hold under #324's rule.
+    force_state(&store, &e1, ExecutionState::Stopping);
     assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
 
     let mut e = read_execution(&store, &e1);
@@ -4382,6 +4726,361 @@ fn a_release_that_frees_nothing_mints_no_record() {
         }],
     );
     assert!(release_records(&store, &phantom).is_empty());
+}
+
+/// #324: the accounting rule is one predicate — `paused` and `queued`
+/// provably hold nothing, so a transition into either frees a retained
+/// row in the same commit, exactly as a terminal transition does. The
+/// writer-serving states retain it: `stopping` and `uncertain` hold
+/// until writer-stop or fencing proof settles the record.
+#[test]
+fn a_transition_into_a_nonholding_state_releases_the_held_row() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("nh1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let held = |store: &SqliteStore| store.transact(|tx| tx.slot_holders()).unwrap().len();
+
+    // The terminal-blocked states retain: a status label never
+    // releases — only writer proof does.
+    force_state(&store, &e1, ExecutionState::Stopping);
+    assert_eq!(held(&store), 1, "stopping retains the slot");
+    force_state(&store, &e1, ExecutionState::Uncertain);
+    assert_eq!(held(&store), 1, "uncertain retains the slot");
+
+    // `paused` provably holds none — the bound release frees the row
+    // the same commit the transition lands, no ReleaseSlot effect
+    // required.
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(held(&store), 0, "entering paused freed the row");
+
+    // `queued` provably holds none the same way: a retained row on a
+    // queued record — the leak shape a skipped release used to leave —
+    // frees on the next transition into a non-holding state.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    assert_eq!(held(&store), 1);
+    force_state(&store, &e1, ExecutionState::Queued);
+    assert_eq!(held(&store), 0, "entering queued freed the row");
+}
+
+/// #324 review: the claim side binds the same way — an update landing an
+/// Execution in a holding state with no held row claims a free one in
+/// the same commit, so a `queued`/`paused` record suppressed or
+/// discharged into `waiting` physically holds the slot the accounting
+/// rule counts it under. A holder never takes a second row, and a
+/// saturated pool claims nothing — the transition still commits. Each
+/// bound claim is a *logged* claim: `event_log` holds an
+/// `Effect::ClaimSlot` record per row actually taken, so the audit log
+/// cannot diverge from the live table.
+#[test]
+fn a_transition_into_a_holding_state_claims_a_free_row() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (_w1, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc1"), NOW).unwrap());
+    let (_w2, e2) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc2"), NOW).unwrap());
+    let (_w3, e3) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc3"), NOW).unwrap());
+    let held = |store: &SqliteStore| store.transact(|tx| tx.slot_holders()).unwrap().len();
+
+    // `waiting` holds one slot: a never-admitted `queued` record parked
+    // on the settle lane claims a free row, and the row is released and
+    // re-claimed across the `waiting → paused → waiting` span. Each
+    // actual claim leaves its own `claim_slot` record — never a phantom
+    // record for a no-op transition.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "queued → waiting claimed a free row");
+    assert_eq!(claim_records(&store, &e1).len(), 1, "the claim is logged");
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(held(&store), 0, "entering paused freed the row");
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "paused → waiting re-claimed");
+    assert_eq!(
+        claim_records(&store, &e1).len(),
+        2,
+        "each actual claim is logged once"
+    );
+
+    // A holder never takes a second row across holding-state moves —
+    // and never mints a claim record for the no-op.
+    force_state(&store, &e1, ExecutionState::Uncertain);
+    assert_eq!(held(&store), 1, "still exactly one row");
+    assert_eq!(claim_records(&store, &e1).len(), 2, "no phantom record");
+
+    // A saturated pool claims nothing: the suppression/discharge
+    // transition is correctness-mandatory and still commits — `used`
+    // already reads the limit there, and no claim record is minted.
+    force_state(&store, &e2, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2);
+    assert_eq!(claim_records(&store, &e2).len(), 1);
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2, "a full pool commits without a row");
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "a saturated pool mints no record"
+    );
+
+    // The unbacked hold is surfaced, never silent: the capacity view
+    // names the rowless `waiting` resident — the mirror image of
+    // `leaks` — while every row-backed resident stays off the list.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(view.unbacked, vec![e3.clone()], "the rowless hold is named");
+}
+
+/// #324 review: the bound claim honors the same saturation rule
+/// admission enforces — a pool at or over the configured limit claims
+/// nothing, even while a free row sits below the bound. After a shrink
+/// leaves a held row past the bound, that overhang still counts toward
+/// `used`: a transition into a holding state must not push `used`
+/// further above the limit — the resident lands `unbacked` and the
+/// transition still commits.
+#[test]
+fn a_shrink_overhang_blocks_the_bound_claim_below_the_bound() {
+    let root = std::env::temp_dir().join(format!("workloop-shrink-claim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let (e2, e3);
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (_w1, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov1"), NOW).unwrap(),
+        );
+        let (_w2, e2_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov2"), NOW).unwrap(),
+        );
+        let (_w3, e3_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov3"), NOW).unwrap(),
+        );
+        e2 = e2_;
+        e3 = e3_;
+        force_state(&store, &e1, ExecutionState::Waiting);
+        force_state(&store, &e2, ExecutionState::Waiting);
+        // e1 drains slot 0 — the freed low row is what used to invite a
+        // claim the overhang should have refused.
+        force_state(&store, &e1, ExecutionState::Paused);
+        assert_eq!(
+            store.transact(|tx| tx.slot_holders()).unwrap().len(),
+            1,
+            "e2 holds slot 1 alone"
+        );
+    }
+    // Reopening with a smaller capacity keeps e2's held row past the
+    // bound: `used` already reads the limit before anything new lands.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_limit()).unwrap(), 1);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the over-limit pool claims nothing — used must not grow past the bound"
+    );
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "no claim record is minted"
+    );
+
+    // The rowless hold is named, not silent — the same surface a
+    // saturated pool uses.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(
+        view.unbacked,
+        vec![e3.clone()],
+        "the overhang hold is named"
+    );
+
+    // When the overhang drains, the resident re-claims on its next
+    // holding-state update.
+    force_state(&store, &e2, ExecutionState::Paused);
+    force_state(&store, &e3, ExecutionState::Uncertain);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "e3 claims once a row below the bound is actually free"
+    );
+    assert_eq!(claim_records(&store, &e3).len(), 1);
+}
+
+/// #324: a terminal-blocked record whose writer is unproven keeps its
+/// slot and the capacity surface reports the hold as
+/// retained-pending-proof, naming the missing proof — the status label
+/// alone never releases, and the hold never reads as a leak while the
+/// writer question is open. Once the writer-stop proof lands the
+/// settle frees the row.
+#[test]
+fn an_unproven_terminal_blocked_record_is_retained_and_surfaced() {
+    use workloop_core::projection::{QueryResult, SlotHold, capacity};
+
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("up1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // A stop is in flight with no recorded writer proof yet — the
+    // `stopping` label alone releases nothing.
+    force_state(&store, &e1, ExecutionState::Stopping);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the unproven writer keeps the slot"
+    );
+
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert!(view.leaks.is_empty(), "an open writer question is no leak");
+    match &view.holders[0].hold {
+        SlotHold::RetainedPendingProof { missing_proof } => assert!(
+            missing_proof.contains("stop or fencing proof"),
+            "the surface names the missing proof: {missing_proof}"
+        ),
+        other => panic!("expected retained_pending_proof, got {other:?}"),
+    }
+
+    // The writer-stop proof lands: the settle emits the terminal
+    // transition and the held row frees.
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-up1"),
+        }],
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-up1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+}
+
+/// #324: a provisioned-but-never-started admission releases its
+/// reservation — the refused-before-spawn record leaves `ready` for
+/// `paused` and the held row frees, because no writer can ever appear
+/// for it.
+#[test]
+fn a_never_started_admission_releases_its_reservation() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ns1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-ns1"),
+        }],
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::LaunchRefused {
+                invocation_id: InvocationId("inv-ns1".into()),
+                reason: "worker rejected the launch".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the never-started record released the slot it can never serve"
+    );
+}
+
+/// #324: held slots with no live holder are first-class on the
+/// capacity surface — a row held by a record that provably holds none
+/// (a `queued` Execution can never hold), or one naming no Execution
+/// record at all, reports as a leak.
+#[test]
+fn a_held_slot_with_no_live_holder_is_reported_as_a_leak() {
+    use workloop_core::projection::{QueryResult, SlotHold, capacity};
+
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("lk1"), NOW).unwrap());
+    // The never-admitted record is still `queued`: a raw claim writes
+    // the retained-row leak shape directly.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    // And a row whose holder has no Execution record at all.
+    let ghost = ExecutionId("e-ghost".into());
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: ghost.clone(),
+            })
+        })
+        .unwrap();
+
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(view.used, 2);
+    assert_eq!(
+        view.leaks,
+        vec![e1.clone(), ghost.clone()],
+        "both holds report as leaks: {view:?}"
+    );
+    for holder in &view.holders {
+        assert!(
+            matches!(holder.hold, SlotHold::Leak { .. }),
+            "{holder:?} classifies as a leak"
+        );
+    }
 }
 
 /// #593: when the conflict-repair requeue admits cleanly, the released
@@ -5600,13 +6299,15 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
             Ok(())
         })
         .unwrap();
-    // The exhaustion-stop shape: `stopping` + `desired=fail` as the
-    // runtime-limit/automatic-time sweep records it — unlike a cancel
-    // decision, that transition does not retire `pending` intents.
+    // The exhaustion-stop shape: `stopping` + `desired=fail` + the
+    // recorded cause as the runtime-limit/automatic-time sweep records
+    // it — unlike a cancel decision, that transition does not retire
+    // `pending` intents.
     let mut parked = read_execution(&store, &e1);
     let from = parked.state.clone();
     parked.state = ExecutionState::Stopping;
     parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
     apply_effects(
         &store,
         &[Effect::UpdateExecution {
@@ -5671,7 +6372,14 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
         ExecutionState::Failed,
         "an unattemptable pending intent never wedges the settle"
     );
-    assert_eq!(e.terminal_code.as_deref(), Some("stopped"));
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    let outcome = e.outcome.as_ref().expect("a terminal outcome");
+    assert_eq!(outcome.code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        outcome.detail.as_deref(),
+        Some("writer stop proven; recorded failure"),
+        "the detail names the stop mechanism; the code carries the cause"
+    );
     let status = store
         .transact(|tx| {
             Ok(tx
@@ -5701,6 +6409,329 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
         None,
         "the failed settle releases the Work's issue claims"
     );
+}
+/// #816: a `fail` stop intent recorded without a cause — a row
+/// predating `stop_cause`, or a `stopping` record that never named one
+/// — still settles `failed`, but the terminal code keeps `stopped`,
+/// the unknown-provenance code, rather than inventing a cause.
+#[test]
+fn a_causeless_fail_stop_settles_with_the_unknown_provenance_code() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fw2"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-fw2".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("stopped"),
+        "no recorded cause means no invented provenance"
+    );
+    assert_eq!(
+        e.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("stopped")
+    );
+}
+/// #816: the work-wide automatic-time mint records its cause on the
+/// stop intent, and the writer-stop settle reports the cause — not the
+/// stop mechanism — as the terminal code the production checkup lost.
+#[test]
+fn the_automatic_time_sweep_carries_its_cause_through_the_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ate1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some(),
+                "admission puts the Execution on a live lane"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let limit = WorkPolicy::default().automatic_time_limit_seconds as i64;
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.first_dispatch_unix_seconds = Some(NOW - limit - 60);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.stops_recorded, 1);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Fail));
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the mint records the typed cause on the intent"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-ate1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    let outcome = e.outcome.as_ref().expect("a terminal outcome");
+    assert_eq!(outcome.code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        outcome.detail.as_deref(),
+        Some("writer stop proven; recorded failure")
+    );
+    assert_eq!(e.stop_cause, None, "the settle consumes the intent's cause");
+    // A replayed exit report is inert — the recorded outcome stands.
+    let recorded_seq = outcome.recorded_seq;
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-ate1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        e.outcome.as_ref().map(|o| o.recorded_seq),
+        Some(recorded_seq),
+        "a replayed stop proof never rewrites the recorded outcome"
+    );
+}
+/// #816: the per-Execution runtime bound records its own cause through
+/// the same stop — `runtime_budget_exhausted`, not the mechanism.
+#[test]
+fn the_runtime_sweep_carries_its_cause_through_the_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rtb1"), NOW).unwrap());
+    let mut running = read_execution(&store, &e1);
+    let from = running.state.clone();
+    running.state = ExecutionState::Running;
+    running.started_seq = Some(1);
+    running.started_unix_seconds = Some(NOW - running.budget.runtime_limit_seconds as i64 - 60);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: running,
+            expected_state: from,
+        }],
+    );
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.stops_recorded, 1);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("runtime_budget_exhausted"),
+        "the runtime mint records its own typed cause"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-rtb1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+/// #816: an unverifiable writer mid-stop moves the Execution to
+/// `uncertain` keeping the recorded intent — and its cause — so a
+/// later stop proof still settles on the recorded reason.
+#[test]
+fn an_uncertain_fail_stop_keeps_its_recorded_cause() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("unc1"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Unknown,
+                exit_code: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Uncertain);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the recorded cause follows the intent through uncertainty"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+}
+/// #816: the recorded cause is durable — a store restart between the
+/// stop intent and the writer-gone proof settles on the same recorded
+/// cause, not a re-derived or forgotten one.
+#[test]
+fn a_recorded_stop_cause_survives_a_store_restart() {
+    let root = std::env::temp_dir().join(format!("workloop-stop-cause-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let e1;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (_work_id, e1_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("rsc1"), NOW).unwrap(),
+        );
+        e1 = e1_;
+        let mut parked = read_execution(&store, &e1);
+        let from = parked.state.clone();
+        parked.state = ExecutionState::Stopping;
+        parked.desired_action = Some(DesiredAction::Fail);
+        parked.stop_cause = Some("automatic_time_exhausted".into());
+        apply_effects(
+            &store,
+            &[Effect::UpdateExecution {
+                execution: parked,
+                expected_state: from,
+            }],
+        );
+    }
+    let store = SqliteStore::open(&db, 1).expect("the recorded intent reopens");
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the recorded cause is durable across a restart"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-rsc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the settle reports the durably recorded cause"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 /// A repeat cancel while the first cancel's stop is still resolving is
 /// the same contractual idempotent no-op as `desired=fail`: no version
@@ -11278,7 +12309,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -11343,7 +12374,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -11395,7 +12426,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -11488,7 +12519,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -11586,7 +12617,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -11695,7 +12726,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -11755,8 +12786,2328 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 34, "the upgrade lands on the current format");
+    assert_eq!(version, 42, "the upgrade lands on the current format");
     drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831: a v41 store lacks the `work_usage.human_wait_open_since_unix_seconds`
+/// marker column; opening it adds the column and — forward-looking only —
+/// anchors the marker at the upgrade instant for every Work that is
+/// already mid-wait (no nonterminal Execution, no open arm able to mint
+/// one). A dead Work still holding an open arm keeps waiting on the
+/// machinery, not the operator: no marker. A live Work is untouched.
+#[test]
+fn a_v41_store_anchors_the_wait_marker_on_already_dead_works() {
+    let root = temp_root("upgrade-v41-wait-marker");
+    let db = root.join("store.db");
+    let (dead_work, armed_dead_work, live_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        // Two dead Works — only the executions differ at upgrade time;
+        // the second keeps an open arm bound through its change.
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        let (armed_dead_work, e_armed) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-armed"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-armed-cancel",
+                    CommandBody::Cancel {
+                        work_id: armed_dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_armed).state,
+            ExecutionState::Cancelled
+        );
+        let (live_work, _e_live) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-live"), NOW).unwrap(),
+        );
+        drop(store);
+        (dead_work, armed_dead_work, live_work)
+    };
+    // Reshape into a faithful v41 file: the marker column absent, the
+    // open arm bound to the second dead Work's change.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-armed', ?1, 'lane', 1)",
+            [&armed_dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-migrated', \
+                     '{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-armed', \
+                     '{\"repository\":{\"host\":\"test-host\",\"repository\":\"armed-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    // Reopen: the column lands and the backfill anchors only the Work
+    // that has nothing left able to act.
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+        let usage = store
+            .transact(|tx| tx.work_usage(&dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            usage.human_wait_open_since_unix_seconds.is_some(),
+            "the already-dead Work's marker anchors at the upgrade instant"
+        );
+        let armed_usage = store
+            .transact(|tx| tx.work_usage(&armed_dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            armed_usage.human_wait_open_since_unix_seconds, None,
+            "an open arm can still mint — the wait stays the machinery's"
+        );
+        let live_usage = store
+            .transact(|tx| tx.work_usage(&live_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            live_usage.human_wait_open_since_unix_seconds, None,
+            "a live Work is untouched"
+        );
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 42, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: the v42 backfill evaluates the runtime's own
+/// `execution_less_wait_opens` — a `change_bindings` row shadowed by
+/// the change's live write (a re-bind under another spelling, or a
+/// superseding row) is stale linkage and cannot hold the marker shut.
+/// The live row still holds its Work off.
+#[test]
+fn an_upgrade_backfill_ignores_stale_binding_linkage() {
+    let root = temp_root("upgrade-v41-stale-linkage");
+    let db = root.join("store.db");
+    let (stale_bound, live_bound, plain_dead, orphan_record) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (stale_bound, e_s) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-stale-bound"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-stale-bound-cancel",
+                    CommandBody::Cancel {
+                        work_id: stale_bound.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_s).state,
+            ExecutionState::Cancelled
+        );
+        let (live_bound, e_l) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-live-bound"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-live-bound-cancel",
+                    CommandBody::Cancel {
+                        work_id: live_bound.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_l).state,
+            ExecutionState::Cancelled
+        );
+        let (plain_dead, e_p) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-plain-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-plain-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: plain_dead.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_p).state,
+            ExecutionState::Cancelled
+        );
+        let (orphan_record, e_o) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-orphan-record"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-orphan-record-cancel",
+                    CommandBody::Cancel {
+                        work_id: orphan_record.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_o).state,
+            ExecutionState::Cancelled
+        );
+        // The adoption record persisted without any change_bindings
+        // row — the Work's only linkage to `cr-orphan`.
+        let orphan_repo = RepositoryRef::new(
+            HostInstanceId::trusted("test-host"),
+            RepositoryId::trusted("orphan-repo"),
+        );
+        store
+            .transact(|tx| {
+                let mut w = tx.work(&orphan_record)?.expect("work exists");
+                let expected = w.version;
+                w.change_binding = Some(Box::new(ChangeBinding {
+                    change: ChangeRequestRef {
+                        repository: orphan_repo.clone(),
+                        change_request: ChangeRequestId::trusted("cr-orphan"),
+                        display_number: None,
+                    },
+                    source_branch: "pr-branch".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(orphan_repo.clone(), "h-1").unwrap(),
+                    base: CommitRevision::new(orphan_repo, "h-0").unwrap(),
+                    adopted_by: Actor {
+                        kind: ActorKind::Human,
+                        external_id: "operator".into(),
+                    },
+                    adopted_seq: 1,
+                }));
+                tx.apply(&Effect::UpdateWork { work: w, expected })
+            })
+            .unwrap();
+        drop(store);
+        (stale_bound, live_bound, plain_dead, orphan_record)
+    };
+    // Reshape into a faithful v41 file, then stage the stale linkage:
+    // an older raw-spelling row still names the first dead Work while
+    // the change's live row (canonical spelling, newer seq) names the
+    // second — plus an open arm on the change.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"https://test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-stale', ?1, 'lane', 3)",
+            [&stale_bound.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-stale', ?1, 'lane', 7)",
+            [&live_bound.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-stale-link', \
+                     '{\"host\":\"test-host\",\"repository\":\"armed-repo\"}', \
+                     'cr-stale', \
+                     '{\"repository\":{\"host\":\"test-host\",\"repository\":\"armed-repo\"},\"object\":\"abc1\"}', \
+                     'reconciler', 'pending', 1, 9)",
+            [],
+        )
+        .unwrap();
+        // The orphan adoption record above names a change with no
+        // change_bindings row at all — the open arm on that change
+        // still holds the wait off (no live row can stale the record).
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-orphan', \
+                     '{\"host\":\"test-host\",\"repository\":\"orphan-repo\"}', \
+                     'cr-orphan', \
+                     '{\"repository\":{\"host\":\"test-host\",\"repository\":\"orphan-repo\"},\"object\":\"abc2\"}', \
+                     'reconciler', 'pending', 1, 10)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+        let stale_usage = store
+            .transact(|tx| tx.work_usage(&stale_bound))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            stale_usage.human_wait_open_since_unix_seconds.is_some(),
+            "a stale binding row holds nothing — the marker opens at the upgrade instant"
+        );
+        let live_usage = store
+            .transact(|tx| tx.work_usage(&live_bound))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            live_usage.human_wait_open_since_unix_seconds, None,
+            "the live binding's open arm still holds its Work off"
+        );
+        let plain_usage = store
+            .transact(|tx| tx.work_usage(&plain_dead))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            plain_usage.human_wait_open_since_unix_seconds.is_some(),
+            "an unlinked dead Work's marker still anchors"
+        );
+        let orphan_usage = store
+            .transact(|tx| tx.work_usage(&orphan_record))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            orphan_usage.human_wait_open_since_unix_seconds, None,
+            "an orphan adoption record with no binding row is live linkage — the arm holds off"
+        );
+        drop(store);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831: when the backfill's predicate cannot even read a Work's
+/// linkage — here an arm whose repository is canonically reachable but
+/// whose `event_head` fails to decode — the Work keeps its marker off
+/// (the conservative direction for the spend bound) and the upgrade
+/// still completes for every other Work.
+#[test]
+fn an_upgrade_backfill_holds_off_works_whose_linkage_fails_to_decode() {
+    let root = temp_root("upgrade-v41-decode-hold");
+    let db = root.join("store.db");
+    let (corrupt_bound, plain_dead) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (corrupt_bound, e_c) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-corrupt-bound"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-corrupt-bound-cancel",
+                    CommandBody::Cancel {
+                        work_id: corrupt_bound.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_c).state,
+            ExecutionState::Cancelled
+        );
+        let (plain_dead, e_p) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-plain-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-plain-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: plain_dead.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_p).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        (corrupt_bound, plain_dead)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"corrupt-repo\"}', \
+                     'cr-corrupt', ?1, 'lane', 3)",
+            [&corrupt_bound.0],
+        )
+        .unwrap();
+        // The repository is canonically reachable — the exact-key
+        // `open_arm` read picks this row — but `event_head` fails to
+        // decode, so the strict `arm_from_row` errors inside the
+        // predicate.
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-corrupt-head', \
+                     '{\"host\":\"test-host\",\"repository\":\"corrupt-repo\"}', \
+                     'cr-corrupt', 'not-json', 'reconciler', 'pending', 1, 4)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+        let corrupt_usage = store
+            .transact(|tx| tx.work_usage(&corrupt_bound))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            corrupt_usage.human_wait_open_since_unix_seconds, None,
+            "a Work whose linkage the predicate cannot read keeps the marker off"
+        );
+        let plain_usage = store
+            .transact(|tx| tx.work_usage(&plain_dead))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            plain_usage.human_wait_open_since_unix_seconds.is_some(),
+            "the per-work error does not block the upgrade for other Works"
+        );
+        drop(store);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831: a v41 row already dispatched before the baseline column
+/// existed may already carry a pre-dispatch pause span (#710) in
+/// `human_wait_seconds_total`. The upgrade leaves
+/// `human_wait_seconds_at_first_dispatch` NULL (read as 0) — the
+/// pre-dispatch share cannot be reconstructed, and #831 forbids a
+/// retroactive usage correction — so the pre-#831 derivation
+/// (`elapsed - human_wait_seconds_total`) is preserved.
+#[test]
+fn a_v41_store_keeps_the_legacy_first_dispatch_baseline() {
+    let root = temp_root("upgrade-v41-legacy-baseline");
+    let db = root.join("store.db");
+    let (work_id, e1, limit) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work_id, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-legacy-base"), NOW).unwrap(),
+        );
+        let limit = store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .expect("work exists")
+            .policy
+            .automatic_time_limit_seconds;
+        // A dispatched Work with 500s of pre-dispatch pause waiting
+        // already folded into the total, as #710 recorded it before the
+        // baseline field existed.
+        store
+            .transact(|tx| {
+                let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+                usage.first_dispatch_unix_seconds = Some(NOW - (limit as i64 + 1000));
+                usage.human_wait_seconds_total = 500;
+                usage.human_wait_seconds_at_first_dispatch = Some(500);
+                tx.apply(&Effect::UpdateWorkUsage { usage })
+            })
+            .unwrap();
+        drop(store);
+        (work_id, e1, limit)
+    };
+    // Reshape into a faithful v41 file: the baseline and marker columns
+    // absent. The queued Execution keeps the upgrade backfill from
+    // anchoring the execution-less wait marker.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_at_first_dispatch, None,
+        "the legacy row keeps a NULL baseline rather than an invented one"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 500,
+        "the recorded pre-dispatch wait is preserved verbatim"
+    );
+    // The preserved legacy derivation still subtracts the whole
+    // recorded total from elapsed: at elapsed = limit + 1000 the
+    // refusal names limit + 500 used, not limit + 1000 (a retroactive
+    // baseline of 500 would have charged the full elapsed figure).
+    force_state(&store, &e1, ExecutionState::Failed);
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd(
+            "u-legacy-base-retry",
+            &work_id,
+            work_version(&store, &work_id),
+            &e1,
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    let used = limit + 500;
+    assert!(
+        evidence.contains(&format!("{used} s used of {limit} s limit")),
+        "the legacy derivation is preserved: {evidence}"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: a store stamped before v23 genuinely lacks
+/// `works.change_binding` — the v42 backfill reads that column for the
+/// adoption-record arm path, so it must run only after the v23 ALTER
+/// has landed. A faithful pre-v23 file (the column dropped, the stamp
+/// re-set) upgrades in place without error.
+#[test]
+fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
+    let root = temp_root("upgrade-v22-wait-marker");
+    let db = root.join("store.db");
+    {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let d = handle_command(&store, &config(), &submit("u-old"), NOW).unwrap();
+        assert!(matches!(d, CommandDecision::Accepted { .. }));
+        drop(store);
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE works DROP COLUMN change_binding; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=22;",
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a pre-v23 store upgrades in place");
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 42, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: on stores upgrading from pre-v25/pre-v33 formats the
+/// `review_arms` and `change_bindings` rows ride the *_v21/*_v32 staging
+/// tables and land only in the copy-backs near the end of the upgrade
+/// transaction. The v42 backfill must run after them — before, its
+/// open-arm predicates see empty tables and anchor the marker on a dead
+/// Work whose open arm can still mint.
+#[test]
+fn a_staged_arm_and_binding_still_hold_the_marker_off() {
+    let root = temp_root("upgrade-staged-arm-marker");
+    let db = root.join("store.db");
+    let (dead_work, armed_dead_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-plain-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-plain-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        let (armed_dead_work, e_armed) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-staged-armed"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-staged-armed-cancel",
+                    CommandBody::Cancel {
+                        work_id: armed_dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_armed).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        (dead_work, armed_dead_work)
+    };
+    // Reshape: the binding rides the pre-v33 staging table and the open
+    // arm the v21 legacy shape — both copied back inside the upgrade,
+    // after the backfill's old position would have read them as absent.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"test-host\",\"repository\":\"staged-repo\"}', \
+                     'cr-staged', ?1, 'lane', 1)",
+            [&armed_dead_work.0],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE change_bindings RENAME TO change_bindings_tmp; \
+             CREATE TABLE change_bindings ( \
+                 repository TEXT NOT NULL, \
+                 change_request TEXT NOT NULL, \
+                 work_id TEXT NOT NULL REFERENCES works(id), \
+                 target_branch TEXT, \
+                 base TEXT, \
+                 target_revision TEXT, \
+                 provenance TEXT NOT NULL CHECK (provenance IN ('lane','adopted')), \
+                 recorded_seq INTEGER NOT NULL, \
+                 PRIMARY KEY (repository, change_request)); \
+             INSERT INTO change_bindings \
+                 SELECT repository, change_request, work_id, target_branch, \
+                        base, target_revision, provenance, recorded_seq \
+                 FROM change_bindings_tmp; \
+             DROP TABLE change_bindings_tmp; \
+             CREATE TABLE review_arms_v21 ( \
+                 arm_id TEXT, host TEXT, repository TEXT, change_request TEXT, \
+                 event_head TEXT, resolved_head TEXT, source TEXT, author TEXT, \
+                 delivery TEXT, state TEXT, hold_reason TEXT, state_reason TEXT, \
+                 revisit_count INTEGER, revisit_due_unix_seconds INTEGER, \
+                 emitted_at INTEGER, last_event_unix_seconds INTEGER, \
+                 recorded_seq INTEGER, armed_seq INTEGER); \
+             INSERT INTO review_arms_v21 \
+             (arm_id, host, repository, change_request, event_head, \
+              resolved_head, source, state, revisit_count, emitted_at, \
+              last_event_unix_seconds, recorded_seq) \
+             VALUES ('arm-staged', 'test-host', 'staged-repo', 'cr-staged', \
+                     'h-1', 'h-1', 'reconciler', 'pending', 0, 1, 1, 1); \
+             ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3)
+            .expect("a store with staged arm/binding rows upgrades in place");
+        let usage = store
+            .transact(|tx| tx.work_usage(&dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            usage.human_wait_open_since_unix_seconds.is_some(),
+            "the unlinked dead Work's marker anchors at the upgrade instant"
+        );
+        let armed_usage = store
+            .transact(|tx| tx.work_usage(&armed_dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            armed_usage.human_wait_open_since_unix_seconds, None,
+            "the copied-back arm still holds the machinery's continuation"
+        );
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 42, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: the backfill's change_bindings↔review_arms JOIN
+/// compares repository ids, not the whole RepositoryRef JSON text — a
+/// pre-unification change_bindings row carrying the raw endpoint
+/// spelling (`api.github.com`) still matches an open arm stored with
+/// the canonical `github.com` spelling, so the dead Work's marker stays
+/// un-anchored.
+#[test]
+fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
+    let root = temp_root("upgrade-raw-binding-arm-join");
+    let db = root.join("store.db");
+    let dead_work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-raw-join"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-raw-join-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        dead_work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"raw-repo\"}', \
+                     'cr-raw-join', ?1, 'lane', 1)",
+            [&dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-raw-join', \
+                     '{\"host\":\"github.com\",\"repository\":\"raw-repo\"}', \
+                     'cr-raw-join', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"raw-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+    let usage = store
+        .transact(|tx| tx.work_usage(&dead_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the raw-spelling binding joins the canonical open arm — the marker stays off"
+    );
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 42, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: `repository` columns are TEXT without a JSON CHECK;
+/// the repo-id JOIN and runtime fallbacks must not turn a malformed
+/// legacy repository row into a v42 upgrade failure or a lookup error —
+/// the guarded json_extract skips it.
+#[test]
+fn a_v41_store_tolerates_malformed_repository_json() {
+    let root = temp_root("upgrade-malformed-repository-json");
+    let db = root.join("store.db");
+    let dead_work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-malformed"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-malformed-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        drop(store);
+        dead_work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"malformed-repo\"}', \
+                     'cr-malformed', ?1, 'lane', 1)",
+            [&dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-malformed', 'not-json', 'cr-malformed', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"malformed-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('not-json', 'cr-malformed-binding', ?1, 'lane', 2)",
+            [&dead_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE works SET change_binding='not-json' WHERE id=?1",
+            [&dead_work.0],
+        )
+        .unwrap();
+    }
+    let store =
+        SqliteStore::open(&db, 3).expect("malformed repository JSON does not block upgrade");
+    let usage = store
+        .transact(|tx| tx.work_usage(&dead_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the malformed adoption record fails the work read — the backfill \
+         holds the marker off, matching runtime settle which errors on the row"
+    );
+    assert!(
+        store.transact(|tx| tx.work(&dead_work)).is_err(),
+        "a malformed adoption record fails the strict work read — attribution \
+         corruption surfaces rather than silently dropping the Work from \
+         one-owner checks"
+    );
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("malformed-repo"),
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&repo, "cr-malformed"))
+        .unwrap();
+    assert!(
+        arm.is_none(),
+        "the malformed arm row is skipped by the open_arm fallback"
+    );
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo, "cr-malformed-binding"))
+        .unwrap();
+    assert!(
+        binding.is_none(),
+        "the malformed binding row is skipped by the change_binding fallback"
+    );
+    let bound = store
+        .transact(|tx| tx.works_bound_to_change(&repo, "cr-malformed"))
+        .unwrap();
+    assert!(
+        bound.is_empty(),
+        "the malformed works.change_binding row is skipped by works_bound_to_change"
+    );
+    let bindings = store
+        .transact(|tx| tx.change_bindings_for_work(&dead_work))
+        .unwrap();
+    assert_eq!(
+        bindings.len(),
+        1,
+        "the malformed change_bindings row is skipped by change_bindings_for_work"
+    );
+    assert_eq!(bindings[0].change_request, "cr-malformed");
+    let latest = store
+        .transact(|tx| tx.change_binding_for_work(&dead_work))
+        .unwrap()
+        .expect("the valid binding row decodes");
+    assert_eq!(
+        latest.change_request, "cr-malformed",
+        "the malformed newer row is skipped by change_binding_for_work"
+    );
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 42, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: a malformed bound review_arms row must not make
+/// `arms_for_work` fail during a terminal settle — the wait predicate
+/// skips it and still opens the execution-less marker.
+#[test]
+fn a_settle_skips_malformed_bound_arm_rows() {
+    let root = temp_root("settle-malformed-bound-arm");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-bad-bound-arm"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-bad-bound', '{\"repository\":\"local-repo\"}', \
+                     'cr-bad-bound', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-bad-exact', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-bad-exact', 'not-json', 'reconciler', 'pending', 1, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-bad-dropped', '{\"repository\":\"local-repo\"}', \
+                     'cr-bad-dropped', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'dropped', 1, 3)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-bad-bound-arm-cancel",
+            CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles despite the malformed bound arm row: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the malformed bound arm is skipped, so the wait marker opens"
+    );
+    let arms = store.transact(|tx| tx.arms_for_work(&work)).unwrap();
+    assert!(arms.is_empty(), "malformed bound arm rows are skipped");
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    // An attributable row whose other columns are corrupt is store
+    // corruption: it surfaces as an error, never a silent absence.
+    assert!(
+        store.transact(|tx| tx.open_arms()).is_err(),
+        "the attributable corrupt open arm row errors instead of skipping"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.open_arm(&canonical_repo, "cr-bad-exact"))
+            .is_err(),
+        "the exact-match corrupt arm row errors instead of skipping"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.arms_for_change(&canonical_repo, "cr-bad-exact"))
+            .is_err(),
+        "the corrupt arms_for_change row errors instead of skipping"
+    );
+    let dropped = store.transact(|tx| tx.dropped_arms()).unwrap();
+    assert!(
+        dropped.is_empty(),
+        "the malformed dropped arm row is skipped"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 shadow-review: `arms_for_change` must see the pre-unification
+/// raw-host repository spelling — the same host-insensitive narrowing
+/// `open_arm`/`change_binding`/`works_bound_to_change` carry — or a
+/// legacy `armed` row is invisible to the D7 bound count and coverage.
+#[test]
+fn arms_for_change_matches_raw_host_repository_spelling() {
+    let root = temp_root("arms-for-change-raw-host");
+    let db = root.join("store.db");
+    {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        drop(store);
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-raw-armed', \
+                     '{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-raw-armed', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'webhook', 'armed', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let arms = store
+        .transact(|tx| tx.arms_for_change(&repo, "cr-raw-armed"))
+        .unwrap();
+    assert_eq!(
+        arms.len(),
+        1,
+        "the raw-host arm row is visible to arms_for_change"
+    );
+    assert_eq!(
+        arms[0].state,
+        workloop_core::arm::ArmState::Armed,
+        "the armed raw-host row counts toward the D7 bound"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: `json_valid` only proves JSON syntax, not the
+/// `RepositoryRef` shape. A structurally malformed legacy row (missing
+/// host, or missing repository) must still be skipped by the tolerant
+/// fallbacks instead of turning a lookup into a decode error.
+#[test]
+fn a_store_skips_structurally_invalid_repository_json_rows() {
+    let root = temp_root("structurally-invalid-repository-json");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-missing-host"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"repository\":\"local-repo\"}', 'cr-missing-host', ?1, 'lane', 1)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\"}', 'cr-missing-repo', ?1, 'lane', 2)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-missing-host', '{\"repository\":\"local-repo\"}', \
+                     'cr-missing-host', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-missing-repo', '{\"host\":\"github.com\"}', \
+                     'cr-missing-repo', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE works SET change_binding=?1 WHERE id=?2",
+            rusqlite::params![
+                "{\"change\":{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"change_request\":\"cr-missing-host\"}}",
+                &work.0
+            ],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    for change_request in ["cr-missing-host", "cr-missing-repo"] {
+        let binding = store
+            .transact(|tx| tx.change_binding(&repo, change_request))
+            .unwrap();
+        assert!(
+            binding.is_none(),
+            "the structurally invalid binding row is skipped: {change_request}"
+        );
+        let arm = store
+            .transact(|tx| tx.open_arm(&repo, change_request))
+            .unwrap();
+        assert!(
+            arm.is_none(),
+            "the structurally invalid arm row is skipped: {change_request}"
+        );
+    }
+    let bound = store
+        .transact(|tx| tx.works_bound_to_change(&repo, "cr-missing-host"))
+        .unwrap();
+    assert!(
+        bound.is_empty(),
+        "the structurally invalid works.change_binding row is skipped"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: a malformed legacy change_bindings row must not
+/// make `change_bindings_for_work` fail during a terminal settle — the
+/// wait predicate skips it and still opens the execution-less marker.
+#[test]
+fn a_settle_skips_malformed_change_binding_rows() {
+    let root = temp_root("settle-malformed-change-binding");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-settle-bad"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('not-json', 'cr-bad-1', ?1, 'lane', 1)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"repository\":\"local-repo\"}', 'cr-bad-2', ?1, 'lane', 2)",
+            [&work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).expect("reopen succeeds");
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-settle-bad-cancel",
+            CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles despite the malformed binding rows: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the malformed binding rows are skipped, so the wait marker opens"
+    );
+    let bindings = store
+        .transact(|tx| tx.change_bindings_for_work(&work))
+        .unwrap();
+    assert!(bindings.is_empty(), "malformed rows are skipped");
+    let latest = store
+        .transact(|tx| tx.change_binding_for_work(&work))
+        .unwrap();
+    assert!(latest.is_none(), "malformed rows are skipped");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #831 follow-up: the adoption-record direction of the backfill's
+/// open-arm check must compare repository ids, not the stored
+/// `RepositoryRef` JSON text — a `works.change_binding` persisted with
+/// a pre-unification host spelling (`api.github.com`) canonicalizes to
+/// the arm's repository on read, so the open arm still holds the
+/// machinery's continuation and the marker stays off.
+#[test]
+fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
+    let root = temp_root("upgrade-raw-host-binding");
+    let db = root.join("store.db");
+    let (dead_work, adopted_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (dead_work, e_dead) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-raw-dead"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-raw-dead-cancel",
+                    CommandBody::Cancel {
+                        work_id: dead_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_dead).state,
+            ExecutionState::Cancelled
+        );
+        let (adopted_work, e_adopted) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-raw-adopted"), NOW).unwrap(),
+        );
+        accepted(
+            &handle_command(
+                &store,
+                &config(),
+                &req(
+                    "u-raw-adopted-cancel",
+                    CommandBody::Cancel {
+                        work_id: adopted_work.clone(),
+                        expected_work_version: 1,
+                        execution_id: None,
+                    },
+                ),
+                NOW,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            read_execution(&store, &e_adopted).state,
+            ExecutionState::Cancelled
+        );
+        // The adoption record as persisted before host-instance
+        // unification: the raw endpoint spelling serializes verbatim
+        // and canonicalizes to `github.com` only on read.
+        let raw_repo = RepositoryRef::new(
+            HostInstanceId::trusted("api.github.com"),
+            RepositoryId::trusted("adopted-repo"),
+        );
+        store
+            .transact(|tx| {
+                let mut w = tx.work(&adopted_work)?.expect("work exists");
+                let expected = w.version;
+                w.change_binding = Some(Box::new(ChangeBinding {
+                    change: ChangeRequestRef {
+                        repository: raw_repo.clone(),
+                        change_request: ChangeRequestId::trusted("cr-adopted"),
+                        display_number: Some(7),
+                    },
+                    source_branch: "pr-branch".into(),
+                    target_branch: "main".into(),
+                    head: CommitRevision::new(raw_repo.clone(), "h-1").unwrap(),
+                    base: CommitRevision::new(raw_repo.clone(), "h-0").unwrap(),
+                    adopted_by: Actor {
+                        kind: ActorKind::Human,
+                        external_id: "operator".into(),
+                    },
+                    adopted_seq: 1,
+                }));
+                tx.apply(&Effect::UpdateWork { work: w, expected })
+            })
+            .unwrap();
+        drop(store);
+        (dead_work, adopted_work)
+    };
+    // Reshape into a faithful v41 file: the marker columns absent, the
+    // open arm stored with the canonical repository spelling.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
+             ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
+             PRAGMA user_version=41;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-raw-spelling', \
+                     '{\"host\":\"github.com\",\"repository\":\"adopted-repo\"}', \
+                     'cr-adopted', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"adopted-repo\"},\"object\":\"h-1\"}', \
+                     'reconciler', 'pending', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    {
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
+        let usage = store
+            .transact(|tx| tx.work_usage(&dead_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert!(
+            usage.human_wait_open_since_unix_seconds.is_some(),
+            "the unlinked dead Work's marker anchors at the upgrade instant"
+        );
+        let adopted_usage = store
+            .transact(|tx| tx.work_usage(&adopted_work))
+            .unwrap()
+            .expect("usage row exists");
+        assert_eq!(
+            adopted_usage.human_wait_open_since_unix_seconds, None,
+            "the raw-spelling adoption record still links the open arm \
+             — the wait stays the machinery's"
+        );
+        drop(store);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 42, "the upgrade lands on the current format");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// c2bf772ab077 follow-up: the host-insensitive reads resolve a
+/// pre-unification raw-host `change_bindings` row, but the upsert keyed
+/// its UPDATE/EXISTS on the exact repository JSON text — a write over
+/// the legacy row inserted a second canonical row and left the stale
+/// row's Work linkage live. The upsert must repair the legacy row in
+/// place, converging its stored repository to the canonical spelling
+/// under the `recorded_seq` CAS.
+#[test]
+fn a_change_binding_upsert_repairs_a_raw_host_row() {
+    let root = temp_root("binding-upsert-raw-host");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-upsert-raw"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-raw-bind', ?1, 'lane', 7)",
+            [&work.0],
+        )
+        .unwrap();
+        // A canonical-spelling row for another change: the exact-key
+        // path resolves it and the legacy fallback never runs.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-canon', ?1, 'lane', 3)",
+            [&work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let binding = |seq: i64| workloop_core::arm::ChangeBinding {
+        repository: repo.clone(),
+        change_request: "cr-raw-bind".to_string(),
+        work_id: work.clone(),
+        target_branch: Some("main".to_string()),
+        base: None,
+        target_revision: None,
+        provenance: workloop_core::arm::BindingProvenance::Lane,
+        recorded_seq: seq,
+    };
+    // A stale expected_seq is the same typed conflict as the exact-key
+    // path, and the row is untouched.
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: binding(9),
+                expected_seq: 8,
+            })
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::ConstraintConflict { .. }),
+        "stale recorded_seq conflicts on the legacy row: {err:?}"
+    );
+    // The matching CAS repairs the row in place.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: binding(9),
+                expected_seq: 7,
+            })
+        })
+        .unwrap();
+    let bindings = store
+        .transact(|tx| tx.change_bindings_for_work(&work))
+        .unwrap();
+    let repaired: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.change_request == "cr-raw-bind")
+        .collect();
+    assert_eq!(
+        repaired.len(),
+        1,
+        "the raw row was repaired, not shadowed by a canonical twin"
+    );
+    assert_eq!(repaired[0].recorded_seq, 9);
+    assert_eq!(repaired[0].target_branch.as_deref(), Some("main"));
+    // With a canonical row already present the exact-key path resolves
+    // it: a stale expected_seq conflicts, a matching one updates.
+    let canon_binding = |seq: i64| workloop_core::arm::ChangeBinding {
+        repository: repo.clone(),
+        change_request: "cr-canon".to_string(),
+        ..binding(seq)
+    };
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: canon_binding(4),
+                expected_seq: 7,
+            })
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::ConstraintConflict { .. }),
+        "stale recorded_seq conflicts on the canonical row: {err:?}"
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: canon_binding(4),
+                expected_seq: 3,
+            })
+        })
+        .unwrap();
+    let canon = store
+        .transact(|tx| tx.change_binding(&repo, "cr-canon"))
+        .unwrap()
+        .expect("canonical row present");
+    assert_eq!(canon.recorded_seq, 4);
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let rows: Vec<String> = conn
+        .prepare("SELECT repository FROM change_bindings WHERE change_request='cr-raw-bind'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "one logical binding row per change");
+    assert!(
+        rows[0].contains("\"host\":\"github.com\"") && !rows[0].contains("api.github.com"),
+        "the PK text converged to the canonical spelling: {}",
+        rows[0]
+    );
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 3c9619ab89b4 follow-up: a canonical+raw-host shadow pair the
+/// pre-repair upsert left behind converges on the next successful
+/// write — the exact-key UPDATE on the canonical row deletes the raw
+/// sibling so the ledger keeps one logical row per change.
+#[test]
+fn a_change_binding_upsert_converges_a_shadow_pair() {
+    let root = temp_root("binding-upsert-shadow-pair");
+    let db = root.join("store.db");
+    let work = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-shadow-pair"), NOW).unwrap(),
+        );
+        drop(store);
+        work
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // The shadow pair: canonical spelling written post-unification,
+        // raw spelling left over from before.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow', ?1, 'lane', 3)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow', ?1, 'lane', 7)",
+            [&work.0],
+        )
+        .unwrap();
+        // A different host's row for the same repo id is a different
+        // change — the canonical post-filter must keep it.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"ghe.corp\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow', ?1, 'lane', 5)",
+            [&work.0],
+        )
+        .unwrap();
+        // A shadow newer than the incoming write is kept — residue
+        // post-dating the write is not provably stale.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow2', ?1, 'lane', 4)",
+            [&work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-shadow2', ?1, 'lane', 99)",
+            [&work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-shadow".to_string(),
+                    work_id: work.clone(),
+                    target_branch: Some("main".to_string()),
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 9,
+                },
+                expected_seq: 3,
+            })
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT repository, change_request FROM change_bindings \
+                  WHERE change_request='cr-shadow' ORDER BY recorded_seq",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows.len(),
+        2,
+        "the raw shadow is deleted; the different-host row stays: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(r, _)| r.contains("\"host\":\"github.com\"")),
+        "the canonical row carries the write: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(r, _)| r.contains("\"host\":\"ghe.corp\"")),
+        "a different host's same-repo-id row is not the shadow: {rows:?}"
+    );
+    let bindings = SqliteStore::open(&db, 3)
+        .unwrap()
+        .transact(|tx| tx.change_binding(&repo, "cr-shadow"))
+        .unwrap()
+        .expect("the canonical row remains");
+    assert_eq!(bindings.recorded_seq, 9);
+    assert_eq!(bindings.target_branch.as_deref(), Some("main"));
+    drop(conn);
+    // The newer shadow: a canonical upsert at seq 10 updates its row
+    // but keeps the seq-99 raw sibling.
+    let store = SqliteStore::open(&db, 3).unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-shadow2".to_string(),
+                    work_id: work.clone(),
+                    target_branch: None,
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 10,
+                },
+                expected_seq: 4,
+            })
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut rows2: Vec<String> = conn
+        .prepare("SELECT repository FROM change_bindings WHERE change_request='cr-shadow2'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    rows2.sort();
+    assert_eq!(
+        rows2.len(),
+        2,
+        "a shadow newer than the write is kept, not discarded: {rows2:?}"
+    );
+    assert!(
+        rows2.iter().any(|r| r.contains("\"host\":\"github.com\""))
+            && rows2.iter().any(|r| r.contains("api.github.com")),
+        "the canonical write lands and only the raw sibling survives: {rows2:?}"
+    );
+    let resolved = SqliteStore::open(&db, 3)
+        .unwrap()
+        .transact(|tx| tx.change_binding(&repo, "cr-shadow2"))
+        .unwrap()
+        .expect("the surviving pair resolves");
+    assert_eq!(
+        resolved.recorded_seq, 99,
+        "the newer raw-host row is the live write, not the older canonical row"
+    );
+    // The write after that read takes the live row's recorded_seq as
+    // its CAS and converges the pair: the older canonical residue is
+    // superseded and the live raw row becomes the canonical row.
+    let store = SqliteStore::open(&db, 3).unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-shadow2".to_string(),
+                    work_id: work.clone(),
+                    target_branch: Some("next".to_string()),
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 100,
+                },
+                expected_seq: 99,
+            })
+        })
+        .unwrap();
+    let converged = store
+        .transact(|tx| tx.change_binding(&repo, "cr-shadow2"))
+        .unwrap()
+        .expect("the converged row resolves");
+    assert_eq!(
+        (converged.recorded_seq, converged.target_branch.as_deref()),
+        (100, Some("next")),
+        "the live raw row repaired in place after the older canonical residue was superseded"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 64c6745c1830: the host-insensitive fallbacks that resolve a single
+/// row among canonically-equal candidates must pick the newest
+/// recorded_seq — the latest write is the live state, matching
+/// `change_binding_for_work`'s DESC read. Covers `change_binding`,
+/// `open_arm`, and the `upsert_change_binding` legacy repair (the
+/// write repairs the same row the read resolves).
+#[test]
+fn a_legacy_fallback_resolves_the_newest_matching_row() {
+    let root = temp_root("legacy-fallback-newest");
+    let db = root.join("store.db");
+    let (old_work, new_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (old_work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-fallback-old"), NOW).unwrap(),
+        );
+        let (new_work, _e2) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-fallback-new"), NOW).unwrap(),
+        );
+        drop(store);
+        (old_work, new_work)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // Two pre-unification spellings canonicalizing to github.com:
+        // the older write names the superseded Work, the newer the
+        // live one.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', ?1, 'lane', 3)",
+            [&old_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"https://api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', ?1, 'lane', 8)",
+            [&new_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-multi-old', \
+                     '{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc1\"}', \
+                     'reconciler', 'pending', 1, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-multi-new', \
+                     '{\"host\":\"https://api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc2\"}', \
+                     'reconciler', 'deferred', 1, 8)",
+            [],
+        )
+        .unwrap();
+        // A different host sharing the repository id sits above both
+        // rows in DESC order: the canonical post-filter must skip it
+        // rather than adopt the newest candidate blindly.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.example.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', ?1, 'lane', 12)",
+            [&old_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-multi-other', \
+                     '{\"host\":\"github.example.com\",\"repository\":\"local-repo\"}', \
+                     'cr-multi', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc3\"}', \
+                     'reconciler', 'pending', 1, 12)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo, "cr-multi"))
+        .unwrap()
+        .expect("the legacy rows resolve");
+    assert_eq!(
+        (binding.work_id.clone(), binding.recorded_seq),
+        (new_work.clone(), 8),
+        "the newest write is the live binding, not the oldest spelling"
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&repo, "cr-multi"))
+        .unwrap()
+        .expect("an open arm resolves");
+    assert_eq!(
+        arm.arm_id.as_str(),
+        "arm-multi-new",
+        "the newest open arm is the live one"
+    );
+    // The repair CAS must target the newest *canonical* row — the
+    // seq-12 github.example.com row is a different change under the
+    // shared repository id and stays out of scope.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo.clone(),
+                    change_request: "cr-multi".to_string(),
+                    work_id: new_work.clone(),
+                    target_branch: Some("main".to_string()),
+                    base: None,
+                    target_revision: None,
+                    provenance: workloop_core::arm::BindingProvenance::Lane,
+                    recorded_seq: 10,
+                },
+                expected_seq: 8,
+            })
+        })
+        .unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut hosts: Vec<String> = conn
+        .prepare(
+            "SELECT json_extract(repository, '$.host') FROM change_bindings \
+             WHERE change_request='cr-multi'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        ["github.com", "github.example.com"],
+        "the newest canonical row repaired in place and the older \
+         shadow was swept; the different-host row is out of scope"
+    );
+    drop(conn);
+    let repaired = SqliteStore::open(&db, 3)
+        .unwrap()
+        .transact(|tx| tx.change_binding(&repo, "cr-multi"))
+        .unwrap()
+        .expect("the repaired row re-resolves canonically");
+    assert_eq!(
+        (
+            repaired.work_id.clone(),
+            repaired.recorded_seq,
+            repaired.target_branch.as_deref()
+        ),
+        (new_work.clone(), 10, Some("main")),
+        "the repair landed on the resolved row, not the newest candidate"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// a378b6b39371: the host-insensitive resolution must consider every
+/// canonical-equivalent row, not short-circuit on an exact canonical
+/// match — a newer raw-host spelling coexisting beside an older
+/// canonical row is the live write for both `change_binding` and
+/// `open_arm`.
+#[test]
+fn an_older_canonical_row_does_not_shadow_a_newer_raw_host_row() {
+    let root = temp_root("canonical-older-raw-newer");
+    let db = root.join("store.db");
+    let (old_work, new_work) = {
+        let store = SqliteStore::open(&db, 3).unwrap();
+        let (old_work, _e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-coexist-old"), NOW).unwrap(),
+        );
+        let (new_work, _e2) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("u-coexist-new"), NOW).unwrap(),
+        );
+        drop(store);
+        (old_work, new_work)
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', ?1, 'lane', 3)",
+            [&old_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', ?1, 'lane', 8)",
+            [&new_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-coexist-canonical', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc1\"}', \
+                     'reconciler', 'pending', 1, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-coexist-raw', \
+                     '{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-coexist', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc2\"}', \
+                     'reconciler', 'deferred', 1, 8)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let binding = store
+        .transact(|tx| tx.change_binding(&repo, "cr-coexist"))
+        .unwrap()
+        .expect("the coexisting rows resolve");
+    assert_eq!(
+        (binding.work_id.clone(), binding.recorded_seq),
+        (new_work.clone(), 8),
+        "the newer raw-host binding write is the live row"
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&repo, "cr-coexist"))
+        .unwrap()
+        .expect("an open arm resolves");
+    assert_eq!(
+        arm.arm_id.as_str(),
+        "arm-coexist-raw",
+        "the newer raw-host open arm is the live arm"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// c2bf772ab077 follow-up: a `change_bindings` row superseded by a
+/// write under a different repository spelling (a shadow pair the
+/// pre-repair upsert could leave, or a re-bind to another Work) is
+/// stale history — its open-arm linkage cannot hold the superseded
+/// Work's execution-less wait closed. The live row still holds the
+/// bound Work's marker off.
+#[test]
+fn a_stale_binding_row_cannot_hold_the_wait() {
+    let root = temp_root("stale-binding-wait");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 3).unwrap();
+    let (old_work, _e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-old"), NOW).unwrap(),
+    );
+    let (new_work, _e2) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-new"), NOW).unwrap(),
+    );
+    let (lonely_work, _e3) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-lonely"), NOW).unwrap(),
+    );
+    let (paired_work, _e4) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("u-stale-paired"), NOW).unwrap(),
+    );
+    // The old Work still carries its embedded adoption record for the
+    // change — stale the same way once the live binding names the new
+    // Work.
+    store
+        .transact(|tx| {
+            let mut w = tx.work(&old_work)?.expect("work exists");
+            let expected = w.version;
+            let change_repo = RepositoryRef::new(
+                HostInstanceId::trusted("github.com"),
+                RepositoryId::trusted("local-repo"),
+            );
+            w.change_binding = Some(Box::new(ChangeBinding {
+                change: ChangeRequestRef {
+                    repository: change_repo.clone(),
+                    change_request: ChangeRequestId::trusted("cr-rebound"),
+                    display_number: Some(3),
+                },
+                source_branch: "pr-branch".into(),
+                target_branch: "main".into(),
+                head: CommitRevision::new(change_repo.clone(), "h-1").unwrap(),
+                base: CommitRevision::new(change_repo.clone(), "h-0").unwrap(),
+                adopted_by: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                adopted_seq: 1,
+            }));
+            tx.apply(&Effect::UpdateWork { work: w, expected })
+        })
+        .unwrap();
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // The stale row: raw-host spelling, still naming the old Work.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-rebound', ?1, 'lane', 7)",
+            [&old_work.0],
+        )
+        .unwrap();
+        // The live row: canonical spelling, re-bound to the new Work.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-rebound', ?1, 'lane', 9)",
+            [&new_work.0],
+        )
+        .unwrap();
+        // An open arm on the change — the machinery's continuation for
+        // the live binding, not for the superseded Work. Its
+        // bound_work_id still names the old Work (the gate re-resolves
+        // the column on the arm's next eval): stale linkage the same
+        // way the superseded binding row is.
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-rebound', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-rebound', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&old_work.0],
+        )
+        .unwrap();
+        // An open arm bound to a Work whose change has no binding row
+        // at all — the bound_work_id linkage alone holds its wait.
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-lonely', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-lonely', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&lonely_work.0],
+        )
+        .unwrap();
+        // paired_work: a stale cr-orphan row (shadowed by the canonical
+        // row naming the new Work) alongside a live cr-paired row +
+        // open arm — the live linkage alone holds its wait; the stale
+        // one must not poison the hold.
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"api.github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-orphan', ?1, 'lane', 8)",
+            [&paired_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-orphan', ?1, 'lane', 11)",
+            [&new_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO change_bindings \
+             (repository, change_request, work_id, provenance, recorded_seq) \
+             VALUES ('{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-paired', ?1, 'lane', 10)",
+            [&paired_work.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_arms \
+             (arm_id, repository, change_request, event_head, source, state, \
+              bound_work_id, last_head_update_unix_seconds, recorded_seq) \
+             VALUES ('arm-paired', \
+                     '{\"host\":\"github.com\",\"repository\":\"local-repo\"}', \
+                     'cr-paired', \
+                     '{\"repository\":{\"host\":\"github.com\",\"repository\":\"local-repo\"},\"object\":\"abc123\"}', \
+                     'reconciler', 'pending', ?1, 1, 1)",
+            [&paired_work.0],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 3).unwrap();
+    // The superseded Work's marker opens: its stale row cannot hold
+    // the wait closed.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-stale-old-cancel",
+            CommandBody::Cancel {
+                work_id: old_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&old_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the stale binding row does not hold the superseded Work's wait"
+    );
+    // The live-bound Work's marker stays off while its open arm stands.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-stale-new-cancel",
+            CommandBody::Cancel {
+                work_id: new_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&new_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the live binding still holds the bound Work's wait off"
+    );
+    // An arm whose bound_work_id names the Work on a change with no
+    // binding row is current linkage — it holds the wait off.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-stale-lonely-cancel",
+            CommandBody::Cancel {
+                work_id: lonely_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&lonely_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the bound_work_id arm with no binding row holds the Work's wait off"
+    );
+    // A Work carrying a stale row alongside a live binding + open arm
+    // keeps its wait closed — the live linkage holds it.
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "u-stale-paired-cancel",
+            CommandBody::Cancel {
+                work_id: paired_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(d, CommandDecision::Accepted { .. }),
+        "cancel settles: {d:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&paired_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "a live linkage on another change still holds the wait off"
+    );
+    drop(store);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -11837,7 +15188,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -12217,6 +15568,291 @@ fn claimed_source_issue_rejects_the_overlap() {
         )
         .unwrap(),
     );
+}
+
+/// Regression (#326): an `issue_claims` row is a re-checkable marker,
+/// never a permanent veto — a row whose owner holds no non-terminal
+/// Execution is the residue a lost release write left behind: the
+/// gate releases it in-transaction and never trusts it to refuse.
+#[test]
+fn a_stale_claim_is_released_not_trusted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-stale-owner", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    // The stale shape: the Execution is terminal but the claim row
+    // its settle path should have released still names it — the
+    // residue a crash between those writes leaves behind.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(owner.clone()),
+        "the residue row still names the dead owner"
+    );
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-fresh", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&second);
+    assert_ne!(new_owner, owner);
+    // The gate released the residue and re-claimed under the live
+    // Work — the row now names the new owner, not the dead one.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(new_owner)
+    );
+}
+
+/// Regression (#326): a live claim still excludes — and the refusal
+/// names the holder's current Execution state, so a triage-parked
+/// claimant is told apart from live contention.
+#[test]
+fn a_live_refusal_names_the_holders_execution_state() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-holder", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    let (_, holder_exec) = accepted_with_execution(&first);
+    // Parked the way triage leaves a Work — non-terminal, so its
+    // marker stays live.
+    force_state(&store, &holder_exec, ExecutionState::Paused);
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-parked-overlap", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&second), RejectionCode::Ineligible);
+    match &second {
+        CommandDecision::Rejected { evidence, .. } => assert!(
+            evidence.iter().any(|e| e.contains("(execution paused)")),
+            "the refusal must name the holder's live state: {evidence:?}"
+        ),
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): a claim-conflict refusal is a bounded
+/// re-checkable condition — never persisted for replay — so the
+/// identical resubmission after the marker freed is decided fresh,
+/// not replayed as a stale rejection.
+#[test]
+fn a_claim_refusal_is_rechecked_never_replayed() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck-owner", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    // No persisted decision under the refusal's key — a saved
+    // rejection would freeze the marker's verdict past the marker's
+    // own death.
+    assert!(
+        store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("cli".into()),
+                &actor(),
+                "k-recheck"
+            ))
+            .unwrap()
+            .is_none(),
+        "a claim-conflict refusal must never persist for replay"
+    );
+    // The marker frees the way residue does: the owner's Execution
+    // went terminal and the release write never reached the row.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    // The identical resubmission is re-decided — admitted, the stale
+    // residue released in-transaction, never replayed as refused.
+    let retried = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&retried);
+    assert_ne!(new_owner, owner);
+}
+
+/// Regression (#326): a grouped submission resolves every member's
+/// marker — one live claim refuses the whole group and the refusal
+/// names each claimed member with its holder; a group whose claimed
+/// members are all stale residue is admitted.
+#[test]
+fn a_grouped_submit_names_every_live_claim() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (owner_a, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-a", vec![source(41)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let (owner_b, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-b", vec![source(42)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group", vec![source(41), source(42), source(43)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    match &refused {
+        CommandDecision::Rejected { evidence, .. } => {
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-41") && e.contains(&owner_a.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-42") && e.contains(&owner_b.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): the grouped gate re-checks each member's marker
+/// the same way — a group whose only claimed member is stale residue
+/// is admitted and the residue released.
+#[test]
+fn a_group_with_only_stale_claims_is_admitted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (_, owner_exec) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-stale", vec![source(51)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    let group = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group-fresh", vec![source(51), source(52)]),
+        NOW,
+    )
+    .unwrap();
+    accepted(&group);
+}
+
+/// Regression (#326): retry re-checks the Work's claim rows too — a
+/// failed Execution whose release write never reached its claim row
+/// leaves residue that must be released in-transaction, never wedged
+/// on by the successor's `InsertIssueClaims`.
+#[test]
+fn retry_rechecks_and_releases_stale_self_claims() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-retry-claim", vec![source(61)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &e1, ExecutionState::Failed);
+    // The stale shape: E1's claim release never reached the row —
+    // `issue_key` is the primary key, so an un-released residue would
+    // wedge the successor's re-claim on a constraint.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id.clone()),
+        "the residue row still names this Work"
+    );
+    let d = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &req(
+            "k-retry",
+            CommandBody::Retry {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                expected_execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    // The residue was released and re-claimed under the same Work —
+    // the row is still held, by the still-live owner.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id)
+    );
+    assert_ne!(e2, e1);
 }
 
 /// Regression (upgrade): claims and immutable membership rows
@@ -13050,6 +16686,7 @@ fn seal_review_digested(store: &SqliteStore, work_id: &WorkId, head: &str, sourc
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -16052,12 +19689,188 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
     let again = SqliteStore::open(&db, 1).expect("reopen after upgrade");
     assert!(again.body_state("no-such-body").unwrap().is_none());
+}
+
+/// #326 upgrade path: a live-marker conflict `ineligible` refusal
+/// persisted before `CommandDecision::Rejected.transient` existed is
+/// a parked exclusion marker — it would replay verbatim forever even
+/// after the claim or binding released. The v34 upgrade deletes that
+/// ledger row (linked candidates repair to `capacity_deferred`) so
+/// the same replay identity re-decides fresh, while a fact-based
+/// `ineligible` keeps its durable record.
+#[test]
+fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
+    let root = temp_root("cutover-v34-parked");
+    let db = root.join("store.db");
+    let request = submit("k-parked");
+    {
+        let _store = SqliteStore::open(&db, 1).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        // The row exactly as pre-change code persisted it: a rejected
+        // `ineligible` decision with no `transient` member and the
+        // claim-conflict evidence string, keyed to this request's
+        // replay identity so a resubmission would replay it.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                request.origin.0,
+                "human",
+                "op",
+                request.idempotency_key,
+                payload_digest(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                canonical_payload(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                "cmd-parked",
+                "{\"status\":\"rejected\",\"command_id\":\"cmd-parked\",\"reason\":\"ineligible\",\"current_work_id\":\"w_owner\",\"current_version\":null,\"evidence\":[\"issue i_7 already claimed by w_owner\"],\"committed_at\":4}",
+                4,
+            ],
+        )
+        .unwrap();
+        // The same pre-change persistence shape for an adopt's live
+        // change-binding conflict — a parked marker that must release
+        // alongside the claim-conflict row.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli','human','op', \
+             'k-adopt-parked', 'd', X'00', 'cmd-adopt-parked', \
+             '{\"status\":\"rejected\",\"command_id\":\"cmd-adopt-parked\",\"reason\":\"ineligible\",\"current_work_id\":\"w_bound\",\"current_version\":null,\"evidence\":[\"change request cr_9 already bound to w_bound\"],\"committed_at\":5}', 5)",
+            [],
+        )
+        .unwrap();
+        // A fact-based `ineligible` refusal is durable by contract and
+        // must survive the cleanup.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli','human','op', \
+             'k-fact', 'd', X'00', 'cmd-fact', \
+             '{\"status\":\"rejected\",\"command_id\":\"cmd-fact\",\"reason\":\"ineligible\",\"current_work_id\":\"w_x\",\"current_version\":null,\"evidence\":[\"retry requires a confirmed failed Execution\"],\"committed_at\":6}', 6)",
+            [],
+        )
+        .unwrap();
+        // A run row and the two link-bearing candidate statuses
+        // pointing at the parked decision.
+        conn.execute_batch(
+            "INSERT INTO intake_runs (run_id, trigger, selector_id, \
+             selector_version, policy_revision, state, request_payload, \
+             request_digest, owner_pid, owner_started_at, owner_nonce, \
+             created_unix_seconds, recorded_seq) \
+             VALUES ('r-parked', 'manual', 'sel', 1, 0, 'interrupted', X'00', 'd', \
+             1, 't', 'n', 0, 0); \
+             INSERT INTO intake_candidates (run_id, ordinal, proposal_key, \
+             replay_key, payload, payload_digest, status, status_reason, \
+             command_id, work_id, committed_seq, recorded_seq) VALUES \
+             ('r-parked', 0, 'pk-1', 'proposal/sel:pk-1', X'00', 'd', \
+             'rejected', 'ineligible', 'cmd-parked', NULL, 4, 0), \
+             ('r-parked', 1, 'pk-2', 'proposal/sel:pk-2', X'00', 'd', \
+             'replayed', 'ineligible', 'cmd-parked', NULL, 4, 0); \
+             PRAGMA user_version=33;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 42, "the upgrade lands on the current format");
+        let parked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parked, 0, "the parked claim-conflict refusal is released");
+        let adopt_parked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-adopt-parked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            adopt_parked, 0,
+            "the parked binding-conflict refusal is released"
+        );
+        let fact: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-fact'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fact, 1, "a fact-based ineligible keeps its durable record");
+        let mut stmt = conn
+            .prepare(
+                "SELECT status, command_id, work_id, committed_seq \
+                 FROM intake_candidates ORDER BY ordinal",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .unwrap();
+        let mut repaired = 0;
+        for row in rows {
+            let (status, command_id, work_id, committed_seq) = row.unwrap();
+            assert_eq!(status, "capacity_deferred");
+            assert!(
+                command_id.is_none() && work_id.is_none() && committed_seq.is_none(),
+                "a released decision's candidate carries no decision links"
+            );
+            repaired += 1;
+        }
+        assert_eq!(repaired, 2);
+    }
+    // The same replay identity re-decides fresh — the parked refusal
+    // is gone — and the new decision replays durably from now on.
+    let decision = handle_command(&store, &config(), &request, NOW).unwrap();
+    accepted(&decision);
+    let replayed = handle_command(&store, &config(), &request, NOW).unwrap();
+    match (&decision, &replayed) {
+        (
+            CommandDecision::Accepted {
+                command_id: first, ..
+            },
+            CommandDecision::Accepted {
+                command_id: second, ..
+            },
+        ) => assert_eq!(
+            first, second,
+            "the fresh decision replays under the same key"
+        ),
+        _ => panic!("expected accepted decisions, got {decision:?} then {replayed:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// #577: a produce that settles `invalid:nothing_produced` can never
@@ -16893,6 +20706,176 @@ fn an_unextended_automatic_time_limit_refuses_the_retry() {
     );
 }
 
+// ---- #831: the execution-less wait is human-decision waiting ----
+
+/// #831: when a Work's last Execution settles terminal and nothing can
+/// still mint a successor, the wait that follows is the operator's, not
+/// automatic usage — the open marker at
+/// `human_wait_open_since_unix_seconds` excludes it from the Work-wide
+/// ceiling, so a retry answered long after the settle is not refused on
+/// a ceiling the dead span consumed (production w-159: ~150,000s of
+/// terminal-but-unpaused time drained most of the budget). The recorded
+/// span folds into `human_wait_seconds_total` at the mint that ends it.
+#[test]
+fn the_execution_less_wait_after_settle_is_not_automatic_time() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("dw1"), NOW).unwrap());
+    // 100 automatic seconds already spent when the last Execution
+    // settles.
+    spend_automatic_seconds(&store, &work_id, 100);
+    // The spent invocation bound settles the queued Execution terminal
+    // at the admission seam — no other Execution, no open arm.
+    let mut e = read_execution(&store, &e1);
+    e.invocations_used = e.budget.max_invocations;
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 50)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let settled = read_execution(&store, &e1);
+    assert_eq!(settled.state, ExecutionState::Failed);
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW + 50),
+        "the execution-less wait opens at the terminal settle"
+    );
+
+    // 50,000s of operator time later — far past the 14,400s ceiling —
+    // the dead span charged nothing: the retry is admitted, not refused
+    // on a consumed ceiling.
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("dw2", &work_id, work_version(&store, &work_id), &e1),
+        NOW + 50_000,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Queued);
+
+    // The recorded wait joins the durable total the instant the
+    // successor mints, and the open marker clears.
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(usage.human_wait_open_since_unix_seconds, None);
+    assert_eq!(
+        usage.human_wait_seconds_total,
+        50_000 - 50,
+        "the closed wait span folds into the human-wait ledger"
+    );
+}
+
+/// #831: the wait folded before the first dispatch — a queued Work's
+/// execution-less span recorded on the retry mint — is not subtracted
+/// from the automatic window, which only starts at dispatch: the
+/// ceiling refusal then sees the full post-dispatch elapsed figure.
+#[test]
+fn the_pre_dispatch_wait_is_not_subtracted_from_the_automatic_window() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("pw1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .policy
+        .automatic_time_limit_seconds;
+
+    // The queued Execution settles terminal before any dispatch — the
+    // spent invocation bound fails it at the admission seam, and the
+    // execution-less wait opens at the settle.
+    let mut e = read_execution(&store, &e1);
+    e.invocations_used = e.budget.max_invocations;
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: ExecutionState::Queued,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 50)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+
+    // The operator's retry lands `wait` seconds past the settle — far
+    // past the ceiling's worth of elapsed time: the mint folds the
+    // open span (`wait`) into human_wait_seconds_total.
+    let wait = limit + 50_000;
+    let retry_at = NOW + 50 + wait as i64;
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("pw3", &work_id, work_version(&store, &work_id), &e1),
+        retry_at,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(usage.human_wait_seconds_total, wait);
+
+    // The successor dispatches — first_dispatch anchors here and the
+    // folded pre-dispatch wait becomes the baseline.
+    let dispatch_at = retry_at + 10;
+    let admitted = store
+        .transact(|tx| workloop_core::work::admit_queued(tx, &config(), &e2, dispatch_at))
+        .unwrap();
+    assert!(admitted.is_some(), "the queued successor admits");
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_at_first_dispatch,
+        Some(wait),
+        "the pre-dispatch wait is recorded as the window's baseline"
+    );
+    force_state(&store, &e2, ExecutionState::Failed);
+
+    // `elapsed` automatic seconds past the dispatch — the whole window
+    // consumed: the pre-dispatch wait is not subtracted, so the
+    // refusal names the full elapsed figure.
+    let elapsed = limit + 100;
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("pw4", &work_id, work_version(&store, &work_id), &e2),
+        dispatch_at + elapsed as i64,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{elapsed} s used of {limit} s limit")),
+        "only post-dispatch waiting is subtracted: {evidence}"
+    );
+}
+
 /// #709: the extension decision names actor, old and new limits, and
 /// rationale — recorded under the Work's recovery ledger — while the
 /// consumed usage counters stay byte-identical.
@@ -17295,6 +21278,185 @@ fn an_open_pause_does_not_inflate_extend_budget_consumed_usage() {
     );
 }
 
+// ---- #817: the retired work_usage.automatic_seconds_used column ----
+
+/// #817 — the reported checkup discrepancy, reproduced: a bare read of
+/// the `work_usage.automatic_seconds_used` column always sees the zero
+/// default while the consumed figure every gate enforces — elapsed
+/// since first dispatch minus recorded human-decision waiting — can
+/// exceed the ceiling. The column is a retired slot, not a projection
+/// of the consumed figure: it is never written and never read.
+#[test]
+fn the_stored_automatic_seconds_column_stays_at_its_zero_default() {
+    let root = temp_root("auto-seconds-col-retired");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("as1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 50);
+
+    // The checkup's read: the raw column.
+    let stored: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT automatic_seconds_used FROM work_usage WHERE work_id=?1",
+            [&work_id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored, 0,
+        "the retired column is never written — its zero is not a consumed figure"
+    );
+
+    // The authoritative read: the derived figure, `limit + 50` here,
+    // is what enforcement charges — the sweep settles the ceiling and
+    // the retry refusal names the consumed seconds.
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_execution("as2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{} s used of {} s limit", limit + 50, limit)),
+        "enforcement names the derived figure, not the column: {evidence}"
+    );
+}
+
+/// #817: a nonzero figure planted in the retired column — the shape a
+/// legacy or externally-written row could carry — is never read into
+/// accounting, and usage writes leave it untouched.
+#[test]
+fn a_nonzero_stored_automatic_seconds_column_is_never_read() {
+    let root = temp_root("auto-seconds-col-ignored");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("as3"), NOW).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE work_usage SET automatic_seconds_used=99999999 WHERE work_id=?1",
+        [&work_id.0],
+    )
+    .unwrap();
+
+    // A usage-row write leaves the planted figure untouched — the
+    // column is write-retired as well.
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW - 100);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let stored: i64 = conn
+        .query_row(
+            "SELECT automatic_seconds_used FROM work_usage WHERE work_id=?1",
+            [&work_id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 99999999, "usage writes never touch the column");
+
+    // The planted figure never reaches enforcement: the derived
+    // 100 consumed seconds are far inside the ceiling, so the sweep
+    // leaves the Execution queued.
+    sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert!(e.terminal_code.is_none());
+}
+
+/// #817: the derivation — not the column — carries the consumed figure
+/// across a store reopen: recorded human-decision waiting still
+/// subtracts from elapsed, the ceiling still fires on the derived
+/// figure, and the ledger `usage_after` snapshot no longer echoes the
+/// retired column.
+#[test]
+fn the_derived_automatic_seconds_survive_a_store_reopen() {
+    let root = temp_root("auto-seconds-reopen");
+    let db = root.join("store.db");
+    let work_id;
+    let e1;
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (w, e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("as6"), NOW).unwrap(),
+        );
+        work_id = w;
+        e1 = e;
+        // 14,600 elapsed seconds, 100 recorded as human waiting →
+        // derived consumption 14,500, over the 14,400 ceiling.
+        store
+            .transact(|tx| {
+                let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+                usage.first_dispatch_unix_seconds = Some(NOW - 14_600);
+                usage.human_wait_seconds_total = 100;
+                tx.apply(&Effect::UpdateWorkUsage { usage })
+            })
+            .unwrap();
+    }
+
+    // The reopened store reads the same derivation: the sweep fires
+    // the ceiling on the derived 14,500.
+    let store = SqliteStore::open(&db, 2).unwrap();
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+
+    // An extension lifting the limit to exactly the derived figure is
+    // refused naming it — the excluded 100 seconds of human waiting
+    // are still charged out, across the reopen.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("as7", &work_id, 1, 100, "lands exactly on consumed"),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains("automatic_seconds_used 14500")),
+        "the refusal names the derived figure across the reopen: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // A clearing extension is accepted — and its ledger snapshot
+    // carries no retired-column echo.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("as8", &work_id, 1, 200, "clears the derived figure"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let row = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert!(
+        row.usage_after.get("automatic_seconds_used").is_none(),
+        "the retired column leaves no misleading zero in the ledger snapshot: {}",
+        row.usage_after
+    );
+}
+
 /// #709: the rationale lands verbatim on the durable ledger, so it is
 /// byte-bounded like the resume note — an over-bound text is a typed
 /// `invalid_request` refusal whose evidence names a length and a
@@ -17432,6 +21594,224 @@ fn an_extension_past_i64_saturates_the_supervision_deadline() {
             .expect("supervision record exists")
             .deadline_unix_seconds,
         Some(i64::MAX)
+    );
+}
+
+/// #831 follow-up: the supervision deadline mirrors
+/// `automatic_seconds_used`'s exclusion — waiting recorded inside the
+/// automatic window (the total minus the first-dispatch baseline, plus
+/// the still-open execution-less wait span) widens it; the pre-dispatch
+/// fold the baseline names never does.
+#[test]
+fn the_supervision_deadline_charges_only_in_window_waits() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sd1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW);
+            usage.human_wait_seconds_total = 500;
+            usage.human_wait_seconds_at_first_dispatch = Some(500);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The queued Execution never started — its runtime deadline is
+    // unset, so the recorded deadline is exactly the Work-wide ceiling.
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 700))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64),
+        "the baseline wait never widens the deadline"
+    );
+    // A still-open execution-less marker extends by its elapsed span.
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.human_wait_open_since_unix_seconds = Some(NOW + 600);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 700))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 100),
+        "the open span extends the deadline by its elapsed wait"
+    );
+}
+
+/// #831 follow-up: the supervision deadline charges the Execution's
+/// still-open pause span as excluded waiting — the same derivation the
+/// ceiling gates read (`usage_charging_open_pause`) — so a paused
+/// Execution's reported deadline moves with the pause instead of
+/// pointing into the past while the ceiling itself still excludes the
+/// paused time.
+#[test]
+fn the_supervision_deadline_charges_the_open_pause_span() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sp1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The queued Execution never started — the recorded deadline is
+    // exactly the Work-wide ceiling.
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 300))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64),
+        "no pause span, no widening"
+    );
+    // Pause at NOW + 100: at NOW + 300 the open span is 200 seconds,
+    // all human-decision waiting, none of it automatic usage.
+    let from = read_execution(&store, &e1).state;
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution exists");
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW + 100);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 300))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 200),
+        "the open pause span widens the deadline by its elapsed wait"
+    );
+    // A later read at NOW + 500 charges the grown span (400 seconds).
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 500))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 400),
+        "the deadline tracks the pause as it keeps running"
+    );
+}
+
+/// #831 follow-up: a cancelled row deliberately retains `paused_since`
+/// (#710 — the span folds only into `human_wait_seconds_total`, and a
+/// dead row is never swept). The charge derivation therefore reads the
+/// open pause only while the Execution is `paused`: on the terminal
+/// row the recorded fold alone widens the deadline — the retained
+/// marker is never charged a second time (#831).
+#[test]
+fn a_dead_row_lingering_pause_span_is_not_recharged() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("pd1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW);
+            usage.human_wait_seconds_total = 200;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The designed terminal shape: `cancelled` retains `paused_since`
+    // for audit (#710) while the span sits folded in the usage total.
+    let from = read_execution(&store, &e1).state;
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution exists");
+            e.state = ExecutionState::Cancelled;
+            e.terminal_code = Some("cancelled".into());
+            e.paused_since_unix_seconds = Some(NOW + 400);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 500))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + limit as i64 + 200),
+        "the recorded fold alone widens the deadline — the lingering span is not recharged"
+    );
+    // The runtime leg obeys the same rule: a started-and-cancelled
+    // row's retained span never slides the reported deadline — the
+    // ceiling is widened past the runtime bound so the runtime leg
+    // drives the min.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.expect("execution exists");
+            e.started_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Cancelled,
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&work_id)?.expect("work exists");
+            work.policy.automatic_time_limit_seconds = 100 * 3600;
+            let expected = work.version;
+            work.version += 1;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    let rlimit = config().budget.runtime_limit_seconds as i64;
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW + 500))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(NOW + rlimit),
+        "the retained span never slides the runtime leg either"
     );
 }
 
@@ -17958,4 +22338,838 @@ fn extend_fix_budget_applies_to_a_work_that_is_not_exhausted() {
         .expect("work exists");
     assert_eq!(work.policy.max_fix_invocations, bound + 1);
     assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+}
+
+// ---------- #787: producer-decidable finding auto-disposition ----------
+
+/// Seal a complete round whose occurrences carry the producer's
+/// decidability claim — `Some(FindingDecidability::Finding)` marks the
+/// occurrence producer-confirmed actionable; `None` and `Inconclusive`
+/// keep it for human judgment.
+fn seal_review_marked(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    head: &str,
+    occurrences: &[(&str, Option<FindingDecidability>)],
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target(head),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: occurrences
+                    .iter()
+                    .map(|(key, disposition)| OccurrenceInput {
+                        source_key: key.to_string(),
+                        content_digest: None,
+                        severity: None,
+                        position: None,
+                        thread_id: None,
+                        summary: None,
+                        disposition: *disposition,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+fn latest_round_id(store: &SqliteStore, work_id: &WorkId) -> String {
+    store
+        .transact(|tx| Ok(tx.latest_round(work_id)?.expect("round sealed").id))
+        .unwrap()
+}
+
+fn round_decisions(store: &SqliteStore, round_id: &str) -> Vec<FindingDecisionRecord> {
+    store.transact(|tx| tx.finding_decisions(round_id)).unwrap()
+}
+
+/// The sealed occurrence carries the producer's decidability claim
+/// verbatim — never invented for an unmarked member, never stripped
+/// from a marked one.
+#[test]
+fn sealed_occurrence_carries_the_producer_disposition() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sd1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Inconclusive)),
+            ("f3", None),
+        ],
+    );
+    let claims = store
+        .transact(|tx| {
+            let round = tx.latest_round(&work_id)?.expect("round sealed");
+            Ok(tx
+                .occurrences(&round.id)?
+                .into_iter()
+                .map(|o| (o.source_key, o.disposition))
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert_eq!(
+        claims,
+        vec![
+            ("f1".to_string(), Some(FindingDecidability::Finding)),
+            ("f2".to_string(), Some(FindingDecidability::Inconclusive)),
+            ("f3".to_string(), None),
+        ]
+    );
+}
+
+/// A fully producer-decidable round needs no operator command: the
+/// gate records one machine disposition per marked occurrence, the
+/// pause carries `AutomaticRequeue`, the due intent fires on its own,
+/// the materialized judgment routes `next_role = Fix`, and the fix
+/// mints through the ordinary admission.
+#[test]
+fn all_actionable_findings_auto_disposition_into_a_fix_mint() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("aa1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Finding)),
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "a fully decidable round is not a human hold"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    let records = round_decisions(&store, &round_id);
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|d| d.choice == FindingChoice::Fix && d.actor_id == "auto-disposition"),
+        "every marked occurrence gets one machine-recorded fix: {records:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "the judgment materializes in the consuming transaction, not at pause time"
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the consuming requeue materializes the judgment");
+    assert_eq!(judgment.actor_id, "auto-disposition");
+    assert_eq!(judgment.decisions.len(), 2);
+    assert!(
+        judgment
+            .decisions
+            .iter()
+            .all(|d| d.choice == FindingChoice::Fix)
+    );
+
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?.is_some(),
+                "the requeued execution admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.last().unwrap().role, InvocationRole::Fix);
+}
+
+/// Strict fallback: an `inconclusive` mark and an absent claim alike
+/// keep the OperatorDecision human gate and record no machine
+/// disposition — the scheduled requeue intent can never fire past the
+/// explicit hold.
+#[test]
+fn undecidable_findings_keep_the_human_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ud1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Inconclusive)),
+            ("f2", None),
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.pause_reason.as_deref(),
+        Some("review findings require human disposition")
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        round_decisions(&store, &round_id).is_empty(),
+        "undecidable occurrences record no machine decision"
+    );
+    fire_due_recovery(&store, NOW + 1);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the operator hold survives the automatic pass"
+    );
+}
+
+/// The recorded machine dispositions satisfy their share of the exact
+/// set: a submission covering only the undecidable occurrences
+/// completes the judgment, and every recorded row — machine and
+/// operator — lands on the append-only log.
+#[test]
+fn mixed_auto_and_human_decisions_complete_the_judgment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("mx1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "a mixed round still owes the human gate"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    let records = round_decisions(&store, &round_id);
+    assert_eq!(records.len(), 1, "only the marked occurrence auto-decides");
+    assert_eq!(records[0].actor_id, "auto-disposition");
+
+    let marked_id = records[0].occurrence_id.clone();
+    // The submission names only the undecidable occurrence — the
+    // recorded machine row covers the rest of the exact set.
+    let undecidable: Vec<FindingDecision> = store
+        .transact(|tx| {
+            Ok(tx
+                .occurrences(&round_id)?
+                .into_iter()
+                .filter(|o| o.id != marked_id)
+                .map(|o| FindingDecision {
+                    occurrence_id: o.id,
+                    choice: FindingChoice::Dismiss,
+                    rationale: Some("not a defect".into()),
+                })
+                .collect())
+        })
+        .unwrap();
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "mx2",
+                CommandBody::JudgeFindings {
+                    work_id: work_id.clone(),
+                    expected_work_version: 2,
+                    expected_head: rev("h1"),
+                    decisions: undecidable,
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the merged submission materializes the judgment");
+    let by_occurrence: std::collections::BTreeMap<String, FindingChoice> = judgment
+        .decisions
+        .iter()
+        .map(|d| (d.occurrence_id.clone(), d.choice.clone()))
+        .collect();
+    assert_eq!(by_occurrence.len(), 2);
+    assert_eq!(by_occurrence[&marked_id], FindingChoice::Fix);
+    assert!(
+        judgment
+            .decisions
+            .iter()
+            .any(|d| d.choice == FindingChoice::Dismiss)
+    );
+    let records = round_decisions(&store, &round_id);
+    assert_eq!(records.len(), 2, "one machine row + one operator row");
+    assert_eq!(records[1].actor_id, "op");
+    let _ = e;
+}
+
+/// Naming a machine-decided occurrence in the submission re-decides
+/// it: the operator's row appends and the merged judgment binds the
+/// operator's choice — an override, never a rewrite.
+#[test]
+fn a_submission_overrides_a_recorded_auto_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ov1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    let marked_id = round_decisions(&store, &round_id)[0].occurrence_id.clone();
+    let undecidable_id = store
+        .transact(|tx| {
+            Ok(tx
+                .occurrences(&round_id)?
+                .into_iter()
+                .find(|o| o.id != marked_id)
+                .expect("the unmarked occurrence")
+                .id)
+        })
+        .unwrap();
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "ov2",
+                CommandBody::JudgeFindings {
+                    work_id: work_id.clone(),
+                    expected_work_version: 2,
+                    expected_head: rev("h1"),
+                    decisions: vec![
+                        FindingDecision {
+                            occurrence_id: marked_id.clone(),
+                            choice: FindingChoice::Dismiss,
+                            rationale: Some("not actionable".into()),
+                        },
+                        FindingDecision {
+                            occurrence_id: undecidable_id,
+                            choice: FindingChoice::Dismiss,
+                            rationale: Some("not actionable".into()),
+                        },
+                    ],
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the overriding submission materializes the judgment");
+    assert!(
+        judgment
+            .decisions
+            .iter()
+            .all(|d| d.choice == FindingChoice::Dismiss),
+        "the override flips the machine fix to the operator's dismiss: {:?}",
+        judgment.decisions
+    );
+    let records = round_decisions(&store, &round_id);
+    let marked_rows: Vec<_> = records
+        .iter()
+        .filter(|d| d.occurrence_id == marked_id)
+        .collect();
+    assert_eq!(
+        marked_rows.len(),
+        2,
+        "the machine row stays; the operator row appends"
+    );
+    assert_eq!(marked_rows[0].actor_id, "auto-disposition");
+    assert_eq!(marked_rows[1].actor_id, "op");
+}
+
+/// A materialized judgment closes the round: a second `judge-findings`
+/// is a typed ineligible refusal, never a store constraint error.
+#[test]
+fn a_judged_round_refuses_rejudgment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rj1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "rj2", &work_id, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &judge_request(&store, "rj3", &work_id, 3, "h1", FindingChoice::Dismiss),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+}
+
+/// The machine disposition attributes itself: the recorded rows, the
+/// materialized judgment, and the work-detail surface all name the
+/// `auto-disposition` actor — never an operator's id.
+#[test]
+fn auto_dispositions_record_a_machine_actor() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("am1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    fire_due_recovery(&store, NOW + 1);
+
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        round_decisions(&store, &round_id)
+            .iter()
+            .all(|d| d.actor_id == "auto-disposition")
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .expect("judgment materialized")
+            .actor_id,
+        "auto-disposition"
+    );
+    let judged = store
+        .transact(|tx| {
+            let workloop_core::projection::QueryResult::Found { value, .. } =
+                workloop_core::projection::work_detail(tx, &work_id, NOW)?
+            else {
+                panic!("work must exist");
+            };
+            Ok(value.judged)
+        })
+        .unwrap();
+    assert_eq!(judged.len(), 1);
+    assert!(
+        judged[0].ends_with("@auto-disposition"),
+        "work-detail marks the machine decider: {judged:?}"
+    );
+}
+
+/// The auto pause consumes the same guards a human judgment's release
+/// does: an exhausted equivalent-failure account suppresses the
+/// automatic requeue — the intent stays pending and the Execution
+/// keeps its operator-facing hold.
+#[test]
+fn auto_disposition_respects_the_equivalent_failure_suppression() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ag1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    store
+        .transact(|tx| {
+            let work = tx.work(&work_id)?.expect("work exists");
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.equivalent_failure_streak = work.policy.equivalent_failure_limit;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    fire_due_recovery(&store, NOW + 1);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a spent failure budget suppresses the automatic requeue"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "a suppressed requeue never materializes the judgment"
+    );
+}
+
+/// The fix bound binds the auto path the same as a released human
+/// judgment: a spent `max_fix_invocations` account stops at
+/// `fix_budget_exhausted`, not at a mint.
+#[test]
+fn auto_disposition_respects_the_fix_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ab1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    fire_due_recovery(&store, NOW + 1);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Queued,
+        "the due intent requeued the pause"
+    );
+
+    store
+        .transact(|tx| {
+            let work = tx.work(&work_id)?.expect("work exists");
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.fix_invocations_used = work.policy.max_fix_invocations;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    store
+        .transact(|tx| {
+            workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?;
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.pause_reason.as_deref(),
+        Some("Work-wide fix invocation bound reached; human action required"),
+        "the spent fix account holds for an operator: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::Fix),
+        "no fix mints past the spent account"
+    );
+}
+
+/// Gate re-entry before the judgment materializes re-appends nothing:
+/// the recorded set is durable and the pause re-derives from it.
+#[test]
+fn the_gate_never_re_appends_a_recorded_auto_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("id1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    let round_id = latest_round_id(&store, &work_id);
+    assert_eq!(round_decisions(&store, &round_id).len(), 1);
+
+    // Re-assess before the requeue fires: the gate re-derives the same
+    // hold from the durable records instead of appending a second row.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW + 1).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(
+        round_decisions(&store, &round_id).len(),
+        1,
+        "gate re-entry never re-appends a recorded decision"
+    );
+}
+
+/// Same-head growth while the auto-dispositioned pause waits for its
+/// requeue intent: a new complete round with an undispositioned
+/// occurrence seals before the intent fires. Firing must re-evaluate
+/// the CURRENT round's coverage — reverting the hold to the operator
+/// gate — never requeueing a default-role writer past the human gate.
+#[test]
+fn same_head_growth_during_the_pause_reverts_the_requeue_to_the_human_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // Growth: a second complete round seals on the same head carrying
+    // an occurrence the producer did not mark decidable.
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the new round's undispositioned occurrence keeps the Execution held"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "the hold reverts to the human gate"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "no judgment materializes for an uncovered round"
+    );
+}
+
+/// The same growth with a fully marked set still resolves
+/// mechanically: the new round's marked occurrences earn machine
+/// decisions at seal time and the fired intent materializes the
+/// judgment and wires the Fix continuation.
+#[test]
+fn fully_decidable_same_head_growth_still_auto_dispositions_on_fire() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg2"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Finding)),
+        ],
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let round_id = latest_round_id(&store, &work_id);
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the fired requeue materializes the covering judgment");
+    assert_eq!(judgment.actor_id, "auto-disposition");
+    assert_eq!(judgment.decisions.len(), 2);
+}
+
+/// A clean (empty) replacement round sealed during the pause carries
+/// no decision material: firing must not requeue a default-role writer
+/// — the continuation admits `Review`, which the covering-round
+/// suppression parks on the settle lane.
+#[test]
+fn an_empty_replacement_round_requeues_for_review_not_a_writer() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg3"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // A re-review on the same head seals a clean empty round.
+    seal_review_marked(&store, &work_id, "h1", &[]);
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "a clean pass owes the settle pass — never a default writer mint"
+    );
+
+    store
+        .transact(|tx| {
+            // Admission suppresses the re-review against the covering
+            // round and parks the Execution on the settle lane.
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
+}
+
+/// #852: v40 → v41 adds the change-poll service cursor and poll-arrival
+/// columns by guarded ALTER; an existing Work usage row survives and
+/// decodes the new fields empty, sorting least-recently-serviced until
+/// its first poll lands.
+#[test]
+fn a_v40_store_gains_the_fair_refresh_cursors_preserving_rows() {
+    let root = temp_root("upgrade-v40");
+    let db = root.join("store.db");
+    let work_id = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, _e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("upgrade-v40"), NOW).unwrap(),
+        );
+        work_id
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN change_poll_services;
+             ALTER TABLE work_usage DROP COLUMN poll_enqueues;
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 42, "the upgrade lands on the current format");
+    }
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("the existing usage row survives the additive upgrade");
+    assert!(usage.change_poll_services.is_empty());
+    assert!(usage.poll_enqueues.is_empty());
+    assert!(
+        store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .is_some_and(|work| work.id == work_id),
+        "the existing Work row is preserved"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #852: a v40-stamped file missing its v40 review_signals tables is
+/// incomplete/foreign, not a legitimate earlier release — open refuses
+/// it instead of silently repairing the tables during migration.
+#[test]
+fn a_v40_store_missing_its_tables_is_refused() {
+    let root = temp_root("v40-missing-tables");
+    let db = root.join("store.db");
+    drop(SqliteStore::open(&db, 1).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE review_signal_decisions;
+             DROP TABLE review_signals;
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    match SqliteStore::open(&db, 1) {
+        Err(StoreError::UnsupportedFormat { detail }) => {
+            assert!(
+                detail.contains("recognized schema"),
+                "the refusal names the incomplete schema: {detail}"
+            );
+        }
+        Err(e) => panic!("expected UnsupportedFormat, got {e:?}"),
+        Ok(_) => panic!("expected UnsupportedFormat, got an open store"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

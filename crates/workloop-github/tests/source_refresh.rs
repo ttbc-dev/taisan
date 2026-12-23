@@ -369,6 +369,7 @@ fn a_selector_admitted_work_crosses_the_gate_on_a_matching_read() {
             intent: "selector task".into(),
             constraints: vec![],
             verification_argv: vec![],
+            additional_verification_argv: vec![],
             verification_writable_paths: vec![],
         },
         required_permissions: vec![],
@@ -1009,7 +1010,8 @@ fn source_reads_are_scoped_and_deadline_bounded() {
     assert_eq!(
         late.deferred,
         vec![issue(10).to_string(), issue(9).to_string()],
-        "both unread sources wait for the next pass, in service order"
+        "both sources wait for the next pass in service order: the \
+         never-serviced source leads the one the scoped pass just read (#809)"
     );
 }
 
@@ -1364,14 +1366,287 @@ fn a_shared_change_is_serviced_for_every_bound_member() {
         "head-moved",
         "the second bound member records the same head under its own Work"
     );
-    // Each member's service stamps the `chg:` cursor on its own usage
-    // row — the per-Work position the next pass's ordering reads.
-    let cursor = format!("chg:{}", change_ref("cr-1"));
+    // Each member's service stamps its own durable change-poll cursor
+    // on its own usage row — the per-Work position the next pass's
+    // ordering reads (#852).
     for w in [&w1, &w2] {
         let stamped = store
             .transact(|tx| tx.work_usage(w))
             .unwrap()
-            .and_then(|usage| usage.refresh_position(&cursor));
-        assert!(stamped.is_some(), "{} carries the service stamp", w.0);
+            .is_some_and(|usage| usage.change_poll_position(&change_ref("cr-1")).is_some());
+        assert!(stamped, "{} carries the service stamp", w.0);
     }
+}
+
+/// #852: a deterministic clock window that admits one poll slot per pass
+/// must rotate the change-pair queue least-recently-serviced rather than
+/// starving the Work whose key sorts last — and the merge-check queue in
+/// the same pass must advance too instead of being starved behind the
+/// change pairs.
+#[test]
+fn fair_refresh_rotates_change_pairs_and_merge_checks_across_ticks() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let mut gh = FixtureGithub::new();
+    let mut works = Vec::new();
+    for i in 0..3 {
+        let (w, e) = submit(&store, &format!("k-fair-{i}"));
+        admit(&store, &e);
+        queue_open_change(&store, &w);
+        works.push(w);
+    }
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    // The applied opening intents attributed each change to its Work;
+    // recover the change identities to move their heads.
+    let changes: Vec<ChangeRequestRef> = store
+        .transact(|tx| {
+            let mut out = Vec::new();
+            for intent in tx.action_intents()? {
+                for effect in &intent.effects {
+                    if let NormalizedEffectFact::ChangeOpened { change, .. } = effect {
+                        out.push(change.clone());
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(changes.len(), 3);
+    for (i, change) in changes.iter().enumerate() {
+        gh.set_head(change.change_request.as_str(), &format!("moved-head-{i}"));
+    }
+
+    // Each pass's opening clock read is NOW+1 and each per-task check
+    // advances the clock by one more second; deadline NOW+3 admits
+    // exactly one consumed slot before the rest of the queue defers.
+    for pass in 0..6 {
+        let mut calls = 0i64;
+        let report = gh
+            .refresh_sources(
+                &store,
+                &config(),
+                &mut || {
+                    calls += 1;
+                    NOW + calls
+                },
+                Some(NOW + 3),
+                None,
+            )
+            .unwrap();
+        assert!(
+            !report.deferred.is_empty(),
+            "pass {pass} admitted one slot and deferred the remainder: {report:?}"
+        );
+    }
+    for (i, work) in works.iter().enumerate() {
+        let heads = change_head_observations(&store, work);
+        assert_eq!(
+            heads.last().map(String::as_str),
+            Some(format!("moved-head-{i}").as_str()),
+            "change pair {i} was polled within the rotation: {heads:?}"
+        );
+        let usage = store.transact(|tx| tx.work_usage(work)).unwrap().unwrap();
+        assert_eq!(
+            usage.change_poll_services.len(),
+            1,
+            "work {i} holds one bounded change-poll cursor"
+        );
+        assert!(
+            !usage.merge_check_services.is_empty(),
+            "merge-check target {i} was serviced within the same rotation"
+        );
+    }
+}
+
+/// #852: a deduped (unchanged) change poll still consumes its slot and
+/// stamps the durable service cursor, so a stable head cannot pin the
+/// queue and starve the deferred tail.
+#[test]
+fn a_unchanged_change_poll_stamps_its_cursor_and_rotates() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let (w1, e1) = submit(&store, "k-same-1");
+    let (w2, e2) = submit(&store, "k-same-2");
+    admit(&store, &e1);
+    admit(&store, &e2);
+    queue_open_change(&store, &w1);
+    queue_open_change(&store, &w2);
+    let mut gh = FixtureGithub::new();
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    // Neither head moves: both change polls are deduped no-ops. A
+    // one-slot window still services one pair and stamps its cursor,
+    // so the next pass reaches the other pair.
+    for pass in 0..4 {
+        let mut calls = 0i64;
+        let report = gh
+            .refresh_sources(
+                &store,
+                &config(),
+                &mut || {
+                    calls += 1;
+                    NOW + calls
+                },
+                Some(NOW + 3),
+                None,
+            )
+            .unwrap();
+        if pass < 2 {
+            assert_eq!(
+                report.unchanged, 1,
+                "pass {pass} consumed one deduped change poll: {report:?}"
+            );
+            assert_eq!(report.ingested, 0);
+        } else {
+            assert_eq!(
+                report.merge_detections, 1,
+                "pass {pass} reached one merge-check target: {report:?}"
+            );
+        }
+    }
+    for (index, work) in [&w1, &w2].iter().enumerate() {
+        let usage = store.transact(|tx| tx.work_usage(work)).unwrap().unwrap();
+        assert_eq!(
+            usage.change_poll_services.len(),
+            1,
+            "deduped poll {index} stamped one durable cursor"
+        );
+        assert!(
+            !usage.merge_check_services.is_empty(),
+            "merge-check targets were reached in the same rotation"
+        );
+    }
+}
+
+/// #852: continuously added targets must not permanently block existing
+/// targets. A newly sighted target receives a durable arrival position
+/// in the shared poll-service sequence instead of jumping ahead of the
+/// serviced set forever, so existing targets keep rotating while new
+/// sources keep arriving.
+#[test]
+fn continuously_added_targets_do_not_block_existing_targets() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let mut gh = FixtureGithub::new();
+    let (w1, _e1) = submit_with_sources(&store, "k-cont-1", vec![source(1, "r1", "d1")]);
+    let (w2, _e2) = submit_with_sources(&store, "k-cont-2", vec![source(2, "r2", "d2")]);
+    for n in 1..=8u64 {
+        gh.set_issue(
+            &issue(n),
+            &format!("r{n}"),
+            &format!("d{n}"),
+            IssueState::Open,
+        );
+    }
+    let service_seq = |work: &WorkId| -> Option<i64> {
+        store
+            .transact(|tx| tx.work_usage(work))
+            .unwrap()
+            .and_then(|usage| {
+                usage
+                    .source_refresh_services
+                    .first()
+                    .map(|service| service.serviced_seq)
+            })
+    };
+    let one_slot = |gh: &FixtureGithub| {
+        let mut calls = 0i64;
+        gh.refresh_sources(
+            &store,
+            &config(),
+            &mut || {
+                calls += 1;
+                NOW + calls
+            },
+            Some(NOW + 3),
+            None,
+        )
+        .unwrap()
+    };
+
+    // Pass 1 services w1's source; pass 2 services w2's source. Then a
+    // new target arrives on every pass from here on.
+    one_slot(&gh);
+    let w1_first = service_seq(&w1).expect("w1 source serviced first pass");
+    one_slot(&gh);
+    let w2_first = service_seq(&w2).expect("w2 source serviced second pass");
+    for (key, number) in [("k-cont-3", 3), ("k-cont-4", 4), ("k-cont-5", 5)] {
+        submit_with_sources(
+            &store,
+            key,
+            vec![source(number, &format!("r{number}"), &format!("d{number}"))],
+        );
+        one_slot(&gh);
+    }
+    let w1_now = service_seq(&w1).expect("w1 still holds a service cursor");
+    let w2_now = service_seq(&w2).expect("w2 still holds a service cursor");
+    assert!(
+        w1_now > w1_first,
+        "continuous additions did not block w1's rotation: {w1_first} -> {w1_now}"
+    );
+    assert!(
+        w2_now > w2_first,
+        "continuous additions did not block w2's rotation: {w2_first} -> {w2_now}"
+    );
+}
+
+/// #852: issue sources, change pairs and merge-check targets share one
+/// fair queue: a one-slot deadline window reaches all three kinds in
+/// rotation instead of letting any kind occupy the window forever.
+#[test]
+fn fair_refresh_rotates_mixed_issue_change_and_merge_targets() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let mut gh = FixtureGithub::new();
+    let (work, execution) = submit_with_sources(&store, "k-mixed", vec![source(7, "rev-1", "d-1")]);
+    admit(&store, &execution);
+    queue_open_change(&store, &work);
+    gh.set_issue(&issue(7), "rev-1", "d-1", IssueState::Open);
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    gh.set_head("cr-1", "mixed-moved-head");
+
+    for _ in 0..3 {
+        let mut calls = 0i64;
+        gh.refresh_sources(
+            &store,
+            &config(),
+            &mut || {
+                calls += 1;
+                NOW + calls
+            },
+            Some(NOW + 3),
+            None,
+        )
+        .unwrap();
+    }
+    let usage = store.transact(|tx| tx.work_usage(&work)).unwrap().unwrap();
+    assert!(
+        !usage.source_refresh_services.is_empty(),
+        "the issue source was serviced in the rotation"
+    );
+    assert_eq!(
+        usage.change_poll_services.len(),
+        1,
+        "the change pair was serviced in the rotation"
+    );
+    assert!(
+        !usage.merge_check_services.is_empty(),
+        "the merge-check target was serviced in the rotation"
+    );
+    assert_eq!(
+        change_head_observations(&store, &work)
+            .last()
+            .map(String::as_str),
+        Some("mixed-moved-head"),
+        "the change poll ingested the moved head"
+    );
+}
+
+/// #852: the ChangePoll service envelope carries a change reference and
+/// exposes it through the same `change()` slot mapping as its
+/// `change_poll` kind tag.
+#[test]
+fn a_change_poll_fact_exposes_its_change_reference() {
+    let change = change_ref("cr-change-poll");
+    let fact = ObservationFact::ChangePoll {
+        change: change.clone(),
+    };
+    assert_eq!(fact.kind_tag(), "change_poll");
+    assert_eq!(fact.change(), Some(&change));
 }

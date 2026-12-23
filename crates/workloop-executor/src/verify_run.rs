@@ -377,6 +377,11 @@ pub fn run(params: &VerifyRun) -> i32 {
                 break;
             }
             let log_path = params.out_dir.join(format!("verify-cmd-{i}.log"));
+            // #854: strip the typed exit-contract marker before any
+            // execution wrapping; the declared argv (marker included)
+            // stays verbatim in the task, digests and evidence.
+            let (contract, exec_command) =
+                workloop_core::domain::verification_outcome_contract(argv);
             // A contained launch appends the command to the spec's
             // bwrap prefix — the verifier binary relays declared
             // egress inside the sandbox — and hands the rewritten
@@ -399,9 +404,12 @@ pub fn run(params: &VerifyRun) -> i32 {
                                 );
                                 return 2;
                             };
-                            workloop_exec::containment::relay_wrapped(argv, Path::new(relay))
+                            workloop_exec::containment::relay_wrapped(
+                                exec_command,
+                                Path::new(relay),
+                            )
                         }
-                        None => argv.clone(),
+                        None => exec_command.to_vec(),
                     };
                     // #672: the per-command prefix — this command's own
                     // scratch binds and out dir — when the spec carries
@@ -433,7 +441,7 @@ pub fn run(params: &VerifyRun) -> i32 {
                     command_env
                         .vars
                         .push(("TMPDIR".to_string(), tmp.to_string_lossy().into_owned()));
-                    (argv.clone(), command_env)
+                    (exec_command.to_vec(), command_env)
                 }
             };
             let started = Instant::now();
@@ -493,16 +501,43 @@ pub fn run(params: &VerifyRun) -> i32 {
                         status.signal().map(|s| s as i64),
                     )
                 }
-                VerificationRun::Finished(status) => (
-                    match status.code() {
-                        Some(0) => "pass",
-                        Some(_) => "fail",
-                        None => "inconclusive",
-                    },
-                    String::new(),
-                    status.code().map(|c| c as i64),
-                    status.signal().map(|s| s as i64),
-                ),
+                VerificationRun::Finished(status) => {
+                    let (outcome, detail) = match status.code() {
+                        Some(0) => ("pass", String::new()),
+                        Some(1) => ("fail", String::new()),
+                        Some(2)
+                            if contract
+                                == workloop_core::domain::VerificationExitContract::TypedV1 =>
+                        {
+                            ("insufficient", String::new())
+                        }
+                        Some(3)
+                            if contract
+                                == workloop_core::domain::VerificationExitContract::TypedV1 =>
+                        {
+                            ("infrastructure_error", String::new())
+                        }
+                        Some(_)
+                            if contract
+                                == workloop_core::domain::VerificationExitContract::Legacy =>
+                        {
+                            ("fail", String::new())
+                        }
+                        Some(code) => (
+                            "inconclusive",
+                            format!(
+                                "exit code {code} is outside the typed verification exit contract"
+                            ),
+                        ),
+                        None => ("inconclusive", String::new()),
+                    };
+                    (
+                        outcome,
+                        detail,
+                        status.code().map(|c| c as i64),
+                        status.signal().map(|s| s as i64),
+                    )
+                }
                 VerificationRun::TimedOut => (
                     "inconclusive",
                     format!("runner exceeded {}ms", task.bounds.per_command_timeout_ms),

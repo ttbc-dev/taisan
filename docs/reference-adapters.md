@@ -150,7 +150,9 @@ taisan-worker-claude [flags] run --request <path> --out <dir>
 ```
 
 `describe` is effect-free and bounded: it probes the runtime's
-`--version` under a short deadline and prints one
+`--version` under the shared inner describe budget
+(`workloop-core` `describe_budget`, covered by the endpoint's outer
+probe bound plus retry budget, #862) and prints one
 `taisan.worker.declaration/1` body. `run` reads one immutable
 `taisan.worker.request/2` body, spawns the runtime once inside the
 granted workspace, captures a bounded `runtime.log`, and writes one
@@ -279,7 +281,11 @@ session handle.
   (`report.unverifiable`, v0.3 §6.1), a `violates` member classifies
   `negative` whatever the status claims, and a status claiming more
   than the verified members show is `invalid` (`report.contradictory`)
-  — never `unproven`.
+  — never `unproven`. A `violates` member should cite the evidence it
+  stands on in `refs`: a violation claim carrying no `refs`
+  adjudicates `inconclusive` at the supervisor (v0.3 §6.1, #793) — it
+  still classifies the report `negative`, but it can never pause the
+  lane as a violation or be discharged as one.
 - **Claims are mechanical.** `claimed_head` is `git rev-parse HEAD`
   read by the shim, `claimed_checks` are the declared
   `verification_argv` commands **run by the shim itself** (argv, exit

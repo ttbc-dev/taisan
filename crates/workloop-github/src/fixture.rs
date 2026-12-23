@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use workloop_core::coverage::{CoverageReport, ObservedPull, ScanBounds};
-use workloop_core::domain::{ExecutionId, ExecutionState, WorkId, new_id};
+use workloop_core::domain::{ExecutionId, ExecutionState, PollTarget, WorkId, new_id};
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget, HostActorRef,
     IssueRef, RepositoryRef, SourceSnapshot,
@@ -29,9 +29,11 @@ use workloop_core::store::{
 };
 use workloop_core::work::{
     IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
+    reviewer_actor_mismatch_reason,
 };
 use workloop_selector::collect::{CollectedIssue, IssuePage, SourceReadError, SourceReader};
 
+use crate::api::RemoteIssueComment;
 use crate::credential::{
     CredentialError, CredentialProviders, ResolvedCredential, bind_credential,
     read_credential_file, run_credential_command,
@@ -389,6 +391,8 @@ pub struct ReviewRecord {
 /// One comment the remote stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostedComment {
+    /// The repository the change (and its comment) is scoped to.
+    pub repository: String,
     /// The change the comment hangs on.
     pub change_id: String,
     /// The remote-issued comment identity — the read-back object id.
@@ -491,6 +495,51 @@ pub struct SourceRefreshReport {
     /// produced pushes the same `deferred` list but stops no window,
     /// so it never sets this flag.
     pub deadline_cut: bool,
+}
+
+/// One merge-check/merge-scan candidate in the fixture: derived per
+/// change (#744) with its durable least-recently-serviced key and its
+/// liveness class for the shared fair scheduler (#852).
+struct FixtureMergeService {
+    change: ChangeRequestRef,
+    members: Vec<WorkId>,
+    merged: bool,
+}
+
+/// Pass-wide merge budgets and scanned-target set carried across the
+/// individual merge candidates the fair scheduler interleaves.
+struct FixtureMergeState {
+    scanned_targets: BTreeMap<String, CommitRevision>,
+    merge_scans: usize,
+    rechecked: usize,
+    detections: usize,
+    check_epoch: String,
+}
+
+/// One queue item the fixture's source-refresh scheduler orders by its
+/// durable least-recently-serviced key across every polled kind (#852).
+struct FixturePollTask {
+    position: (i64, i64),
+    live: bool,
+    kind: u8,
+    body: FixturePollTaskBody,
+}
+
+enum FixturePollTaskBody {
+    Issue {
+        work_id: WorkId,
+        execution_id: ExecutionId,
+        source: SourceSnapshot,
+    },
+    Change {
+        change_id: String,
+        change: ChangeRequestRef,
+        head: String,
+        work_id: WorkId,
+    },
+    Merge {
+        service: FixtureMergeService,
+    },
 }
 
 /// What one host-outbox pass attempted, with the untouched remainder.
@@ -609,6 +658,7 @@ impl FixtureGithub {
             "change_request_read",
             "change_request_update",
             "comment_create",
+            "comment_read",
             "review_feedback",
             "thread_reply",
             "thread_resolve",
@@ -1144,12 +1194,40 @@ impl FixtureGithub {
         body: &str,
     ) {
         self.comments.push(PostedComment {
+            repository: change.repository.to_string(),
             change_id: change.change_request.as_str().to_string(),
             comment_id: comment_id.to_string(),
             actor: actor.clone(),
             marker: marker.to_string(),
             body: body.to_string(),
         });
+    }
+
+    /// The typed issue-comment read for `change` — the `comment_read`
+    /// read-model row. Scoped by repository and stable change-request
+    /// identity: a shared change-request id on another repository is a
+    /// different change request and never borrows these comments.
+    pub fn comment_read(&self, change: &ChangeRequestRef) -> Vec<RemoteIssueComment> {
+        let repository = change.repository.to_string();
+        let change_id = change.change_request.as_str();
+        self.comments
+            .iter()
+            .filter(|comment| comment.repository == repository && comment.change_id == change_id)
+            .map(|comment| RemoteIssueComment {
+                comment_id: comment.comment_id.clone(),
+                body: comment.body.clone(),
+                author: comment.actor.actor.as_str().to_string(),
+            })
+            .collect()
+    }
+
+    /// Test control: the stored body of the identified comment — what
+    /// the remote still attributes after an upsert ran.
+    pub fn comment_body(&self, comment_id: &str) -> Option<&str> {
+        self.comments
+            .iter()
+            .find(|comment| comment.comment_id == comment_id)
+            .map(|comment| comment.body.as_str())
     }
 
     /// Test control: register a change the remote attributes to
@@ -1739,7 +1817,7 @@ impl FixtureGithub {
                     Err(error) => {
                         report.credential_blocked.push(CredentialBlock {
                             action_id,
-                            code: error.code(),
+                            code: error.blocked_code(intent.role),
                         });
                         continue;
                     }
@@ -1775,18 +1853,21 @@ impl FixtureGithub {
                 ObservedEffect::Present { actor, fact } => {
                     // The remote's attribution authenticates the
                     // receipt: an effect the remote credits to another
-                    // actor is recorded `unknown{actor_mismatch}` by
-                    // the durable ingest path, never `applied`. That
-                    // verdict is non-terminal, so the intent stays
-                    // outstanding — re-observing the identical
-                    // attribution and fact already on the record adds
-                    // nothing, and a persistently foreign-attributed
-                    // effect must not append a duplicate receipt on
-                    // every pass (reconcile receipts carry no delivery
-                    // identity, so the dedupe index never sees them).
+                    // actor is recorded `unknown{<lane mismatch>}` by
+                    // the durable ingest path — `actor_mismatch`, or
+                    // `reviewer_actor_mismatch` on the review lanes —
+                    // never `applied`. That verdict is non-terminal,
+                    // so the intent stays outstanding — re-observing
+                    // the identical attribution and fact already on
+                    // the record adds nothing, and a persistently
+                    // foreign-attributed effect must not append a
+                    // duplicate receipt on every pass (reconcile
+                    // receipts carry no delivery identity, so the
+                    // dedupe index never sees them).
                     let already_recorded = matches!(
                         &intent.status,
-                        HostActionStatus::Unknown { reason } if reason == "actor_mismatch"
+                        HostActionStatus::Unknown { reason }
+                            if reason == reviewer_actor_mismatch_reason(&intent)
                     ) && intent.authenticated_actor.as_ref() == Some(&actor)
                         && intent.effects.len() == 1
                         && intent.effects[0] == *fact;
@@ -2108,6 +2189,52 @@ impl FixtureGithub {
                     },
                 }
             }
+            HostAction::UpsertComment {
+                change,
+                marker,
+                body,
+                ..
+            } => {
+                let marked: Vec<&PostedComment> = self
+                    .comments
+                    .iter()
+                    .filter(|comment| {
+                        comment.change_id == change.change_request.as_str()
+                            && &comment.marker == marker
+                            && comment.actor == intent.actor
+                    })
+                    .collect();
+                match marked.as_slice() {
+                    [posted] if &posted.body == body => {
+                        let body_digest = workloop_core::domain::sha256_hex(
+                            "comment-v1",
+                            &workloop_core::domain::canonical_json(&serde_json::json!({
+                                "body": posted.body,
+                            })),
+                        );
+                        ObservedEffect::Present {
+                            actor: posted.actor.clone(),
+                            fact: Box::new(NormalizedEffectFact::CommentPosted {
+                                change: change.clone(),
+                                comment_id: posted.comment_id.clone(),
+                                actor: posted.actor.clone(),
+                                marker: marker.clone(),
+                                body_digest,
+                                target: None,
+                            }),
+                        }
+                    }
+                    // The upserted marker names the one status comment
+                    // (#334): a different stored body is an earlier
+                    // artifact's text, not a foreign post — the
+                    // recorded effect is absent and the intent's
+                    // guarded write patches it.
+                    [_] | [] => ObservedEffect::Absent,
+                    _ => ObservedEffect::Indeterminate {
+                        reason: "multiple comments carry the recorded marker".into(),
+                    },
+                }
+            }
             HostAction::PublishReviewFeedback { change, head, body } => {
                 // A review is bound to the revision it was posted
                 // against: a body-identical review on an older head is
@@ -2376,12 +2503,14 @@ impl FixtureGithub {
         // deferred tail leads the next pass instead of the leading set
         // re-reading every pass.
         let mut deduped = BTreeSet::new();
-        let mut candidates: Vec<RefreshCandidate> = Vec::new();
-        for (work_id, execution_id, source) in declared_sources(store, scope)? {
+        let mut tasks: Vec<FixturePollTask> = Vec::new();
+        for (_position, work_id, execution_id, source) in
+            declared_sources_with_position(store, scope)?
+        {
             // The same binding filter the production adapter applies:
-            // a source declared by a Work bound to another
-            // installation is never serviceable, so a window crossing
-            // over it stamps no cut (#329 review).
+            // a source declared by a Work bound to another installation
+            // is never serviceable, so a window crossing over it stamps
+            // no cut (#329 review).
             if !crate::adapter::work_bound_to_config(
                 store,
                 config,
@@ -2390,15 +2519,15 @@ impl FixtureGithub {
             )? {
                 continue;
             }
-            let cursor_key = refresh_source_key(&source.issue);
-            let position = refresh_service_position(store, &work_id, &cursor_key)?;
-            candidates.push(RefreshCandidate {
-                position,
-                work_id,
-                execution_id,
-                deferred_key: source.issue.to_string(),
-                cursor_key,
-                item: RefreshItem::Source(source),
+            tasks.push(FixturePollTask {
+                position: (i64::MIN, 0),
+                live: true,
+                kind: 0,
+                body: FixturePollTaskBody::Issue {
+                    work_id,
+                    execution_id,
+                    source,
+                },
             });
         }
         // Attribute each known change to the Work that recorded an
@@ -2448,6 +2577,7 @@ impl FixtureGithub {
             match &intent.action {
                 HostAction::UpdateChangeRequest { change, .. }
                 | HostAction::PostComment { change, .. }
+                | HostAction::UpsertComment { change, .. }
                 | HostAction::PublishReviewFeedback { change, .. }
                 | HostAction::ReplyToThread { change, .. }
                 | HostAction::ResolveThread { change, .. }
@@ -2467,6 +2597,18 @@ impl FixtureGithub {
                 }
             }
         }
+        // A Work with no nonterminal Execution is terminal for the
+        // read queue: the head poll below owes reads to live Works
+        // only, and the merge services order live-bound candidates
+        // first — the same scope the production adapter applies
+        // (#794).
+        let live: BTreeSet<WorkId> = store.transact(|tx| {
+            Ok(tx
+                .nonterminal_executions()?
+                .into_iter()
+                .map(|execution| execution.work_id)
+                .collect())
+        })?;
         // A Work whose change head was already observed is managed even
         // if its opening intent has aged out of the retained outbox:
         // record the pair so merge detection and sibling re-checks still
@@ -2482,27 +2624,29 @@ impl FixtureGithub {
                 bound.push(work_id);
             }
         }
-        for change_id in self.changes.keys() {
+        for (change_id, head) in &self.changes {
             let Some((_, change)) = owners.get(change_id) else {
                 continue;
             };
-            // The same per-(Work, change) service the production
-            // adapter builds: every member Work that belongs to this
+            // Every bound member Work that belongs to this
             // installation and still has an active Execution owes the
             // change its own head poll — its own `ChangeHead` /
             // `ChangeClosed` observation under its own Execution and
-            // its own refresh-service cursor on its own usage row
-            // (#329 review). A change with no serviceable member
-            // never enters the worklist, so a window crossing over
-            // only unserviceable candidates stamps no cut and names
-            // no deferred remainder.
+            // its own durable change-poll cursor on its own usage row
+            // (#329 review). A change with no serviceable member never
+            // enters the worklist, so a window crossing over only
+            // unserviceable candidates stamps no cut and names no
+            // deferred remainder.
             if change.repository != config.host.repository {
                 continue;
             }
-            for member in members
+            let bound = members
                 .get(change_id)
-                .expect("every owned change carries its member list")
-            {
+                .expect("every owned change carries its member list");
+            for member in bound {
+                if !live.contains(member) {
+                    continue;
+                }
                 if !crate::adapter::work_bound_to_config(
                     store,
                     config,
@@ -2511,196 +2655,26 @@ impl FixtureGithub {
                 )? {
                     continue;
                 }
-                let Some(execution) = store.transact(|tx| tx.active_execution(member))? else {
-                    continue;
-                };
-                let cursor_key = refresh_change_key(change);
-                let position = refresh_service_position(store, member, &cursor_key)?;
-                candidates.push(RefreshCandidate {
-                    position,
-                    deferred_key: format!("{}:{change}", member.0),
-                    cursor_key,
-                    work_id: member.clone(),
-                    execution_id: execution.id,
-                    item: RefreshItem::Change(change.clone()),
+                tasks.push(FixturePollTask {
+                    position: (i64::MIN, 0),
+                    live: true,
+                    kind: 1,
+                    body: FixturePollTaskBody::Change {
+                        change_id: change_id.clone(),
+                        change: change.clone(),
+                        head: head.clone(),
+                        work_id: member.clone(),
+                    },
                 });
             }
         }
-        candidates.sort_by_key(|candidate| candidate.position);
-        for candidate in candidates {
-            // The deadline is re-read per item, like every other pass
-            // item loop: a pass that started inside budget can still
-            // cross it mid-scan, and the unvisited tail waits for the
-            // next pass — durable by cursor, never dropped.
-            if let Some(d) = deadline {
-                let tick_now = clock();
-                if tick_now >= d {
-                    report.deadline_cut = true;
-                    report.deferred.push(candidate.deferred_key);
-                    continue;
-                }
-            }
-            match candidate.item {
-                RefreshItem::Source(source) => {
-                    let key = source.issue.to_string();
-                    let read = self.issues.get(&key);
-                    let (revision, digest, state) = match read {
-                        Some(read) => (
-                            read.source_revision.clone(),
-                            read.content_digest.clone(),
-                            read.state.clone(),
-                        ),
-                        None => (String::new(), String::new(), IssueState::Unavailable),
-                    };
-                    // Every completed authoritative read is carried out
-                    // for retention — even when the recorded
-                    // observation is unchanged — so the composition
-                    // root can (re)retain the immutable snapshot body a
-                    // bound request resolves.
-                    if let Some(read) = read {
-                        report.snapshots.push(crate::api::IssueSnapshotRead {
-                            issue: source.issue.clone(),
-                            source_revision: read.source_revision.clone(),
-                            content_digest: read.content_digest.clone(),
-                            title: read.title.clone(),
-                            body: read.body.clone(),
-                        });
-                    }
-                    let latest = latest_recorded_issue(store, &candidate.work_id, &source.issue)?;
-                    if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
-                        // The read itself still happened: the recorded
-                        // gate re-derives on it after the pass (below).
-                        // No new fact is ingested — the reread stays a
-                        // no-op for the log.
-                        deduped.insert(candidate.work_id.clone());
-                        report.unchanged += 1;
-                    } else {
-                        self.emit(
-                            store,
-                            config,
-                            Observation {
-                                delivery: None,
-                                subject_work_id: Some(candidate.work_id.clone()),
-                                subject_execution_id: Some(candidate.execution_id.clone()),
-                                fact: ObservationFact::Issue {
-                                    issue: source.issue,
-                                    source_revision: revision,
-                                    content_digest: digest,
-                                    state,
-                                },
-                                observed_unix_seconds: now,
-                            },
-                            now,
-                        )?;
-                        report.ingested += 1;
-                    }
-                }
-                RefreshItem::Change(change) => {
-                    let change_id = change.change_request.as_str();
-                    // A closed-without-merge change is dead history for
-                    // the lane: the close observation retires the
-                    // bound open stage in place of another live-head
-                    // read (#578), deduped on the same lifecycle
-                    // ordering the production poll applies.
-                    if self.closed_changes.contains(change_id) {
-                        if change_currently_closed(store, &candidate.work_id, &change)? {
-                            report.unchanged += 1;
-                        } else {
-                            self.emit(
-                                store,
-                                config,
-                                Observation {
-                                    delivery: None,
-                                    subject_work_id: Some(candidate.work_id.clone()),
-                                    subject_execution_id: Some(candidate.execution_id.clone()),
-                                    fact: ObservationFact::ChangeClosed {
-                                        change: change.clone(),
-                                    },
-                                    observed_unix_seconds: now,
-                                },
-                                now,
-                            )?;
-                            report.ingested += 1;
-                        }
-                    } else {
-                        let head = self
-                            .changes
-                            .get(change_id)
-                            .expect("a change candidate exists only for a remote change");
-                        let latest = latest_recorded_head(store, &candidate.work_id, &change)?;
-                        if latest.as_deref() == Some(head.as_str()) {
-                            report.unchanged += 1;
-                        } else {
-                            let head_revision =
-                                CommitRevision::new(change.repository.clone(), head.clone())
-                                    .map_err(|detail| StoreError::Internal { detail })?;
-                            self.emit(
-                                store,
-                                config,
-                                Observation {
-                                    delivery: None,
-                                    subject_work_id: Some(candidate.work_id.clone()),
-                                    subject_execution_id: Some(candidate.execution_id.clone()),
-                                    fact: ObservationFact::ChangeHead {
-                                        change: change.clone(),
-                                        head: head_revision,
-                                    },
-                                    observed_unix_seconds: now,
-                                },
-                                now,
-                            )?;
-                            report.ingested += 1;
-                        }
-                    }
-                }
-            }
-            // A consumed window slot stamps the candidate's durable
-            // position before the next item is considered — the
-            // record is what the next pass's ordering reads, so a
-            // restart re-enters at the same cursor.
-            record_refresh_service(store, &candidate.work_id, &candidate.cursor_key, now)?;
-        }
-        // A deduped read still re-evaluates the recorded gate: a gate
-        // recorded under an older basis re-derives on it rather than
-        // holding a stale classification until the remote moves again
-        // (#703) — one transaction for the whole pass. An ingest error
-        // above aborts the pass before this runs; the stale gate fails
-        // closed (held, never released) and the next pass re-derives it.
-        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
-        // A recorded managed merge re-checks the remaining open managed
-        // changes on the same target. Every historical merge on one
-        // branch re-reads the same fresh base and the same open
-        // siblings, so the scan is collapsed to one per target per pass
-        // and bounded over the whole pass. The stable observation
-        // identity makes a steady conflicted pair one trigger, not one
-        // per pass.
-        let mut scanned_targets: BTreeMap<String, CommitRevision> = BTreeMap::new();
-        let mut merge_scans = 0usize;
-        // The sibling budget is pass-wide, not per merge: accumulated
-        // merge history cannot multiply the remote verdict reads.
-        let mut rechecked = 0usize;
-        let check_epoch = new_id("merge-check");
         // The same bound the production adapter applies to merge
         // detection and merge scans: merged and unmerged recorded
         // changes share one least-recently-serviced ordering — a
         // consumed detection read and a consumed scan slot both stamp
-        // the same durable service cursor, so the deferred tail
-        // is reached on a later pass instead of the same leading set
-        // re-scanning or re-reading every pass. Scans and detection
-        // reads interleave in key order the way the production
-        // candidate list does, so a mid-pass deadline defers the same
-        // tail; the service sequence breaks the same-second tie so
-        // the rotation keeps moving once every pair is serviced.
-        // One entry per change — the same change-keyed worklist the
-        // production adapter derives (#744): the member list is every
-        // bound Work, and one check records the service on all of them.
-        struct MergeService {
-            key: (i64, i64),
-            change: ChangeRequestRef,
-            members: Vec<WorkId>,
-            merged: bool,
-        }
-        let mut merge_services: Vec<MergeService> = Vec::new();
+        // the same durable service cursor, so the deferred tail is
+        // reached on a later pass instead of the same leading set
+        // re-scanning or re-reading every pass.
         for (change_id, (_, change)) in &owners {
             // The same repo + binding filters the production merge
             // leg applies to recorded pairs — terminal Works stay
@@ -2728,31 +2702,315 @@ impl FixtureGithub {
             if bound.is_empty() {
                 continue;
             }
-            let key = bound
-                .iter()
-                .map(|member| {
-                    latest_recorded_merge_check(store, member, change)
-                        .map(|record| record.unwrap_or((i64::MIN, 0)))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .min()
-                .unwrap_or((i64::MIN, 0));
-            merge_services.push(MergeService {
-                key,
-                change: change.clone(),
-                members: bound,
-                merged: self.merged_changes.contains(change_id.as_str()),
+            let live_bound = bound.iter().any(|member| live.contains(member));
+            tasks.push(FixturePollTask {
+                position: (i64::MIN, 0),
+                live: live_bound,
+                kind: 2,
+                body: FixturePollTaskBody::Merge {
+                    service: FixtureMergeService {
+                        change: change.clone(),
+                        members: bound.clone(),
+                        merged: self.merged_changes.contains(change_id.as_str()),
+                    },
+                },
             });
         }
-        merge_services.sort_by_key(|service| service.key);
-        let mut detections = 0usize;
-        for MergeService {
+        if !deadline.is_some_and(|d| now >= d) {
+            let mut ranges: Vec<(usize, usize)> = vec![(0, 0); tasks.len()];
+            let mut registration: Vec<(WorkId, PollTarget)> = Vec::new();
+            let order: Vec<usize> = tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| task.live)
+                .chain(tasks.iter().enumerate().filter(|(_, task)| !task.live))
+                .map(|(index, _)| index)
+                .collect();
+            for index in order {
+                let start = registration.len();
+                match &tasks[index].body {
+                    FixturePollTaskBody::Issue {
+                        work_id, source, ..
+                    } => registration
+                        .push((work_id.clone(), PollTarget::Issue(source.issue.clone()))),
+                    FixturePollTaskBody::Change {
+                        work_id, change, ..
+                    } => {
+                        registration.push((work_id.clone(), PollTarget::ChangePoll(change.clone())))
+                    }
+                    FixturePollTaskBody::Merge { service } => {
+                        for member in &service.members {
+                            registration.push((
+                                member.clone(),
+                                PollTarget::MergeCheck(service.change.clone()),
+                            ));
+                        }
+                    }
+                }
+                ranges[index] = (start, registration.len());
+            }
+            let positions = register_poll_targets(store, now, &registration)?;
+            for (index, (start, end)) in ranges.into_iter().enumerate() {
+                if start == end {
+                    continue;
+                }
+                tasks[index].position = positions[start..end]
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or((i64::MIN, 0));
+            }
+        }
+        let (mut live_tasks, mut dead_tasks): (Vec<FixturePollTask>, Vec<FixturePollTask>) =
+            tasks.into_iter().partition(|task| task.live);
+        live_tasks.sort_by_key(|task| (task.position, task.kind));
+        dead_tasks.sort_by_key(|task| (task.position, task.kind));
+        let mut live_iter = live_tasks.into_iter();
+        let mut dead_iter = dead_tasks.into_iter();
+        let mut ordered: Vec<FixturePollTask> = Vec::new();
+        loop {
+            match (live_iter.next(), dead_iter.next()) {
+                (Some(live), Some(dead)) => {
+                    ordered.push(live);
+                    ordered.push(dead);
+                }
+                (Some(live), None) => ordered.push(live),
+                (None, Some(dead)) => ordered.push(dead),
+                (None, None) => break,
+            }
+        }
+        let mut merge_state = FixtureMergeState {
+            scanned_targets: BTreeMap::new(),
+            merge_scans: 0,
+            rechecked: 0,
+            detections: 0,
+            check_epoch: new_id("merge-check"),
+        };
+        for task in ordered {
+            match task.body {
+                FixturePollTaskBody::Issue {
+                    work_id,
+                    execution_id,
+                    source,
+                } => {
+                    let key = source.issue.to_string();
+                    if let Some(d) = deadline {
+                        let tick_now = clock();
+                        if tick_now >= d {
+                            report.deadline_cut = true;
+                            report.deferred.push(key);
+                            continue;
+                        }
+                    }
+                    let read = self.issues.get(&key);
+                    let (revision, digest, state) = match read {
+                        Some(read) => (
+                            read.source_revision.clone(),
+                            read.content_digest.clone(),
+                            read.state.clone(),
+                        ),
+                        None => (String::new(), String::new(), IssueState::Unavailable),
+                    };
+                    if let Some(read) = read {
+                        report.snapshots.push(crate::api::IssueSnapshotRead {
+                            issue: source.issue.clone(),
+                            source_revision: read.source_revision.clone(),
+                            content_digest: read.content_digest.clone(),
+                            title: read.title.clone(),
+                            body: read.body.clone(),
+                        });
+                    }
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::SourceRefresh {
+                                issue: source.issue.clone(),
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
+                    if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
+                        deduped.insert(work_id);
+                        report.unchanged += 1;
+                        continue;
+                    }
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id),
+                            subject_execution_id: Some(execution_id),
+                            fact: ObservationFact::Issue {
+                                issue: source.issue,
+                                source_revision: revision,
+                                content_digest: digest,
+                                state,
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    report.ingested += 1;
+                }
+                FixturePollTaskBody::Change {
+                    change_id,
+                    change,
+                    head,
+                    work_id,
+                } => {
+                    if let Some(d) = deadline {
+                        let tick_now = clock();
+                        if tick_now >= d {
+                            report.deadline_cut = true;
+                            report.deferred.push(format!("{}:{change}", work_id.0));
+                            continue;
+                        }
+                    }
+                    // The consumed slot stamps this Work's durable
+                    // change-poll cursor — including a deduped or
+                    // closed head that appends no observation — so
+                    // the deferred tail rotates (#852).
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::ChangePoll {
+                                change: change.clone(),
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    let change_ref = &change;
+                    // A closed-without-merge change is dead history for the
+                    // lane: the close observation retires the bound open stage
+                    // in place of another live-head read (#578), deduped on the
+                    // same lifecycle ordering the production poll applies.
+                    if self.closed_changes.contains(&change_id) {
+                        if change_currently_closed(store, &work_id, change_ref)? {
+                            report.unchanged += 1;
+                            continue;
+                        }
+                        let execution = store.transact(|tx| {
+                            Ok(tx
+                                .executions_for_work(&work_id)?
+                                .into_iter()
+                                .max_by_key(|e| e.ordinal))
+                        })?;
+                        self.emit(
+                            store,
+                            config,
+                            Observation {
+                                delivery: None,
+                                subject_work_id: Some(work_id.clone()),
+                                subject_execution_id: execution.map(|e| e.id),
+                                fact: ObservationFact::ChangeClosed {
+                                    change: change_ref.clone(),
+                                },
+                                observed_unix_seconds: now,
+                            },
+                            now,
+                        )?;
+                        report.ingested += 1;
+                        continue;
+                    }
+                    let latest = latest_recorded_head(store, &work_id, change_ref)?;
+                    if latest.as_deref() == Some(head.as_str()) {
+                        report.unchanged += 1;
+                        continue;
+                    }
+                    let execution = store.transact(|tx| {
+                        Ok(tx
+                            .executions_for_work(&work_id)?
+                            .into_iter()
+                            .max_by_key(|e| e.ordinal))
+                    })?;
+                    let head_revision =
+                        CommitRevision::new(change_ref.repository.clone(), head.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id.clone()),
+                            subject_execution_id: execution.map(|e| e.id),
+                            fact: ObservationFact::ChangeHead {
+                                change: change_ref.clone(),
+                                head: head_revision,
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    report.ingested += 1;
+                }
+                FixturePollTaskBody::Merge { service } => {
+                    self.service_fixture_merge(
+                        store,
+                        config,
+                        &owners,
+                        deadline,
+                        clock,
+                        now,
+                        &mut report,
+                        &mut merge_state,
+                        service,
+                    )?;
+                }
+            }
+        }
+        // A deduped read still re-evaluates the recorded gate: a gate
+        // recorded under an older basis re-derives on it rather than
+        // holding a stale classification until the remote moves again
+        // (#703) — one transaction for the whole pass. An ingest error
+        // above aborts the pass before this runs; the stale gate fails
+        // closed (held, never released) and the next pass re-derives it.
+        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
+        Ok(report)
+    }
+
+    /// Service one fixture merge candidate: bounded merge-detection
+    /// check or base/sibling scan. The pass-wide budgets and scanned
+    /// target map ride `state`, so the fair scheduler can interleave
+    /// candidates with other polled kinds (#852).
+    #[allow(clippy::too_many_arguments)]
+    fn service_fixture_merge(
+        &self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        owners: &BTreeMap<String, (WorkId, ChangeRequestRef)>,
+        deadline: Option<i64>,
+        clock: &mut dyn FnMut() -> i64,
+        now: i64,
+        report: &mut SourceRefreshReport,
+        state: &mut FixtureMergeState,
+        service: FixtureMergeService,
+    ) -> Result<(), StoreError> {
+        let FixtureMergeState {
+            scanned_targets,
+            merge_scans,
+            rechecked,
+            detections,
+            check_epoch,
+        } = state;
+        let check_epoch = check_epoch.as_str();
+        for FixtureMergeService {
             change,
             members,
             merged,
             ..
-        } in merge_services
+        } in std::iter::once(service)
         {
             let change_id = change.change_request.as_str();
             if !merged {
@@ -2762,7 +3020,7 @@ impl FixtureGithub {
                 // bound takes attribution precedence over the window —
                 // a clock crossing while deferring a bound remainder is
                 // never a cut (#329 review).
-                if detections >= MAX_MERGE_CHECKS_PER_PASS {
+                if *detections >= MAX_MERGE_CHECKS_PER_PASS {
                     report.deferred.push(format!("merge-check:{change_id}"));
                     continue;
                 }
@@ -2773,7 +3031,7 @@ impl FixtureGithub {
                     report.deferred.push(format!("merge-check:{change_id}"));
                     continue;
                 }
-                detections += 1;
+                *detections += 1;
                 report.merge_detections += 1;
                 // The same fallback the production adapter applies: a head
                 // that cannot build a revision still consumed the check,
@@ -2939,7 +3197,7 @@ impl FixtureGithub {
             // The item bound takes attribution precedence over the
             // window — a clock crossing while deferring a bound
             // remainder is never a cut (#329 review).
-            if merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
+            if *merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
                 report.deferred.push(format!("merge:{change_id}"));
                 continue;
             }
@@ -3010,7 +3268,7 @@ impl FixtureGithub {
                 )?;
             }
             report.merge_rechecks += 1;
-            merge_scans += 1;
+            *merge_scans += 1;
             scanned_targets.insert(target_branch.clone(), base.clone());
             // A consumed scan slot stamps the same durable service
             // cursor a detection read does — on every bound Work: the
@@ -3050,7 +3308,7 @@ impl FixtureGithub {
             // verdicts are checked first, least recently recorded
             // first, so the deferred tail is reached on a later pass.
             let mut candidates: Vec<(i64, &String, &WorkId, &ChangeRequestRef)> = Vec::new();
-            for (sibling_id, (sibling_work, sibling)) in &owners {
+            for (sibling_id, (sibling_work, sibling)) in owners {
                 if sibling_id == change_id {
                     continue;
                 }
@@ -3089,7 +3347,7 @@ impl FixtureGithub {
             }
             candidates.sort_by_key(|candidate| candidate.0);
             for (_, sibling_id, sibling_work, sibling) in candidates {
-                if rechecked >= MAX_CONFLICT_RECHECKS_PER_PASS {
+                if *rechecked >= MAX_CONFLICT_RECHECKS_PER_PASS {
                     report.deferred.push(format!("merge-siblings:{change_id}"));
                     break;
                 }
@@ -3106,7 +3364,7 @@ impl FixtureGithub {
                 // Every verdict read consumes the pass-wide sibling
                 // bound — re-reading a provisional `Unknown` pair is
                 // still a re-check.
-                rechecked += 1;
+                *rechecked += 1;
                 let Some(sibling_head_object) = self.changes.get(sibling_id).cloned() else {
                     continue;
                 };
@@ -3167,7 +3425,7 @@ impl FixtureGithub {
                 }
             }
         }
-        Ok(report)
+        Ok(())
     }
 
     fn attempt(
@@ -3247,7 +3505,9 @@ impl FixtureGithub {
             }) {
                 Ok(actor) => verified_actor = Some(actor),
                 Err(error) => {
-                    return Ok(AttemptOutcome::CredentialBlocked(error.code()));
+                    return Ok(AttemptOutcome::CredentialBlocked(
+                        error.blocked_code(intent.role),
+                    ));
                 }
             }
         }
@@ -3718,6 +3978,7 @@ impl FixtureGithub {
                 if actual.as_deref() == Some(expected_head.object.as_str()) {
                     let comment_id = format!("c-{}", intent.action_id);
                     self.comments.push(PostedComment {
+                        repository: change.repository.to_string(),
                         change_id: change.change_request.as_str().to_string(),
                         comment_id: comment_id.clone(),
                         actor: authenticated.clone(),
@@ -3743,6 +4004,96 @@ impl FixtureGithub {
                         .iter()
                         .find(|c| c.comment_id == comment_id)
                         .expect("the just-written comment");
+                    let body_digest = workloop_core::domain::sha256_hex(
+                        "comment-v1",
+                        &workloop_core::domain::canonical_json(&serde_json::json!({
+                            "body": posted.body,
+                        })),
+                    );
+                    self.emit(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id.clone(),
+                            HostActionStatus::Applied,
+                            vec![NormalizedEffectFact::CommentPosted {
+                                change: change.clone(),
+                                comment_id: posted.comment_id.clone(),
+                                actor: posted.actor.clone(),
+                                marker: marker.clone(),
+                                body_digest,
+                                target: None,
+                            }],
+                        )),
+                        now,
+                    )?;
+                } else {
+                    self.emit(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id.clone(),
+                            HostActionStatus::Failed {
+                                reason: "expected head moved".into(),
+                            },
+                            vec![],
+                        )),
+                        now,
+                    )?;
+                }
+            }
+            HostAction::UpsertComment {
+                change,
+                expected_head,
+                marker,
+                body,
+            } => {
+                let actual = self.changes.get(change.change_request.as_str()).cloned();
+                if actual.as_deref() == Some(expected_head.object.as_str()) {
+                    // The upsert key (#334): the marker names the one
+                    // status comment — absent → create; stale body →
+                    // rewrite in place; already current → no write.
+                    let comment_id = match self.comments.iter_mut().find(|comment| {
+                        comment.change_id == change.change_request.as_str()
+                            && &comment.marker == marker
+                            && comment.actor == authenticated
+                    }) {
+                        Some(existing) => {
+                            existing.body = body.clone();
+                            existing.comment_id.clone()
+                        }
+                        None => {
+                            let comment_id = format!("c-{}", intent.action_id);
+                            self.comments.push(PostedComment {
+                                repository: change.repository.to_string(),
+                                change_id: change.change_request.as_str().to_string(),
+                                comment_id: comment_id.clone(),
+                                actor: authenticated.clone(),
+                                marker: marker.clone(),
+                                body: body.clone(),
+                            });
+                            comment_id
+                        }
+                    };
+                    self.bump(&ReadSubject::Pr {
+                        change: change.clone(),
+                    });
+                    self.applied.push(format!(
+                        "upsert_comment:{}:{}",
+                        intent.repository, change.change_request
+                    ));
+                    if std::mem::take(&mut self.crash_next_apply) {
+                        return Ok(AttemptOutcome::Crashed);
+                    }
+                    // Read-back: the receipt cites the stored comment
+                    // the upsert produced — never the attempted
+                    // payload.
+                    self.apply_queued_mutations();
+                    let posted = self
+                        .comments
+                        .iter()
+                        .find(|c| c.comment_id == comment_id)
+                        .expect("the upserted comment");
                     let body_digest = workloop_core::domain::sha256_hex(
                         "comment-v1",
                         &workloop_core::domain::canonical_json(&serde_json::json!({
@@ -4132,13 +4483,53 @@ impl FixtureGithub {
     }
 }
 
+/// Register any never-serviced poll targets with a durable arrival
+/// position in one transaction and return each target's effective
+/// `(observed, seq)` ordering key. A target with a service cursor or an
+/// existing arrival record keeps that position; a new target gets the
+/// current shared poll-service counter, so it joins the queue at its
+/// arrival point instead of jumping ahead of every serviced target on
+/// every later pass (#852).
+pub(crate) fn register_poll_targets(
+    store: &impl Store,
+    now: i64,
+    targets: &[(WorkId, PollTarget)],
+) -> Result<Vec<(i64, i64)>, StoreError> {
+    store.transact(|tx| {
+        let mut out = Vec::with_capacity(targets.len());
+        for (work_id, target) in targets {
+            let Some(mut usage) = tx.work_usage(work_id)? else {
+                out.push((i64::MIN, 0));
+                continue;
+            };
+            if let Some(position) = usage.poll_position(target) {
+                out.push(position);
+                continue;
+            }
+            let seq = tx.next_counter("poll-service")?;
+            usage.record_poll_enqueue(target.clone(), now, seq);
+            tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
+            out.push((now, seq));
+        }
+        Ok(out)
+    })
+}
+
+/// One declared issue source with its `(observed, serviced_seq)`
+/// durable least-recently-serviced key.
+pub(crate) type SourceTaskEntry = ((i64, i64), WorkId, ExecutionId, SourceSnapshot);
+
 /// The spec-declared issue sources of in-scope Works that still have an
 /// active Execution — the exact set phase 1 owes an authoritative read,
-/// paired with the Execution the read's Observation binds to.
-pub(crate) fn declared_sources(
+/// paired with the Execution the read's Observation binds to and the
+/// source's durable least-recently-serviced key — `(observed,
+/// serviced_seq)` from `source_refresh_services` — for the shared fair
+/// scheduler (#809, #852). A source never serviced sorts first; equal
+/// keys keep declaration order.
+pub(crate) fn declared_sources_with_position(
     store: &impl Store,
     scope: Option<&WorkId>,
-) -> Result<Vec<(WorkId, ExecutionId, SourceSnapshot)>, StoreError> {
+) -> Result<Vec<SourceTaskEntry>, StoreError> {
     store.transact(|tx| {
         let mut out = Vec::new();
         for work in tx.works()? {
@@ -4153,10 +4544,21 @@ pub(crate) fn declared_sources(
             let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))? else {
                 continue;
             };
+            let usage = tx.work_usage(&work.id)?;
             for source in &spec.payload.sources {
-                out.push((work.id.clone(), execution.id.clone(), source.clone()));
+                let position = usage
+                    .as_ref()
+                    .and_then(|u| u.source_refresh_position(&source.issue))
+                    .unwrap_or((i64::MIN, 0));
+                out.push((
+                    position,
+                    work.id.clone(),
+                    execution.id.clone(),
+                    source.clone(),
+                ));
             }
         }
+        out.sort_by_key(|(position, ..)| *position);
         Ok(out)
     })
 }
@@ -4234,89 +4636,6 @@ pub(crate) fn latest_recorded_merge_check(
     Ok(store
         .transact(|tx| tx.work_usage(work_id))?
         .and_then(|usage| usage.merge_check_position(change)))
-}
-
-/// One refresh candidate in the pass's unified worklist — a declared
-/// source read or an attributed change head poll — carrying the
-/// least-recently-serviced position it sorts by plus the keys the
-/// report and the durable cursor use (#329 review). The production
-/// adapter builds one entry per eligible `(Work, item)` pair; the
-/// fixture builds one per declared source and one per bound remote
-/// change under every serviceable member — the same granularity.
-pub(crate) struct RefreshCandidate {
-    /// The `(observed, serviced_seq)` position — `(i64::MIN, 0)` while
-    /// the candidate has never been serviced, so it leads the
-    /// ordering.
-    pub position: (i64, i64),
-    /// The Work whose usage row the service stamps.
-    pub work_id: WorkId,
-    /// The active Execution the service's observations bind to.
-    pub execution_id: ExecutionId,
-    /// What the service reads.
-    pub item: RefreshItem,
-    /// The report's `deferred` entry when the window cuts before this
-    /// candidate.
-    pub deferred_key: String,
-    /// The stable cursor key stamped on service: `src:{issue}` for a
-    /// source read, `chg:{change}` for a change head poll.
-    pub cursor_key: String,
-}
-
-/// What one refresh candidate services.
-pub(crate) enum RefreshItem {
-    /// A declared spec source — one authoritative issue read.
-    Source(SourceSnapshot),
-    /// An attributed change — one head poll.
-    Change(ChangeRequestRef),
-}
-
-/// The cursor key a declared source read stamps under — `src:` so a
-/// change poll can never collide with the issue's service record on
-/// the same Work's row.
-pub(crate) fn refresh_source_key(issue: &IssueRef) -> String {
-    format!("src:{issue}")
-}
-
-/// The cursor key an attributed change head poll stamps under.
-pub(crate) fn refresh_change_key(change: &ChangeRequestRef) -> String {
-    format!("chg:{change}")
-}
-
-/// The candidate's "last serviced" position on the Work's usage row —
-/// `(i64::MIN, 0)` while it has never been serviced, so it leads the
-/// least-recently-serviced ordering.
-pub(crate) fn refresh_service_position(
-    store: &impl Store,
-    work_id: &WorkId,
-    candidate: &str,
-) -> Result<(i64, i64), StoreError> {
-    Ok(store
-        .transact(|tx| tx.work_usage(work_id))?
-        .and_then(|usage| usage.refresh_position(candidate))
-        .unwrap_or((i64::MIN, 0)))
-}
-
-/// The durable ordering record every issued refresh service leaves
-/// behind — the same machinery `record_merge_check_service` provides
-/// the merge legs: the pass stamps the candidate's cursor on the
-/// Work's usage row, one bounded record overwritten in place, never
-/// an observation row per service. The `refresh-service` counter
-/// position breaks the same-second tie the way `merge-check` does, so
-/// the rotation keeps moving once every candidate is serviced.
-pub(crate) fn record_refresh_service(
-    store: &impl Store,
-    work_id: &WorkId,
-    candidate: &str,
-    observed_unix_seconds: i64,
-) -> Result<(), StoreError> {
-    store.transact(|tx| {
-        if let Some(mut usage) = tx.work_usage(work_id)? {
-            let seq = tx.next_counter("refresh-service")?;
-            usage.record_refresh_service(candidate, observed_unix_seconds, seq);
-            tx.write_refresh_services(work_id, &usage.refresh_services)?;
-        }
-        Ok(())
-    })
 }
 
 /// The latest recorded `Mergeability` verdict for one exact

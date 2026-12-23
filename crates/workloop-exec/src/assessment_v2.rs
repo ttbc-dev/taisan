@@ -761,6 +761,10 @@ fn assess_items(
         id: item.id.clone(),
         verdict: match item.verdict {
             ReportItemVerdict::Conforms => AssessmentVerdict::Positive,
+            // A `violates` claim citing no `refs` is unfalsifiable —
+            // the lane adjudicates it inconclusive (re-drivable),
+            // never a violation an operator must discharge (#793).
+            ReportItemVerdict::Violates if item.refs.is_empty() => AssessmentVerdict::Inconclusive,
             ReportItemVerdict::Violates => AssessmentVerdict::Negative,
             ReportItemVerdict::Inconclusive => AssessmentVerdict::Inconclusive,
         },
@@ -954,6 +958,7 @@ fn review_occurrences(members: &[serde_json::Value]) -> Vec<OccurrenceInput> {
             position: member.position,
             thread_id: member.thread_id,
             summary: Some(member.summary),
+            disposition: member.disposition,
         });
     }
     occurrences

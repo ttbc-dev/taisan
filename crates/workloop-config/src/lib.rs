@@ -251,6 +251,14 @@ pub struct Installation {
     /// authorized for its bound actors.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The per-role capability floor — the runtime counterpart of the
+    /// profile's `[capabilities.required]` table (#321): launch-side
+    /// gates compose each role's list with the lane's structural
+    /// minimum, so a deployment can extend what a bound identity must
+    /// prove and never weaken what the lane's effects mechanically
+    /// need. Absent entries mean no configured floor.
+    #[serde(default)]
+    pub capabilities_required: std::collections::BTreeMap<String, Vec<String>>,
     /// Host actors bound per role; `publication` is required for any
     /// publishable Work.
     #[serde(default)]
@@ -534,6 +542,10 @@ pub struct SelectorSection {
     /// The verification argv every proposal's task input carries.
     #[serde(default)]
     pub verification_argv: Vec<String>,
+    /// #855 additional verification commands after the primary
+    /// `verification_argv` command in every admitted spec.
+    #[serde(default)]
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// The writable output areas every proposal's spec declares
     /// (#672) — relative in-tree paths under the verified tree's
     /// grammar. Absent keeps the recorded read-only behavior.
@@ -1075,6 +1087,7 @@ fn load_or_create_with(
             .into_iter()
             .collect(),
         host_credentials: std::collections::BTreeMap::new(),
+        capabilities_required: std::collections::BTreeMap::new(),
         required_checks: vec![],
         capacity: default_capacity(),
         worker_argv: vec![],
@@ -1237,6 +1250,44 @@ impl Installation {
             },
             external_id: self.actor_id.clone(),
         }
+    }
+
+    /// The configured capability floor for `role` — every name
+    /// validated against the closed host vocabulary at read, like
+    /// `capabilities`: a misspelled requirement fails closed here,
+    /// never silently drops out of the launch gate's question set.
+    /// A capability whose contract operation has no `HostAction`
+    /// variant fails the same way (#837): the requirement is
+    /// unsatisfiable on every transport, so it is a configuration
+    /// error at this boundary, not a per-launch refusal.
+    pub fn capability_floor(
+        &self,
+        role: ActorRole,
+    ) -> Result<std::collections::BTreeSet<HostCapability>, String> {
+        let mut floor = std::collections::BTreeSet::new();
+        for name in self
+            .capabilities_required
+            .get(role.name())
+            .into_iter()
+            .flatten()
+        {
+            let capability = HostCapability::from_name(name).ok_or_else(|| {
+                format!(
+                    "installation capabilities_required.{}: unknown '{name}'",
+                    role.name()
+                )
+            })?;
+            if let Some(operation) = capability.unimplemented_operation() {
+                return Err(format!(
+                    "installation capabilities_required.{}: '{name}' names contract operation \
+                     '{operation}', which has no HostAction variant — no transport can satisfy \
+                     the requirement",
+                    role.name()
+                ));
+            }
+            floor.insert(capability);
+        }
+        Ok(floor)
     }
 
     /// The approved isolation profile the installation names, or the
@@ -1752,6 +1803,31 @@ impl Installation {
                     .ok_or_else(|| format!("installation capabilities: unknown '{c}'"))?,
             );
         }
+        // The per-role capability floor validates the whole map at
+        // this boundary — the launch gate composes a bound role's
+        // list with the lane's structural minimum, so a key outside
+        // the closed role vocabulary or a capability name it does not
+        // know fails the record's read under ANY role, bound or not.
+        // A misspelled floor is a configuration error here, never a
+        // silently dropped requirement a later launch would have
+        // needed.
+        for (role_name, names) in &self.capabilities_required {
+            ActorRole::from_name(role_name).ok_or_else(|| {
+                format!("installation capabilities_required: unknown role '{role_name}'")
+            })?;
+            for name in names {
+                let capability = HostCapability::from_name(name).ok_or_else(|| {
+                    format!("installation capabilities_required.{role_name}: unknown '{name}'")
+                })?;
+                if let Some(operation) = capability.unimplemented_operation() {
+                    return Err(format!(
+                        "installation capabilities_required.{role_name}: '{name}' names contract \
+                         operation '{operation}', which has no HostAction variant — no transport \
+                         can satisfy the requirement"
+                    ));
+                }
+            }
+        }
         // An installation file that pre-dates capability/actor
         // declarations deserializes to empty sets via serde defaults;
         // refusing at this boundary beats every Submit failing with an
@@ -1883,6 +1959,25 @@ impl Installation {
                     .map_err(|e| format!("installation selector.allowlist[{repo_id}]: {e}"))?,
             ));
         }
+        let additional_verification_argv = profile::check_additional_verification_argv(
+            "installation selector.additional_verification_argv",
+            &section.verification_argv,
+            &section.additional_verification_argv,
+        )?;
+        // #855: the record's own dispatch budget is the final authority
+        // on how many verification commands a spec may carry; a
+        // declaration it can never fit would admit Work that fails
+        // every dispatch with `request.invalid`, so the selector-run
+        // boundary refuses it up front. An absent `worker_dispatch`
+        // has no v2 budget to fit.
+        if let Some(dispatch) = &self.worker_dispatch {
+            profile::check_verification_command_budget(
+                "installation selector",
+                &section.verification_argv,
+                &additional_verification_argv,
+                dispatch.budget.max_verification_commands,
+            )?;
+        }
         let mut excluded = BTreeSet::new();
         for entry in &section.excluded {
             let (repo, number) = entry.rsplit_once(':').ok_or_else(|| {
@@ -1914,6 +2009,7 @@ impl Installation {
                 max_proposals: section.max_proposals,
                 task_constraints: section.task_constraints.iter().cloned().collect(),
                 verification_argv: section.verification_argv.clone(),
+                additional_verification_argv,
                 verification_writable_paths:
                     workloop_core::domain::validate_verification_writable_paths(
                         &section.verification_writable_paths,
@@ -2831,5 +2927,130 @@ mod tests {
         let err = read(&path).unwrap_err();
         assert!(err.contains("bogus_seconds"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The JSON record is the launch gate's floor carrier under the
+    /// two-file split (#321): `run` never loads the TOML profile, so
+    /// `capabilities_required` on the record is the runtime
+    /// counterpart of the profile's `[capabilities.required]` and
+    /// keeping them consistent is operator duty
+    /// (`docs/installation-config.md`, `docs/security/reviews/
+    /// issue-321-reviewer-identity-preflight-2026-12-16.md`). Pin the
+    /// composition the gate reads: a `capabilities_required.review`
+    /// list written in the file deserializes into the
+    /// `capability_floor(Review)` set `run` wires into the
+    /// supervisor — the floor engages when the record carries it,
+    /// and a floorless record composes nothing.
+    #[test]
+    fn a_record_carried_review_floor_reaches_capability_floor() {
+        let dir = temp_root("cap-floor");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "actor_id": "actor-floor",
+                "actor_kind": "automation",
+                "capabilities_required": {"review": ["mark_ready", "push_ref"]}
+            }"#,
+        )
+        .unwrap();
+        let installation = load_or_create(&path).unwrap();
+        let floor = installation.capability_floor(ActorRole::Review).unwrap();
+        assert_eq!(
+            floor,
+            [HostCapability::MarkReady, HostCapability::PushRef]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "the record's review floor composes at the gate's read"
+        );
+        // A role the record does not name has no configured floor —
+        // absent means nothing extra is demanded, never a leaked
+        // cross-role requirement.
+        assert!(
+            installation
+                .capability_floor(ActorRole::Publication)
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A floor name outside the closed host-capability vocabulary is
+    /// refused at the record's read — a misspelled requirement fails
+    /// closed here rather than silently dropping out of the launch
+    /// gate's question set.
+    #[test]
+    fn a_record_floor_with_an_unknown_capability_refuses_at_read() {
+        let (dir, mut installation) = installation("cap-floor-unknown");
+        installation.capabilities_required = [("review".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation
+            .capability_floor(ActorRole::Review)
+            .unwrap_err();
+        assert!(err.contains("capabilities_required.review"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole `capabilities_required` map validates at the
+    /// record's read (#321): a key outside the closed role vocabulary
+    /// refuses `workloop_config()` — a misspelled role could never
+    /// compose at the launch gate, so it fails the load rather than
+    /// sitting silently in the record.
+    #[test]
+    fn a_record_floor_keyed_by_an_unknown_role_refuses_config_resolution() {
+        let (dir, mut installation) = installation("cap-floor-role");
+        installation.capabilities_required = [("reveiw".into(), vec!["push_ref".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required"), "{err}");
+        assert!(err.contains("reveiw"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole-map validation covers roles the installation never
+    /// binds (#321): an unknown capability name under an unused role
+    /// is the same load failure — a floor that would never reach a
+    /// launch gate's question set still fails closed at the boundary.
+    #[test]
+    fn a_record_floor_under_an_unbound_role_still_validates() {
+        let (dir, mut installation) = installation("cap-floor-unused");
+        installation.capabilities_required = [("discussion".into(), vec!["reddy".into()])]
+            .into_iter()
+            .collect();
+        let err = installation.workloop_config().unwrap_err();
+        assert!(err.contains("capabilities_required.discussion"), "{err}");
+        assert!(err.contains("reddy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A floor naming a contract operation with no `HostAction`
+    /// variant is unsatisfiable on every transport (#837): the record's
+    /// read refuses it by the operation name — a `run` startup
+    /// failure, not a per-launch refusal forever.
+    #[test]
+    fn a_record_floor_naming_an_unimplementable_operation_refuses_at_read() {
+        for (capability, operation) in [
+            ("inline_comment", "post_inline_comment"),
+            ("approve", "approve_change"),
+            ("request_changes", "request_changes"),
+        ] {
+            let (dir, mut installation) = installation("cap-floor-unsatisfiable");
+            installation.capabilities_required = [("review".into(), vec![capability.into()])]
+                .into_iter()
+                .collect();
+            let err = installation
+                .capability_floor(ActorRole::Review)
+                .unwrap_err();
+            assert!(err.contains("capabilities_required.review"), "{err}");
+            assert!(err.contains(capability), "{err}");
+            assert!(err.contains(operation), "{err}");
+            // The whole-map read refuses the same defect.
+            let err = installation.workloop_config().unwrap_err();
+            assert!(err.contains(operation), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

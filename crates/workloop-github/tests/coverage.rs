@@ -58,6 +58,7 @@ fn remote_pull(id: &str, display: u64, object: &str) -> RemotePull {
         body: String::new(),
         state: PullState::Open,
         merged: false,
+        draft: None,
         mergeable: None,
         mergeable_state: String::new(),
         base_sha: String::new(),

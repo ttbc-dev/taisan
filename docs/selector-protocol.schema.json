@@ -105,6 +105,22 @@
       "minItems": 0,
       "maxItems": 64
     },
+    "additionalArgv": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+        },
+        "minItems": 1,
+        "maxItems": 64
+      },
+      "minItems": 0,
+      "maxItems": 8
+    },
     "permissions": {
       "type": "array",
       "items": {
@@ -148,6 +164,9 @@
         },
         "verification_argv": {
           "$ref": "#/$defs/argv"
+        },
+        "additional_verification_argv": {
+          "$ref": "#/$defs/additionalArgv"
         },
         "verification_writable_paths": {
           "$ref": "#/$defs/writablePaths"
@@ -315,6 +334,9 @@
         },
         "verification_argv": {
           "$ref": "#/$defs/argv"
+        },
+        "additional_verification_argv": {
+          "$ref": "#/$defs/additionalArgv"
         },
         "verification_writable_paths": {
           "$ref": "#/$defs/writablePaths"

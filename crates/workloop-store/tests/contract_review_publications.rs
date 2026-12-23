@@ -1,0 +1,1419 @@
+//! The review-verdict publication ledger contract
+//! (`docs/review-publication.md`, #312):
+//!
+//! - every terminal review verdict commits a durable obligation in the
+//!   same transaction — a sealed round's `pass`/`findings` here, the
+//!   failure-path `inconclusive` through the same `commit_publication`
+//!   seam;
+//! - the obligation is idempotent per `(change, head, verdict,
+//!   findings_count)`: a recommitted identical verdict mints nothing,
+//!   and a newer verdict supersedes the change's other still-pending
+//!   artifacts — a moved head's (`head_moved`) or a changed rendering's
+//!   on the same head (`verdict_changed`);
+//! - delivery is a bounded `PostComment` vehicle: `applied` marks
+//!   `delivered`, a failed or dead vehicle leaves the row `pending`
+//!   and queryable (`attempts`, `last_failure`), and the bounded
+//!   service pass re-mints under the next live Execution until
+//!   `policy.max_review_publication_attempts` records `exhausted`.
+
+use std::collections::BTreeSet;
+
+use workloop_core::command::*;
+use workloop_core::domain::*;
+use workloop_core::identity::*;
+use workloop_core::observation::*;
+use workloop_core::projection::{QueryResult, work_detail};
+use workloop_core::publication::{PublicationState, PublicationVerdict};
+use workloop_core::store::*;
+use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
+use workloop_store::sqlite::SqliteStore;
+
+const NOW: i64 = 1_700_000_000;
+
+fn host() -> HostInstanceId {
+    HostInstanceId::trusted("test-host")
+}
+
+fn repo() -> RepositoryRef {
+    RepositoryRef::new(host(), RepositoryId::trusted("local-repo"))
+}
+
+fn rev(object: &str) -> CommitRevision {
+    CommitRevision::new(repo(), object).unwrap()
+}
+
+fn change() -> ChangeRequestRef {
+    ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    }
+}
+
+fn target(head: &str) -> DiffTarget {
+    DiffTarget {
+        change: change(),
+        head: rev(head),
+        base: None,
+        target_revision: None,
+    }
+}
+
+fn publisher() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    }
+}
+
+fn config() -> WorkloopConfig {
+    WorkloopConfig {
+        placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+        reviewer: workloop_core::stage::Reviewer::Both,
+        review_arm_revisit_seconds: 3600,
+        review_arm_debounce_seconds: 300,
+        host: HostTemplate {
+            adapter: AdapterId::trusted("fixture"),
+            repository: repo(),
+            contract_version: 1,
+            actors: vec![RoleBinding {
+                role: ActorRole::Publication,
+                actor: publisher(),
+                credential_ref: CredentialRef::trusted("cred-publication"),
+            }],
+        },
+        declared_capabilities: BTreeSet::from([
+            HostCapability::RepositoryRead,
+            HostCapability::PushRef,
+            HostCapability::ChangeRequestCreate,
+            HostCapability::ChangeRequestRead,
+            HostCapability::ChecksRead,
+            HostCapability::ReviewFindingsRead,
+            HostCapability::CommentWrite,
+        ]),
+        lanes: LanePolicy::default(),
+        required_checks: vec![],
+        invariant_set: None,
+        invariant_sets: vec![],
+        invariant_set_error: None,
+        allowed_effects: AllowedEffects {
+            workspace_write: true,
+            host_write: true,
+            network: false,
+        },
+        budget: ExecutionBudget::default(),
+        policy: WorkPolicy::default(),
+    }
+}
+
+fn store() -> SqliteStore {
+    SqliteStore::in_memory(1).unwrap()
+}
+
+/// A lane Work whose bound Execution starts `queued` — live and
+/// `host_write`-granted, so the commit-time mint finds a vehicle owner.
+fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    submit_with(store, &config(), key)
+}
+
+fn submit_with(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
+    let decision = handle_command(
+        store,
+        config,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Submit {
+                intent: "change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        work_id: Some(work),
+        effect: CommandEffect::WorkCreated { execution_id },
+        ..
+    } = decision
+    else {
+        panic!("submit must succeed: {decision:?}")
+    };
+    (work, execution_id)
+}
+
+fn emit(store: &SqliteStore, work_id: &WorkId, fact: ObservationFact) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact,
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// The capability report the mint gate reads: `comment_create` is the
+/// capability a `PostComment` vehicle requires.
+fn grant_comment_write(store: &SqliteStore) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: vec![CapabilityEntry {
+                    capability: HostCapability::CommentWrite,
+                    support: CapabilityState::Supported,
+                    authorization: CapabilityState::Authorized,
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// Seal a complete round for `head`: empty `source_keys` is the
+/// no-findings pass, non-empty is `findings: N`.
+fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &[&str]) {
+    emit(
+        store,
+        work_id,
+        ObservationFact::Review {
+            target: target(head),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: source_keys
+                .iter()
+                .map(|key| OccurrenceInput {
+                    source_key: key.to_string(),
+                    content_digest: None,
+                    severity: None,
+                    position: None,
+                    thread_id: None,
+                    summary: None,
+                    disposition: None,
+                })
+                .collect(),
+        },
+    );
+}
+
+/// Record a `ChangeHead` observation — the recorded-head evidence the
+/// supersede predicates key on. Staleness is evidenced, never
+/// inferred from inequality: a head is moved-past only once an earlier
+/// `ChangeHead` named it and a later one named a different head.
+fn observe_head(store: &SqliteStore, work_id: &WorkId, head: &str) {
+    emit(
+        store,
+        work_id,
+        ObservationFact::ChangeHead {
+            change: change(),
+            head: rev(head),
+        },
+    );
+}
+
+/// The adapter's applied receipt for the obligation's vehicle: the
+/// `CommentPosted` effect must echo the intent's change, marker, and
+/// body digest or the claim reconciles `unknown`, never `applied`.
+fn deliver(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    action_id: &str,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    marker: &str,
+    body: &str,
+) {
+    let body_digest = sha256_hex(
+        "comment-v1",
+        &canonical_json(&serde_json::json!({ "body": body })),
+    );
+    emit(
+        store,
+        work_id,
+        ObservationFact::HostActionResult {
+            action_id: action_id.into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::CommentPosted {
+                change: change.clone(),
+                comment_id: "c-1".into(),
+                actor: publisher(),
+                marker: marker.into(),
+                body_digest,
+                target: Some(DiffTarget {
+                    change: change.clone(),
+                    head: head.clone(),
+                    base: None,
+                    target_revision: None,
+                }),
+            }],
+        },
+    );
+}
+
+/// The adapter's failed receipt for the obligation's vehicle.
+fn fail_delivery(store: &SqliteStore, work_id: &WorkId, action_id: &str, reason: &str) {
+    emit(
+        store,
+        work_id,
+        ObservationFact::HostActionResult {
+            action_id: action_id.into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Failed {
+                reason: reason.into(),
+            },
+            effects: vec![],
+        },
+    );
+}
+
+fn publications(
+    store: &SqliteStore,
+    work_id: &WorkId,
+) -> Vec<workloop_core::publication::ReviewPublication> {
+    store
+        .transact(|tx| tx.publications_for_work(work_id))
+        .unwrap()
+}
+
+fn decisions(store: &SqliteStore, publication_id: &str) -> Vec<String> {
+    store
+        .transact(|tx| {
+            Ok(tx
+                .publication_decisions(publication_id)?
+                .iter()
+                .map(|d| d.decision.clone())
+                .collect::<Vec<_>>())
+        })
+        .unwrap()
+}
+
+fn service(store: &SqliteStore, scope: Option<&WorkId>) -> usize {
+    let mut clock = || NOW;
+    workloop_core::publication::service_review_publications(
+        store,
+        &config(),
+        NOW,
+        &mut clock,
+        None,
+        scope,
+    )
+    .unwrap()
+    .reissued
+}
+
+fn force_state(store: &SqliteStore, execution_id: &ExecutionId, to: ExecutionState) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(execution_id)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = to;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+}
+
+fn force_terminal(store: &SqliteStore, execution_id: &ExecutionId) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(execution_id)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Failed;
+            execution.terminal_code = Some("setup".into());
+            execution.outcome = Some(Outcome {
+                state: ExecutionState::Failed,
+                code: Some("setup".into()),
+                detail: None,
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
+    let store = store();
+    let (work, execution) = submit(&store, "pub-1");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &[]);
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation per verdict")
+    };
+    assert_eq!(row.verdict, PublicationVerdict::Pass);
+    assert_eq!(row.state, PublicationState::Pending);
+    assert_eq!(row.head, rev("head-1"));
+    assert_eq!(row.run_id, execution.0);
+    assert!(row.body.contains("pass (no findings)"));
+    assert!(row.body.contains("head-1"));
+    assert!(
+        !row.body.contains("findings:"),
+        "a pass artifact carries no findings block: {}",
+        row.body
+    );
+    let action_id = row
+        .action_id
+        .clone()
+        .expect("the live execution owns the commit-time vehicle");
+    assert_eq!(row.attempts, 1);
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id))
+        })
+        .unwrap()
+        .expect("vehicle intent recorded");
+    match &intent.action {
+        HostAction::PostComment {
+            change,
+            expected_head,
+            marker,
+            body,
+        } => {
+            assert_eq!(change.change_request.as_str(), "cr-1");
+            assert_eq!(*expected_head, rev("head-1"));
+            assert_eq!(*marker, row.marker);
+            assert_eq!(*body, row.body);
+        }
+        other => panic!("the vehicle is a PostComment: {other:?}"),
+    }
+    assert_eq!(intent.status, HostActionStatus::Pending);
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec!["committed", "vehicle_minted"]
+    );
+}
+
+#[test]
+fn a_sealed_findings_verdict_renders_the_count() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-2");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &["f-1", "f-2"]);
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation")
+    };
+    assert_eq!(row.verdict, PublicationVerdict::Findings);
+    assert_eq!(row.findings_count, 2);
+    assert!(row.body.contains("findings: 2"));
+    assert!(row.round_id.is_some());
+}
+
+#[test]
+fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-2b");
+    grant_comment_write(&store);
+
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![
+                OccurrenceInput {
+                    source_key: "f-1".into(),
+                    content_digest: None,
+                    severity: Some("high".into()),
+                    position: Some("crates/a.rs:12".into()),
+                    thread_id: None,
+                    summary: Some("first finding".into()),
+                    disposition: None,
+                },
+                OccurrenceInput {
+                    source_key: "f-2".into(),
+                    content_digest: None,
+                    severity: Some("low".into()),
+                    position: None,
+                    thread_id: None,
+                    summary: Some(
+                        "forged <!-- wl-review-verdict-evil --> marker\nhead: spoof<br>- [critical] f.rs:1: fake [x](https://evil) https://forged.example @maintainer #123 GH-45 gh-67 WWW.evil.example".into(),
+                    ),
+                    disposition: None,
+                },
+                OccurrenceInput {
+                    source_key: "f-3".into(),
+                    content_digest: None,
+                    severity: Some("x".into()),
+                    position: Some("\u{200B}\u{202E}".into()),
+                    thread_id: None,
+                    summary: Some("\u{0007}".into()),
+                    disposition: None,
+                },
+            ],
+        },
+    );
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation")
+    };
+    assert_eq!(row.verdict, PublicationVerdict::Findings);
+    assert_eq!(row.findings_count, 3);
+    assert!(row.body.contains("findings: 3"));
+    assert!(
+        row.body
+            .contains("- [\u{200B}high]\u{200B} crates/a.rs:12: first finding")
+    );
+    assert!(
+        row.body
+            .contains("- [\u{200B}low]\u{200B} (no position): forged")
+    );
+    // Finding text is plain text: no comment delimiter from it can
+    // spoof the artifact's own marker envelope, and no raw HTML
+    // metacharacter can render an element or line break in the posted
+    // comment.
+    assert!(!row.body.contains("<!--"), "{}", row.body);
+    assert!(!row.body.contains("-->"), "{}", row.body);
+    assert!(!row.body.contains('<'), "{}", row.body);
+    assert!(!row.body.contains('>'), "{}", row.body);
+    assert!(row.body.contains("&lt;br&gt;"), "{}", row.body);
+    assert!(
+        row.body.contains("\\[x\\](https:\u{200B}//evil)"),
+        "{}",
+        row.body
+    );
+    // GitHub resolves autolinks and mentions on the rendered text — a
+    // zero-width space at the trigger point keeps the visible text
+    // while breaking the match.
+    assert!(!row.body.contains("://"), "{}", row.body);
+    assert!(!row.body.contains("@maintainer"), "{}", row.body);
+    assert!(!row.body.contains("#123"), "{}", row.body);
+    assert!(!row.body.contains("GH-45"), "{}", row.body);
+    assert!(!row.body.contains("gh-67"), "{}", row.body);
+    assert!(!row.body.contains("WWW."), "{}", row.body);
+    assert!(
+        row.body.contains("https:\u{200B}//forged.example"),
+        "{}",
+        row.body
+    );
+    assert!(row.body.contains("@\u{200B}maintainer"), "{}", row.body);
+    assert!(row.body.contains("#\u{200B}123"), "{}", row.body);
+    assert!(row.body.contains("GH-\u{200B}45"), "{}", row.body);
+    assert!(row.body.contains("gh-\u{200B}67"), "{}", row.body);
+    assert!(
+        row.body.contains("WWW\u{200B}.evil.example"),
+        "{}",
+        row.body
+    );
+    // A lone `x` severity inside the `- [ ]` wrapper would render as a
+    // GFM task-list checkbox and hide the literal field; a zero-width
+    // space inside the brackets keeps the visible text while breaking
+    // the marker. Fields that sanitize to nothing fall back to the
+    // documented placeholders instead of rendering blank.
+    assert!(!row.body.contains("[x]"), "{}", row.body);
+    assert!(!row.body.contains("[X]"), "{}", row.body);
+    assert!(!row.body.contains("[ ]"), "{}", row.body);
+    assert!(
+        row.body
+            .contains("- [\u{200B}x]\u{200B} (no position): (no summary)"),
+        "{}",
+        row.body
+    );
+    assert!(
+        !row.body
+            .match_indices("]:")
+            .any(|(i, _)| !row.body[..i].ends_with('\\')),
+        "{}",
+        row.body
+    );
+    assert!(
+        !row.body
+            .match_indices("] :")
+            .any(|(i, _)| !row.body[..i].ends_with('\\')),
+        "{}",
+        row.body
+    );
+    let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
+    assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
+    assert!(row.marker.starts_with("wl-review-verdict-"));
+}
+
+#[test]
+fn sealed_round_keeps_round_seq_before_publication_seq() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-2c");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &["f-1"]);
+
+    let round = store
+        .transact(|tx| tx.latest_round(&work))
+        .unwrap()
+        .expect("round sealed");
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation")
+    };
+    assert!(
+        round.seq < row.recorded_seq,
+        "round seq {} must stay before publication recorded_seq {}",
+        round.seq,
+        row.recorded_seq
+    );
+}
+
+#[test]
+fn an_applied_receipt_marks_the_obligation_delivered() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-3");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    let action_id = row.action_id.clone().unwrap();
+
+    deliver(
+        &store,
+        &work,
+        &action_id,
+        &change(),
+        &rev("head-1"),
+        &row.marker,
+        &row.body,
+    );
+
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.state, PublicationState::Delivered);
+    assert!(row.delivered_seq.is_some());
+    assert!(
+        store
+            .transact(|tx| Ok(tx.pending_publications()?.is_empty()))
+            .unwrap()
+    );
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec!["committed", "vehicle_minted", "delivered"]
+    );
+}
+
+#[test]
+fn an_applied_claim_without_the_matching_comment_effect_is_not_delivery() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-4");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    let action_id = row.action_id.clone().unwrap();
+
+    // A bare `applied` claim carries no `CommentPosted` effect: the
+    // reconcile records `unknown`, the obligation stays open.
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: action_id.clone(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Applied,
+            effects: vec![],
+        },
+    );
+
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.state, PublicationState::Pending);
+    assert_eq!(row.action_id.as_deref(), Some(action_id.as_str()));
+}
+
+#[test]
+fn a_same_count_reseal_keeps_the_first_findings_body() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-5b");
+    grant_comment_write(&store);
+
+    let seal_with_summary = |key: &str, summary: &str| {
+        emit(
+            &store,
+            &work,
+            ObservationFact::Review {
+                target: target("head-1"),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![OccurrenceInput {
+                    source_key: key.into(),
+                    content_digest: None,
+                    severity: Some("high".into()),
+                    position: Some("file.rs:1".into()),
+                    thread_id: None,
+                    summary: Some(summary.into()),
+                    disposition: None,
+                }],
+            },
+        );
+    };
+    seal_with_summary("f-1", "first finding");
+    seal_with_summary("f-2", "second finding");
+
+    // The publication key is (change, head, verdict, findings_count) —
+    // unchanged by #845. A same-count re-seal with different content
+    // therefore keeps the first committed body rather than rewriting
+    // the row or minting a second vehicle.
+    let rows = publications(&store, &work);
+    assert_eq!(rows.len(), 1, "same tuple dedups on findings_count");
+    assert!(rows[0].body.contains("first finding"), "{}", rows[0].body);
+    assert!(!rows[0].body.contains("second finding"), "{}", rows[0].body);
+    assert_eq!(rows[0].attempts, 1);
+}
+
+#[test]
+fn an_identical_verdict_recommit_mints_nothing() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-5");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &["f-1"]);
+    seal_review(&store, &work, "head-1", &["f-2"]);
+
+    let rows = publications(&store, &work);
+    assert_eq!(rows.len(), 1, "(change, head, verdict) dedups");
+    assert_eq!(rows[0].attempts, 1, "the recommit mints no new vehicle");
+    assert_eq!(
+        decisions(&store, &rows[0].publication_id)
+            .iter()
+            .filter(|d| *d == "committed")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_new_head_supersedes_the_stale_pending_artifact() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-6");
+    grant_comment_write(&store);
+
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let stale = publications(&store, &work).remove(0);
+    let stale_vehicle = stale.action_id.clone().unwrap();
+
+    observe_head(&store, &work, "head-2");
+    seal_review(&store, &work, "head-2", &[]);
+
+    let rows = publications(&store, &work);
+    assert_eq!(rows.len(), 2);
+    let stale = rows
+        .iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(stale.state, PublicationState::Superseded);
+    let fresh = rows
+        .iter()
+        .find(|r| r.publication_id != stale.publication_id)
+        .unwrap();
+    assert_eq!(fresh.head, rev("head-2"));
+    assert_eq!(fresh.state, PublicationState::Pending);
+    // The stale artifact's vehicle retired with its obligation — an
+    // undelivered `head-1` verdict must never post over `head-2`.
+    let stale_intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == stale_vehicle))
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(stale_intent.status, HostActionStatus::Retired { .. }),
+        "{:?}",
+        stale_intent.status
+    );
+}
+
+#[test]
+fn a_failed_vehicle_is_reissued_by_the_bounded_service_pass() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-7");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    let vehicle = row.action_id.clone().unwrap();
+
+    fail_delivery(&store, &work, &vehicle, "rate limited");
+
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.state, PublicationState::Pending);
+    assert_eq!(row.action_id, None, "the dead vehicle frees the row");
+    assert_eq!(row.last_failure.as_deref(), Some("rate limited"));
+
+    assert_eq!(service(&store, None), 1);
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.state, PublicationState::Pending);
+    let new_vehicle = row.action_id.clone().expect("re-issued vehicle");
+    assert_ne!(new_vehicle, vehicle);
+    assert_eq!(row.attempts, 2);
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec!["committed", "vehicle_minted", "delivery_failed", "reissued"]
+    );
+}
+
+#[test]
+fn the_reissue_bound_leaves_the_obligation_pending_and_queryable() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-8");
+    grant_comment_write(&store);
+    // The bound counts the commit-time mint: with 1 configured the
+    // first failure already exhausts re-issue.
+    store
+        .transact(|tx| {
+            let mut w = tx.work(&work)?.unwrap();
+            let expected = w.version;
+            w.policy.max_review_publication_attempts = 1;
+            tx.apply(&Effect::UpdateWork { work: w, expected })
+        })
+        .unwrap();
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    fail_delivery(&store, &work, &row.action_id.clone().unwrap(), "boom");
+
+    assert_eq!(service(&store, None), 0);
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.state, PublicationState::Pending);
+    assert_eq!(row.attempts, 1);
+    assert!(row.action_id.is_none(), "the spent bound mints nothing");
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec![
+            "committed",
+            "vehicle_minted",
+            "delivery_failed",
+            "exhausted"
+        ]
+    );
+    // The gap is inspectable from lane state: the Work detail projects
+    // the pending obligation with its failure.
+    let detail = store.transact(|tx| work_detail(tx, &work, NOW)).unwrap();
+    let QueryResult::Found { value, .. } = detail else {
+        panic!("work detail resolves")
+    };
+    let [view] = &value.publications[..] else {
+        panic!("one projected obligation")
+    };
+    assert_eq!(view.state, PublicationState::Pending);
+    assert_eq!(view.last_failure.as_deref(), Some("boom"));
+}
+
+#[test]
+fn a_same_head_verdict_change_supersedes_the_older_pending_rendering() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-10");
+    grant_comment_write(&store);
+
+    // Same-head growth the other way: a sealed pass that a later seal
+    // overturns must never post beside the newer verdict (#312 review).
+    seal_review(&store, &work, "head-1", &[]);
+    let pass = publications(&store, &work).remove(0);
+    let pass_vehicle = pass.action_id.clone().unwrap();
+
+    seal_review(&store, &work, "head-1", &["f-1"]);
+
+    let rows = publications(&store, &work);
+    assert_eq!(rows.len(), 2, "the changed verdict is its own obligation");
+    let pass = rows
+        .iter()
+        .find(|r| r.publication_id == pass.publication_id)
+        .unwrap();
+    assert_eq!(pass.state, PublicationState::Superseded);
+    assert_eq!(
+        decisions(&store, &pass.publication_id),
+        vec!["committed", "vehicle_minted", "superseded"]
+    );
+    let fresh = rows
+        .iter()
+        .find(|r| r.publication_id != pass.publication_id)
+        .unwrap();
+    assert_eq!(fresh.verdict, PublicationVerdict::Findings);
+    assert_eq!(fresh.state, PublicationState::Pending);
+    let stale_intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == pass_vehicle))
+        })
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        stale_intent.status,
+        HostActionStatus::Retired { .. }
+    ));
+}
+
+#[test]
+fn a_same_head_findings_growth_posts_the_new_count() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-11");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &["f-1"]);
+    let first = publications(&store, &work).remove(0);
+
+    // `findings: 1` and `findings: 3` are different artifacts — the
+    // count rides the dedup key, never an in-place rewrite.
+    seal_review(&store, &work, "head-1", &["f-1", "f-2", "f-3"]);
+
+    let rows = publications(&store, &work);
+    assert_eq!(rows.len(), 2);
+    let first = rows
+        .iter()
+        .find(|r| r.publication_id == first.publication_id)
+        .unwrap();
+    assert_eq!(first.state, PublicationState::Superseded);
+    let fresh = rows
+        .iter()
+        .find(|r| r.publication_id != first.publication_id)
+        .unwrap();
+    assert_eq!(fresh.state, PublicationState::Pending);
+    assert_eq!(fresh.findings_count, 3);
+    assert!(fresh.body.contains("findings: 3"));
+}
+
+#[test]
+fn a_delivered_artifact_stays_delivered_when_the_verdict_changes() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-12");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &[]);
+    let pass = publications(&store, &work).remove(0);
+    deliver(
+        &store,
+        &work,
+        pass.action_id.as_deref().unwrap(),
+        &change(),
+        &rev("head-1"),
+        &pass.marker,
+        &pass.body,
+    );
+    assert_eq!(
+        publications(&store, &work)[0].state,
+        PublicationState::Delivered
+    );
+
+    seal_review(&store, &work, "head-1", &["f-1"]);
+
+    let rows = publications(&store, &work);
+    assert_eq!(rows.len(), 2);
+    let pass = rows
+        .iter()
+        .find(|r| r.publication_id == pass.publication_id)
+        .unwrap();
+    assert_eq!(
+        pass.state,
+        PublicationState::Delivered,
+        "the posted comment is history — never rewritten"
+    );
+    let fresh = rows
+        .iter()
+        .find(|r| r.publication_id != pass.publication_id)
+        .unwrap();
+    assert_eq!(fresh.state, PublicationState::Pending);
+}
+
+#[test]
+fn a_stale_head_verdict_commits_superseded_and_keeps_the_current_pending() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-13");
+    grant_comment_write(&store);
+
+    // Head-2's verdict is on the ledger and the evidence already
+    // shows the change moved head-1 → head-2; a verdict for head-1
+    // committing late must not retire it nor mint a doomed vehicle.
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-2", &[]);
+    let current = publications(&store, &work).remove(0);
+    let current_vehicle = current.action_id.clone().unwrap();
+    observe_head(&store, &work, "head-2");
+
+    seal_review(&store, &work, "head-1", &["f-1"]);
+
+    let rows = publications(&store, &work);
+    assert_eq!(rows.len(), 2);
+    let stale = rows
+        .iter()
+        .find(|r| r.publication_id != current.publication_id)
+        .unwrap();
+    assert_eq!(stale.head, rev("head-1"));
+    assert_eq!(stale.state, PublicationState::Superseded);
+    assert!(stale.action_id.is_none(), "no doomed vehicle minted");
+    assert_eq!(
+        decisions(&store, &stale.publication_id),
+        vec!["committed", "superseded"]
+    );
+    let current = rows
+        .iter()
+        .find(|r| r.publication_id == current.publication_id)
+        .unwrap();
+    assert_eq!(current.state, PublicationState::Pending);
+    assert_eq!(current.action_id.as_deref(), Some(current_vehicle.as_str()));
+}
+
+#[test]
+fn a_late_applied_receipt_on_the_retired_vehicle_resolves_delivered() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-14");
+    grant_comment_write(&store);
+
+    // The head-1 verdict's vehicle retires with its obligation when
+    // head-2's verdict commits — but the comment may already have
+    // posted before the retire. A late `applied` receipt on that
+    // retired vehicle is evidence the artifact landed: the row's
+    // truth is the posted comment, not the supersede race.
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let stale = publications(&store, &work).remove(0);
+    let vehicle = stale.action_id.clone().unwrap();
+    observe_head(&store, &work, "head-2");
+    seal_review(&store, &work, "head-2", &[]);
+    assert_eq!(
+        publications(&store, &work)
+            .iter()
+            .find(|r| r.publication_id == stale.publication_id)
+            .unwrap()
+            .state,
+        PublicationState::Superseded
+    );
+
+    deliver(
+        &store,
+        &work,
+        &vehicle,
+        &change(),
+        &rev("head-1"),
+        &stale.marker,
+        &stale.body,
+    );
+
+    let rows = publications(&store, &work);
+    let stale = rows
+        .iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(stale.state, PublicationState::Delivered);
+    assert!(stale.delivered_seq.is_some());
+    // The intent record itself stays terminal — terminal
+    // reconciliation sticks even while the ledger records the post.
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == vehicle))
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(intent.status, HostActionStatus::Retired { .. }),
+        "{:?}",
+        intent.status
+    );
+}
+
+#[test]
+fn a_terminal_execution_still_commits_the_obligation_the_pass_waits_on() {
+    let store = store();
+    let (work, execution) = submit(&store, "pub-9");
+    grant_comment_write(&store);
+    force_terminal(&store, &execution);
+
+    seal_review(&store, &work, "head-1", &[]);
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("the verdict's obligation survives its execution")
+    };
+    assert_eq!(row.state, PublicationState::Pending);
+    assert!(row.action_id.is_none(), "no live execution owns a mint");
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+    // With no live Execution the pass can only keep waiting — the row
+    // stays the queryable record of the undelivered artifact.
+    assert_eq!(service(&store, None), 0);
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("still pending")
+    };
+    assert_eq!(row.state, PublicationState::Pending);
+}
+
+#[test]
+fn a_duplicate_applied_receipt_on_the_delivered_row_is_idempotent() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-18");
+    grant_comment_write(&store);
+
+    // The retired-vehicle repair resolves the row `delivered`; the
+    // intent stays `Retired`, so a second identical `applied` receipt
+    // re-enters the ledger hook — it must not re-sequence the row or
+    // append a second `delivered` decision.
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let stale = publications(&store, &work).remove(0);
+    let vehicle = stale.action_id.clone().unwrap();
+    observe_head(&store, &work, "head-2");
+    seal_review(&store, &work, "head-2", &[]);
+    deliver(
+        &store,
+        &work,
+        &vehicle,
+        &change(),
+        &rev("head-1"),
+        &stale.marker,
+        &stale.body,
+    );
+    let delivered = publications(&store, &work)
+        .into_iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(delivered.state, PublicationState::Delivered);
+    let delivered_seq = delivered.delivered_seq.unwrap();
+    let decisions_before = decisions(&store, &delivered.publication_id);
+
+    deliver(
+        &store,
+        &work,
+        &vehicle,
+        &change(),
+        &rev("head-1"),
+        &stale.marker,
+        &stale.body,
+    );
+
+    let row = publications(&store, &work)
+        .into_iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(row.state, PublicationState::Delivered);
+    assert_eq!(row.delivered_seq, Some(delivered_seq));
+    assert_eq!(decisions(&store, &row.publication_id), decisions_before);
+}
+
+#[test]
+fn a_still_unavailable_vehicle_appends_the_decision_once_per_unbroken_run() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-19");
+    // No capability report: `comment_write` is unconfirmed, so every
+    // mint attempt refuses — the pass would otherwise grow the
+    // append-only decision ledger with the tick rate.
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.state, PublicationState::Pending);
+    assert!(row.action_id.is_none());
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+
+    assert_eq!(service(&store, None), 0);
+    assert_eq!(service(&store, None), 0);
+
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+}
+
+#[test]
+fn a_retryable_pending_obligation_holds_the_terminal_settle() {
+    let store = store();
+    let mut cfg = config();
+    cfg.budget.max_invocations = 1;
+    let (work, execution) = submit_with(&store, &cfg, "pub-20");
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    let vehicle = row.action_id.clone().unwrap();
+    fail_delivery(&store, &work, &vehicle, "boom");
+
+    // The freed row leaves no live intent to count, but the obligation
+    // itself still owes a write the Work's live Execution can carry:
+    // the terminal settle must defer until it resolves, exactly as if
+    // the vehicle were still outstanding.
+    force_state(&store, &execution, ExecutionState::Paused);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution.clone(),
+            })
+        })
+        .unwrap();
+    let work_version = store
+        .transact(|tx| Ok(tx.work(&work)?.unwrap().version))
+        .unwrap();
+    let resume = CommandRequest {
+        actor: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        origin: Origin("cli".into()),
+        idempotency_key: "pub-20-resume-1".into(),
+        body: CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id: work.clone(),
+            expected_work_version: work_version,
+            execution_id: execution.clone(),
+        },
+    };
+    let decision = handle_command(&store, &cfg, &resume, NOW).unwrap();
+    assert!(
+        matches!(
+            decision,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                ..
+            }
+        ),
+        "the retryable obligation defers the terminal settle: {decision:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == execution && d.reason == "outbox_reconciliation")
+    );
+
+    // The service pass re-mints under the still-live Execution; once
+    // the artifact is delivered the obligation no longer defers.
+    assert_eq!(service(&store, None), 1);
+    let row = publications(&store, &work).remove(0);
+    let new_vehicle = row.action_id.clone().expect("re-issued vehicle");
+    deliver(
+        &store,
+        &work,
+        &new_vehicle,
+        &change(),
+        &rev("head-1"),
+        &row.marker,
+        &row.body,
+    );
+    // The same seal minted the #334 signal obligations — their
+    // outstanding vehicles hold the settle the same way the
+    // publication's did, so deliver them too before the settle can
+    // proceed.
+    for signal in store
+        .transact(|tx| tx.signals_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.state == workloop_core::signal::SignalStatus::Pending)
+    {
+        deliver(
+            &store,
+            &work,
+            signal.action_id.as_deref().expect("signal vehicle"),
+            &signal.change,
+            &signal.head,
+            &signal.marker,
+            &signal.body,
+        );
+    }
+    let work_version = store
+        .transact(|tx| Ok(tx.work(&work)?.unwrap().version))
+        .unwrap();
+    let resume = CommandRequest {
+        actor: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        origin: Origin("cli".into()),
+        idempotency_key: "pub-20-resume-2".into(),
+        body: CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id: work.clone(),
+            expected_work_version: work_version,
+            execution_id: execution.clone(),
+        },
+    };
+    let decision = handle_command(&store, &cfg, &resume, NOW).unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "a delivered obligation releases the settle: {decision:?}"
+    );
+    let execution_state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_eq!(execution_state, ExecutionState::Failed);
+}
+
+#[test]
+fn supersede_keeps_an_unknown_vehicle_reconcilable() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-21");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let stale = publications(&store, &work).remove(0);
+    let vehicle = stale.action_id.clone().unwrap();
+
+    // `unknown` is a write that may already have landed: supersede
+    // closes the obligation but must not tombstone the intent —
+    // lifecycle.md rule 6 keeps it reconcilable, same as
+    // `retire_pending_intent_effects` on terminal settle.
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: vehicle.clone(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Unknown {
+                reason: "transport lost".into(),
+            },
+            effects: vec![],
+        },
+    );
+    observe_head(&store, &work, "head-2");
+    seal_review(&store, &work, "head-2", &[]);
+
+    let row = publications(&store, &work)
+        .into_iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(row.state, PublicationState::Superseded);
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == vehicle))
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(intent.status, HostActionStatus::Unknown { .. }),
+        "an unknown write stays reconcilable, never retired: {:?}",
+        intent.status
+    );
+
+    // The comment may indeed have landed — its reconciled `applied`
+    // receipt resolves the superseded row `delivered`.
+    deliver(
+        &store,
+        &work,
+        &vehicle,
+        &change(),
+        &rev("head-1"),
+        &stale.marker,
+        &stale.body,
+    );
+    let row = publications(&store, &work)
+        .into_iter()
+        .find(|r| r.publication_id == stale.publication_id)
+        .unwrap();
+    assert_eq!(row.state, PublicationState::Delivered);
+}
+
+#[test]
+fn a_verdict_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-22");
+    grant_comment_write(&store);
+
+    // The webhook path seals the new commit's round before the pull
+    // read lands its `ChangeHead` — the newest recorded head is still
+    // head-1 when head-2's verdict commits. Mere inequality must not
+    // mark the verdict stale: it is the freshest head claim, and its
+    // vehicle's `expected_head` guard arbitrates at post time (#312
+    // shadow review).
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let older = publications(&store, &work).remove(0);
+
+    seal_review(&store, &work, "head-2", &[]);
+
+    let rows = publications(&store, &work);
+    let ahead = rows.iter().find(|r| r.head == rev("head-2")).unwrap();
+    assert_eq!(ahead.state, PublicationState::Pending);
+    assert!(
+        ahead.action_id.is_some(),
+        "a verdict ahead of the evidence keeps its vehicle"
+    );
+    // head-1's obligation is unproven too — nothing yet says the head
+    // moved past it — so the commit retires neither row.
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.publication_id == older.publication_id)
+            .unwrap()
+            .state,
+        PublicationState::Pending
+    );
+
+    // The vehicle's head guard refusing is what an actual move looks
+    // like; once the pull read lands the head-2 `ChangeHead` the
+    // evidence proves head-1 moved-past and the pass closes the row.
+    fail_delivery(
+        &store,
+        &work,
+        older.action_id.as_deref().unwrap(),
+        "head moved",
+    );
+    observe_head(&store, &work, "head-2");
+    let mut clock = || NOW;
+    let report = workloop_core::publication::service_review_publications(
+        &store,
+        &config(),
+        NOW,
+        &mut clock,
+        None,
+        Some(&work),
+    )
+    .unwrap();
+    assert_eq!(report.superseded, 1);
+
+    let rows = publications(&store, &work);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.publication_id == older.publication_id)
+            .unwrap()
+            .state,
+        PublicationState::Superseded
+    );
+    let ahead = rows.iter().find(|r| r.head == rev("head-2")).unwrap();
+    assert_eq!(ahead.state, PublicationState::Pending);
+    assert!(ahead.action_id.is_some());
+}

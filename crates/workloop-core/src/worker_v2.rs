@@ -738,7 +738,8 @@ pub struct FailedEvidenceBody {
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`fail`, `inconclusive`, ...).
+    /// The recorded outcome token (`fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`, ...).
     pub result: String,
     /// The bounded captured output tail, verbatim.
     pub output: String,
@@ -797,7 +798,8 @@ pub struct VerificationEvidenceBody {
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`pass`, `fail`, `inconclusive`).
+    /// The recorded outcome token (`pass`, `fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`; #854).
     pub result: String,
     /// A bounded tail of the recorded output — the captured tail is
     /// itself bounded, and the end is where a run's verdict summary
@@ -933,11 +935,18 @@ pub enum DispatchRefusal {
     /// this `request_id` (#379): an unavailable endpoint is never a
     /// silent local re-dispatch under the same request identity.
     PlacementUnavailable { detail: String },
+    /// The reviewer identity's required permission set could not be
+    /// confirmed on the bound repository before a Review launch
+    /// (#321): the bound credential lacks a grant the review lane
+    /// needs, or the probe could not prove it. `capability` names the
+    /// first unconfirmed permission; the launch never happens.
+    ReviewerPermissionUnavailable { capability: String },
 }
 
 impl DispatchRefusal {
-    /// The `request.*` reason code the `dispatch_refused` fact and any
-    /// retained diagnostic carry.
+    /// The reason code the `dispatch_refused` fact and any retained
+    /// diagnostic carry — `request.*` for request-integrity refusals,
+    /// the named lane class for identity/permission refusals (#321).
     pub fn code(&self) -> &'static str {
         match self {
             Self::SnapshotMissing { .. } => "request.snapshot_missing",
@@ -959,11 +968,12 @@ impl DispatchRefusal {
             Self::BodyCorrupt { .. } => "request.body_corrupt",
             Self::RequestInvalid { .. } => "request.invalid",
             Self::PlacementUnavailable { .. } => "request.placement_unavailable",
+            Self::ReviewerPermissionUnavailable { .. } => "reviewer_permission_unavailable",
         }
     }
 
     /// The detail half of the refusal — provider/store prose that
-    /// never enters the closed `request.*` code.
+    /// never enters the typed refusal code.
     pub fn detail(&self) -> &str {
         match self {
             Self::SnapshotMissing { detail }
@@ -985,6 +995,7 @@ impl DispatchRefusal {
             | Self::BodyCorrupt { detail }
             | Self::RequestInvalid { detail }
             | Self::PlacementUnavailable { detail } => detail.as_str(),
+            Self::ReviewerPermissionUnavailable { capability } => capability.as_str(),
         }
     }
 }
@@ -1557,18 +1568,62 @@ impl WorkerReportStatus {
                 "max_turns_reached",
                 "output_limit_reached",
             ],
-            Self::Failed => &["invalid_request", "unsupported_role", "internal_error"],
+            Self::Failed => &[
+                "invalid_request",
+                "unsupported_role",
+                "internal_error",
+                "commit_screen_refused",
+            ],
         };
         allowed.contains(&code)
     }
 }
 
 /// The report's typed failure reason — provider prose stays in the
-/// bounded `runtime.log`, never here.
+/// bounded `runtime.log`, never here. `refusal` is the structured
+/// evidence a `commit_screen_refused` verdict carries (#780,
+/// coding-worker #560): it is optional, and every member is optional
+/// too — a worker may refuse with no attributable coordinates at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportReason {
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<ReportRefusal>,
+}
+
+/// The bounded evidence under `reason.refusal` on a
+/// `commit_screen_refused` report. Every member is Worker-claimed
+/// metadata about the custody screen's refusal: the closed
+/// `pattern_class` labels that fired — never the matched bytes — the
+/// flagged introduced-line coordinates, and the marked sentinel shape
+/// the literals rename to (`sentinel_form` absent when no rename can
+/// fix the flagged bytes, e.g. a binary blob). The supervisor forwards
+/// this — bounded, coordinates and classes only — into the retried
+/// producing request's context (§6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportRefusal {
+    #[serde(default)]
+    pub pattern_classes: Vec<String>,
+    #[serde(default)]
+    pub locations: Vec<RefusalLocation>,
+    #[serde(default)]
+    pub sentinel_form: Option<String>,
+}
+
+/// One flagged introduced line: the closed `pattern_class` that fired
+/// and the workspace coordinate it fired on. `file`/`line` are absent
+/// where the match is unattributed; `line` is absent for a binary
+/// blob that has no line coordinate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefusalLocation {
+    pub pattern_class: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: Option<u64>,
 }
 
 /// One declared check the Worker claims to have run. A claim only — a
@@ -1844,6 +1899,11 @@ pub fn classify_report(
     // claim arrays share the one reported-member bound.
     if report.findings.len() > MAX_REPORT_MEMBERS
         || report.invariant_items.len() > MAX_REPORT_MEMBERS
+        || report
+            .reason
+            .refusal
+            .as_ref()
+            .is_some_and(|r| r.locations.len() > MAX_REPORT_MEMBERS)
     {
         return invalid(vec!["report.oversize".into()]);
     }
@@ -1991,6 +2051,93 @@ pub const MAX_MEMBER_TAG: usize = 256;
 /// Upper bound on `refs` entries one invariant item may cite.
 pub const MAX_MEMBER_REFS: usize = 16;
 
+/// The marked `constraints` entry a retried producing request carries
+/// after a `commit_screen_refused` report (#780): the request-side
+/// carrier the worker contract's "a subsequent Invocation carrying
+/// this evidence as context" names. It rides `constraints` — the same
+/// member the operator resume note uses — because the task member
+/// sets are closed and the entry renders into the retained goal body,
+/// so every worker that already renders constraints receives it with
+/// no schema amendment.
+pub const REFUSAL_CONSTRAINT_PREFIX: &str = "commit-screen-refusal:";
+/// Locations the forwarded entry enumerates before collapsing to a
+/// `+N more` tail — the issue's "cap locations" bound.
+pub const MAX_REFUSAL_FORWARDED_LOCATIONS: usize = 16;
+/// Pattern-class labels the forwarded entry enumerates.
+pub const MAX_REFUSAL_FORWARDED_CLASSES: usize = 16;
+/// Hard byte bound on the whole rendered entry — a defense-in-depth
+/// cap behind the per-member and per-location bounds.
+pub const MAX_REFUSAL_CONSTRAINT_BYTES: usize = 2048;
+
+impl ReportRefusal {
+    /// Render the bounded `constraints` evidence a retrying request
+    /// carries. Coordinates and closed class labels only — the
+    /// contract never carries matched bytes. Strings are capped per
+    /// member, locations and classes at the forward bounds, and the
+    /// assembled entry at [`MAX_REFUSAL_CONSTRAINT_BYTES`].
+    pub fn constraint_entry(&self) -> String {
+        let bounded = |s: &str| -> String { s.chars().take(MAX_MEMBER_KEY).collect() };
+        let mut entry = format!(
+            "{REFUSAL_CONSTRAINT_PREFIX} the previous attempt's managed commit was refused — \
+             the staged diff carried credential-shaped literals."
+        );
+        match &self.sentinel_form {
+            Some(form) => entry.push_str(&format!(
+                " rename each flagged literal to its sentinel form `{}` before re-committing.",
+                bounded(form)
+            )),
+            None => entry.push_str(
+                " no sentinel rename applies; the flagged bytes must be removed or rewritten \
+                 before re-committing.",
+            ),
+        }
+        if !self.pattern_classes.is_empty() {
+            let classes: Vec<String> = self
+                .pattern_classes
+                .iter()
+                .take(MAX_REFUSAL_FORWARDED_CLASSES)
+                .map(|c| bounded(c))
+                .collect();
+            entry.push_str(&format!(" pattern classes: {}", classes.join(", ")));
+            let extra = self.pattern_classes.len() - classes.len();
+            if extra > 0 {
+                entry.push_str(&format!(" (+{extra} more)"));
+            }
+            entry.push('.');
+        }
+        if !self.locations.is_empty() {
+            let rendered: Vec<String> = self
+                .locations
+                .iter()
+                .take(MAX_REFUSAL_FORWARDED_LOCATIONS)
+                .map(|l| match (&l.file, l.line) {
+                    (Some(file), Some(line)) => {
+                        format!("{}@{}:{line}", bounded(&l.pattern_class), bounded(file))
+                    }
+                    (Some(file), None) => {
+                        format!("{}@{}", bounded(&l.pattern_class), bounded(file))
+                    }
+                    (None, _) => format!("{} (unattributed)", bounded(&l.pattern_class)),
+                })
+                .collect();
+            entry.push_str(&format!(" flagged: {}", rendered.join(", ")));
+            let extra = self.locations.len() - rendered.len();
+            if extra > 0 {
+                entry.push_str(&format!(" (+{extra} more)"));
+            }
+            entry.push('.');
+        }
+        if entry.len() > MAX_REFUSAL_CONSTRAINT_BYTES {
+            let mut cut = MAX_REFUSAL_CONSTRAINT_BYTES;
+            while !entry.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            entry.truncate(cut);
+        }
+        entry
+    }
+}
+
 /// One `findings[]` member — a review-finding claim bound to the exact
 /// review source the request materialized. `key` is the source-stable
 /// identity the sealed round's `source_key` carries; `summary` is the
@@ -2007,6 +2154,14 @@ pub struct ReportFinding {
     pub position: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// The producer's own decidability claim (#787): `finding` marks the
+    /// member producer-confirmed actionable, `inconclusive` reserves it
+    /// for human judgment. Absent is a non-claim — the closed enum
+    /// refuses any other spelling at member parse. The member is omitted
+    /// on serialization so `member_claim_digest` keeps pre-#787 digests
+    /// for members that carry no claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<crate::domain::FindingDecidability>,
 }
 
 impl ReportFinding {
@@ -3387,5 +3542,295 @@ mod tests {
             }
             other => panic!("expected invalid, got {other:?}"),
         }
+    }
+
+    /// #780: the managed-commit custody refusal is a `failed` report
+    /// carrying bounded `reason.refusal` evidence — closed
+    /// pattern-class labels, flagged introduced-line coordinates, and
+    /// the marked sentinel shape the literals rename to. The matched
+    /// bytes themselves never cross the wire.
+    #[test]
+    fn a_commit_screen_refused_report_classifies_failure_with_its_evidence() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["status"] = serde_json::Value::String("failed".into());
+        value["reason"] = serde_json::json!({
+            "code": "commit_screen_refused",
+            "refusal": {
+                "pattern_classes": ["private_key_block", "token_assignment"],
+                "locations": [
+                    {"pattern_class": "private_key_block", "file": "src/keys.rs", "line": 41},
+                    {"pattern_class": "token_assignment"}
+                ],
+                "sentinel_form": "sk-ant-sentinel-<label>"
+            }
+        });
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+        assert_eq!(
+            classified.classification,
+            ReportClassification::Failure {
+                code: "commit_screen_refused".into()
+            }
+        );
+        let refusal = classified
+            .report
+            .expect("the refused report parses")
+            .reason
+            .refusal
+            .expect("the refusal evidence parses");
+        assert_eq!(
+            refusal.pattern_classes,
+            ["private_key_block", "token_assignment"]
+        );
+        assert_eq!(refusal.locations.len(), 2);
+        assert_eq!(refusal.locations[0].file.as_deref(), Some("src/keys.rs"));
+        assert_eq!(refusal.locations[0].line, Some(41));
+        assert!(refusal.locations[1].file.is_none() && refusal.locations[1].line.is_none());
+        assert_eq!(
+            refusal.sentinel_form.as_deref(),
+            Some("sk-ant-sentinel-<label>")
+        );
+    }
+
+    /// Tolerant evidence parsing (#780): the refusal fires before any
+    /// coordinate attribution is owed — `reason.refusal` absent or
+    /// empty still classifies `Failure`, and the retry receives the
+    /// bare marker.
+    #[test]
+    fn a_commit_screen_refused_report_needs_no_refusal_evidence() {
+        for reason in [
+            serde_json::json!({"code": "commit_screen_refused"}),
+            serde_json::json!({"code": "commit_screen_refused", "refusal": {}}),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+            value["status"] = serde_json::Value::String("failed".into());
+            value["reason"] = reason;
+            value["report_digest"] =
+                serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+            let raw = canonical_json(&value);
+            let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+            assert_eq!(
+                classified.classification,
+                ReportClassification::Failure {
+                    code: "commit_screen_refused".into()
+                },
+                "{raw:?}"
+            );
+            let empty = classified
+                .report
+                .expect("the refused report parses")
+                .reason
+                .refusal
+                .is_none_or(|r| {
+                    r.pattern_classes.is_empty()
+                        && r.locations.is_empty()
+                        && r.sentinel_form.is_none()
+                });
+            assert!(empty, "no attributable coordinates carried: {raw:?}");
+        }
+    }
+
+    /// The evidence member set is closed like every other envelope
+    /// member: an unknown field inside `refusal` — or a member shaped
+    /// to smuggle the matched literal — rejects as an unknown field,
+    /// never a tolerated extra.
+    #[test]
+    fn a_refusal_with_an_unknown_member_is_invalid() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["status"] = serde_json::Value::String("failed".into());
+        value["reason"] = serde_json::json!({
+            "code": "commit_screen_refused",
+            "refusal": {"matched_bytes": "sk-ant-03AAA6YQFSIBZ2F6TEAA", "pattern_classes": []}
+        });
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+        match classified.classification {
+            ReportClassification::Invalid { reasons } => {
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|r| r.starts_with("report.unknown_field")),
+                    "{reasons:?}"
+                )
+            }
+            other => panic!("expected invalid, got {other:?}"),
+        }
+    }
+
+    /// The refusal code is a `failed`-status reason only — under any
+    /// other status the envelope is malformed, not a different
+    /// classification.
+    #[test]
+    fn commit_screen_refused_is_only_a_failed_reason() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["reason"] = serde_json::json!({"code": "commit_screen_refused"});
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+        match classified.classification {
+            ReportClassification::Invalid { reasons } => {
+                assert!(
+                    reasons.iter().any(|r| r.starts_with("report.malformed")),
+                    "{reasons:?}"
+                )
+            }
+            other => panic!("expected invalid, got {other:?}"),
+        }
+    }
+
+    /// A flagged-coordinate flood inside the byte budget hits the same
+    /// ingestion member ceiling as the claim arrays — `report.oversize`,
+    /// never the forward path.
+    #[test]
+    fn an_oversize_refusal_location_list_is_report_oversize() {
+        let mut value: serde_json::Value = serde_json::from_str(DOC_REPORT).unwrap();
+        value["status"] = serde_json::Value::String("failed".into());
+        let locations: Vec<serde_json::Value> = (0..=MAX_REPORT_MEMBERS)
+            .map(|i| serde_json::json!({"pattern_class": "token_assignment", "file": format!("f{i}.rs")}))
+            .collect();
+        value["reason"] = serde_json::json!({
+            "code": "commit_screen_refused",
+            "refusal": {"locations": locations}
+        });
+        value["report_digest"] =
+            serde_json::Value::String(report_v2_digest(&report_canonical_body(&value)));
+        let raw = canonical_json(&value);
+        let classified = classify_report(&raw, &doc_binding(), 1_048_576);
+        assert_eq!(
+            classified.classification,
+            ReportClassification::Invalid {
+                reasons: vec!["report.oversize".into()]
+            }
+        );
+        assert!(classified.report.is_none());
+    }
+
+    /// The forwarded `constraints` entry stays bounded however large
+    /// the worker's evidence grows: locations and classes collapse to
+    /// a `+N more` tail past the forward caps, and the assembled entry
+    /// holds the hard byte bound.
+    #[test]
+    fn the_forwarded_refusal_entry_is_bounded() {
+        let refusal = ReportRefusal {
+            pattern_classes: (0..40).map(|i| format!("class-{i}")).collect(),
+            locations: (0..40)
+                .map(|i| RefusalLocation {
+                    pattern_class: format!("cls-{i}"),
+                    file: Some(format!("src/f{i}.rs")),
+                    line: Some(i as u64),
+                })
+                .collect(),
+            sentinel_form: Some("sk-ant-sentinel-<label>".into()),
+        };
+        let entry = refusal.constraint_entry();
+        assert!(entry.starts_with(REFUSAL_CONSTRAINT_PREFIX));
+        assert!(entry.len() <= MAX_REFUSAL_CONSTRAINT_BYTES);
+        assert!(
+            entry.contains("(+24 more)"),
+            "the flood collapses to the counted tail: {entry}"
+        );
+        assert!(entry.contains("sk-ant-sentinel-<label>"));
+    }
+
+    /// A refusal carrying no coordinates — a blob whose rename cannot
+    /// fix it — names the remove/rewrite path, never an invented
+    /// sentinel.
+    #[test]
+    fn a_refusal_without_coordinates_names_the_remove_path() {
+        let entry = ReportRefusal {
+            pattern_classes: vec![],
+            locations: vec![],
+            sentinel_form: None,
+        }
+        .constraint_entry();
+        assert!(entry.starts_with(REFUSAL_CONSTRAINT_PREFIX));
+        assert!(entry.contains("no sentinel rename applies"), "{entry}");
+        assert!(entry.len() <= MAX_REFUSAL_CONSTRAINT_BYTES);
+    }
+
+    /// #787: `disposition` is a closed enum — only `finding` /
+    /// `inconclusive` parse; any other spelling, case, or a
+    /// non-string value makes the member malformed evidence (the
+    /// round then seals `partial`, never `complete`). An absent claim
+    /// is a non-claim, not a refusal.
+    #[test]
+    fn finding_member_disposition_is_closed() {
+        let member = |disposition: serde_json::Value| {
+            serde_json::json!({
+                "key": "f1",
+                "summary": "a finding",
+                "disposition": disposition,
+            })
+        };
+        assert_eq!(
+            ReportFinding::parse_member(&member(serde_json::json!("finding")))
+                .unwrap()
+                .disposition,
+            Some(crate::domain::FindingDecidability::Finding)
+        );
+        assert_eq!(
+            ReportFinding::parse_member(&member(serde_json::json!("inconclusive")))
+                .unwrap()
+                .disposition,
+            Some(crate::domain::FindingDecidability::Inconclusive)
+        );
+        for bad in [
+            serde_json::json!("bogus"),
+            serde_json::json!("Finding"),
+            serde_json::json!("fix"),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["finding"]),
+        ] {
+            assert!(
+                ReportFinding::parse_member(&member(bad.clone())).is_err(),
+                "out-of-vocabulary disposition {bad} must fail member parse"
+            );
+        }
+        assert_eq!(
+            ReportFinding::parse_member(&serde_json::json!({
+                "key": "f1",
+                "summary": "a finding",
+            }))
+            .unwrap()
+            .disposition,
+            None,
+            "absent is a non-claim, not a refusal"
+        );
+    }
+
+    /// #787: an absent disposition must not serialize back as
+    /// `"disposition":null` — `member_claim_digest` hashes the
+    /// serialized member, so emitting the member would change the
+    /// recorded identity of every finding sealed before the field
+    /// existed.
+    #[test]
+    fn finding_member_absent_disposition_keeps_its_digest() {
+        let member = ReportFinding::parse_member(&serde_json::json!({
+            "key": "f1",
+            "summary": "a finding",
+        }))
+        .unwrap();
+        let value = serde_json::to_value(&member).unwrap();
+        assert!(
+            !value.as_object().unwrap().contains_key("disposition"),
+            "absent disposition must omit the member, got {value}"
+        );
+        let marked = ReportFinding::parse_member(&serde_json::json!({
+            "key": "f1",
+            "summary": "a finding",
+            "disposition": "finding",
+        }))
+        .unwrap();
+        assert_ne!(
+            member_claim_digest(&member),
+            member_claim_digest(&marked),
+            "a marked member must digest differently than an unmarked one"
+        );
     }
 }

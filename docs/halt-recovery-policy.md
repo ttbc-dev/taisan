@@ -109,7 +109,7 @@ permission.
 
 | # | Halt class | Definition | Recorded cases | Current public recovery surface |
 | --- | --- | --- | --- | --- |
-| H1 | Stale evidence / markers | A durable park, wait, deferral, or failure marker recorded against a superseded or resolved condition that continues to suppress selection | Terminal/archived retry-successor counted equivalent-active; stale `last_failure_error` parking ready work; source-gate false `changed` hold on `updated_at` churn (#703, fixed); deferred review arms past revisit (review-arming D4); capability ledger poisoned under scoped passes (#454); intake items consumed without a begin marker (#326) | `resume`, `release-judgment`; `acknowledge` clears the Attention signal only — never a resolution; operator release per #326; `recovery_intents` revisit |
+| H1 | Stale evidence / markers | A durable park, wait, deferral, or failure marker recorded against a superseded or resolved condition that continues to suppress selection | Terminal/archived retry-successor counted equivalent-active; stale `last_failure_error` parking ready work; source-gate false `changed` hold on `updated_at` churn (#703, fixed); deferred review arms past revisit (review-arming D4); capability ledger poisoned under scoped passes (#454); intake items consumed without a begin marker (#326 — stalled runs and claims are revalidated at the gates and a recorded run is operator-releasable; a held lease with no run row under a live owner has no operator verb — it releases on thread finish, dead-owner reclaim, or restart) | `resume`, `release-judgment`; `acknowledge` clears the Attention signal only — never a resolution; operator release per #326 (run markers under proven-gone owners only); `recovery_intents` revisit |
 | H2 | Review / fix failure | The bounded correction or review lane fails or exhausts its account: equivalent failures, invocation failures, review-round exhaustion | Judge crash terminalizing a review; deterministic credential failure looping as generic failure; thread-resolve permission gap blocking post-push processing (#320 motivation); deterministically-refused reviews burning the round budget (pre-#706, fixed) | `retry`, `resume`, `judge-findings`, `release-judgment`, `cancel`; equivalent-failure suppression and human handoff at `recovery.equivalent_failure_limit` |
 | H3 | Environment / provider error | Worker, runtime, provider, or transport failures distinct from the Work's semantic state | `unavailable`/`provider_unavailable` invocation result at exit 0 terminalizing the invariant lane (#456); non-transport publish refusals consuming the transport budget (#455); adapter errors flattened so non-retryable provider errors reach the retry classifier (#320) | `retry`, `resume`; transient requeue through `recovery_intents` under `recovery.transport.*` bounds |
 | H4 | Resource / auth condition | Capacity, cumulative budget, credential, or permission preconditions unmet | `automatic_time_exhausted` terminal with no in-band answer until #709 shipped `extend-budget` — `retry` still mints instantly-failing executions while the recorded ceiling stands; `fix_budget_exhausted` pause with no in-band answer until #769 shipped `extend-fix-budget` — `resume` re-paused on the unchanged bound; absolute `runtime_limit_seconds` killing paused executions awaiting decision (#710, fixed); `transport_exhausted` with no release (#455); credential-denial scoped park (#320); intake failing closed on an unusable emitted id (#468) | `extend-budget` widens the recorded `automatic_time_limit_seconds` and `extend-fix-budget` the recorded `max_fix_invocations` — additive, actor/old/new/rationale recorded; `resume`/`retry` after recorded operator repair; `release-resources` for external claims; **no** automatic budget extension, reset, or credential renewal |
@@ -607,7 +607,18 @@ the same path to the Work-wide fix-invocation bound, shipping
   bound. A paused Execution's decision window is defined by which
   component the bound measures; an absolute lifetime bound is only
   legitimate as a deliberate, documented operator choice carrying
-  escalating expiry attention — never a silent default.
+  escalating expiry attention — never a silent default. The
+  execution-less interval after a Work's last nonterminal Execution
+  settles terminal — when no queued/live Execution and no open review
+  arm can still mint a successor — is durably classified
+  human-decision waiting from the terminal commit onward (#831): only
+  a human Command or a fresh external event can advance the Work, so
+  the wait stops accruing against the automatic-time bound. The open
+  span folds into the recorded human-wait total and clears when the
+  wait ends: at the next Execution's mint, earlier if a linked review
+  arm opens and hands the wait back to the machinery
+  (`arm_review_tx`/gate `close_wait`), or at a settle re-check
+  (`settle_wait`), whichever comes first.
 - Budget expansion travels the existing explicitly-authorized
   Work-policy-change path: a recorded operator decision naming the
   actor, old and new limits, and rationale, preserving consumed

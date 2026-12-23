@@ -137,6 +137,15 @@ yet" answer the live host gave. An unmatched request is refused with a
 diagnostic and dead proxy values (`HTTP(S)_PROXY=127.0.0.1:0`) fail
 closed anything that escapes the replay socket.
 
+Two affordances cover write payloads a fixture cannot pre-render —
+e.g. a comment body carrying a run-computed marker hash: a recorded
+request `"body": {"*": true}` matches any request body for that
+(method, target), and `{request_body}` inside a recorded response
+string echoes the request body's `body` member back, so the adapter's
+payload digest reconciles the write as its own. An entry whose echo
+cannot resolve — a request without a `body` member — is skipped like
+an unresolvable `{token}`.
+
 Request *headers* are deliberately neither recorded nor matched.
 `Accept` and `X-GitHub-Api-Version` are client-version decoration gh
 sets uniformly on every call — they carry no per-request semantics, so

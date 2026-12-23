@@ -1,0 +1,1384 @@
+//! The review-verdict publication ledger (#312,
+//! `docs/review-publication.md`): every terminal review verdict
+//! commits a durable publication obligation in the same transaction
+//! as the verdict itself — a sealed complete round's pass or findings
+//! ([`crate::work`]'s `seal_round`), or the review lane's terminal
+//! failure classes (`park_review_failure`,
+//! `collection_limit_exceeded`). The ledger row outlives the outbox
+//! intent that is its current delivery vehicle: `pending` until a
+//! matching applied receipt lands, `delivered` on that receipt, and
+//! `superseded` when a newer head's verdict — or a head move that
+//! makes the artifact un-postable under the intent's head guard —
+//! retires it. A failed vehicle never fails the run: the row stays
+//! `pending` and the bounded service pass re-mints a vehicle under
+//! the next live Execution.
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{
+    EventSequence, Execution, FindingOccurrence, Work, WorkId, canonical_json, sha256_hex,
+};
+use crate::identity::{
+    ActorRole, ChangeRequestRef, CommitRevision, DiffTarget, HostCapability, RepositoryRef,
+};
+use crate::observation::{HostActionStatus, ObservationFact};
+use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
+use crate::text::forges_line_shape;
+use crate::work::WorkloopConfig;
+
+/// The verdict class an obligation publishes. The stored tag is the
+/// closed vocabulary; the artifact's rendered line adds the finding
+/// count (`pass (no findings)` / `findings: N` / `inconclusive`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationVerdict {
+    Pass,
+    Findings,
+    Inconclusive,
+}
+
+impl PublicationVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Findings => "findings",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    /// The verdict spelling the artifact body carries (#312: the
+    /// artifact distinguishes `pass (no findings)`, `findings: N`,
+    /// and `inconclusive`).
+    pub fn rendered(&self, findings_count: u32) -> String {
+        match self {
+            Self::Pass => "pass (no findings)".to_string(),
+            Self::Findings => format!("findings: {findings_count}"),
+            Self::Inconclusive => "inconclusive".to_string(),
+        }
+    }
+}
+
+/// Delivery state of one obligation. `pending` is the only open
+/// state: a `delivered` artifact landed and a `superseded` row can
+/// never land — both terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationState {
+    Pending,
+    Delivered,
+    Superseded,
+}
+
+impl PublicationState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
+/// One durable publication obligation — one row per
+/// `(repository, change_request, head, verdict, findings_count)`,
+/// enforced by the `one_publication_per_verdict` unique index.
+/// `recorded_seq` doubles as the row's optimistic version, the same
+/// contract `review_arms` follows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewPublication {
+    pub publication_id: String,
+    pub work_id: WorkId,
+    pub repository: RepositoryRef,
+    pub change_request: String,
+    /// The full change ref the artifact targets.
+    pub change: ChangeRequestRef,
+    /// The head the verdict examined — the artifact's `expected_head`
+    /// guard and its stated subject.
+    pub head: CommitRevision,
+    pub verdict: PublicationVerdict,
+    pub findings_count: u32,
+    /// Run identity: the Execution whose verdict this publishes.
+    pub run_id: String,
+    /// The sealed round a pass/findings verdict came from.
+    pub round_id: Option<String>,
+    /// The idempotency marker the artifact carries — unique per
+    /// obligation, so the reconcile scan can only ever adopt this
+    /// row's own comment.
+    pub marker: String,
+    /// The exact artifact body the vehicle posts.
+    pub body: String,
+    /// The current delivery vehicle's action id; `None` between
+    /// vehicles.
+    pub action_id: Option<String>,
+    pub state: PublicationState,
+    /// Delivery vehicles minted for this obligation, counting the
+    /// commit-time mint — the bounded re-issue budget debits here.
+    pub attempts: u32,
+    /// The most recent vehicle's recorded failure, for the queryable
+    /// pending row.
+    pub last_failure: Option<String>,
+    pub recorded_seq: EventSequence,
+    pub delivered_seq: Option<EventSequence>,
+}
+
+/// One append-only publication-ledger decision row — the same shape
+/// `review_arm_decisions` carries (`decision`/`reason`/`seq`), without
+/// a producer axis: only the verdict commit and the service pass
+/// write here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationDecision {
+    pub publication_id: String,
+    pub seq: EventSequence,
+    /// `committed` | `vehicle_minted` | `vehicle_unavailable` |
+    /// `delivered` | `delivery_failed` | `superseded` | `reissued` |
+    /// `exhausted`
+    pub decision: String,
+    pub reason: Option<String>,
+}
+
+/// What one bounded publication-service pass decided.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PublicationServiceReport {
+    pub scanned: usize,
+    pub reissued: usize,
+    pub superseded: usize,
+    pub exhausted: usize,
+    pub delivered: usize,
+    pub failed_ids: Vec<String>,
+    /// The deadline cut the scan short — the unvisited tail waits for
+    /// the next pass.
+    pub deferred_scan: bool,
+}
+
+/// The artifact's dedup marker. Unique per obligation, so a retried
+/// vehicle's comment is recognized by the reconcile scan as this
+/// row's own — never a duplicate post and never a foreign comment.
+fn marker_for(publication_id: &str) -> String {
+    format!("wl-review-verdict-{publication_id}")
+}
+
+/// Deterministic obligation identity over the unique key: the same
+/// `(change, head, verdict, findings_count)` recommitted addresses the
+/// same row — the idempotency the acceptance criteria require. The
+/// count rides the key because it rides the artifact: `findings: 1`
+/// and `findings: 2` are different completion artifacts, never the
+/// same obligation.
+fn publication_id(
+    repository: &RepositoryRef,
+    change_request: &str,
+    head: &CommitRevision,
+    verdict: PublicationVerdict,
+    findings_count: u32,
+) -> String {
+    format!(
+        "pub-{}",
+        &sha256_hex(
+            "pub-v1",
+            &canonical_json(&serde_json::json!({
+                "repository": repository,
+                "change_request": change_request,
+                "head": head,
+                "verdict": verdict.as_str(),
+                "findings_count": findings_count,
+            })),
+        )[..16]
+    )
+}
+
+/// Bounds on the findings block the artifact carries (#845): at most
+/// 20 findings listed, each rendered field truncated to 200 chars, and
+/// the whole block capped at 4000 bytes.
+const MAX_LISTED_FINDINGS: usize = 20;
+const MAX_FINDING_FIELD_CHARS: usize = 200;
+const MAX_FINDINGS_BLOCK_BYTES: usize = 4000;
+
+/// Render one finding field as a single plain-text line: control and
+/// format characters (newlines, bidi/invisible controls included)
+/// collapse to spaces; `&`, `<`, `>` are entity-escaped so field text
+/// can emit neither HTML entities nor elements — `<br>` and friends
+/// cannot fabricate rendered line breaks and `<!--`/`-->` cannot spoof
+/// the artifact's own `<!-- wl-review-verdict-... -->` marker envelope;
+/// and the ASCII punctuation GFM turns into inline constructs
+/// (emphasis, code spans, links, images, strikethrough, escape
+/// sequences) is backslash-escaped so markup displays literally instead
+/// of formatting the line.
+///
+/// GitHub's autolinks and mentions match on the *rendered* text, which
+/// escapes cannot defeat — a zero-width space at each trigger point
+/// (`@`+alnum, `#`+digit, `:`+`//`, `www.`/`GH-`+digit case-insensitive)
+/// keeps the
+/// visible text while breaking the pattern, so field text can neither
+/// link to arbitrary URLs/issues nor mention-notify users through the
+/// posted comment.
+fn sanitize_finding_field(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut cleaned = String::with_capacity(value.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if forges_line_shape(ch) {
+            cleaned.push(' ');
+            continue;
+        }
+        match ch {
+            '&' => cleaned.push_str("&amp;"),
+            '<' => cleaned.push_str("&lt;"),
+            '>' => cleaned.push_str("&gt;"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '~' => {
+                cleaned.push('\\');
+                cleaned.push(ch);
+            }
+            '@' if chars.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric()) => {
+                cleaned.push('@');
+                cleaned.push('\u{200B}');
+            }
+            '#' if chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) => {
+                cleaned.push('#');
+                cleaned.push('\u{200B}');
+            }
+            '-' if cleaned
+                .get(cleaned.len().saturating_sub(2)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("gh"))
+                && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                cleaned.push('-');
+                cleaned.push('\u{200B}');
+            }
+            ':' if chars.get(i + 1) == Some(&'/') && chars.get(i + 2) == Some(&'/') => {
+                cleaned.push(':');
+                cleaned.push('\u{200B}');
+            }
+            '.' if cleaned
+                .get(cleaned.len().saturating_sub(3)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("www")) =>
+            {
+                cleaned.push('\u{200B}');
+                cleaned.push('.');
+            }
+            _ => cleaned.push(ch),
+        }
+    }
+    // Collapsed edge characters would leave stray whitespace on the
+    // line — the field contract is a single clean plain-text run.
+    cleaned.trim().to_string()
+}
+
+/// Truncate one field to the per-field char bound, keeping the
+/// ellipsis inside the bound and never splitting a UTF-8 scalar.
+fn truncate_finding_field(value: &str) -> String {
+    let sanitized = sanitize_finding_field(value.trim());
+    if sanitized.chars().count() <= MAX_FINDING_FIELD_CHARS {
+        return sanitized;
+    }
+    let mut out: String = sanitized
+        .chars()
+        .take(MAX_FINDING_FIELD_CHARS - 1)
+        .collect();
+    out.push('…');
+    out
+}
+
+/// One finding line: `- [severity] position: summary`, with explicit
+/// placeholders when a field records no renderable content.
+fn render_finding_line(finding: &FindingOccurrence) -> String {
+    // The placeholder applies to the effective field value — a field
+    // that sanitizes to nothing recorded no renderable content.
+    let field = |value: Option<&str>, placeholder: &str| {
+        value
+            .map(truncate_finding_field)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| placeholder.to_string())
+    };
+    let severity = field(finding.severity.as_deref(), "unspecified");
+    let position = field(finding.position.as_deref(), "(no position)");
+    let summary = field(finding.summary.as_deref(), "(no summary)");
+    // A zero-width space immediately inside the fixed `- [ ]` wrapper
+    // keeps the visible `[severity]` text while guaranteeing no field
+    // value — lone `x`/`X`, `x] foo`, or any other shape — can compose
+    // a GFM task-list marker with the wrapper brackets. A second ZWSP
+    // immediately after the closing `]` keeps `]` separated from the
+    // field-supplied position, so no line can parse as a GFM link
+    // reference definition (`[label]: destination`) or compose a
+    // reference link from the wrapper label.
+    format!("- [\u{200B}{severity}]\u{200B} {position}: {summary}")
+}
+
+fn omission_note(omitted: usize) -> String {
+    format!("\n… and {omitted} more finding(s) (see taisan store)")
+}
+
+/// The bounded findings block for a `findings` verdict: one line per
+/// occurrence in recorded order, deterministically truncated to the
+/// count/char/byte bounds, with an explicit note naming how many
+/// findings the body omits. `None` when there is nothing to list.
+fn findings_block(findings: &[FindingOccurrence]) -> Option<String> {
+    if findings.is_empty() {
+        return None;
+    }
+    let total = findings.len();
+    let mut block = String::from("\nfindings:");
+    let mut listed = 0usize;
+    for finding in findings.iter().take(MAX_LISTED_FINDINGS) {
+        let line = format!("\n{}", render_finding_line(finding));
+        // Reserve the note for every finding still omitted if this
+        // line lands, so the cap holds for the final block including
+        // the note line.
+        let remaining_if_listed = total - (listed + 1);
+        let note_len = if remaining_if_listed > 0 {
+            omission_note(remaining_if_listed).len()
+        } else {
+            0
+        };
+        if block.len() + line.len() + note_len > MAX_FINDINGS_BLOCK_BYTES {
+            break;
+        }
+        block.push_str(&line);
+        listed += 1;
+    }
+    let omitted = total - listed;
+    if omitted > 0 {
+        let note = omission_note(omitted);
+        // The loop's per-line reservation is the exact note length for
+        // the final listed count (remaining_if_listed == total - listed
+        // on the last accepted line), and a break on the first line
+        // leaves only the 11-byte header, so the note always fits under
+        // the current bounds. Keep the listed findings unconditionally:
+        // never discard them to make room for the note.
+        debug_assert!(block.len() + note.len() <= MAX_FINDINGS_BLOCK_BYTES);
+        block.push_str(&note);
+    }
+    Some(block)
+}
+
+/// The artifact body the vehicle posts: head SHA, verdict, and run
+/// identity per the acceptance criteria, plus the bounded findings
+/// block for `findings` verdicts (#845). `pass` and `inconclusive`
+/// bodies carry no findings block.
+fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
+    let mut body = format!(
+        "review verdict: {}\nhead: {}\nrun: {}\nwork: {}",
+        publication.verdict.rendered(publication.findings_count),
+        publication.head,
+        publication.run_id,
+        publication.work_id.0,
+    );
+    if let Some(round_id) = &publication.round_id {
+        body.push_str(&format!("\nround: {round_id}"));
+    }
+    if publication.verdict == PublicationVerdict::Findings
+        && let Some(block) = findings_block(findings)
+    {
+        body.push_str(&block);
+    }
+    body
+}
+
+fn record_decision(
+    tx: &mut dyn TxView,
+    publication_id: &str,
+    decision: &str,
+    reason: Option<String>,
+) -> Result<(), StoreError> {
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertPublicationDecision {
+        decision: PublicationDecision {
+            publication_id: publication_id.to_string(),
+            seq,
+            decision: decision.to_string(),
+            reason,
+        },
+    })
+}
+
+/// Write the publication row; `recorded_seq` doubles as the row's
+/// optimistic version — every write bumps it and the update commits
+/// only against the version the caller read (0 for a row believed
+/// absent).
+fn upsert_publication(
+    tx: &mut dyn TxView,
+    publication: &mut ReviewPublication,
+    expected_seq: EventSequence,
+) -> Result<(), StoreError> {
+    publication.recorded_seq = tx.alloc_seq()?;
+    tx.apply(&Effect::UpsertReviewPublication {
+        publication: publication.clone(),
+        expected_seq,
+    })
+}
+
+/// Mint the delivery vehicle — a `PostComment` intent under the
+/// publication role, head-guarded and carrying the obligation's
+/// marker. Returns the action id, or `None` when the capability
+/// report does not authorize `comment_create` or the binding names no
+/// publication actor — the row stays `pending` vehicle-less and the
+/// service pass re-offers it every pass.
+fn mint_vehicle(
+    tx: &mut dyn TxView,
+    work: &Work,
+    publication: &ReviewPublication,
+    execution: &Execution,
+) -> Result<Option<String>, StoreError> {
+    if work.binding.actor_for(ActorRole::Publication).is_none() {
+        return Ok(None);
+    }
+    crate::work::record_intent(
+        tx,
+        work,
+        ActorRole::Publication,
+        HostAction::PostComment {
+            change: publication.change.clone(),
+            expected_head: publication.head.clone(),
+            marker: publication.marker.clone(),
+            body: publication.body.clone(),
+        },
+        execution,
+    )
+}
+
+/// The newest Execution this Work carries when it can still own a
+/// write — live and granted `host_write`, the vehicle a minted intent
+/// drains under. A read-only Work (the review-arm-adopted kind)
+/// offers no vehicle: its obligation stays `pending`, queryable.
+fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execution>, StoreError> {
+    Ok(tx
+        .executions_for_work(&work.id)?
+        .into_iter()
+        .filter(|e| e.state.is_live() && e.allowed_effects.host_write)
+        .max_by_key(|e| e.ordinal))
+}
+
+/// Commit the durable publication obligation for a terminal review
+/// verdict, in the same transaction that recorded the verdict. This
+/// is the seam every verdict-commit path shares so identical verdicts
+/// earn identical obligations:
+///
+/// - idempotent per `(change, head, verdict, findings_count)` — a
+///   recommitted identical verdict addresses the existing row and
+///   mints nothing;
+/// - the newest verdict supersedes every other still-pending
+///   obligation of the change — a moved head's artifact can never
+///   land (`head_moved`), and a changed verdict on the same head
+///   leaves the older rendering a lie (`verdict_changed`);
+/// - a verdict committed for a head the recorded `ChangeHead`
+///   evidence already moved past commits `superseded` itself — no
+///   doomed vehicle is minted and the current head's own pending
+///   obligation is never retired by a stale verdict;
+/// - the artifact's vehicle mints under the Work's live Execution
+///   when one exists; without one the row stays `pending` for the
+///   service pass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_publication(
+    tx: &mut dyn TxView,
+    work: &Work,
+    target: &DiffTarget,
+    verdict: PublicationVerdict,
+    findings_count: u32,
+    findings: &[FindingOccurrence],
+    run_id: &str,
+    round_id: Option<&str>,
+    execution: Option<&Execution>,
+) -> Result<ReviewPublication, StoreError> {
+    let change_request = target.change.change_request.as_str().to_string();
+    let publication_id = publication_id(
+        &target.change.repository,
+        &change_request,
+        &target.head,
+        verdict,
+        findings_count,
+    );
+    let siblings = tx.publications_for_change(&target.change.repository, &change_request)?;
+    if let Some(existing) = siblings.iter().find(|p| p.publication_id == publication_id) {
+        // The identical verdict is already committed — the artifact's
+        // own idempotency: whatever its delivery state, this commit
+        // mints nothing and supersedes nothing.
+        return Ok(existing.clone());
+    }
+    let execution = match execution {
+        Some(execution) => Some(execution.clone()),
+        None => latest_live_execution(tx, work)?,
+    };
+    let run_id = if run_id.is_empty() {
+        execution
+            .as_ref()
+            .map(|e| e.id.0.clone())
+            .unwrap_or_else(|| work.id.0.clone())
+    } else {
+        run_id.to_string()
+    };
+    // Recorded head evidence proving this verdict's head moved past —
+    // observed current, then observed moved — makes the artifact
+    // un-postable and marks this commit stale. A verdict for a head
+    // newer than anything yet recorded is the freshest claim, not a
+    // stale one: the webhook path seals the round before the pull read
+    // lands the new `ChangeHead`. A stale verdict may retire siblings
+    // stale under the same rule but never the observed head's own
+    // obligation — the latest `ChangeHead` is never moved-past.
+    let stale_head = head_moved_past(tx, &target.change, &target.head)?;
+    for stale in &siblings {
+        if stale.state != PublicationState::Pending || stale.publication_id == publication_id {
+            continue;
+        }
+        let reason = if stale.head == target.head {
+            "verdict_changed"
+        } else if head_moved_past(tx, &target.change, &stale.head)? {
+            "head_moved"
+        } else {
+            // Head direction unproven by recorded evidence — leave the
+            // pending artifact to its `expected_head` guard.
+            continue;
+        };
+        supersede(tx, stale, reason)?;
+    }
+    let mut publication = ReviewPublication {
+        publication_id: publication_id.clone(),
+        work_id: work.id.clone(),
+        repository: target.change.repository.clone(),
+        change_request,
+        change: target.change.clone(),
+        head: target.head.clone(),
+        verdict,
+        findings_count,
+        run_id,
+        round_id: round_id.map(str::to_string),
+        marker: marker_for(&publication_id),
+        body: String::new(),
+        action_id: None,
+        state: PublicationState::Pending,
+        attempts: 0,
+        last_failure: None,
+        recorded_seq: 0,
+        delivered_seq: None,
+    };
+    publication.body = artifact_body(&publication, findings);
+    upsert_publication(tx, &mut publication, 0)?;
+    record_decision(tx, &publication_id, "committed", None)?;
+    // #334 (docs/review-signals.md §2): the terminal verdict settling
+    // is itself a head-bound signal — the `settled` +
+    // `status:settled` obligations commit in the same transaction as
+    // the verdict's publication obligation. The signal's own
+    // staleness check mirrors this verdict's: a stale-head commit
+    // closes superseded rather than minting a doomed vehicle. Its run
+    // identity resolves from the request the arm recorded for this
+    // head — the `armed`/`running` signals' own identity — else the
+    // verdict's `run_id`, now held by the publication row.
+    let settle_run_id =
+        crate::signal::signal_run_id(tx, work, &target.change, &target.head, &publication.run_id)?;
+    crate::signal::commit_lifecycle(
+        tx,
+        work,
+        &target.change,
+        &target.head,
+        crate::signal::SignalState::Settled,
+        &settle_run_id,
+        round_id.map(|id| format!("round: {id}")),
+        execution.as_ref(),
+    )?;
+    if stale_head {
+        // The recorded head already moved past this verdict — the
+        // obligation is on the ledger but its artifact can never
+        // land; close it `superseded` rather than mint a doomed
+        // vehicle.
+        return supersede(tx, &publication, "head_moved");
+    }
+    let minted = match execution {
+        Some(execution) if execution.state.is_live() && execution.allowed_effects.host_write => {
+            mint_vehicle(tx, work, &publication, &execution)?
+        }
+        _ => None,
+    };
+    match minted {
+        Some(action_id) => {
+            let expected_seq = publication.recorded_seq;
+            publication.action_id = Some(action_id.clone());
+            publication.attempts = 1;
+            upsert_publication(tx, &mut publication, expected_seq)?;
+            record_decision(tx, &publication_id, "vehicle_minted", Some(action_id))?;
+        }
+        None => {
+            record_decision(
+                tx,
+                &publication_id,
+                "vehicle_unavailable",
+                Some("no live execution, publication actor, or comment_create grant".into()),
+            )?;
+        }
+    }
+    Ok(publication)
+}
+
+/// Mark one obligation `superseded` and retire its `pending` vehicle
+/// in the same transaction. Returns the row as written so the caller
+/// holds the current `recorded_seq`.
+fn supersede(
+    tx: &mut dyn TxView,
+    publication: &ReviewPublication,
+    reason: &str,
+) -> Result<ReviewPublication, StoreError> {
+    if let Some(action_id) = &publication.action_id {
+        let status = tx
+            .action_intents()?
+            .into_iter()
+            .find(|i| &i.action_id == action_id)
+            .map(|i| i.status);
+        // Only a `pending` vehicle retires — `unknown` is a write that
+        // may already have landed at the host and stays reconcilable
+        // (lifecycle.md rule 6, same as `retire_pending_intent_effects`);
+        // its eventual receipt still resolves this row through the kept
+        // `action_id`. An already-terminal vehicle needs no tombstone.
+        if status == Some(HostActionStatus::Pending) {
+            tx.apply(&Effect::UpdateHostActionIntent {
+                action_id: action_id.clone(),
+                status: HostActionStatus::Retired {
+                    reason: "superseded".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+            })?;
+        }
+    }
+    let mut next = publication.clone();
+    next.state = PublicationState::Superseded;
+    // `action_id` stays: it names the retired vehicle as the row's
+    // publication record, and a late `applied` receipt — the artifact
+    // posted before its head guard could refuse — still resolves this
+    // row to `delivered` through it.
+    upsert_publication(tx, &mut next, publication.recorded_seq)?;
+    record_decision(
+        tx,
+        &publication.publication_id,
+        "superseded",
+        Some(reason.to_string()),
+    )?;
+    Ok(next)
+}
+
+/// The receipt side of the ledger: called from `reconcile_intent`
+/// after an intent settles, it advances the obligation that named the
+/// intent as its vehicle. `applied` marks the row delivered; a
+/// terminal non-applied status records the failure and frees the row
+/// for the service pass's re-issue. `pending`/`unknown` receipts are
+/// not settlement — the vehicle is still in flight.
+pub(crate) fn note_publication_receipt(
+    tx: &mut dyn TxView,
+    action_id: &str,
+    status: &HostActionStatus,
+) -> Result<(), StoreError> {
+    let Some(publication) = tx.publication_for_action(action_id)? else {
+        return Ok(());
+    };
+    let failure = match status {
+        HostActionStatus::Applied => None,
+        HostActionStatus::Failed { reason }
+        | HostActionStatus::Unsupported { reason }
+        | HostActionStatus::Retired { reason } => Some(reason.clone()),
+        _ => return Ok(()),
+    };
+    let mut next = publication.clone();
+    match (publication.state, &failure) {
+        (PublicationState::Pending, None) => {
+            next.state = PublicationState::Delivered;
+            next.delivered_seq = Some(tx.alloc_seq()?);
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(tx, &publication.publication_id, "delivered", None)
+        }
+        (PublicationState::Pending, Some(reason)) => {
+            next.last_failure = Some(reason.clone());
+            next.action_id = None;
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(
+                tx,
+                &publication.publication_id,
+                "delivery_failed",
+                Some(reason.clone()),
+            )
+        }
+        (PublicationState::Superseded, None) => {
+            // The artifact landed before its obligation superseded — a
+            // late receipt on the retired vehicle. The row's truth is
+            // the posted comment: `delivered` records what actually
+            // happened and `superseded` stays in the decision log as
+            // why the obligation had already closed.
+            next.state = PublicationState::Delivered;
+            next.delivered_seq = Some(tx.alloc_seq()?);
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(tx, &publication.publication_id, "delivered", None)
+        }
+        // A receipt against a row already terminal under the same
+        // outcome is idempotent — a duplicate `applied` re-enters here
+        // because the terminal-intent branch in `reconcile_intent`
+        // does not advance the intent status; rewriting `delivered_seq`
+        // would lie, and a failure receipt against a closed row carries
+        // no transition to record.
+        _ => Ok(()),
+    }
+}
+
+/// Pending obligations that still hold a terminal settle — the
+/// ledger-side half of `settlement_blocking_actions`. A vehicle that
+/// settled non-applied frees its row for re-issue, but the freed row
+/// leaves no intent for the intent-side predicate to count: without
+/// this one the terminal settle retires the last Execution that could
+/// carry the re-issue and the obligation strands `pending` forever.
+/// An obligation defers exactly while a vehicle could still deliver —
+/// attempts unspent, the Work's latest Execution live and
+/// write-granted, a publication actor bound, `comment_write` reported
+/// usable. An unmintable or exhausted row cannot defer: there is no
+/// in-flight effect to wait for, the same rule a pending intent under
+/// a denied grant follows.
+pub(crate) fn settle_blocking_publications(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Vec<String>, StoreError> {
+    let mintable = tx
+        .executions_for_work(&work.id)?
+        .into_iter()
+        .max_by_key(|e| e.ordinal)
+        .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write)
+        && work.binding.actor_for(ActorRole::Publication).is_some()
+        && crate::work::capability_held(
+            tx,
+            &work.binding.repository.host,
+            &HostCapability::CommentWrite,
+        )?;
+    if !mintable {
+        return Ok(vec![]);
+    }
+    Ok(tx
+        .pending_publications()?
+        .into_iter()
+        .filter(|p| {
+            p.work_id == work.id && p.attempts < work.policy.max_review_publication_attempts
+        })
+        .map(|p| p.publication_id)
+        .collect())
+}
+
+/// Whether recorded `ChangeHead` evidence proves `head` is moved-past:
+/// the change was observed at this head and then observed at a
+/// different, later one. Mere inequality is not staleness — commit
+/// SHAs carry no ordering, and a verdict for a head newer than
+/// anything yet recorded (the webhook path seals the round before the
+/// pull read lands the new `ChangeHead`) is the freshest head claim,
+/// not a stale one. An obligation whose head is unproven keeps its
+/// `pending` row and lets the vehicle's `expected_head` guard
+/// arbitrate the truth at post time; this is the supersede predicate
+/// both the verdict commit and the service pass share.
+pub(crate) fn head_moved_past(
+    tx: &dyn ReadView,
+    target_change: &ChangeRequestRef,
+    head: &CommitRevision,
+) -> Result<bool, StoreError> {
+    let mut positions: Vec<((i64, usize), CommitRevision)> = vec![];
+    for (index, o) in tx
+        .observations_for_change(target_change)?
+        .iter()
+        .enumerate()
+    {
+        if let ObservationFact::ChangeHead {
+            change,
+            head: recorded,
+        } = &o.fact
+            && change == target_change
+        {
+            positions.push(((o.observed_unix_seconds, index), recorded.clone()));
+        }
+    }
+    let Some(latest) = positions.iter().max_by_key(|(key, _)| key) else {
+        return Ok(false);
+    };
+    if &latest.1 == head {
+        return Ok(false);
+    }
+    Ok(positions
+        .iter()
+        .any(|(key, recorded)| recorded == head && *key < latest.0))
+}
+
+/// One bounded pass over the pending-publication ledger — the
+/// retry-on-lane-event path the acceptance criteria require. Called
+/// from the run loop's timed sweep like `service_review_arms`; a
+/// scoped pass services only rows bound to the scoped Work. For each
+/// `pending` row whose vehicle is dead — settled non-applied, or
+/// never minted — the pass, in order:
+///
+/// 1. marks the row `superseded` when the change's recorded head has
+///    moved past the verdict's head (the head-guarded artifact can
+///    never land);
+/// 2. re-mints a vehicle under the Work's live Execution, bounded by
+///    `work.policy.max_review_publication_attempts`;
+/// 3. records `exhausted` once the bound is spent — the row stays
+///    `pending`, queryable, and the decision log carries the bound
+///    hit instead of a silent drop.
+pub fn service_review_publications(
+    store: &impl Store,
+    _config: &WorkloopConfig,
+    _now_unix_seconds: i64,
+    clock: &mut dyn FnMut() -> i64,
+    deadline_unix_seconds: Option<i64>,
+    scope: Option<&WorkId>,
+) -> Result<PublicationServiceReport, StoreError> {
+    store.transact(|tx| {
+        let mut report = PublicationServiceReport::default();
+        for publication in tx.pending_publications()? {
+            if !scope.is_none_or(|w| &publication.work_id == w) {
+                continue;
+            }
+            // Same per-item deadline discipline the arm pass applies:
+            // a pass that started inside budget can still cross it
+            // mid-scan, and the unvisited tail waits for the next pass.
+            if deadline_unix_seconds.is_some_and(|d| clock() >= d) {
+                report.deferred_scan = true;
+                break;
+            }
+            report.scanned += 1;
+            tx.begin_attempt()?;
+            match service_one(tx, &publication) {
+                Ok(outcome) => {
+                    tx.commit_attempt()?;
+                    match outcome {
+                        ServiceOutcome::Delivered => report.delivered += 1,
+                        ServiceOutcome::Superseded => report.superseded += 1,
+                        ServiceOutcome::Reissued => report.reissued += 1,
+                        ServiceOutcome::Exhausted => report.exhausted += 1,
+                        ServiceOutcome::Unchanged => {}
+                    }
+                }
+                Err(_) => {
+                    // One corrupt row cannot disable the pass: its
+                    // attempt rolls back alone and the row stays
+                    // pending for the next sweep.
+                    tx.revert_attempt()?;
+                    report.failed_ids.push(publication.publication_id.clone());
+                }
+            }
+        }
+        Ok(report)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceOutcome {
+    Unchanged,
+    Delivered,
+    Superseded,
+    Reissued,
+    Exhausted,
+}
+
+/// The per-row service decision, run inside the row's savepoint.
+fn service_one(
+    tx: &mut dyn TxView,
+    publication: &ReviewPublication,
+) -> Result<ServiceOutcome, StoreError> {
+    // An outstanding vehicle is still in flight — the receipt, not
+    // this pass, resolves it. A settled one the receipt hook never
+    // reached — the internal `retire_pending_intents` tombstone on
+    // terminal settle applies no HostActionResult — is folded in here:
+    // the failure is recorded once and the row freed for re-issue.
+    if let Some(action_id) = &publication.action_id {
+        let intent_status = tx
+            .action_intents()?
+            .into_iter()
+            .find(|i| &i.action_id == action_id)
+            .map(|i| i.status);
+        match intent_status {
+            Some(HostActionStatus::Pending | HostActionStatus::Unknown { .. }) => {
+                return Ok(ServiceOutcome::Unchanged);
+            }
+            Some(HostActionStatus::Applied) => {
+                // The receipt's ledger hook is the primary mark; an
+                // applied vehicle observed here repairs a pending row
+                // the hook never reached.
+                let mut next = publication.clone();
+                next.state = PublicationState::Delivered;
+                next.delivered_seq = Some(tx.alloc_seq()?);
+                upsert_publication(tx, &mut next, publication.recorded_seq)?;
+                record_decision(tx, &publication.publication_id, "delivered", None)?;
+                return Ok(ServiceOutcome::Delivered);
+            }
+            Some(
+                HostActionStatus::Failed { ref reason }
+                | HostActionStatus::Unsupported { ref reason }
+                | HostActionStatus::Retired { ref reason },
+            ) => {
+                let mut next = publication.clone();
+                next.last_failure = Some(reason.clone());
+                next.action_id = None;
+                upsert_publication(tx, &mut next, publication.recorded_seq)?;
+                record_decision(
+                    tx,
+                    &publication.publication_id,
+                    "delivery_failed",
+                    Some(reason.clone()),
+                )?;
+                return service_one(tx, &next);
+            }
+            None => {
+                // The vehicle row is gone entirely — the intent left no
+                // receipt this pass can name. Clear the pointer so the
+                // re-issue below mints fresh.
+                let mut next = publication.clone();
+                next.action_id = None;
+                upsert_publication(tx, &mut next, publication.recorded_seq)?;
+                return service_one(tx, &next);
+            }
+        }
+    }
+    let Some(work) = tx.work(&publication.work_id)? else {
+        // The owning Work is gone — nothing can carry the vehicle;
+        // the row stays pending as the queryable record.
+        return Ok(ServiceOutcome::Unchanged);
+    };
+    // A head the evidence proves moved-past can never take the
+    // artifact — the intent's `expected_head` guard refuses it. A head
+    // newer than anything yet recorded is unproven, not stale, and
+    // keeps retrying until evidence or the guard resolves it.
+    if head_moved_past(tx, &publication.change, &publication.head)? {
+        supersede(tx, publication, "head_moved")?;
+        return Ok(ServiceOutcome::Superseded);
+    }
+    if publication.attempts >= work.policy.max_review_publication_attempts {
+        let already = tx
+            .publication_decisions(&publication.publication_id)?
+            .iter()
+            .any(|d| d.decision == "exhausted");
+        if !already {
+            record_decision(
+                tx,
+                &publication.publication_id,
+                "exhausted",
+                Some(format!(
+                    "max_review_publication_attempts ({}) spent",
+                    work.policy.max_review_publication_attempts
+                )),
+            )?;
+        }
+        return Ok(ServiceOutcome::Exhausted);
+    }
+    let Some(execution) = latest_live_execution(tx, &work)? else {
+        // No live Execution can own a write — the row stays pending
+        // for the next lane event to pick up.
+        return Ok(ServiceOutcome::Unchanged);
+    };
+    let mut next = publication.clone();
+    match mint_vehicle(tx, &work, &next, &execution)? {
+        Some(action_id) => {
+            next.action_id = Some(action_id);
+            next.attempts += 1;
+            upsert_publication(tx, &mut next, publication.recorded_seq)?;
+            record_decision(
+                tx,
+                &publication.publication_id,
+                "reissued",
+                next.action_id.clone(),
+            )?;
+            Ok(ServiceOutcome::Reissued)
+        }
+        None => {
+            // The pass re-offers a vehicle-less row every tick — a
+            // still-unavailable mint appends the decision only once
+            // per unbroken run of them, so the append-only ledger does
+            // not grow with the tick rate.
+            let already = tx
+                .publication_decisions(&publication.publication_id)?
+                .last()
+                .is_some_and(|d| d.decision == "vehicle_unavailable");
+            if !already {
+                record_decision(
+                    tx,
+                    &publication.publication_id,
+                    "vehicle_unavailable",
+                    Some("no publication actor or comment_create grant".into()),
+                )?;
+            }
+            Ok(ServiceOutcome::Unchanged)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{
+        ChangeRequestId, ChangeRequestRef, CommitRevision, HostInstanceId, RepositoryId,
+        RepositoryRef,
+    };
+
+    fn occurrence(
+        severity: Option<&str>,
+        position: Option<&str>,
+        summary: Option<&str>,
+    ) -> FindingOccurrence {
+        FindingOccurrence {
+            id: "occ-1".into(),
+            round_id: "round-1".into(),
+            source_key: "f-1".into(),
+            content_digest: None,
+            severity: severity.map(str::to_string),
+            position: position.map(str::to_string),
+            thread_id: None,
+            summary: summary.map(str::to_string),
+            disposition: None,
+        }
+    }
+
+    fn publication(verdict: PublicationVerdict, findings_count: u32) -> ReviewPublication {
+        let repo = RepositoryRef::new(
+            HostInstanceId::trusted("test-host"),
+            RepositoryId::trusted("local-repo"),
+        );
+        let change = ChangeRequestRef {
+            repository: repo.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        ReviewPublication {
+            publication_id: "pub-test".into(),
+            work_id: WorkId("work-1".into()),
+            repository: repo.clone(),
+            change_request: "cr-1".into(),
+            change,
+            head: CommitRevision::new(repo, "head-1").unwrap(),
+            verdict,
+            findings_count,
+            run_id: "run-1".into(),
+            round_id: Some("round-1".into()),
+            marker: "wl-review-verdict-pub-test".into(),
+            body: String::new(),
+            action_id: None,
+            state: PublicationState::Pending,
+            attempts: 0,
+            last_failure: None,
+            recorded_seq: 0,
+            delivered_seq: None,
+        }
+    }
+
+    #[test]
+    fn findings_block_lists_multiple_severities_in_recorded_order() {
+        let p = publication(PublicationVerdict::Findings, 3);
+        let findings = vec![
+            occurrence(Some("high"), Some("src/a.rs:10"), Some("first issue")),
+            occurrence(Some("low"), None, Some("second issue")),
+            occurrence(None, Some("src/c.rs:3"), None),
+        ];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("findings: 3"));
+        let lines: Vec<&str> = body.lines().collect();
+        let start = lines.iter().position(|l| *l == "findings:").unwrap();
+        assert_eq!(
+            &lines[start + 1..],
+            &[
+                "- [\u{200B}high]\u{200B} src/a.rs:10: first issue",
+                "- [\u{200B}low]\u{200B} (no position): second issue",
+                "- [\u{200B}unspecified]\u{200B} src/c.rs:3: (no summary)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_summary_truncates_to_200_chars() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let long = "x".repeat(500);
+        let findings = vec![occurrence(Some("high"), Some("p"), Some(&long))];
+        let body = artifact_body(&p, &findings);
+        let line = body.lines().last().unwrap();
+        let summary = line.split_once(": ").unwrap().1;
+        assert_eq!(summary.chars().count(), 200);
+        assert!(summary.ends_with('…'));
+        assert!(!body.contains(&"x".repeat(201)));
+    }
+
+    #[test]
+    fn more_than_twenty_findings_lists_twenty_and_names_the_omitted_count() {
+        let p = publication(PublicationVerdict::Findings, 25);
+        let findings: Vec<_> = (0..25)
+            .map(|i| {
+                occurrence(
+                    Some("low"),
+                    Some(&format!("file:{i}")),
+                    Some(&format!("issue {i}")),
+                )
+            })
+            .collect();
+        let body = artifact_body(&p, &findings);
+        let lines: Vec<&str> = body.lines().collect();
+        let start = lines.iter().position(|l| *l == "findings:").unwrap();
+        let listed = lines[start + 1..]
+            .iter()
+            .filter(|l| l.starts_with("- "))
+            .count();
+        assert_eq!(listed, 20);
+        assert!(body.ends_with("\n… and 5 more finding(s) (see taisan store)"));
+        assert!(body.contains("- [\u{200B}low]\u{200B} file:19: issue 19"));
+        assert!(!body.contains("file:20"));
+    }
+
+    #[test]
+    fn findings_block_is_bounded_and_deterministic() {
+        let p = publication(PublicationVerdict::Findings, 20);
+        let multibyte = "あ".repeat(300);
+        let huge_severity = "S".repeat(1000);
+        let huge_position = "P".repeat(300);
+        let findings: Vec<_> = (0..20)
+            .map(|_| occurrence(Some(&huge_severity), Some(&huge_position), Some(&multibyte)))
+            .collect();
+        let body = artifact_body(&p, &findings);
+        let block = body.split_once("\nfindings:").unwrap().1;
+        assert!("\nfindings:".len() + block.len() <= MAX_FINDINGS_BLOCK_BYTES);
+        assert_eq!(body, artifact_body(&p, &findings));
+        let line = body.lines().find(|l| l.starts_with("- [")).unwrap();
+        // Every field is truncated to 200 chars including the ellipsis,
+        // and a multibyte summary is never split.
+        assert!(line.contains(&format!("{}…", "S".repeat(199))));
+        assert!(line.contains(&format!("{}…", "P".repeat(199))));
+        assert!(line.contains(&format!("{}…", "あ".repeat(199))));
+        assert!(!body.contains(&"S".repeat(201)));
+        assert!(!body.contains(&"P".repeat(201)));
+        assert!(!body.contains(&"あ".repeat(201)));
+        // The byte cap omitted findings: the note names the exact
+        // number of findings not listed.
+        let listed = body.lines().filter(|l| l.starts_with("- [")).count();
+        assert!(listed < 20, "the byte cap must omit findings here");
+        let expected_note = format!("\n… and {} more finding(s) (see taisan store)", 20 - listed);
+        assert!(body.ends_with(&expected_note), "{body}");
+    }
+
+    #[test]
+    fn findings_block_never_discards_listed_findings_across_omitted_digit_boundaries() {
+        // Two max-size multibyte lines fit inside the 4000-byte cap and
+        // a third does not, so the block lists two findings and notes
+        // the rest. Totals 11 and 12 cross the omitted 9 -> 10
+        // digit-length boundary.
+        for (total, expected_omitted) in [(11usize, 9usize), (12, 10)] {
+            let p = publication(PublicationVerdict::Findings, total as u32);
+            let big = "あ".repeat(200);
+            let findings: Vec<_> = (0..total)
+                .map(|_| occurrence(Some(&big), Some(&big), Some(&big)))
+                .collect();
+            let body = artifact_body(&p, &findings);
+            let listed = body.lines().filter(|l| l.starts_with("- [")).count();
+            assert_eq!(listed, 2, "listed findings must never be discarded");
+            let block = body.split_once("\nfindings:").unwrap().1;
+            assert!("\nfindings:".len() + block.len() <= MAX_FINDINGS_BLOCK_BYTES);
+            let expected_note =
+                format!("\n… and {expected_omitted} more finding(s) (see taisan store)");
+            assert!(body.ends_with(&expected_note), "{body}");
+        }
+    }
+
+    #[test]
+    fn finding_text_cannot_inject_markers_or_lines() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("high\nhead: spoofed"),
+            Some("file.rs:1\nwork: evil"),
+            Some(
+                "bad <!-- wl-review-verdict-other -->\nhead: spoofed\u{2028}head: line-sep\u{2029}para",
+            ),
+        )];
+        let body = artifact_body(&p, &findings);
+        // U+2028/U+2029 (Zl/Zp) are not Cc but can render as line
+        // breaks; they are collapsed to spaces too.
+        assert!(!body.contains('\u{2028}'));
+        assert!(!body.contains('\u{2029}'));
+        assert!(!body.contains("<!--"));
+        assert!(!body.contains("-->"));
+        let start = body.lines().position(|l| l == "findings:").unwrap();
+        let finding_lines: Vec<_> = body.lines().skip(start + 1).collect();
+        assert_eq!(finding_lines.len(), 1);
+        assert_eq!(body.lines().filter(|l| l.starts_with("head: ")).count(), 1);
+        assert!(finding_lines[0].contains("&lt;!--"));
+        assert!(finding_lines[0].contains("--&gt;"));
+    }
+
+    #[test]
+    fn finding_fields_render_as_plain_text() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("<br>**bold**"),
+            Some("file.rs:1<br>- [critical] forged.rs:9: fake"),
+            Some("x <br> <details>spoof</details> [l](https://evil) `code` **s** _e_ ~~t~~ \\*esc"),
+        )];
+        let body = artifact_body(&p, &findings);
+        // Inline HTML can fabricate rendered line breaks or elements —
+        // every HTML metacharacter is entity-escaped.
+        assert!(!body.contains('<'));
+        assert!(!body.contains('>'));
+        assert!(body.contains("&lt;br&gt;"));
+        assert!(body.contains("&lt;details&gt;spoof&lt;/details&gt;"));
+        // GFM inline constructs are backslash-escaped so markup renders
+        // as literal text instead of active formatting.
+        assert!(body.contains("\\[l\\](https:\u{200B}//evil)"));
+        assert!(body.contains("\\`code\\`"));
+        assert!(body.contains("\\*\\*s\\*\\*"));
+        assert!(body.contains("\\_e\\_"));
+        assert!(body.contains("\\~\\~t\\~\\~"));
+        assert!(body.contains("\\\\\\*esc"));
+        // A field-authored entity decodes nothing: '&' escapes first.
+        let findings = vec![occurrence(None, None, Some("&lt;br&gt; &amp; &#10;"))];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("&amp;lt;br&amp;gt; &amp;amp; &amp;#\u{200B}10;"));
+        // Bidi overrides and invisible format characters can reorder or
+        // hide rendered text; they collapse to spaces like Cc — the
+        // Khmer inherent vowels U+17B4/U+17B5 are Cf too (Unicode 16).
+        let findings = vec![occurrence(
+            None,
+            None,
+            Some(
+                "safe\u{202E}forged\u{202C}text\u{200B}hid\u{FEFF}den\u{00AD}kh\u{17B4}m\u{17B5}er",
+            ),
+        )];
+        let body = artifact_body(&p, &findings);
+        let start = body.lines().position(|l| l == "findings:").unwrap();
+        assert_eq!(
+            body.lines().nth(start + 1).unwrap(),
+            "- [\u{200B}unspecified]\u{200B} (no position): safe forged text hid den kh m er"
+        );
+    }
+
+    #[test]
+    fn finding_text_cannot_autolink_or_mention() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("high"),
+            Some("see https://evil.example/x and www.evil.example"),
+            Some(
+                "ping @victim and a@b.com; ref #123 GH-45 gh-89 Gh-12 x/y#67 WWW.evil.example; also 10.0.0.1 x:y",
+            ),
+        )];
+        let body = artifact_body(&p, &findings);
+        // GitHub resolves autolinks/mentions on the rendered text, so
+        // escapes are useless against them; a zero-width space at the
+        // trigger point keeps the visible text while breaking the match.
+        assert!(!body.contains("://"));
+        assert!(!body.contains("www."));
+        assert!(!body.contains("@victim"));
+        assert!(!body.contains("a@b"));
+        assert!(!body.contains("#123"));
+        assert!(!body.contains("GH-45"));
+        assert!(!body.contains("gh-89"));
+        assert!(!body.contains("Gh-12"));
+        assert!(!body.contains("WWW."));
+        assert!(!body.contains("#67"));
+        assert!(body.contains("https:\u{200B}//evil.example/x"));
+        assert!(body.contains("www\u{200B}.evil.example"));
+        assert!(body.contains("@\u{200B}victim"));
+        assert!(body.contains("a@\u{200B}b.com"));
+        assert!(body.contains("#\u{200B}123"));
+        assert!(body.contains("GH-\u{200B}45"));
+        assert!(body.contains("gh-\u{200B}89"));
+        assert!(body.contains("Gh-\u{200B}12"));
+        assert!(body.contains("WWW\u{200B}.evil.example"));
+        assert!(body.contains("x/y#\u{200B}67"));
+        // Non-trigger uses stay literal: no ZWSP inserted where no
+        // autolink/mention pattern can form.
+        assert!(body.contains("10.0.0.1 x:y"));
+    }
+
+    #[test]
+    fn fields_that_sanitize_to_empty_fall_back_to_placeholders() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        // Fields holding only control/format characters carry no
+        // renderable content, so the documented placeholders apply.
+        let findings = vec![occurrence(
+            Some("\u{202E}\u{200B}"),
+            Some("\u{0007}"),
+            Some("\u{FEFF}\u{00AD}"),
+        )];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("- [\u{200B}unspecified]\u{200B} (no position): (no summary)"));
+        assert!(!body.contains("- [] "));
+        assert!(!body.contains(": \n") && !body.ends_with(": "));
+    }
+
+    #[test]
+    fn an_x_severity_does_not_form_a_task_list_item() {
+        let p = publication(PublicationVerdict::Findings, 2);
+        let findings = vec![
+            occurrence(Some("x"), Some("a.rs:1"), Some("lower severity")),
+            occurrence(Some("X"), Some("b.rs:2"), Some("upper severity")),
+        ];
+        let body = artifact_body(&p, &findings);
+        // A zero-width space immediately inside the fixed `- [ ]`
+        // wrapper keeps the visible `[x]`/`[X]` while breaking the
+        // GFM task-list marker for every severity shape.
+        assert!(!body.contains("[x]"));
+        assert!(!body.contains("[X]"));
+        assert!(!body.contains("[ ]"));
+        assert!(body.contains("- [\u{200B}x]\u{200B} a.rs:1: lower severity"));
+        assert!(body.contains("- [\u{200B}X]\u{200B} b.rs:2: upper severity"));
+
+        // Wrapper-composed shapes (`x] foo`, `x]`, `x] `) cannot form a
+        // task-list marker either: the wrapper ZWSP sits before any
+        // field-supplied bracket, and field brackets stay escaped.
+        for severity in ["x] foo", "x]", "x] ", "X] foo"] {
+            let p = publication(PublicationVerdict::Findings, 1);
+            let findings = vec![occurrence(Some(severity), Some("a.rs:1"), Some("s"))];
+            let body = artifact_body(&p, &findings);
+            assert!(!body.contains("[x]"), "{body}");
+            assert!(!body.contains("[X]"), "{body}");
+            assert!(!body.contains("[ ]"), "{body}");
+        }
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(Some("x] foo"), Some("a.rs:1"), Some("s"))];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("- [\u{200B}x\\] foo]\u{200B} a.rs:1: s"));
+    }
+
+    #[test]
+    fn a_colon_leading_position_cannot_form_a_link_reference_definition() {
+        let unescaped = |body: &str, needle: &str| {
+            body.match_indices(needle)
+                .any(|(i, _)| !body[..i].ends_with('\\'))
+        };
+        let p = publication(PublicationVerdict::Findings, 2);
+        let findings = vec![
+            occurrence(Some("high"), Some(": evil.example"), None),
+            occurrence(Some("high"), Some("a.rs:1"), Some("real finding")),
+        ];
+        let body = artifact_body(&p, &findings);
+        // No wrapper close bracket is adjacent to a colon (with or
+        // without whitespace), so no finding line can parse as a GFM
+        // link reference definition `[label]: destination "title"` and
+        // the wrapper label can never resolve as a reference link.
+        assert!(!unescaped(&body, "]:"), "{body}");
+        assert!(!unescaped(&body, "] :"), "{body}");
+        assert!(
+            body.contains("- [\u{200B}high]\u{200B} : evil.example: (no summary)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("- [\u{200B}high]\u{200B} a.rs:1: real finding"),
+            "{body}"
+        );
+
+        // A field bracket stays backslash-escaped, so even a literal
+        // `\]:` in the source cannot form a definition — only an
+        // unescaped `]` adjacent to `:` would be syntax.
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(Some("high"), Some("end]"), Some("x]: y"))];
+        let body = artifact_body(&p, &findings);
+        assert!(
+            body.contains("- [\u{200B}high]\u{200B} end\\]: x\\]: y"),
+            "{body}"
+        );
+        assert!(!unescaped(&body, "]:"), "{body}");
+        assert!(!unescaped(&body, "] :"), "{body}");
+    }
+
+    #[test]
+    fn pass_and_inconclusive_bodies_are_unchanged() {
+        let pass = publication(PublicationVerdict::Pass, 0);
+        let expected_pass = "review verdict: pass (no findings)\nhead: test-host/local-repo@head-1\nrun: run-1\nwork: work-1\nround: round-1";
+        assert_eq!(artifact_body(&pass, &[]), expected_pass);
+        // Even if findings were handed in, a pass verdict carries no block.
+        assert_eq!(
+            artifact_body(&pass, &[occurrence(Some("high"), Some("p"), Some("s"))]),
+            expected_pass
+        );
+        let inconclusive = publication(PublicationVerdict::Inconclusive, 0);
+        assert_eq!(
+            artifact_body(&inconclusive, &[]),
+            "review verdict: inconclusive\nhead: test-host/local-repo@head-1\nrun: run-1\nwork: work-1\nround: round-1"
+        );
+    }
+}

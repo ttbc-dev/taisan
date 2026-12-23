@@ -132,7 +132,10 @@ pub struct RequestView {
     /// dispatch-refusal fact names it, and `consumed` when the row was
     /// consumed with neither (a dispatch gate that can never launch it).
     pub liveness: String,
-    /// The closed `request.*` refusal code when refused.
+    /// The refusal code when refused: a `request.*` dispatch-refusal
+    /// code for request-integrity refusals, or the named lane class
+    /// for identity/permission refusals — e.g.
+    /// `reviewer_permission_unavailable` (#321).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,11 +170,57 @@ pub struct WorkDetailView {
     pub findings: Vec<FindingView>,
     /// The sealed round id those findings belong to.
     pub current_round_id: Option<String>,
-    /// Judgments already recorded on the latest round's occurrence ids.
+    /// Judgments already recorded on the latest round's occurrence ids,
+    /// each entry `occurrence_id:choice@actor` — the actor names who
+    /// recorded that occurrence's effective decision (#787).
     pub judged: Vec<String>,
     pub outcome: Option<Outcome>,
     pub attention: Vec<AttentionView>,
     pub evidence: Vec<String>,
+    /// The Work's review-verdict publication obligations (#312,
+    /// `docs/review-publication.md`) — the queryable per-(head,
+    /// verdict) `pending`/`delivered`/`superseded` state.
+    #[serde(default)]
+    pub publications: Vec<PublicationView>,
+    /// The Work's review head-signal obligations (#334,
+    /// `docs/review-signals.md`) — the queryable per-(head, artifact)
+    /// `pending`/`delivered`/`superseded` state for the lifecycle
+    /// signals, the upserted status comment, and resolution comments.
+    #[serde(default)]
+    pub signals: Vec<SignalView>,
+}
+
+/// The queryable delivery state of one publication obligation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicationView {
+    pub publication_id: String,
+    pub change_request: String,
+    pub head: CommitRevision,
+    pub verdict: crate::publication::PublicationVerdict,
+    pub findings_count: u32,
+    pub run_id: String,
+    pub state: crate::publication::PublicationState,
+    pub attempts: u32,
+    pub last_failure: Option<String>,
+    pub action_id: Option<String>,
+    pub marker: String,
+}
+
+/// The queryable delivery state of one signal obligation (#334).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalView {
+    pub signal_id: String,
+    pub change_request: String,
+    pub head: CommitRevision,
+    /// `armed` | `running` | `settled` | `status:<state>` |
+    /// `resolution:<kind>:<command_id>`.
+    pub artifact: String,
+    pub run_id: String,
+    pub state: crate::signal::SignalStatus,
+    pub attempts: u32,
+    pub last_failure: Option<String>,
+    pub action_id: Option<String>,
+    pub marker: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +246,31 @@ pub struct SlotHolder {
     pub execution_id: ExecutionId,
     pub state: ExecutionState,
     pub since: EventSequence,
+    /// How the hold reads under the accounting rule (#324).
+    pub hold: SlotHold,
+}
+
+/// How a held slot resolves under the accounting rule
+/// (`ExecutionState::holds_capacity`, #324) — the capacity surface's
+/// leak/attention classification. A status label never releases a
+/// slot, so the surface names what each retained hold is missing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SlotHold {
+    /// The hold stands on durable facts: a recorded live writer, a
+    /// `waiting` record whose writer is already resolved, or a pending
+    /// request still awaiting dispatch — the admission reservation
+    /// working as designed.
+    Occupied,
+    /// The hold is legal but stands on an unproven writer — the
+    /// terminal-blocked record (`stopping`/`uncertain`) or a consumed
+    /// admission keeps its slot until the named proof lands.
+    /// `missing_proof` names exactly what releases it.
+    RetainedPendingProof { missing_proof: String },
+    /// The accounting rule is violated: a state that provably holds
+    /// nothing still holds a row, or no Execution record backs the
+    /// hold. The slot has no live holder — a leak until repaired.
+    Leak { detail: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +282,20 @@ pub struct CapacityView {
     pub reservations: Vec<ResourceReservation>,
     /// Queued Executions deferred with their diagnostic.
     pub deferred: Vec<Deferral>,
+    /// The leak report (#324): Execution ids whose held slot has no
+    /// live holder under the accounting rule — the subset of `holders`
+    /// classified [`SlotHold::Leak`]. Retained-pending-proof holds are
+    /// surfaced on the holders themselves, never here: the writer
+    /// question is still open on them by design.
+    pub leaks: Vec<ExecutionId>,
+    /// The mirror-image anomaly (#324 review): nonterminal Executions in
+    /// a holding state that own no slot row — the residents the
+    /// accounting rule counts but the table cannot back. Only a
+    /// saturated pool at the moment of a correctness-mandatory
+    /// transition produces this; the resident re-claims on a later
+    /// holding-state update, so an entry here is transient — a
+    /// persistent one names a resident that never updates.
+    pub unbacked: Vec<ExecutionId>,
 }
 
 fn store_source() -> SourceStatus {
@@ -937,8 +1025,22 @@ pub fn work_detail(
             });
         }
         if let Some(j) = tx.judgment_for_round(&round.id)? {
+            // #787: the append-only decision log names who recorded each
+            // occurrence's effective decision — the machine actor for an
+            // auto-disposition, the submitting operator otherwise. A
+            // judgment predating the log attributes to its own actor.
+            let recorded = tx.finding_decisions(&round.id)?;
+            let mut decider: std::collections::BTreeMap<&str, &str> =
+                std::collections::BTreeMap::new();
+            for d in &recorded {
+                decider.insert(d.occurrence_id.as_str(), d.actor_id.as_str());
+            }
             for d in &j.decisions {
-                judged.push(format!("{}:{:?}", d.occurrence_id, d.choice));
+                let actor = decider
+                    .get(d.occurrence_id.as_str())
+                    .copied()
+                    .unwrap_or(j.actor_id.as_str());
+                judged.push(format!("{}:{:?}@{}", d.occurrence_id, d.choice, actor));
             }
         }
         sources.push(SourceStatus {
@@ -981,6 +1083,41 @@ pub fn work_detail(
         }
     }
 
+    let publications = tx
+        .publications_for_work(&work.id)?
+        .into_iter()
+        .map(|p| PublicationView {
+            publication_id: p.publication_id,
+            change_request: p.change_request,
+            head: p.head,
+            verdict: p.verdict,
+            findings_count: p.findings_count,
+            run_id: p.run_id,
+            state: p.state,
+            attempts: p.attempts,
+            last_failure: p.last_failure,
+            action_id: p.action_id,
+            marker: p.marker,
+        })
+        .collect();
+
+    let signals = tx
+        .signals_for_work(&work.id)?
+        .into_iter()
+        .map(|s| SignalView {
+            signal_id: s.signal_id,
+            change_request: s.change_request,
+            head: s.head,
+            artifact: s.artifact,
+            run_id: s.run_id,
+            state: s.state,
+            attempts: s.attempts,
+            last_failure: s.last_failure,
+            action_id: s.action_id,
+            marker: s.marker,
+        })
+        .collect();
+
     Ok(QueryResult::Found {
         value: WorkDetailView {
             work_id: work.id.clone(),
@@ -994,6 +1131,8 @@ pub fn work_detail(
             outcome,
             attention,
             evidence,
+            publications,
+            signals,
         },
         as_of: tx.last_seq()?,
         sources,
@@ -1228,22 +1367,74 @@ pub fn attention_bounded(
 
 /// Every slot holder, held reservation (with external-claim expiry), and
 /// deferred Execution with its diagnostic — the stall explanation surface.
+/// Each hold is classified under the accounting rule (#324): `leaks`
+/// reports held slots with no live holder, and a terminal-blocked hold
+/// names the writer proof that would release it. `unbacked` reports the
+/// mirror image — a holding-state Execution with no slot row.
 pub fn capacity(tx: &dyn ReadView) -> Result<QueryResult<CapacityView>, StoreError> {
+    let pending = tx.pending_requests()?;
     let mut holders = Vec::new();
+    let mut leaks = Vec::new();
+    let mut holder_ids = std::collections::HashSet::new();
     for (execution_id, since) in tx.slot_holders()? {
-        let state = tx
-            .execution(&execution_id)?
-            .map(|e| e.state)
-            .unwrap_or(ExecutionState::Uncertain);
+        holder_ids.insert(execution_id.clone());
+        let execution = tx.execution(&execution_id)?;
+        let hold = match &execution {
+            None => SlotHold::Leak {
+                detail: "the slot holder names no execution record".into(),
+            },
+            Some(e) => match &e.state {
+                state if !state.holds_capacity() => SlotHold::Leak {
+                    detail: format!(
+                        "execution in {state:?} provably holds no slot — the \
+                         row the transition into it should have freed is still held"
+                    ),
+                },
+                ExecutionState::Stopping | ExecutionState::Uncertain => {
+                    SlotHold::RetainedPendingProof {
+                        missing_proof: "writer stop or fencing proof: a process-exit receipt, an \
+                             invalidated fencing token, or verified absence of the \
+                             recorded writer or effect owner"
+                            .into(),
+                    }
+                }
+                ExecutionState::Ready => {
+                    if pending.iter().any(|r| r.execution_id == execution_id) {
+                        SlotHold::Occupied
+                    } else {
+                        SlotHold::RetainedPendingProof {
+                            missing_proof:
+                                "the recorded request's start or never-started verdict — \
+                                 the request was consumed and no live-writer proof \
+                                 exists for it"
+                                    .into(),
+                        }
+                    }
+                }
+                _ => SlotHold::Occupied,
+            },
+        };
+        if matches!(hold, SlotHold::Leak { .. }) {
+            leaks.push(execution_id.clone());
+        }
         holders.push(SlotHolder {
             execution_id,
-            state,
+            state: execution
+                .map(|e| e.state)
+                .unwrap_or(ExecutionState::Uncertain),
             since,
+            hold,
         });
     }
     let limit = tx.slot_limit()?;
     let reservations = tx.reservations()?;
     let deferred = tx.deferrals()?;
+    let unbacked: Vec<ExecutionId> = tx
+        .nonterminal_executions()?
+        .into_iter()
+        .filter(|e| e.state.holds_capacity() && !holder_ids.contains(&e.id))
+        .map(|e| e.id)
+        .collect();
     Ok(QueryResult::Found {
         value: CapacityView {
             used: holders.len(),
@@ -1251,6 +1442,8 @@ pub fn capacity(tx: &dyn ReadView) -> Result<QueryResult<CapacityView>, StoreErr
             holders,
             reservations,
             deferred,
+            leaks,
+            unbacked,
         },
         as_of: tx.last_seq()?,
         sources: vec![store_source()],
@@ -1728,8 +1921,9 @@ pub struct SupervisionRecord {
     /// instant: the Execution's active-runtime deadline once dispatched
     /// (shifted by durably excluded pause spans, evaluated at `now`),
     /// and the Work-wide automatic-time deadline once the chain has a
-    /// first dispatch (shifted by recorded human-decision waiting, which
-    /// the ceiling excludes). `None` while neither bound is anchored.
+    /// first dispatch (shifted by recorded human-decision waiting plus
+    /// the Execution's still-open pause span, which the ceiling
+    /// excludes). `None` while neither bound is anchored.
     pub deadline_unix_seconds: Option<i64>,
     /// Resource keys of the reservations this Execution holds.
     pub reservation_ids: Vec<String>,
@@ -1757,17 +1951,50 @@ pub fn supervision(
     // `extend-budget` widens (#709) — is clamped the same way: a bound
     // past i64::MAX reads as "far future", never a wrapped or panicking
     // deadline.
-    let mut deadline = execution.runtime_deadline_unix_seconds(now_unix_seconds);
+    // The open pause span charges the deadline only while the
+    // Execution is paused: a `cancelled` row deliberately retains
+    // `paused_since` for audit (#710) with the span already folded
+    // into the wait ledger — reading it again would slide the
+    // reported deadline forever as `now` advances. The truncation is
+    // display-side only: `runtime_deadline_unix_seconds` itself keeps
+    // the live-span semantics the sweep and request bodies rely on.
+    let mut deadline = {
+        let mut deadline_execution = execution.clone();
+        if deadline_execution.state != ExecutionState::Paused {
+            deadline_execution.paused_since_unix_seconds = None;
+        }
+        deadline_execution.runtime_deadline_unix_seconds(now_unix_seconds)
+    };
     if let (Some(work), Some(usage)) = (
         tx.work(&execution.work_id)?,
         tx.work_usage(&execution.work_id)?,
     ) && let Some(first) = usage.first_dispatch_unix_seconds
     {
         // First dispatch + the limit + excluded human waiting = the
-        // wall-clock instant the automatic-time ceiling fires.
+        // wall-clock instant the automatic-time ceiling fires. Only
+        // waiting recorded inside the window counts — the same
+        // exclusion `automatic_seconds_used` derives (#831): the total
+        // minus the first-dispatch baseline, plus the still-open
+        // execution-less wait span. A legacy row without a baseline
+        // reads 0 and keeps the pre-#831 derivation.
+        //
+        // The exclusion charges the Execution's still-open pause span
+        // exactly like the ceiling gates that can see one do —
+        // `usage_charging_open_pause` is the derivation those gates
+        // read before `automatic_seconds_used` — so paused time counts
+        // as human-decision waiting and the reported deadline moves
+        // with the pause, matching when the ceiling will actually fire.
+        let usage = crate::work::usage_charging_open_pause(&usage, &execution, now_unix_seconds);
+        let open_wait = usage
+            .human_wait_open_since_unix_seconds
+            .map_or(0, |since| (now_unix_seconds - since).max(0) as u64);
+        let excluded = usage
+            .human_wait_seconds_total
+            .saturating_sub(usage.human_wait_seconds_at_first_dispatch.unwrap_or(0))
+            .saturating_add(open_wait);
         let work_deadline = first
             .saturating_add(bounded_seconds(work.policy.automatic_time_limit_seconds))
-            .saturating_add(bounded_seconds(usage.human_wait_seconds_total));
+            .saturating_add(bounded_seconds(excluded));
         deadline = Some(deadline.map_or(work_deadline, |d| d.min(work_deadline)));
     }
     let holder = ReservationHolder::Execution {

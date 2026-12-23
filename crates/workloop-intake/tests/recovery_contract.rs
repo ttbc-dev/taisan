@@ -11,13 +11,17 @@ use workloop_core::identity::{
     ActorRole, AdapterId, CredentialRef, HostActorId, HostActorRef, HostCapability, HostInstanceId,
     RepositoryId, RepositoryRef, RoleBinding,
 };
+use workloop_core::ports::{ProcessControlPort, ProcessEvidence};
 use workloop_core::store::{
     Effect, IntakeCandidate, IntakeCandidateStatus, IntakeRun, IntakeRunState, IntakeTrigger, Store,
 };
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
 use workloop_exec::supervisor::PosixProcessControl;
-use workloop_intake::{RecoveryOutcome, recover_intake};
-use workloop_store::sqlite::SqliteStore;
+use workloop_intake::{
+    IntakeReleaseError, RecoveryOutcome, STALL_MARGIN_SECONDS, new_lease_owner, recover_intake,
+    release_intake_run, run_is_stalled,
+};
+use workloop_store::sqlite::{RunLeaseError, RunLeaseGrant, RunLeaseOwner, SqliteStore};
 
 const NOW: i64 = 1_700_000_000;
 
@@ -119,7 +123,7 @@ fn run_record(
         request_digest: "d".repeat(64),
         owner_pid,
         owner_started_at: owner_started_at.into(),
-        owner_nonce: format!("nonce-{run_id}"),
+        owner_nonce: new_lease_owner().unwrap().nonce,
         created_unix_seconds: NOW,
         finished_unix_seconds: None,
         recorded_seq: 1,
@@ -130,6 +134,14 @@ fn insert_run(store: &SqliteStore, run: IntakeRun) {
     store
         .transact(|tx| tx.apply(&Effect::InsertIntakeRun { run }))
         .unwrap();
+}
+
+fn lease_owner(run: &IntakeRun) -> RunLeaseOwner {
+    RunLeaseOwner {
+        pid: run.owner_pid,
+        started_at: run.owner_started_at.clone(),
+        nonce: run.owner_nonce.clone(),
+    }
 }
 
 fn candidate(
@@ -176,6 +188,7 @@ fn replay_key(tag: &str) -> String {
             intent: format!("intent-{tag}"),
             constraints: vec![],
             verification_argv: vec![],
+            additional_verification_argv: vec![],
             verification_writable_paths: vec![],
         },
         &[],
@@ -663,4 +676,401 @@ fn concurrent_recovery_passes_do_not_report_a_store_fault() {
         run_state(&store, "r-raced"),
         Some(IntakeRunState::Completed)
     );
+}
+
+// ---- Stall classification and operator release (#326) ----
+
+/// A run record whose recorded request carries the bounded exchange
+/// deadline — the request context the coordinator persists for the
+/// adapter invocation.
+fn run_with_deadline(
+    run_id: &str,
+    state: IntakeRunState,
+    owner_pid: i32,
+    owner_started_at: &str,
+    deadline_unix_ms: i64,
+) -> IntakeRun {
+    IntakeRun {
+        request_payload: format!("{{\"deadline_unix_ms\":{deadline_unix_ms}}}").into_bytes(),
+        ..run_record(run_id, state, owner_pid, owner_started_at)
+    }
+}
+
+/// `run_is_stalled` reads the run's declared bound: only an
+/// `open`/`admitting` row past `deadline + margin` is a stall — a
+/// terminal row or an in-bound run never is, and an unreadable
+/// request payload falls back to `created + maximum adapter bound`.
+#[test]
+fn run_is_stalled_obeys_the_declared_bound() {
+    let (pid, started) = live_owner();
+    let deadline_ms = (NOW - 4000) * 1000;
+    let open = run_with_deadline("r-s", IntakeRunState::Open, pid, &started, deadline_ms);
+    let deadline = deadline_ms / 1000;
+    assert!(!run_is_stalled(&open, deadline + STALL_MARGIN_SECONDS));
+    assert!(run_is_stalled(&open, deadline + STALL_MARGIN_SECONDS + 1));
+    // An in-bound run is never a stall.
+    let fresh = run_with_deadline(
+        "r-f",
+        IntakeRunState::Open,
+        pid,
+        &started,
+        (NOW + 5000) * 1000,
+    );
+    assert!(!run_is_stalled(&fresh, NOW));
+    // A terminal row is never a stall however old the bound.
+    let done = run_with_deadline("r-d", IntakeRunState::Completed, pid, &started, deadline_ms);
+    assert!(!run_is_stalled(&done, NOW));
+    // An unreadable request payload falls back to `created +` the
+    // protocol's maximum adapter bound: stale only after the
+    // conservative outer bound.
+    let mut opaque = run_record("r-o", IntakeRunState::Open, pid, &started);
+    opaque.created_unix_seconds = NOW - 100;
+    assert!(!run_is_stalled(&opaque, NOW));
+    let outer = opaque.created_unix_seconds
+        + workloop_selector::protocol::MAX_DEADLINE_AHEAD_MS / 1_000
+        + STALL_MARGIN_SECONDS;
+    assert!(!run_is_stalled(&opaque, outer));
+    assert!(run_is_stalled(&opaque, outer + 1));
+}
+
+/// A live owner's run that outlived its declared bound reports
+/// `Stalled` — it is a stall record, not a valid in-flight run — and
+/// keeps its marker: a live owner is never closed by a pass (#326).
+#[test]
+fn a_run_past_its_bound_under_a_live_owner_reports_stalled() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (pid, started) = live_owner();
+    insert_run(
+        &store,
+        run_with_deadline(
+            "r-stalled",
+            IntakeRunState::Open,
+            pid,
+            &started,
+            (NOW - 4000) * 1000,
+        ),
+    );
+    let report = recover_intake(&store, &actor(), NOW).unwrap();
+    match report.outcome {
+        RecoveryOutcome::Stalled { evidence } => {
+            assert!(matches!(evidence, ProcessEvidence::Alive { .. }))
+        }
+        other => panic!("expected Stalled, got {other:?}"),
+    }
+    assert_eq!(report.active_run.as_deref(), Some("r-stalled"));
+    // Stall is a report, not a close — the marker stays until the
+    // owner dies or the operator releases it.
+    assert_eq!(run_state(&store, "r-stalled"), Some(IntakeRunState::Open));
+}
+
+/// Same classification when liveness cannot be proven: the run is
+/// past its bound, so it reports `Stalled` — still untouched, since
+/// an unproven owner is never closed either.
+#[test]
+fn a_run_past_its_bound_under_an_uninspectable_owner_reports_stalled() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    insert_run(
+        &store,
+        run_with_deadline(
+            "r-ustalled",
+            IntakeRunState::Open,
+            -1,
+            "bogus-start",
+            (NOW - 4000) * 1000,
+        ),
+    );
+    // `admitting` is reachable only through the guarded transition.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateIntakeRun {
+                run_id: "r-ustalled".into(),
+                state: IntakeRunState::Admitting,
+                detail_code: None,
+                finished_unix_seconds: None,
+                expected_state: IntakeRunState::Open,
+            })
+        })
+        .unwrap();
+    let report = recover_intake(&store, &actor(), NOW).unwrap();
+    match report.outcome {
+        RecoveryOutcome::Stalled { evidence } => {
+            assert!(matches!(evidence, ProcessEvidence::Unknown { .. }))
+        }
+        other => panic!("expected Stalled, got {other:?}"),
+    }
+    assert_eq!(
+        run_state(&store, "r-ustalled"),
+        Some(IntakeRunState::Admitting)
+    );
+}
+
+/// A stalled marker under a *proven-gone* owner recovers the same as
+/// any dead-owned run — owner proof dominates the stall report.
+#[test]
+fn a_stalled_run_still_recovers_when_the_owner_is_proven_gone() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let act = actor();
+    let (pid, started) = dead_owner();
+    insert_run(
+        &store,
+        run_with_deadline(
+            "r-dead",
+            IntakeRunState::Open,
+            pid,
+            &started,
+            (NOW - 4000) * 1000,
+        ),
+    );
+    let report = recover_intake(&store, &act, NOW).unwrap();
+    match report.outcome {
+        RecoveryOutcome::Recovered { final_state } => {
+            assert_eq!(final_state, IntakeRunState::Interrupted)
+        }
+        other => panic!("expected Recovered, got {other:?}"),
+    }
+    assert_eq!(
+        run_state(&store, "r-dead"),
+        Some(IntakeRunState::Interrupted)
+    );
+}
+
+/// The operator release path (#326): an active run whose owner is
+/// proven gone closes `interrupted` with `operator_release`, every
+/// unresolved candidate reconciles against the command ledger exactly
+/// as a recovery close does, and the lease row under the run's
+/// recorded owner is freed.
+#[test]
+fn operator_release_closes_the_run_and_frees_the_lease() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let cfg = config();
+    let act = actor();
+    let (pid, started) = dead_owner();
+    let run = run_record("r-rel", IntakeRunState::Open, pid, &started);
+    // A lease row under the run's recorded owner — the shape a wedged
+    // invocation leaves behind.
+    let owner = lease_owner(&run);
+    insert_run(&store, run);
+    store
+        .acquire_intake_lease(&owner, |r| PosixProcessControl.inspect(r), NOW)
+        .unwrap();
+    // One candidate decided before the wedge, one still pending —
+    // the decided one fixes `replayed`, the pending one interrupts.
+    let key_decided = replay_key("rel-decided");
+    let (command_id, work_id) = seed_decision(&store, &cfg, &act, &key_decided);
+    admit_batch(
+        &store,
+        "r-rel",
+        vec![
+            candidate_with_key("r-rel", 0, &key_decided, IntakeCandidateStatus::Pending),
+            candidate_with_key(
+                "r-rel",
+                1,
+                &replay_key("rel-pending"),
+                IntakeCandidateStatus::Pending,
+            ),
+        ],
+    );
+
+    let report = release_intake_run(&store, &act, "r-rel", NOW).unwrap();
+    match report.outcome {
+        RecoveryOutcome::Recovered { final_state } => {
+            assert_eq!(final_state, IntakeRunState::Interrupted)
+        }
+        other => panic!("expected Recovered, got {other:?}"),
+    }
+    assert_eq!(report.candidates_reconciled, 2);
+    let run = store
+        .transact_deferred(|tx| tx.intake_run("r-rel"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, IntakeRunState::Interrupted);
+    assert_eq!(run.detail_code.as_deref(), Some("operator_release"));
+    assert_eq!(run.finished_unix_seconds, Some(NOW));
+
+    // Reconciliation is the ledger contract, not a new path: the
+    // decided candidate links the original decision, the undecided
+    // one is interrupted, never silently acknowledged.
+    let c0 = candidate_row(&store, "r-rel", 0);
+    assert_eq!(c0.status, IntakeCandidateStatus::Replayed);
+    assert_eq!(
+        c0.command_id.as_ref().map(|c| c.0.as_str()),
+        Some(command_id.as_str())
+    );
+    assert_eq!(
+        c0.work_id.as_ref().map(|w| w.0.as_str()),
+        work_id.as_deref()
+    );
+    let c1 = candidate_row(&store, "r-rel", 1);
+    assert_eq!(c1.status, IntakeCandidateStatus::Interrupted);
+    assert_eq!(c1.status_reason.as_deref(), Some("no_saved_decision"));
+
+    // The lease row under the run's owner is freed — a fresh owner
+    // acquires without reclaiming.
+    let (new_pid, new_started) = live_owner();
+    let new_owner = RunLeaseOwner {
+        pid: new_pid,
+        started_at: new_started,
+        nonce: format!("nonce-{new_pid}"),
+    };
+    let grant = store
+        .acquire_intake_lease(&new_owner, |r| PosixProcessControl.inspect(r), NOW)
+        .unwrap();
+    assert!(matches!(grant, RunLeaseGrant::Acquired));
+}
+
+/// An uninspectable owner is NOT releasable — inspection failure is
+/// never death proof (#326): the release fails closed with
+/// `owner_unknown`, the run stays `open`, and its lease row survives
+/// untouched, the same rule the lease acquire and the recovery sweep
+/// apply. The owner pid `-1` makes `ps` itself fail, so inspection
+/// reports `Unknown` rather than `Stopped`.
+#[test]
+fn operator_release_refuses_an_uninspectable_owner() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let run = run_record("r-unk", IntakeRunState::Open, -1, "bogus-start");
+    let owner = lease_owner(&run);
+    insert_run(&store, run);
+    store
+        .acquire_intake_lease(&owner, |r| PosixProcessControl.inspect(r), NOW)
+        .unwrap();
+    match release_intake_run(&store, &actor(), "r-unk", NOW).unwrap_err() {
+        IntakeReleaseError::OwnerUnknown { run_id, .. } => assert_eq!(run_id, "r-unk"),
+        other => panic!("expected OwnerUnknown, got {other:?}"),
+    }
+    let run = store
+        .transact_deferred(|tx| tx.intake_run("r-unk"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, IntakeRunState::Open);
+    assert_eq!(run.detail_code, None);
+    assert_eq!(run.finished_unix_seconds, None);
+    // The lease row survives the refusal: a fresh owner hits the
+    // recorded owner — whose inspection fails closed `Unavailable` —
+    // instead of acquiring a free row.
+    let (new_pid, new_started) = live_owner();
+    let new_owner = RunLeaseOwner {
+        pid: new_pid,
+        started_at: new_started,
+        nonce: format!("nonce-{new_pid}"),
+    };
+    match store.acquire_intake_lease(&new_owner, |r| PosixProcessControl.inspect(r), NOW) {
+        Err(RunLeaseError::Unavailable { .. }) => {}
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+}
+
+/// `release_intake_run` frees the lease only when the run actually
+/// closed (#326): a reconcile write the guarded store refuses — here
+/// a `pending` row left carrying a decision link no unresolved status
+/// may hold — stops recovery `incomplete`. The run is still
+/// `admitting`, so the lease must survive for the operator's retry.
+#[test]
+fn operator_release_keeps_the_lease_while_the_run_is_still_open() {
+    let dir =
+        std::env::temp_dir().join(format!("taisan-release-incomplete-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (pid, started) = dead_owner();
+    let run = run_record("r-half", IntakeRunState::Open, pid, &started);
+    let owner = lease_owner(&run);
+    insert_run(&store, run);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateIntakeRun {
+                run_id: "r-half".into(),
+                state: IntakeRunState::Admitting,
+                detail_code: None,
+                finished_unix_seconds: None,
+                expected_state: IntakeRunState::Open,
+            })
+        })
+        .unwrap();
+    store
+        .acquire_intake_lease(&owner, |r| PosixProcessControl.inspect(r), NOW)
+        .unwrap();
+    // A contradictory leftover the admit path can never write: a
+    // `pending` row carrying a decision link. Reconciling it against
+    // the ledger finds no saved decision and the `interrupted` write
+    // clones the links — the links rule refuses, so recovery stops
+    // `incomplete` instead of pretending the row acknowledged.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO intake_candidates (run_id, ordinal, proposal_key, \
+             replay_key, payload, payload_digest, status, status_reason, \
+             command_id, work_id, committed_seq, recorded_seq) \
+             VALUES ('r-half', 0, 'prop-x', 'proposal/test-sel:x', \
+             X'7B7D', 'payload-x', 'pending', NULL, 'bogus-command', \
+             NULL, NULL, 2)",
+        )
+        .unwrap();
+
+    let report = release_intake_run(&store, &actor(), "r-half", NOW).unwrap();
+    assert!(
+        matches!(report.outcome, RecoveryOutcome::Incomplete),
+        "reconcile conflict stops recovery incomplete: {report:?}"
+    );
+    // The run never closed — the lease row must still be held for the
+    // retry, so a fresh owner finds it and reclaims the dead holder
+    // rather than acquiring under a still-open run.
+    assert_eq!(run_state(&store, "r-half"), Some(IntakeRunState::Admitting));
+    let (new_pid, new_started) = live_owner();
+    let new_owner = RunLeaseOwner {
+        pid: new_pid,
+        started_at: new_started,
+        nonce: format!("nonce-{new_pid}"),
+    };
+    let grant = store
+        .acquire_intake_lease(&new_owner, |r| PosixProcessControl.inspect(r), NOW)
+        .unwrap();
+    assert!(
+        matches!(grant, RunLeaseGrant::Reclaimed { .. }),
+        "an incomplete release leaves the lease held: {grant:?}"
+    );
+}
+
+/// Operator release refuses a live owner — a running invocation is
+/// never torn down from outside; the marker stays put.
+#[test]
+fn operator_release_refuses_a_live_owner() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (pid, started) = live_owner();
+    insert_run(
+        &store,
+        run_record("r-alive", IntakeRunState::Open, pid, &started),
+    );
+    match release_intake_run(&store, &actor(), "r-alive", NOW).unwrap_err() {
+        IntakeReleaseError::OwnerAlive { run_id, owner_pid } => {
+            assert_eq!(run_id, "r-alive");
+            assert_eq!(owner_pid, pid);
+        }
+        other => panic!("expected OwnerAlive, got {other:?}"),
+    }
+    assert_eq!(run_state(&store, "r-alive"), Some(IntakeRunState::Open));
+}
+
+/// Operator release refuses what is not an active marker — unknown
+/// ids and already-terminal runs are refusals, never silent no-ops.
+#[test]
+fn operator_release_refuses_terminal_and_unknown_runs() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (pid, started) = dead_owner();
+    // `skipped` is the one terminal state insertable directly.
+    let mut done = run_record("r-done", IntakeRunState::Skipped, pid, &started);
+    done.detail_code = Some("queue_full".into());
+    done.finished_unix_seconds = Some(NOW - 10);
+    insert_run(&store, done);
+    match release_intake_run(&store, &actor(), "r-done", NOW).unwrap_err() {
+        IntakeReleaseError::NotActive { run_id, state } => {
+            assert_eq!(run_id, "r-done");
+            assert_eq!(state, "skipped");
+        }
+        other => panic!("expected NotActive, got {other:?}"),
+    }
+    match release_intake_run(&store, &actor(), "r-missing", NOW).unwrap_err() {
+        IntakeReleaseError::UnknownRun { run_id } => assert_eq!(run_id, "r-missing"),
+        other => panic!("expected UnknownRun, got {other:?}"),
+    }
 }

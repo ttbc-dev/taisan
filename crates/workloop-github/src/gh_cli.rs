@@ -36,25 +36,27 @@
 //! window between the read and the PATCH can still be overwritten when
 //! the new head remains a descendant.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use workloop_core::identity::{
     ChangeRequestId, HostActorId, HostActorRef, HostInstanceId, IssueRef, RepositoryRef,
+    canonical_host_instance,
 };
 use workloop_core::observation::{CheckConclusion, IssueState};
 
 use crate::api::{
-    ApiError, GitHubApi, PullState, RemoteCheckRun, RemoteComment, RemoteIssue, RemotePull,
-    RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+    ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteCheckRun,
+    RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview, RemoteReviewFinding,
+    RemoteReviewThread, RemoteThreadComment, RemoteThreadOwner, RepositoryPermissions,
 };
-use crate::credential::{CredentialError, ResolvedCredential};
+use crate::credential::{AccessLevel, CredentialError, InstallationAssertion, ResolvedCredential};
 
 /// Default per-call ceiling for one `gh` subprocess. A hung transport
 /// must not stall the adapter loop forever.
@@ -190,7 +192,35 @@ pub struct GhCliApi {
     /// authenticates under the declared credential rather than `gh`'s
     /// ambient login. `None` keeps the ambient identity.
     credential: Option<ResolvedCredential>,
+    /// The class the bound credential belongs to (#836) — the
+    /// permission read's vocabulary depends on it: collaborator bits
+    /// for user-class credentials, the mint's verified domain map for
+    /// App installations. `Ambient` means the ambient identity whose
+    /// class `viewer` determines once it proves a login.
+    credential_class: CredentialClass,
     read_deadline: Option<Instant>,
+}
+
+/// The credential class a permission read answers under (#836).
+/// Installation access tokens cannot answer REST `/user` and carry no
+/// collaborator `permissions` object, so the two classes read
+/// different surfaces.
+#[derive(Debug)]
+enum CredentialClass {
+    /// The ambient credential — class unknown until `viewer` proves
+    /// the login; reads use the collaborator vocabulary until then.
+    Ambient,
+    /// A user-class credential (PAT, OAuth, user token) or any bound
+    /// credential that is not installation-class.
+    Collaborator,
+    /// An App-installation credential carrying the mint's grant
+    /// assertion.
+    Installation(InstallationAssertion),
+    /// An App-installation credential without a minted assertion —
+    /// a bare `ghs_` token or a proven `[bot]` ambient identity. The
+    /// token's own permission set is not introspectable, so no grant
+    /// is provable.
+    InstallationUnproven,
 }
 
 impl GhCliApi {
@@ -204,6 +234,7 @@ impl GhCliApi {
             pull_numbers: HashMap::new(),
             hostname: None,
             credential: None,
+            credential_class: CredentialClass::Ambient,
             read_deadline: None,
         }
     }
@@ -219,6 +250,7 @@ impl GhCliApi {
             pull_numbers: HashMap::new(),
             hostname: None,
             credential: None,
+            credential_class: CredentialClass::Ambient,
             read_deadline: None,
         }
     }
@@ -788,19 +820,22 @@ impl GhCliApi {
         Err(classify_push(&output))
     }
 
-    /// `gh api graphql` — the one GraphQL call the REST surface cannot
-    /// express: resolving a change-request node id to its pull number
-    /// *and* confirming the node lives in this repository.
-    fn graphql_node_pull(&self, change_id: &ChangeRequestId, slug: &str) -> Result<u64, ApiError> {
-        let query = "query($id: ID!) { node(id: $id) { ... on PullRequest { number repository { owner { login } name } } } }";
+    /// `gh api graphql` for the `viewer{login}` identity read (#836) —
+    /// the one self-identity surface every credential class answers:
+    /// PATs and OAuth tokens get their user login back, App
+    /// installation tokens get `<app-slug>[bot]` (REST `/user` refuses
+    /// them with `Resource not accessible by integration`). The login
+    /// is the proven actor, never a claimed one.
+    fn graphql_viewer(
+        &self,
+        token_override: Option<&ResolvedCredential>,
+    ) -> Result<String, ApiError> {
         let args = vec![
             "graphql".to_string(),
             "-f".to_string(),
-            format!("query={query}"),
-            "-F".to_string(),
-            format!("id={}", change_id.as_str()),
+            "query={viewer{login}}".to_string(),
         ];
-        let output = self.run(&args, None)?;
+        let output = self.run_as(&args, None, token_override)?;
         if !output.success {
             return Err(self.classify_err("graphql", &output));
         }
@@ -808,6 +843,215 @@ impl GhCliApi {
             serde_json::from_str(&output.stdout).map_err(|e| ApiError::Unknown {
                 reason: format!("gh api graphql: unparseable response: {e}"),
             })?;
+        value
+            .pointer("/data/viewer/login")
+            .and_then(|v| v.as_str())
+            .map(|login| login.to_string())
+            .ok_or_else(|| ApiError::Unknown {
+                reason: "gh api graphql: viewer response missing login".into(),
+            })
+    }
+
+    /// The proven `HostActorRef` for a login the identity reads
+    /// answered — paired with the transport's configured host, never
+    /// the request's spelling.
+    fn actor_for_login(&self, login: String) -> Result<HostActorRef, CredentialError> {
+        let actor = HostActorId::new(login).map_err(|_| {
+            CredentialError::unresolvable("the host reports an unparseable identity")
+        })?;
+        Ok(HostActorRef {
+            host: self.configured_host_instance(),
+            actor,
+        })
+    }
+
+    /// The grant read for an App-installation credential (#836): the
+    /// pinned repository's own read is the scope proof — a repository
+    /// outside the token's installation selection refuses — and the
+    /// mint's asserted domains are verified live where a cheap
+    /// no-side-effect read exists (`contents`, `pull_requests`,
+    /// `issues`; `metadata` is implicit in the repository read). A
+    /// domain whose live read is refused is dropped — the assertion
+    /// was minted moments ago, but a revoked or misstated grant must
+    /// not survive to a capability answer. Domains without a cheap
+    /// verifying read stand on the assertion alone: the mint observed
+    /// them in the `access_tokens` response, and the provider's stdout
+    /// is the same trusted channel the token itself arrived on. The
+    /// live read is a read-level GET: it proves the domain is live (at
+    /// least Read) and refutes a revoked one, never the asserted
+    /// write/admin level — the host offers installation tokens no
+    /// side-effect-free write-level read, so a level above Read rests
+    /// on the mint's observation (shadow review on #838: recorded as
+    /// the envelope contract's trust decision, #836).
+    fn read_installation_permissions(
+        &self,
+        repository: &RepositoryRef,
+        assertion: &InstallationAssertion,
+    ) -> Result<RepositoryPermissions, ApiError> {
+        let slug = Self::slug(repository)?;
+        // Scope + validity: the pinned repository must answer under
+        // the token itself. A 404/403 here is the out-of-scope signal
+        // — `api` surfaces it as `Refused`, which callers record as
+        // unknown grants, never a guessed permission.
+        self.api("GET", &format!("repos/{slug}"), None)?;
+        let mut domains = BTreeMap::new();
+        for (domain, level) in &assertion.permissions {
+            // The verifying read for a domain: a cheap no-side-effect
+            // GET the domain's read level is required to answer.
+            // `contents` proves through the refs database, never the
+            // tree — `GET /contents` answers 404 for an empty
+            // repository, which would read a held grant as revoked and
+            // deny the initial push to a new repository, while a refs
+            // listing answers `[]` there and still requires Contents
+            // (shadow review on #838).
+            let (endpoint, list_state) = match domain.as_str() {
+                "contents" => (format!("repos/{slug}/git/matching-refs/heads"), false),
+                "pull_requests" => (format!("repos/{slug}/pulls"), true),
+                "issues" => (format!("repos/{slug}/issues"), true),
+                _ => {
+                    domains.insert(domain.clone(), *level);
+                    continue;
+                }
+            };
+            let mut args = vec![endpoint.clone(), "--method".to_string(), "GET".to_string()];
+            if list_state {
+                args.extend(["-f".to_string(), "state=all".to_string()]);
+            }
+            args.extend(["-f".to_string(), "per_page=1".to_string()]);
+            let output = self.run_as(&args, None, None)?;
+            if output.success {
+                domains.insert(domain.clone(), *level);
+                continue;
+            }
+            let detail = if output.stderr.is_empty() {
+                output.stdout.clone()
+            } else {
+                output.stderr.clone()
+            };
+            match output.http_status {
+                // A definite refusal is revocation evidence — the
+                // domain drops out of the verified map — except a 401:
+                // an authentication failure is credential-wide, never
+                // domain-specific, so the whole grant read fails
+                // closed and no asserted domain (including ones with
+                // no live read) survives on the mint's claim alone.
+                // A transient status (408, 429, a rate-limited 403)
+                // never reached a verdict either: it propagates
+                // `Unknown` through `classify_err` like every other
+                // read and the capability axis answers unknown grants,
+                // never a silently dropped domain's definite deny
+                // (#455, shadow review on #838).
+                Some(status)
+                    if (400..500).contains(&status)
+                        && status != 401
+                        && !transient_http_status(status, &detail) => {}
+                _ => return Err(self.classify_err(&endpoint, &output)),
+            }
+        }
+        Ok(RepositoryPermissions {
+            push: domains
+                .get("contents")
+                .is_some_and(|level| *level >= AccessLevel::Write),
+            pull: true,
+            evidence: PermissionEvidence::Installation(domains),
+        })
+    }
+
+    /// `gh api graphql` — one GraphQL operation with raw `-f` string
+    /// variables (`gh` encodes each as a GraphQL variable, so values
+    /// never need hand-rolled query interpolation). Every value is a
+    /// request-supplied string, so the raw field is mandatory: `-F`
+    /// interprets an `@`-prefixed value as a filename and coerces
+    /// numeric/boolean-looking strings, which would let a comment body
+    /// read a host file into the request. Returns the parsed body; a
+    /// failure classifies through `classify_graphql_err`, which keeps
+    /// the provenance `classify_err` alone would lose: a GraphQL
+    /// `errors` response reached the host and was rejected — a
+    /// definite verdict for the definite error types.
+    fn graphql(
+        &self,
+        label: &str,
+        query: &str,
+        variables: &[(&str, String)],
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut args = vec![
+            "graphql".to_string(),
+            "-f".to_string(),
+            format!("query={query}"),
+        ];
+        for (key, value) in variables {
+            args.push("-f".to_string());
+            args.push(format!("{key}={value}"));
+        }
+        let output = self.run(&args, None)?;
+        if !output.success {
+            return Err(self.classify_graphql_err(label, &output));
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&output.stdout).map_err(|e| ApiError::Unknown {
+                reason: format!("gh api graphql {label}: unparseable response: {e}"),
+            })?;
+        // `gh` exits nonzero when the response carries `errors`; a
+        // success-exit body still carrying them is unclassifiable —
+        // the operation's verdict cannot be claimed either way.
+        if let Some(error) = graphql_response_error(label, &value) {
+            return Err(error);
+        }
+        Ok(value)
+    }
+
+    fn verify_thread_repository(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<(), ApiError> {
+        match self.read_thread_owner(repository, thread_id)? {
+            Some(_) => Ok(()),
+            None => Err(ApiError::Refused {
+                reason: format!("thread {thread_id} not found"),
+            }),
+        }
+    }
+
+    /// Classify a failed `gh api graphql` call. `gh` renders GraphQL
+    /// errors into stderr (`gh: <message> (<TYPE>)`) or leaves the
+    /// errors body on stdout; a definite error type names a verdict
+    /// the host reached — `Refused`, same class as a REST 4xx.
+    /// Anything else defers to `classify_err`, where a response-less
+    /// failure stays `Unknown`, never a blind retry.
+    fn classify_graphql_err(&self, label: &str, output: &GhOutput) -> ApiError {
+        for text in [&output.stdout, &output.stderr] {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+                && let Some(error) = graphql_response_error(label, &value)
+            {
+                return error;
+            }
+        }
+        // `gh: <message> (<TYPE>)` lines on stderr — parse the trailing
+        // `(TYPE)` token only. Substring matching would misclassify a
+        // transient failure whose message happens to contain a token
+        // such as `FORBIDDEN` or `NOT_FOUND`.
+        if let Some(error_type) = graphql_stderr_type(&output.stderr) {
+            let reason = format!("gh api graphql {label}: {error_type}: {}", output.stderr);
+            return if DEFINITE_GRAPHQL_TYPES.contains(&error_type.as_str()) {
+                ApiError::Refused { reason }
+            } else {
+                ApiError::Unknown { reason }
+            };
+        }
+        self.classify_err(&format!("graphql {label}"), output)
+    }
+
+    /// `gh api graphql` — the one GraphQL call the REST surface cannot
+    /// express: resolving a change-request node id to its pull number
+    /// *and* confirming the node lives in this repository.
+    fn graphql_node_pull(&self, change_id: &ChangeRequestId, slug: &str) -> Result<u64, ApiError> {
+        let query = "query($id: ID!) { node(id: $id) { ... on PullRequest { number repository { owner { login } name } } } }";
+        let value = self.graphql(
+            "node_pull",
+            query,
+            &[("id", change_id.as_str().to_string())],
+        )?;
         let node = value.pointer("/data/node");
         let Some(node) = node.filter(|n| !n.is_null()) else {
             return Err(ApiError::Refused {
@@ -861,9 +1105,9 @@ impl GhCliApi {
     /// Every issue comment on the pull request behind `change_id`,
     /// paginated through the same read `find_comment` uses — a
     /// uniqueness check needs the whole comment stream, not the
-    /// first marker hit. Returns the raw comment payloads; callers
-    /// read `body`/`id` themselves.
-    pub fn issue_comments(
+    /// first marker hit. Returns the raw comment payloads; the typed
+    /// `GitHubApi::issue_comments` row maps them.
+    fn issue_comment_pages(
         &mut self,
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
@@ -927,6 +1171,9 @@ impl GhCliApi {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
                 || value.get("merged_at").is_some_and(|v| v.is_string()),
+            // Absent means unreported, never a guessed draft bit —
+            // `mark_ready`'s read-back treats `None` as indeterminate.
+            draft: value.get("draft").and_then(|v| v.as_bool()),
             mergeable: value.get("mergeable").and_then(|v| v.as_bool()),
             mergeable_state: str_field("mergeable_state"),
             base_sha: base_str("sha"),
@@ -1189,18 +1436,150 @@ fn marker_envelope(marker: &str) -> String {
     format!("<!-- {marker} -->")
 }
 
-impl GitHubApi for GhCliApi {
-    fn viewer(&mut self) -> Result<Option<String>, ApiError> {
-        let user = self.api("GET", "user", None)?;
-        match user.get("login").and_then(|v| v.as_str()) {
-            Some(login) => Ok(Some(login.to_string())),
-            None => Err(ApiError::Unknown {
-                reason: "gh api user: response missing login".into(),
-            }),
+/// Current unix time in seconds — the asserted-expiry floor the
+/// minted-envelope check applies before spending a host call.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// GraphQL error `type`s that name a verdict the host reached: the
+/// operation was evaluated and rejected, so its effect is definitely
+/// absent — the same class a REST 4xx carries. Transient classes
+/// (`RATE_LIMITED`, `INTERNAL`, ...) deliberately stay off this list:
+/// they classify `Unknown` like a 5xx, and the retry account owns
+/// re-issue rather than a `failed` receipt pausing the lane.
+const DEFINITE_GRAPHQL_TYPES: &[&str] = &[
+    "NOT_FOUND",
+    "FORBIDDEN",
+    "INSUFFICIENT_SCOPES",
+    "BAD_USER_INPUT",
+    "ARGUMENT_MISSING",
+    "GRAPHQL_VALIDATION_FAILED",
+    "UNPROCESSABLE",
+    "VALIDATION_FAILED",
+];
+
+/// The first `type` in a GraphQL response body's `errors` array, when
+/// the body carries one.
+fn graphql_error_type(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("errors")
+        .and_then(|errors| errors.as_array())
+        .and_then(|errors| errors.first())
+        .and_then(|error| error.get("type"))
+        .and_then(|error_type| error_type.as_str())
+        .map(str::to_string)
+}
+
+/// The trailing `(<TYPE>)` token of a `gh: <message> (<TYPE>)` stderr
+/// rendering. Only the final parenthesized uppercase token counts — a
+/// type name appearing inside the message text is never a verdict.
+fn graphql_stderr_type(stderr: &str) -> Option<String> {
+    stderr.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_suffix(')')?;
+        let open = rest.rfind('(')?;
+        let token = &rest[open + 1..];
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+            return None;
         }
+        Some(token.to_string())
+    })
+}
+
+/// Any `errors` payload in a GraphQL response body becomes an error:
+/// a typed first error classifies through [`graphql_typed_error`]; an
+/// untyped `errors` entry is unclassifiable — `Unknown`, never an
+/// `Ok` body a caller could read as absence or success.
+fn graphql_response_error(label: &str, body: &serde_json::Value) -> Option<ApiError> {
+    let errors = body.get("errors").and_then(|v| v.as_array())?;
+    if errors.is_empty() {
+        return None;
+    }
+    if let Some(error_type) = graphql_error_type(body) {
+        return Some(graphql_typed_error(label, error_type, body));
+    }
+    let message = errors
+        .first()
+        .and_then(|error| error.get("message"))
+        .and_then(|message| message.as_str())
+        .unwrap_or_default();
+    Some(ApiError::Unknown {
+        reason: format!("gh api graphql {label}: untyped error: {message}"),
+    })
+}
+
+/// Classify a GraphQL `errors` response by its first error's `type`:
+/// a definite type is a host verdict — `Refused`; any other type is
+/// `Unknown`, never a fabricated failure class.
+fn graphql_typed_error(label: &str, error_type: String, body: &serde_json::Value) -> ApiError {
+    let message = body
+        .get("errors")
+        .and_then(|errors| errors.as_array())
+        .and_then(|errors| errors.first())
+        .and_then(|error| error.get("message"))
+        .and_then(|message| message.as_str())
+        .unwrap_or_default();
+    if DEFINITE_GRAPHQL_TYPES.contains(&error_type.as_str()) {
+        ApiError::Refused {
+            reason: format!("gh api graphql {label}: {error_type}: {message}"),
+        }
+    } else {
+        ApiError::Unknown {
+            reason: format!("gh api graphql {label}: {error_type}: {message}"),
+        }
+    }
+}
+
+impl GitHubApi for GhCliApi {
+    fn configured_host_instance(&self) -> HostInstanceId {
+        HostInstanceId::trusted(canonical_host_instance(
+            self.hostname.as_deref().unwrap_or("github.com"),
+        ))
+    }
+
+    fn viewer(&mut self) -> Result<Option<String>, ApiError> {
+        // `/user` is the REST identity read; a credential class the
+        // REST surface refuses — App installation tokens among them —
+        // still answers GraphQL's `viewer`, the other proven-identity
+        // surface (#836).
+        let login = match self.api("GET", "user", None) {
+            Ok(user) => user
+                .get("login")
+                .and_then(|v| v.as_str())
+                .map(|login| login.to_string())
+                .ok_or_else(|| ApiError::Unknown {
+                    reason: "gh api user: response missing login".into(),
+                })?,
+            Err(_) => self.graphql_viewer(None)?,
+        };
+        // The ambient identity's class is what the proven login shows:
+        // a `[bot]` actor is an App installation identity whose grant
+        // set the collaborator permission read cannot answer.
+        if self.credential.is_none() {
+            self.credential_class = if login.ends_with("[bot]") {
+                CredentialClass::InstallationUnproven
+            } else {
+                CredentialClass::Collaborator
+            };
+        }
+        Ok(Some(login))
     }
 
     fn set_credential(&mut self, credential: Option<ResolvedCredential>) {
+        self.credential_class = match &credential {
+            Some(credential) => match credential.installation_assertion() {
+                Some(assertion) => CredentialClass::Installation(assertion.clone()),
+                None if credential.is_installation_credential() => {
+                    CredentialClass::InstallationUnproven
+                }
+                None => CredentialClass::Collaborator,
+            },
+            None => CredentialClass::Ambient,
+        };
         self.credential = credential;
     }
 
@@ -1208,24 +1587,59 @@ impl GitHubApi for GhCliApi {
         &mut self,
         credential: &ResolvedCredential,
     ) -> Result<HostActorRef, CredentialError> {
+        let unverifiable =
+            || CredentialError::unresolvable("the host denies or cannot verify the credential");
+        if credential.is_installation_credential() {
+            // The mint's asserted expiry is a floor checked before any
+            // call is spent; the live read below stays authoritative.
+            if let Some(expires_at) = credential
+                .installation_assertion()
+                .and_then(|assertion| assertion.expires_at_unix)
+                && expires_at <= unix_now()
+            {
+                return Err(CredentialError::expired(
+                    "the minted token's asserted expiry has passed",
+                ));
+            }
+            // Installation tokens cannot answer REST `/user`; the
+            // GraphQL `viewer` is their proven-identity surface —
+            // it answers `<app-slug>[bot]` under the candidate token
+            // itself, never the bound or ambient credential.
+            let login = self
+                .graphql_viewer(Some(credential))
+                .map_err(|_| unverifiable())?;
+            // The mint's actor claim is checked against the proven
+            // login: an assertion naming a different app is a
+            // malformed credential, not a different binding.
+            if let Some(assertion) = credential.installation_assertion()
+                && assertion.actor != login
+            {
+                return Err(CredentialError::unresolvable(
+                    "the mint's claimed actor disagrees with the credential's proven actor",
+                ));
+            }
+            return self.actor_for_login(login);
+        }
         // `gh api user` under the candidate token — never the bound
         // credential and never `gh`'s ambient login — answers which
-        // actor the resolved value acts as.
-        let user = self
-            .api_as("GET", "user", None, Some(credential))
-            .map_err(|_| {
-                CredentialError::unresolvable("the host denies or cannot verify the credential")
-            })?;
-        let login = user
-            .get("login")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| CredentialError::unresolvable("gh api user: response missing login"))?;
-        let actor = HostActorId::new(login)
-            .map_err(|_| CredentialError::unresolvable("gh api user: unparseable login"))?;
-        Ok(HostActorRef {
-            host: HostInstanceId::trusted(self.hostname.as_deref().unwrap_or("github.com")),
-            actor,
-        })
+        // actor the resolved value acts as. A REST refusal falls to
+        // the GraphQL `viewer` once: a credential the `/user` surface
+        // cannot read may still prove its identity there, and the
+        // proven login is the evidence either way.
+        match self.api_as("GET", "user", None, Some(credential)) {
+            Ok(user) => {
+                let login = user.get("login").and_then(|v| v.as_str()).ok_or_else(|| {
+                    CredentialError::unresolvable("gh api user: response missing login")
+                })?;
+                self.actor_for_login(login.to_string())
+            }
+            Err(_) => {
+                let login = self
+                    .graphql_viewer(Some(credential))
+                    .map_err(|_| unverifiable())?;
+                self.actor_for_login(login)
+            }
+        }
     }
 
     fn read_repository(&mut self, repository: &RepositoryRef) -> Result<Option<String>, ApiError> {
@@ -1244,19 +1658,39 @@ impl GitHubApi for GhCliApi {
         &mut self,
         repository: &RepositoryRef,
     ) -> Result<RepositoryPermissions, ApiError> {
-        let slug = Self::slug(repository)?;
-        let repo = self.api("GET", &format!("repos/{slug}"), None)?;
-        // Absent bits are not granted: only an explicit `true` in the
-        // host's own permissions object authorizes a capability.
-        let bit = |name: &str| {
-            repo.pointer(&format!("/permissions/{name}"))
-                .and_then(|v| v.as_bool())
-                == Some(true)
-        };
-        Ok(RepositoryPermissions {
-            push: bit("push"),
-            pull: bit("pull"),
-        })
+        match &self.credential_class {
+            CredentialClass::Installation(assertion) => {
+                let assertion = assertion.clone();
+                self.read_installation_permissions(repository, &assertion)
+            }
+            // An installation credential without the mint's assertion
+            // cannot answer the grant question — the token's own
+            // permission set has no introspection surface — so the
+            // read reports the unproven evidence shape rather than the
+            // all-false collaborator bits a `ghs_` token's repository
+            // read would carry.
+            CredentialClass::InstallationUnproven => Ok(RepositoryPermissions {
+                evidence: PermissionEvidence::InstallationUnproven,
+                ..RepositoryPermissions::default()
+            }),
+            CredentialClass::Ambient | CredentialClass::Collaborator => {
+                let slug = Self::slug(repository)?;
+                let repo = self.api("GET", &format!("repos/{slug}"), None)?;
+                // Absent bits are not granted: only an explicit `true`
+                // in the host's own permissions object authorizes a
+                // capability.
+                let bit = |name: &str| {
+                    repo.pointer(&format!("/permissions/{name}"))
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                };
+                Ok(RepositoryPermissions {
+                    push: bit("push"),
+                    pull: bit("pull"),
+                    evidence: PermissionEvidence::Collaborator,
+                })
+            }
+        }
     }
 
     fn read_branch(
@@ -1460,8 +1894,47 @@ impl GitHubApi for GhCliApi {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            author: value
+                .get("user")
+                .and_then(|u| u.get("login"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
             marker: marker.to_string(),
         })
+    }
+
+    fn issue_comments(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<Vec<RemoteIssueComment>, ApiError> {
+        let pages = self.issue_comment_pages(repository, change_id)?;
+        pages
+            .iter()
+            .map(|comment| {
+                let comment_id = comment
+                    .get("id")
+                    .and_then(|id| id.as_u64())
+                    .map(|id| id.to_string())
+                    .ok_or_else(|| ApiError::Unknown {
+                        reason: "issue comment response missing numeric id".into(),
+                    })?;
+                Ok(RemoteIssueComment {
+                    comment_id,
+                    body: comment
+                        .get("body")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    author: comment
+                        .pointer("/user/login")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+            })
+            .collect()
     }
 
     fn find_comment(
@@ -1469,16 +1942,15 @@ impl GitHubApi for GhCliApi {
         repository: &RepositoryRef,
         change_id: &ChangeRequestId,
         marker: &str,
+        author: Option<&str>,
     ) -> Result<Option<RemoteComment>, ApiError> {
-        let slug = Self::slug(repository)?;
         if !valid_marker(marker) {
             return Err(ApiError::Refused {
                 reason: format!("invalid comment marker: {marker:?}"),
             });
         }
-        let number = self.pull_number(repository, change_id)?;
         let envelope = marker_envelope(marker);
-        let comments = self.api_pages(&format!("repos/{slug}/issues/{number}/comments"), &[])?;
+        let comments = self.issue_comment_pages(repository, change_id)?;
         Ok(comments
             .iter()
             .find(|comment| {
@@ -1486,6 +1958,13 @@ impl GitHubApi for GhCliApi {
                     .get("body")
                     .and_then(|v| v.as_str())
                     .is_some_and(|body| body.contains(&envelope))
+                    && author.is_none_or(|login| {
+                        comment
+                            .get("user")
+                            .and_then(|u| u.get("login"))
+                            .and_then(|v| v.as_str())
+                            == Some(login)
+                    })
             })
             .map(|comment| RemoteComment {
                 comment_id: comment.get("id").map(|v| v.to_string()).unwrap_or_default(),
@@ -1494,8 +1973,61 @@ impl GitHubApi for GhCliApi {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
                     .to_string(),
+                author: comment
+                    .get("user")
+                    .and_then(|u| u.get("login"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
                 marker: marker.to_string(),
             }))
+    }
+
+    fn update_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        comment_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteComment, ApiError> {
+        let slug = Self::slug(repository)?;
+        if !valid_marker(marker) {
+            return Err(ApiError::Refused {
+                reason: format!("invalid comment marker: {marker:?}"),
+            });
+        }
+        // The id joins the request path — digits only, never an
+        // arbitrary path segment.
+        if comment_id.is_empty() || !comment_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ApiError::Refused {
+                reason: format!("invalid comment id: {comment_id:?}"),
+            });
+        }
+        let value = self.api(
+            "PATCH",
+            &format!("repos/{slug}/issues/comments/{comment_id}"),
+            Some(&serde_json::json!({
+                "body": comment_body(body, marker),
+            })),
+        )?;
+        Ok(RemoteComment {
+            comment_id: value
+                .get("id")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| comment_id.to_string()),
+            body: value
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            author: value
+                .get("user")
+                .and_then(|u| u.get("login"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            marker: marker.to_string(),
+        })
     }
 
     fn list_pulls_on_branch(
@@ -1723,6 +2255,383 @@ impl GitHubApi for GhCliApi {
                 })
             })
             .collect()
+    }
+
+    fn publish_review(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+        head: &str,
+        body: &str,
+    ) -> Result<RemoteReview, ApiError> {
+        let slug = Self::slug(repository)?;
+        if !valid_revision(head) {
+            return Err(ApiError::Refused {
+                reason: format!("invalid revision: {head:?}"),
+            });
+        }
+        let number = self.pull_number(repository, change_id)?;
+        let value = self.api(
+            "POST",
+            &format!("repos/{slug}/pulls/{number}/reviews"),
+            Some(&serde_json::json!({
+                // The feedback record binds the revision it examined —
+                // a review without `commit_id` would float onto
+                // whatever head raced in between guard and write.
+                "commit_id": head,
+                "body": body,
+                // The review-lane event: feedback, never an approval
+                // or a change-request decision.
+                "event": "COMMENT",
+            })),
+        )?;
+        let review_id = value
+            .get("id")
+            .filter(|id| !id.is_null())
+            .map(|id| id.to_string())
+            .ok_or_else(|| ApiError::Unknown {
+                reason: "review response missing id".into(),
+            })?;
+        Ok(RemoteReview {
+            review_id,
+            commit_sha: value
+                .get("commit_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            author: value
+                .pointer("/user/login")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            body: value
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            changes_requested: false,
+        })
+    }
+
+    fn read_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<Option<RemoteReviewThread>, ApiError> {
+        let slug = Self::slug(repository)?;
+        if thread_id.is_empty() {
+            return Err(ApiError::Refused {
+                reason: "empty thread id".into(),
+            });
+        }
+        let query = "query($id: ID!) { node(id: $id) { __typename ... on PullRequestReviewThread { id isResolved resolvedBy { login } pullRequest { id repository { owner { login } name } } comments(first: 100) { pageInfo { hasNextPage } nodes { id body author { login } } } } } }";
+        let value = self.graphql("read_thread", query, &[("id", thread_id.to_string())])?;
+        let data = value
+            .get("data")
+            .and_then(|data| data.as_object())
+            .ok_or_else(|| ApiError::Unknown {
+                reason: format!("thread {thread_id} read response missing data object"),
+            })?;
+        let Some(node_value) = data.get("node") else {
+            return Err(ApiError::Unknown {
+                reason: format!("thread {thread_id} read response missing node field"),
+            });
+        };
+        if node_value.is_null() {
+            // Explicit `node: null` is a definite absence.
+            return Ok(None);
+        }
+        let Some(node) = node_value.as_object().map(|_| node_value) else {
+            return Err(ApiError::Unknown {
+                reason: format!("thread {thread_id} read response carried a malformed node"),
+            });
+        };
+        // A node typed as something other than a review thread is
+        // definite absence: this id is not our thread. A response with
+        // no type and no `isResolved` is a malformed partial success —
+        // fail closed as Unknown, never a definite absence.
+        if node
+            .get("__typename")
+            .and_then(|v| v.as_str())
+            .is_some_and(|typename| typename != "PullRequestReviewThread")
+        {
+            return Ok(None);
+        }
+        let Some(resolved) = node.get("isResolved").and_then(|v| v.as_bool()) else {
+            return Err(ApiError::Unknown {
+                reason: format!("thread {thread_id} read response missing isResolved"),
+            });
+        };
+        // Bind the global node id to the repository this call names:
+        // a thread from another repository must never be read through
+        // this repository's identity.
+        let owner = node
+            .pointer("/pullRequest/repository/owner/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let name = node
+            .pointer("/pullRequest/repository/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if format!("{owner}/{name}") != slug {
+            return Err(ApiError::Refused {
+                reason: format!("thread {thread_id} belongs to {owner}/{name}, not {slug}"),
+            });
+        }
+        // A truncated comment page could hide the marked reply — the
+        // returned flag records that the listing is not complete so a
+        // marker scan never treats a missing marker as absence, while
+        // the thread's resolution state stays readable for resolve ops.
+        // Missing pageInfo/hasNextPage is unproven completeness (false),
+        // never a default-complete listing.
+        let comments_complete = node
+            .pointer("/comments/pageInfo/hasNextPage")
+            .and_then(|v| v.as_bool())
+            .is_some_and(|has_next| !has_next);
+        let comments = node
+            .pointer("/comments/nodes")
+            .and_then(|v| v.as_array())
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .map(|comment| RemoteThreadComment {
+                        reply_id: comment
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        body: comment
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        author: comment
+                            .pointer("/author/login")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(RemoteReviewThread {
+            thread_id: node
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(thread_id)
+                .to_string(),
+            change_id: node
+                .pointer("/pullRequest/id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            resolved,
+            resolved_by: node
+                .pointer("/resolvedBy/login")
+                .and_then(|v| v.as_str())
+                .filter(|login| !login.is_empty())
+                .map(str::to_string),
+            comments,
+            comments_complete,
+        }))
+    }
+
+    fn read_thread_owner(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<Option<RemoteThreadOwner>, ApiError> {
+        let slug = Self::slug(repository)?;
+        if thread_id.is_empty() {
+            return Err(ApiError::Refused {
+                reason: "empty thread id".into(),
+            });
+        }
+        let query = "query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { id pullRequest { id repository { owner { login } name } } } } }";
+        let value = self.graphql("thread_owner", query, &[("id", thread_id.to_string())])?;
+        let Some(node) = value.pointer("/data/node").filter(|n| !n.is_null()) else {
+            return Ok(None);
+        };
+        let Some(owner) = node.get("pullRequest").filter(|p| !p.is_null()) else {
+            return Ok(None);
+        };
+        let login = owner
+            .pointer("/repository/owner/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let name = owner
+            .pointer("/repository/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if login.is_empty() || name.is_empty() {
+            return Ok(None);
+        }
+        if format!("{login}/{name}") != slug {
+            return Err(ApiError::Refused {
+                reason: format!("thread {thread_id} belongs to {login}/{name}, not {slug}"),
+            });
+        }
+        Ok(Some(RemoteThreadOwner {
+            thread_id: node
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(thread_id)
+                .to_string(),
+            change_id: owner
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        }))
+    }
+
+    fn reply_on_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+        marker: &str,
+        body: &str,
+    ) -> Result<RemoteThreadComment, ApiError> {
+        Self::slug(repository)?;
+        if !valid_marker(marker) {
+            return Err(ApiError::Refused {
+                reason: format!("invalid comment marker: {marker:?}"),
+            });
+        }
+        if thread_id.is_empty() {
+            return Err(ApiError::Refused {
+                reason: "empty thread id".into(),
+            });
+        }
+        // Bind the mutation's global thread id to this repository
+        // before any effect: a foreign thread is refused, never
+        // mutated. The ownership query is independent of the comment
+        // listing shape (a long thread's truncated page must not block
+        // a reply).
+        self.verify_thread_repository(repository, thread_id)?;
+        let query = "mutation($thread: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) { comment { id body author { login } } } }";
+        let value = self.graphql(
+            "thread_reply",
+            query,
+            &[
+                ("thread", thread_id.to_string()),
+                ("body", comment_body(body, marker)),
+            ],
+        )?;
+        let comment = value
+            .pointer("/data/addPullRequestReviewThreadReply/comment")
+            .filter(|comment| !comment.is_null())
+            .ok_or_else(|| ApiError::Unknown {
+                reason: "reply response missing comment".into(),
+            })?;
+        let reply_id = comment
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ApiError::Unknown {
+                reason: "reply response missing comment id".into(),
+            })?;
+        Ok(RemoteThreadComment {
+            reply_id: reply_id.to_string(),
+            body: comment
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            author: comment
+                .pointer("/author/login")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+
+    fn resolve_thread(
+        &mut self,
+        repository: &RepositoryRef,
+        thread_id: &str,
+    ) -> Result<(), ApiError> {
+        Self::slug(repository)?;
+        if thread_id.is_empty() {
+            return Err(ApiError::Refused {
+                reason: "empty thread id".into(),
+            });
+        }
+        // Same repository binding as the reply: verify the global node
+        // id belongs to this repository before resolving it.
+        self.verify_thread_repository(repository, thread_id)?;
+        let query = "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } } }";
+        self.graphql("resolve_thread", query, &[("id", thread_id.to_string())])?;
+        Ok(())
+    }
+
+    fn mark_pull_ready(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<(), ApiError> {
+        let slug = Self::slug(repository)?;
+        // Bind the pull node id to this repository before mutating it.
+        self.graphql_node_pull(change_id, &slug)?;
+        let query = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }";
+        self.graphql(
+            "mark_ready",
+            query,
+            &[("id", change_id.as_str().to_string())],
+        )?;
+        Ok(())
+    }
+
+    fn pull_ready_actor(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<ReadyAttribution, ApiError> {
+        let slug = Self::slug(repository)?;
+        let query = "query($id: ID!) { node(id: $id) { ... on PullRequest { repository { owner { login } name } timelineItems(last: 20, itemTypes: [READY_FOR_REVIEW_EVENT]) { nodes { ... on ReadyForReviewEvent { actor { login } } } } } } }";
+        let value = self.graphql(
+            "pull_ready_actor",
+            query,
+            &[("id", change_id.as_str().to_string())],
+        )?;
+        let Some(node) = value.pointer("/data/node").filter(|n| !n.is_null()) else {
+            return Err(ApiError::Refused {
+                reason: format!("change request {} not found", change_id.as_str()),
+            });
+        };
+        let owner = node
+            .pointer("/repository/owner/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let name = node
+            .pointer("/repository/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if format!("{owner}/{name}") != slug {
+            return Err(ApiError::Refused {
+                reason: format!(
+                    "change request {} belongs to {owner}/{name}, not {slug}",
+                    change_id.as_str()
+                ),
+            });
+        }
+        let Some(nodes) = node
+            .pointer("/timelineItems/nodes")
+            .and_then(|v| v.as_array())
+        else {
+            return Ok(ReadyAttribution::Unattributable);
+        };
+        let Some(latest) = nodes.last() else {
+            return Ok(ReadyAttribution::NoTransition);
+        };
+        let login = latest
+            .pointer("/actor/login")
+            .and_then(|v| v.as_str())
+            .filter(|login| !login.is_empty());
+        Ok(match login {
+            Some(login) => ReadyAttribution::Actor(login.to_string()),
+            None => ReadyAttribution::Unattributable,
+        })
     }
 
     fn contains_revision(

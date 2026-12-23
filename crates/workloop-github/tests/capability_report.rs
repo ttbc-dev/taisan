@@ -109,6 +109,7 @@ fn refresh_reports_supported_authorized_capabilities_once() {
     let config = config();
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     adapter
         .refresh_sources(&store, &config, &mut || NOW, None, None)
@@ -154,21 +155,24 @@ fn refresh_reports_supported_authorized_capabilities_once() {
 fn a_declared_but_unimplemented_capability_reports_denied_support() {
     let store = SqliteStore::in_memory(1).unwrap();
     let mut config = config();
+    // `inline_comment` stays in the capability vocabulary but has no
+    // `HostAction` — the one declared name the adapter cannot back.
     config
         .declared_capabilities
-        .insert(HostCapability::MarkReady);
+        .insert(HostCapability::InlineComment);
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     adapter
         .refresh_sources(&store, &config, &mut || NOW, None, None)
         .unwrap();
     let reports = capability_reports(&store);
     assert_eq!(reports.len(), 1);
-    let mark_ready = entry(&reports[0], HostCapability::MarkReady);
-    assert_eq!(mark_ready.support, CapabilityState::Denied);
-    assert_eq!(mark_ready.authorization, CapabilityState::Authorized);
-    assert!(!mark_ready.usable());
+    let inline_comment = entry(&reports[0], HostCapability::InlineComment);
+    assert_eq!(inline_comment.support, CapabilityState::Denied);
+    assert_eq!(inline_comment.authorization, CapabilityState::Authorized);
+    assert!(!inline_comment.usable());
 }
 
 #[test]
@@ -177,6 +181,7 @@ fn permission_drift_replaces_the_latest_report() {
     let config = config();
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     adapter
         .refresh_sources(&store, &config, &mut || NOW, None, None)
@@ -222,6 +227,7 @@ fn an_unanswered_permission_read_records_unknown_authorization() {
     // reaches the permission read — the lost response below is what
     // this test exercises, not the attestation gate.
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     // The permission endpoint's response is lost: authorization is
     // unconfirmed — recorded `unknown`, never `authorized`.
     remote.lose_response("read_permissions");
@@ -293,6 +299,9 @@ fn a_resolved_probe_reports_the_bound_actor_permissions() {
     let mut book = workloop_github::fixture::CredentialBook::new();
     book.seat_env("PUB_TOKEN", "pub-secret");
     let mut gh = InMemoryGitHub::new();
+    // The seat names `test-host`, so the transport must serve it —
+    // a credential is only provable on the host it belongs to.
+    gh.set_host_instance("test-host");
     gh.seat_credential("pub-secret", publisher());
     gh.set_permissions(false, true);
     let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
@@ -325,6 +334,7 @@ fn a_foreign_probe_credential_reports_unknown_authorization() {
     let mut book = workloop_github::fixture::CredentialBook::new();
     book.seat_env("PUB_TOKEN", "foreign-secret");
     let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
     gh.seat_credential(
         "foreign-secret",
         HostActorRef {
@@ -545,6 +555,7 @@ fn a_scoped_pass_issues_a_bounded_report_and_releases_its_waiter() {
 
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     adapter
         .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&w1))
@@ -661,6 +672,7 @@ fn a_deduped_unscoped_pass_still_redrives_host_wide_waiters() {
 
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     // w2's scoped pass authorizes its required set; the re-drive is
     // bounded to w2's lane, so w1 stays parked.
@@ -741,6 +753,7 @@ fn a_failed_scoped_probe_releases_no_parked_waiter() {
 
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     // w2's scoped pass confirms the grant and releases w2's lane;
     // w1 stays parked behind the now-authorized ledger.
@@ -802,6 +815,7 @@ fn a_weaker_scoped_probe_neither_widens_nor_poisons_the_ledger() {
     let (work, _execution) = submit(&store, &config, "k-1");
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     adapter
         .refresh_sources(&store, &config, &mut || NOW, None, None)
@@ -933,6 +947,7 @@ fn a_scope_naming_no_servable_work_emits_no_report() {
     let config = config();
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     adapter
         .refresh_sources(
@@ -961,6 +976,7 @@ fn a_rotated_publication_binding_emits_no_report() {
     config.host.actors[0].credential_ref = CredentialRef::trusted("env:ROTATED");
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     adapter
         .refresh_sources(&store, &config, &mut || NOW, None, Some(&work))
@@ -1011,6 +1027,7 @@ fn a_scoped_report_repeats_out_of_scope_rows_verbatim() {
     let (work, _execution) = submit(&store, &config, "k-1");
     let mut remote = InMemoryGitHub::new();
     remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
     let mut adapter = Adapter::new(remote);
     adapter
         .refresh_sources(&store, &config, &mut || NOW + 1, None, Some(&work))
@@ -1038,6 +1055,7 @@ fn an_ambient_probe_requires_the_bound_actor() {
         let store = SqliteStore::in_memory(1).unwrap();
         let config = config();
         let mut remote = InMemoryGitHub::new();
+        remote.set_host_instance("test-host");
         if let Some(login) = viewer {
             remote.set_viewer(login);
         }
@@ -1054,5 +1072,31 @@ fn an_ambient_probe_requires_the_bound_actor() {
                 "ambient viewer {viewer:?} proves no bound actor: {e:?}"
             );
         }
+    }
+}
+
+/// `viewer()` answers for the transport's configured host, never the
+/// repository's pinned host: a transport serving `ghe.example.com`
+/// attests nothing for this installation — even the bound actor's own
+/// login proven there records `unknown`, never a guessed grant.
+#[test]
+fn an_ambient_probe_on_a_foreign_host_proves_no_bound_actor() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut remote = InMemoryGitHub::new();
+    remote.set_host_instance("ghe.example.com");
+    remote.set_viewer("pub-agent");
+    let mut adapter = Adapter::new(remote);
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 1);
+    for e in &reports[0] {
+        assert_eq!(
+            e.authorization,
+            CapabilityState::Unknown,
+            "a login proven on another host is a foreign actor: {e:?}"
+        );
     }
 }

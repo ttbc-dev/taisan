@@ -72,7 +72,7 @@ use crate::handoff::{
 use crate::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
 use crate::remote_reconcile::{
     CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, RemoteTransport,
-    VERIFY_WRITABLE_PATHS_CAPABILITY, deadline_payload, mint_command, receipt_reason,
+    VERIFY_WRITABLE_PATHS_CAPABILITY, deadline_payload, mint_command, proof_binds, receipt_reason,
 };
 use crate::remote_transfer::{TransferBound, TransferError, TransferStore, item_path};
 
@@ -294,6 +294,12 @@ impl std::fmt::Debug for RemoteVerifyDrive {
 /// re-mints a spent operation id), and the sealed per-command bounds a
 /// resumed run must re-derive byte-identically. Terminal phases reuse
 /// `note` for the bounded refusal/loss reason.
+///
+/// `workloop_core::capacity`'s endpoint-slot probe decodes this record
+/// under a member-for-member mirror kept in that crate (its decode
+/// direction forbids depending on this one) — a member added, renamed,
+/// or retyped here must be mirrored there; `slot_hold_tests` binds
+/// the two.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct RunDetail {
@@ -374,43 +380,6 @@ impl RunDetail {
     /// pre-#670 record.
     fn sealed_limits(&self) -> ExecutorLimits {
         self.limits.clone().unwrap_or_default()
-    }
-}
-
-/// Whether the run's endpoint request record may still hold the
-/// endpoint's single execution slot — the coordinator-side admission
-/// probe `remote_slot_busy` runs before any start mint. `started` and
-/// `stopping` map to a live record until a stop receipt bound to the
-/// run's incarnation proves the writer gone — the collect/record tail
-/// past that proof holds no slot. A `prepared` run that already spent
-/// a start op may sit `live_unknown` endpoint-side: the answer was
-/// lost but the endpoint's durable start intent could still have
-/// spawned the task. Later phases are proven past live. An
-/// undecodable or absent detail proves nothing about the ops the run
-/// spent — the answer fails closed rather than let a corrupt record
-/// admit a second start over a possibly-live verifier.
-pub(crate) fn run_holds_execution_slot(run: &VerificationRunRecord) -> bool {
-    let detail = run
-        .detail
-        .as_deref()
-        .map(|raw| serde_json::from_str::<RunDetail>(raw).ok());
-    match run.phase.as_str() {
-        "started" | "stopping" => match detail {
-            Some(Some(detail)) => detail.stop_receipt.is_none(),
-            _ => true,
-        },
-        "prepared" => match detail {
-            Some(Some(detail)) => {
-                detail
-                    .op_counts
-                    .get(OperationKind::Start.as_str())
-                    .copied()
-                    .unwrap_or(0)
-                    > 0
-            }
-            _ => true,
-        },
-        _ => false,
     }
 }
 
@@ -510,10 +479,8 @@ pub fn drive(
     // under the same binding may rewrite it (#602 Stage C, M11).
     let settled_row = |r: &&VerificationResult, argv: &[String]| {
         r.argv == argv
-            && (matches!(
-                r.result,
-                VerificationOutcome::Pass | VerificationOutcome::Fail
-            ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+            && (r.result.is_terminal()
+                || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
     };
     let unsettled: Vec<usize> = (0..argv_set.len())
         .filter(|i| {
@@ -1380,10 +1347,8 @@ pub fn record_deferral(
         if recorded.get(&requirement).is_some_and(|r| {
             r.argv == *argv
                 && r.produced == produced
-                && (matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
+                && (r.result.is_terminal()
+                    || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
                     || (r.environment_digest == marker
                         && r.result == VerificationOutcome::Inconclusive
                         && r.output == output))
@@ -1445,17 +1410,6 @@ fn receipt_status(receipt: &ExecutorReceiptV1) -> String {
         .and_then(|s| s.as_str())
         .unwrap_or("unknown")
         .to_string()
-}
-
-/// Whether a `stopped` receipt's proof names the run's bound
-/// incarnation — the only release the verification reservation admits.
-fn proof_binds(receipt: &ExecutorReceiptV1, bound_incarnation_id: &str) -> bool {
-    receipt
-        .result
-        .get("proof")
-        .and_then(|p| p.get("incarnation_id"))
-        .and_then(|i| i.as_str())
-        == Some(bound_incarnation_id)
 }
 
 /// One bounded drive pass over a live run — advances phases until a
@@ -2963,6 +2917,16 @@ fn record_evidence(
                 parsed.environment_digest.clone(),
                 evidence.output_tail.clone(),
             ),
+            "insufficient" => (
+                VerificationOutcome::Insufficient,
+                parsed.environment_digest.clone(),
+                evidence.output_tail.clone(),
+            ),
+            "infrastructure_error" => (
+                VerificationOutcome::InfrastructureError,
+                parsed.environment_digest.clone(),
+                evidence.output_tail.clone(),
+            ),
             "unavailable" => (
                 VerificationOutcome::Inconclusive,
                 workloop_core::domain::operational_bound_marker(),
@@ -2990,10 +2954,7 @@ fn record_evidence(
         // against terminal is preserved — but a *contradicting*
         // terminal must reach the guarded write: that is the
         // contest path, never a dedup case (#602 Stage C, M11).
-        let incoming_terminal = matches!(
-            outcome,
-            VerificationOutcome::Pass | VerificationOutcome::Fail
-        );
+        let incoming_terminal = outcome.is_terminal();
         if let Some(r) = recorded.get(&requirement)
             && r.argv == argv_set[i]
             && r.produced == produced
@@ -3008,10 +2969,7 @@ fn record_evidence(
             if (r.environment_digest == environment_digest
                 && r.result == outcome
                 && r.output == output)
-                || (matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) && !(incoming_terminal && r.result != outcome))
+                || (r.result.is_terminal() && !(incoming_terminal && r.result != outcome))
             {
                 continue;
             }
@@ -3102,10 +3060,8 @@ fn record_terminal_inconclusive(
         if recorded.get(&requirement).is_some_and(|r| {
             r.argv == *argv
                 && r.produced == produced
-                && (matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
+                && (r.result.is_terminal()
+                    || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
                     || (r.environment_digest == marker
                         && r.result == VerificationOutcome::Inconclusive
                         && r.output == output))
@@ -3227,20 +3183,87 @@ mod slot_hold_tests {
             ("stopping", Some("{}"), true),
             ("started", Some(r#"{"stop_receipt":"rcpt"}"#), false),
             ("stopping", Some(r#"{"stop_receipt":"rcpt"}"#), false),
+            // A detail malformed under the owning schema is
+            // undecodable — members the probe does not consume still
+            // gate the decode, so wrong-typed `timeout_ms` or a
+            // nonconforming `limits` (ExecutorLimits is
+            // deny_unknown_fields) holds the slot closed.
+            (
+                "started",
+                Some(r#"{"stop_receipt":"rcpt","timeout_ms":"bad"}"#),
+                true,
+            ),
+            (
+                "stopping",
+                Some(r#"{"stop_receipt":"rcpt","limits":{"bogus":1}}"#),
+                true,
+            ),
             ("prepared", None, true),
             ("prepared", Some("not json"), true),
             ("prepared", Some("{}"), false),
             ("prepared", Some(r#"{"op_counts":{"prepare":1}}"#), false),
             ("prepared", Some(r#"{"op_counts":{"start":1}}"#), true),
+            (
+                "prepared",
+                Some(r#"{"op_counts":{"start":0},"output_cap":"bad"}"#),
+                true,
+            ),
             ("collected", None, false),
             ("acknowledged", Some("not json"), false),
             ("lost", None, false),
             ("refused", None, false),
         ] {
             assert_eq!(
-                run_holds_execution_slot(&run(phase, detail)),
+                workloop_core::capacity::run_holds_execution_slot(&run(phase, detail)),
                 want,
                 "phase={phase} detail={detail:?}"
+            );
+        }
+    }
+
+    /// The core-side probe decodes the run detail under a
+    /// member-for-member mirror of `RunDetail`
+    /// (`workloop_core::capacity::RunSlotDetail`) — the fail-closed
+    /// gate is only as strong as the mirror's coverage, so every
+    /// member this record can carry must be type-checked there. A
+    /// member added, renamed, or retyped here without updating the
+    /// mirror fails this test; the public probe is the oracle, no
+    /// cross-crate schema link exists.
+    #[test]
+    fn slot_probe_detail_mirror_covers_run_detail() {
+        let schema = serde_json::to_value(RunDetail::default()).unwrap();
+        // `to_value` emits every member — `Option` members serialize
+        // as `null`, never omitted (the schema carries no
+        // `skip_serializing_if`) — so the enumeration exercises every
+        // member the record can carry, including future `Option`
+        // members. Pin the premise so a `skip_serializing_if` ever
+        // added to the schema fails here instead of silently
+        // shrinking the mirror check.
+        for member in [
+            "prepared_id",
+            "collection_id",
+            "note",
+            "evidence_fault",
+            "limits",
+            "prepare_deadline_unix_seconds",
+        ] {
+            assert!(
+                schema.as_object().unwrap().contains_key(member),
+                "RunDetail member {member} is not serialized — the mirror enumeration is broken"
+            );
+        }
+        for member in schema.as_object().unwrap().keys() {
+            // A JSON array is wrong-typed under every member the record
+            // schema declares: a mirror that knows the member refuses
+            // the detail and the probe holds — a `started` record with
+            // a recorded stop receipt would otherwise release.
+            let mut detail = serde_json::Map::new();
+            detail.insert("stop_receipt".to_string(), json!("rcpt"));
+            detail.insert(member.clone(), json!([0]));
+            let raw = serde_json::Value::Object(detail).to_string();
+            assert!(
+                workloop_core::capacity::run_holds_execution_slot(&run("started", Some(&raw))),
+                "RunDetail member {member} is unchecked by the slot probe's detail mirror"
             );
         }
     }

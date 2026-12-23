@@ -64,7 +64,7 @@ publication = ["repository_read", "branch_read", "push_ref",
                "change_request_read", "change_request_create",
                "change_request_update", "comment_write", "mark_ready"]
 review      = ["repository_read", "branch_read", "review_feedback",
-               "inline_comment", "thread_reply", "thread_resolve"]
+               "thread_reply", "thread_resolve"]
 discussion  = ["comment_read", "comment_write"]
 
 [recovery]  # keys defined by recovery-policy.md; defaults apply when omitted
@@ -193,6 +193,10 @@ fn documented_sanitized_example_loads_with_documented_defaults() {
         LimitInput::Int(14400)
     );
     assert_eq!(profile.recovery.unavailable_retries, LimitInput::Int(3));
+    assert_eq!(
+        profile.recovery.max_review_publication_attempts,
+        LimitInput::Int(8)
+    );
 
     // Retention defaults (docs/retention-policy.md), including the
     // archive `unlimited` pair.
@@ -727,6 +731,21 @@ fn limit_values_follow_the_approved_policies() {
     let err = parse_profile(&text).unwrap_err();
     assert!(
         err.contains("recovery.unavailable_retries"),
+        "expected the key: {err}"
+    );
+
+    // The publication re-issue bound (#312) refuses zero and
+    // `unlimited` like every recovery limit key.
+    let text = base_profile() + "[recovery]\nmax_review_publication_attempts = 0\n";
+    let err = parse_profile(&text).unwrap_err();
+    assert!(
+        err.contains("recovery.max_review_publication_attempts"),
+        "expected the key: {err}"
+    );
+    let text = base_profile() + "[recovery]\nmax_review_publication_attempts = \"unlimited\"\n";
+    let err = parse_profile(&text).unwrap_err();
+    assert!(
+        err.contains("recovery.max_review_publication_attempts"),
         "expected the key: {err}"
     );
 
@@ -1592,4 +1611,297 @@ fn intake_selector_snapshot_omits_undeclared_writable_paths() {
         value["verification_writable_paths"],
         serde_json::json!(["dist"])
     );
+}
+
+/// #855: `additional_verification_argv` validates under the same argv
+/// bounds, keeps pre-change snapshot bytes/revisions when undeclared,
+/// and refuses malformed shapes with bounded redacted diagnostics.
+#[test]
+fn intake_selector_additional_verification_argv_validates_and_omits_when_empty() {
+    let base_text = format!(
+        "{}\n[intake.selector]\nadapter = \"issue-scan\"\nargv = [\"issue-scan\", \"run\"]\n\
+         verification_argv = [\"npm\", \"run\", \"lint\"]\n",
+        base_profile()
+    );
+    let base_selector = parse_profile(&base_text)
+        .unwrap()
+        .intake_settings()
+        .unwrap()
+        .selector
+        .expect("selector resolves");
+    let base_value = serde_json::to_value(&base_selector).unwrap();
+    assert!(
+        base_value.get("additional_verification_argv").is_none(),
+        "undeclared member must stay absent from the snapshot: {base_value}"
+    );
+
+    let declared_text = format!(
+        "{base_text}\nadditional_verification_argv = [[\"npm\", \"test\"], [\"npm\", \"run\", \"verify:shadow-read-only\"]]\n"
+    );
+    let declared_selector = parse_profile(&declared_text)
+        .unwrap()
+        .intake_settings()
+        .unwrap()
+        .selector
+        .expect("selector resolves");
+    assert_eq!(
+        declared_selector.additional_verification_argv,
+        vec![
+            vec!["npm".to_string(), "test".to_string()],
+            vec![
+                "npm".to_string(),
+                "run".to_string(),
+                "verify:shadow-read-only".to_string()
+            ],
+        ]
+    );
+    let base_revision = parse_profile(&base_text)
+        .unwrap()
+        .intake_settings()
+        .unwrap()
+        .revision();
+    let declared_revision = parse_profile(&declared_text)
+        .unwrap()
+        .intake_settings()
+        .unwrap()
+        .revision();
+    assert_ne!(base_revision, declared_revision);
+
+    // Empty primary with a declared tail refuses.
+    let err = parse_profile(&format!(
+        "{}\n[intake.selector]\nadapter = \"issue-scan\"\nargv = [\"issue-scan\", \"run\"]\n\
+         additional_verification_argv = [[\"npm\", \"test\"]]\n",
+        base_profile()
+    ))
+    .unwrap_err();
+    assert!(
+        err.contains("intake.selector.additional_verification_argv"),
+        "{err}"
+    );
+    // Empty inner command refuses.
+    let err = parse_profile(&format!(
+        "{}\n[intake.selector]\nadapter = \"issue-scan\"\nargv = [\"issue-scan\", \"run\"]\n\
+         verification_argv = [\"true\"]\nadditional_verification_argv = [[]]\n",
+        base_profile()
+    ))
+    .unwrap_err();
+    assert!(
+        err.contains("intake.selector.additional_verification_argv[0]"),
+        "{err}"
+    );
+    // More than the command bound refuses.
+    let nine = (0..9)
+        .map(|i| format!("[\"cmd-{i}\"]"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let err = parse_profile(&format!(
+        "{}\n[intake.selector]\nadapter = \"issue-scan\"\nargv = [\"issue-scan\", \"run\"]\n\
+         verification_argv = [\"true\"]\nadditional_verification_argv = [{nine}]\n",
+        base_profile()
+    ))
+    .unwrap_err();
+    assert!(
+        err.contains("intake.selector.additional_verification_argv"),
+        "{err}"
+    );
+    // Control-bearing value is refused without echoing it.
+    let err = parse_profile(&format!(
+        "{}\n[intake.selector]\nadapter = \"issue-scan\"\nargv = [\"issue-scan\", \"run\"]\n\
+         verification_argv = [\"true\"]\nadditional_verification_argv = [[\"npm\\u0007TOPSECRET\"]]\n",
+        base_profile()
+    ))
+    .unwrap_err();
+    assert!(err.contains("<redacted>"), "{err}");
+    assert!(!err.contains("TOPSECRET"), "value leaked: {err}");
+}
+
+/// #855: the checked-in rollout examples validate through the real
+/// profile/installation validators and stamp the expected set/slots.
+#[test]
+fn shadow_read_only_proof_rollout_examples_load() {
+    let docs =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/shadow-read-only-proof");
+    let profile_text =
+        std::fs::read_to_string(docs.join("config.toml")).expect("example config.toml missing");
+    let profile = parse_profile(&profile_text).expect("rollout profile loads");
+    let selector = profile
+        .intake_settings()
+        .unwrap()
+        .selector
+        .expect("selector resolves");
+    assert_eq!(selector.verification_argv, ["npm", "run", "lint"]);
+    assert_eq!(
+        selector.additional_verification_argv,
+        vec![
+            vec!["npm".to_string(), "test".to_string()],
+            vec![
+                "npm".to_string(),
+                "run".to_string(),
+                "verify:shadow-read-only".to_string()
+            ],
+        ]
+    );
+    // #855 shadow-review round 2: the intake binding and the installation
+    // record's selector section are the two admission paths for the same
+    // rollout — they must declare one writable-path grant, and that grant
+    // is the fail-closed #672 read-only default (empty).
+    assert_eq!(
+        selector.verification_writable_paths,
+        Vec::<String>::new(),
+        "intake.selector must stay read-only like the record selector"
+    );
+
+    let installation: workloop_config::Installation = serde_json::from_str(
+        &std::fs::read_to_string(docs.join("workloop.config.json"))
+            .expect("example workloop.config.json missing"),
+    )
+    .expect("rollout installation record deserializes");
+    let config = installation
+        .workloop_config()
+        .expect("rollout installation record validates");
+    let set = config.invariant_set.expect("rev4 set stamps");
+    assert_eq!(set.id, "invariants-1");
+    assert_eq!(set.revision, 4);
+    assert_eq!(
+        set.items,
+        vec![
+            workloop_core::worker_v2::InvariantItem::Bound(
+                workloop_core::worker_v2::InvariantItemBody {
+                    id: "checks-pass".into(),
+                    proof: workloop_core::worker_v2::InvariantProof {
+                        mechanical: vec!["verification_argv[0]".into()],
+                    },
+                }
+            ),
+            workloop_core::worker_v2::InvariantItem::Bound(
+                workloop_core::worker_v2::InvariantItemBody {
+                    id: "shadow-read-only".into(),
+                    proof: workloop_core::worker_v2::InvariantProof {
+                        mechanical: vec!["verification_argv[2]".into()],
+                    },
+                }
+            ),
+        ]
+    );
+    let body = workloop_core::worker_v2::InvariantSetBody::new(
+        set.id.clone(),
+        set.revision,
+        set.items.clone(),
+    );
+    assert_eq!(set.digest, body.wire_digest());
+
+    let (adapter, policy) = installation
+        .selection_policy()
+        .expect("selector policy validates")
+        .expect("selector configured");
+    assert_eq!(adapter.as_str(), "public-issue-selector");
+    assert_eq!(policy.verification_argv, ["npm", "run", "lint"]);
+    assert_eq!(
+        policy.additional_verification_argv,
+        vec![
+            vec!["npm".to_string(), "test".to_string()],
+            vec![
+                "npm".to_string(),
+                "run".to_string(),
+                "verify:shadow-read-only".to_string()
+            ],
+        ]
+    );
+    assert_eq!(
+        policy.verification_writable_paths, selector.verification_writable_paths,
+        "both rollout admission paths must declare the same writable grant"
+    );
+    assert_eq!(policy.verification_writable_paths, Vec::<String>::new());
+
+    // Rollback example: rev3 semantic shadow-read-only remains valid.
+    let rollback: workloop_config::Installation = serde_json::from_str(
+        &std::fs::read_to_string(docs.join("workloop.config.rev3-rollback.json"))
+            .expect("rollback installation record missing"),
+    )
+    .expect("rollback installation record deserializes");
+    let rollback_config = rollback
+        .workloop_config()
+        .expect("rollback installation record validates");
+    let rollback_set = rollback_config.invariant_set.expect("rev3 set stamps");
+    assert_eq!(rollback_set.revision, 3);
+    assert_eq!(rollback_set.items.len(), 2);
+    assert_eq!(rollback_set.items[1].id(), "shadow-read-only");
+    assert!(rollback_set.items[1].proof().is_none());
+    // Same grant rule as the current record: the rollback path's own
+    // selector section must stay on the read-only default too.
+    let (rollback_adapter, rollback_policy) = rollback
+        .selection_policy()
+        .expect("rollback selector policy validates")
+        .expect("rollback selector configured");
+    assert_eq!(rollback_adapter.as_str(), "public-issue-selector");
+    assert_eq!(
+        rollback_policy.verification_writable_paths,
+        Vec::<String>::new(),
+        "rollback selector must stay read-only like the rollout record"
+    );
+
+    // A malformed selector tail refuses at the selector boundary
+    // with a bounded config error naming the key.
+    let mut broken: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(docs.join("workloop.config.json")).unwrap())
+            .unwrap();
+    broken["selector"]["additional_verification_argv"] = serde_json::json!([[]]);
+    let broken: workloop_config::Installation = serde_json::from_value(broken).unwrap();
+    let err = broken.selection_policy().unwrap_err();
+    assert!(
+        err.contains("installation selector.additional_verification_argv[0]"),
+        "{err}"
+    );
+}
+
+/// #855: the record's own dispatch budget bounds the selector's
+/// declared verification commands. The protocol's per-member max
+/// (8 additional + the primary = 9) can exceed the record's
+/// `worker_dispatch.budget.max_verification_commands` (8 in the
+/// rollout example); a declaration the budget can never fit must
+/// refuse at the selector-run boundary — before any Work is admitted
+/// under a spec the Worker request bound would reject with
+/// `request.invalid` on every dispatch.
+#[test]
+fn selector_verification_commands_must_fit_the_dispatch_budget() {
+    let docs =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/shadow-read-only-proof");
+    let base = std::fs::read_to_string(docs.join("workloop.config.json")).unwrap();
+    let record = |selector_tail: serde_json::Value, budget: Option<u64>| {
+        let mut value: serde_json::Value = serde_json::from_str(&base).unwrap();
+        value["selector"]["additional_verification_argv"] = selector_tail;
+        if let Some(budget) = budget {
+            value["worker_dispatch"]["budget"]["max_verification_commands"] =
+                serde_json::json!(budget);
+        } else {
+            value.as_object_mut().unwrap().remove("worker_dispatch");
+        }
+        let installation: workloop_config::Installation = serde_json::from_value(value).unwrap();
+        installation.selection_policy().map(|_| ())
+    };
+
+    // The documented maximum: primary slot 0 plus 8 additional — 9
+    // commands. The rollout record's budget of 8 can never dispatch
+    // it, so the selector-run boundary refuses naming both sides.
+    let tail = serde_json::Value::Array((0..8).map(|_| serde_json::json!(["true"])).collect());
+    let err = record(tail.clone(), Some(8)).unwrap_err();
+    assert!(
+        err.contains("worker_dispatch.budget.max_verification_commands")
+            && err.contains("9 commands")
+            && err.contains("installation selector"),
+        "{err}"
+    );
+
+    // A budget that fits the declaration resolves — the refusal is a
+    // consistency check, not a smaller per-member cap.
+    record(tail, Some(9)).expect("a fitting budget resolves the selector");
+
+    // Exactly at the budget (1 primary + 7 additional = 8) resolves.
+    let seven = serde_json::Value::Array((0..7).map(|_| serde_json::json!(["true"])).collect());
+    record(seven, Some(8)).expect("a declaration equal to the budget resolves");
+
+    // No `worker_dispatch` means no v2 request bound to fit — the
+    // declaration resolves as before #855's cross-check.
+    let eight = serde_json::Value::Array((0..8).map(|_| serde_json::json!(["true"])).collect());
+    record(eight, None).expect("an absent dispatch budget leaves the selector path unchanged");
 }

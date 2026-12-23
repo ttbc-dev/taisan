@@ -169,14 +169,17 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, CustodyError> {
 }
 
 /// The remote out-directory whitelist (contract §6): `report.json`,
-/// `runtime.log`, `checkpoint.json` keep their v0.3 meanings and
-/// `handoff.json` is the transfer-metadata member. Anything else in
-/// `out/` never becomes a collection item.
+/// `runtime.log`, `checkpoint.json` keep their v0.3 meanings,
+/// `handoff.json` is the transfer-metadata member, and
+/// `artifact.json` carries the bound manifest the produced commit no
+/// longer holds (#788). Anything else in `out/` never becomes a
+/// collection item.
 const OUT_WHITELIST: &[(&str, &str)] = &[
     ("report", "report.json"),
     ("log", "runtime.log"),
     ("handoff", "handoff.json"),
     ("checkpoint", "checkpoint.json"),
+    ("artifact", "artifact.json"),
 ];
 
 /// Assemble the collection transfer for one finished remote

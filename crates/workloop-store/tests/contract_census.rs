@@ -258,6 +258,7 @@ fn seal_review(
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -305,6 +306,7 @@ fn seal_round_raw(
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             })

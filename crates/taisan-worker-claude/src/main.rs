@@ -61,8 +61,11 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use workloop_core::describe_budget::{
+    DESCRIBE_INNER_BUDGET, DESCRIBE_SUBPROBE_DRAIN_GRACE, DESCRIBE_SUBPROBE_KILL_GRACE,
+};
 use workloop_core::{
-    domain::{canonical_json, sha256_hex},
+    domain::{VerificationExitContract, canonical_json, sha256_hex, verification_outcome_contract},
     executor::{HandoffArtifact, HandoffRepository, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
     worker_v2::{
         FailedEvidenceBody, InvariantClaimVerification, InvariantSetBody, IssueSnapshotBody,
@@ -93,8 +96,6 @@ const MAX_PROVIDER_FIELD_CHARS: usize = 1024;
 /// Bytes the request body itself may occupy — requests are small;
 /// a corrupt giant file fails fast instead of being parsed.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
-/// Runtime `--version` probe deadline for `describe`/preflight.
-const VERSION_PROBE_SECONDS: u64 = 10;
 /// Cap on the captured `--version` output before it is read.
 const VERSION_OUTPUT_CAP: usize = 8 * 1024;
 /// A single stdout line larger than this is logged (truncated)
@@ -111,8 +112,9 @@ const MAX_STREAM_LINE: usize = 2
 /// Per-verification-command output capture bound (each claimed check
 /// reports only the digest of this capture).
 const CHECK_OUTPUT_CAP: usize = 1024 * 1024;
-/// Grace between SIGTERM and SIGKILL on the runtime process group.
-const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Grace between SIGTERM and SIGKILL on the runtime process group —
+/// single-sourced with the describe outer-bound accounting (#862).
+const KILL_GRACE: Duration = DESCRIBE_SUBPROBE_KILL_GRACE;
 /// Poll interval while the runtime runs.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -329,7 +331,7 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
     } else {
         drop(tx);
     }
-    let deadline = Instant::now() + Duration::from_secs(VERSION_PROBE_SECONDS);
+    let deadline = Instant::now() + DESCRIBE_INNER_BUDGET;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
             if !status.success() {
@@ -342,7 +344,7 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
             // contract's "first non-empty stdout line" may still be in
             // flight behind it.
             let mut out = Vec::new();
-            let collect_until = Instant::now() + Duration::from_millis(500);
+            let collect_until = Instant::now() + DESCRIBE_SUBPROBE_DRAIN_GRACE;
             while Instant::now() < collect_until && !has_non_empty_line(&out) {
                 match rx.try_recv() {
                     Ok(b) => out.extend_from_slice(&b),
@@ -1743,8 +1745,10 @@ fn write_report(
         },
     });
     // The manifest lands inside the workspace first: under remote
-    // custody the produced commit must carry it, so the manifest
-    // write precedes the commit the produced head is measured after.
+    // custody the produced head is measured after the sweep commit,
+    // so the manifest write precedes it (the sweep then drops the
+    // slot from the index — the manifest rides `out/artifact.json`,
+    // never the produced commit).
     write_artifact_manifest(
         request,
         workspace,
@@ -1753,8 +1757,7 @@ fn write_report(
         adapter,
     );
     if let Some(produced) = finish_remote_produced(request, workspace) {
-        // The remote produced commit carries the manifest itself —
-        // the report's head claim names the commit collection
+        // The report's head claim names the commit collection
         // actually promotes, so the claim check compares like-for-
         // like. The manifest's embedded `claimed_head` stays the
         // runtime's own head, the mechanical claim it recorded.
@@ -1828,8 +1831,8 @@ fn write_simple_report(
     }
     // The report claims nothing, but the manifest still records the
     // observed HEAD: the handoff file is mechanical evidence, not the
-    // runtime's word. Under remote custody the produced commit still
-    // carries the manifest — a failed run's collection is complete
+    // runtime's word. Under remote custody the manifest still rides
+    // `out/artifact.json` — a failed run's collection is complete
     // only with `handoff.json` beside it.
     write_artifact_manifest(
         request,
@@ -1862,14 +1865,16 @@ fn write_simple_report(
 /// runtime itself committed — and is never rewritten: the collision
 /// is a stderr diagnostic and the supervisor's evidence records the
 /// file it finds, never `Present` for this invocation. Remote custody
-/// is the one exception: the produced commit carries the manifest by
-/// contract, so a successor's checkout holds the *predecessor's*
-/// bound manifest as tracked bytes — shim evidence, not repository
+/// is the one exception where a tracked `artifact.json` can be
+/// overwritten: a chain staged before the manifest moved to
+/// `out/artifact.json` (#788) may leave the *predecessor's* bound
+/// manifest as tracked bytes — shim evidence, not repository
 /// content, which this invocation's own manifest supersedes in the
-/// new produced commit. Any other failed write is a stderr diagnostic
-/// too, not a shim failure: the supervisor's artifact evidence then
-/// records `missing` honestly, while `report.json` still carries the
-/// run's claims.
+/// workspace (the produced sweep then drops the slot from the
+/// index). Any other failed write is a stderr diagnostic too, not a
+/// shim failure: the supervisor's artifact evidence then records
+/// `missing` honestly, while `report.json` still carries the run's
+/// claims.
 fn write_artifact_manifest(
     request: &WorkerRequestV2,
     workspace: &Path,
@@ -1881,7 +1886,7 @@ fn write_artifact_manifest(
         return;
     }
     let path = workspace.join("artifact.json");
-    if artifact_json_tracked(workspace) && !tracked_manifest_debris(&path) {
+    if artifact_json_at_head(workspace) && !tracked_manifest_debris(workspace) {
         eprintln!("artifact.json: tracked in the workspace repository; manifest write skipped");
         return;
     }
@@ -1911,8 +1916,9 @@ fn write_artifact_manifest(
 /// and the local supervisor marks every contained launch the same
 /// way — the custody sandbox cannot run the declared checks, so they
 /// defer to the supervisor verification stage and the custody
-/// contract applies: declared outputs live in the produced commit
-/// and `out/handoff.json` names it
+/// contract applies: declared outputs live in the produced commit —
+/// except the reserved manifest slot, which rides
+/// `out/artifact.json` — and `out/handoff.json` names it
 /// (`docs/handoff-manifest-custody.md`). An uncontained local launch
 /// never sees the marker and keeps the workspace-manifest evidence
 /// path.
@@ -1925,12 +1931,15 @@ fn remote_invocation() -> bool {
 /// `HEAD` when nothing moved. `None` for a local launch, a read-only
 /// grant, or a workspace without a resolvable HEAD. Declared outputs
 /// must be committed in the exact produced commit — a dirty
-/// workspace is not produced evidence — so the commit sweeps the
-/// manifest and whatever the runtime left behind, the same shape the
-/// contract's reference worker produces. The author identity rides
-/// the invocation — the managed repo's config is never written. A
-/// git failure is a stderr diagnostic, never a shim failure: the
-/// collection then records the honest absence.
+/// workspace is not produced evidence — so the commit sweeps
+/// whatever the runtime left behind, the same shape the contract's
+/// reference worker produces. The one member never swept is the
+/// reserved manifest slot: the bound manifest rides the collection
+/// channel (`out/artifact.json`), so a produced commit destined for
+/// publication carries no orchestrator evidence (#788). The author
+/// identity rides the invocation — the managed repo's config is
+/// never written. A git failure is a stderr diagnostic, never a shim
+/// failure: the collection then records the honest absence.
 fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option<String> {
     if !remote_invocation() || request.workspace.read_only {
         return None;
@@ -1957,31 +1966,44 @@ fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option
         eprintln!("handoff: git add failed — produced state may be incomplete");
         return git_rev_parse_head(workspace);
     }
-    // The produced commit must carry the declared manifest —
-    // `add -A` honors `.gitignore`, and a managed repository that
-    // ignores `artifact.json` would otherwise produce a commit the
-    // handoff's descriptor can never resolve. The slot is staged by
-    // force under the same regular-file gate the descriptor
-    // declaration applies, so commit and descriptor cover the same
-    // bytes; anything else (a symlink, a directory, an absent slot)
-    // is left to the plain sweep. `.gitignore` decides repository
-    // content, never evidence.
-    let manifest_regular = fs::symlink_metadata(workspace.join("artifact.json"))
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    // A failed force-add does not abort the commit: the runtime's
-    // staged work is still produced state, and the missing manifest
-    // then resolves `Missing` under the descriptor the handoff
-    // declares — a loud verdict, not a silent no-op.
-    if manifest_regular && !run(&["add", "-f", "--", "artifact.json"]) {
+    // The produced commit never carries the manifest slot. The slot
+    // is dropped from the index when it is untracked at HEAD — the
+    // shim's own manifest write or a runtime leftover, never
+    // repository content — or when the slot's *committed* bytes are
+    // manifest-shaped: predecessor debris, a runtime-committed
+    // manifest, or the re-staged bytes of a worker `git rm` (the
+    // removal stands — the produced tip carries `D artifact.json`).
+    // A slot committed at HEAD as anything else — a non-manifest
+    // payload, a symlink, a directory — is repository content and
+    // stays; the collection's `Unfulfillable` collision verdict
+    // applies unchanged. The committed tree decides, never the
+    // runtime-writable workspace file: letting the current bytes
+    // classify the slot would let an untrusted runtime launder
+    // tracked content into the debris class and stage a `D` of
+    // repository content. `.gitignore` decides repository content,
+    // never evidence — an ignored slot is never staged, an
+    // un-ignored one is dropped here either way.
+    let slot_staged = run(&["ls-files", "--error-unmatch", "--", "artifact.json"]);
+    let slot_at_head = artifact_json_at_head(workspace);
+    if slot_staged
+        && (!slot_at_head || tracked_manifest_debris(workspace))
+        && !run(&[
+            "rm",
+            "-qf",
+            "--cached",
+            "--ignore-unmatch",
+            "--",
+            "artifact.json",
+        ])
+    {
         eprintln!(
-            "handoff: git add of the manifest slot failed — produced state may be incomplete"
+            "handoff: git rm of the manifest slot failed — produced state may carry the slot"
         );
     }
     // `--quiet` exits 1 when the index differs from HEAD — only then
     // is there a produced commit to make.
     let staged = !run(&["diff", "--cached", "--quiet"]);
-    if staged && !run(&["commit", "-qm", "produced artifact manifest"]) {
+    if staged && !run(&["commit", "-qm", "produced workspace state"]) {
         eprintln!("handoff: git commit failed — produced state may be incomplete");
     }
     git_rev_parse_head(workspace)
@@ -1989,11 +2011,14 @@ fn finish_remote_produced(request: &WorkerRequestV2, workspace: &Path) -> Option
 
 /// `out/handoff.json`: the `taisan.remote.handoff/1` manifest the
 /// endpoint's collection requires for a producing role — the
-/// produced commit plus the descriptor set the produced tree carries.
-/// Remote and writable only; anything that cannot be observed writes
-/// no manifest and the collection records the honest absence, the
-/// same treatment the local supervisor gives a failed manifest
-/// write.
+/// produced commit plus the descriptor set the collection carries.
+/// The declared `artifact.json` slot itself rides the channel as
+/// `out/artifact.json`, never the produced commit (#788): the
+/// descriptor's bytes and digest bind the collected member, and the
+/// produced tree stays free of orchestrator evidence. Remote and
+/// writable only; anything that cannot be observed writes no
+/// manifest and the collection records the honest absence, the same
+/// treatment the local supervisor gives a failed manifest write.
 fn write_remote_handoff(request: &WorkerRequestV2, out_dir: &Path, workspace: &Path) {
     if !remote_invocation() || request.workspace.read_only {
         return;
@@ -2009,11 +2034,20 @@ fn write_remote_handoff(request: &WorkerRequestV2, out_dir: &Path, workspace: &P
         .unwrap_or(false);
     if regular {
         match fs::read(&manifest_path) {
-            Ok(bytes) => artifacts.push(HandoffArtifact {
-                path: "artifact.json".into(),
-                bytes: bytes.len() as u64,
-                claimed_sha256: sha256_hex("artifact-v1", &bytes),
-            }),
+            Ok(bytes) => {
+                artifacts.push(HandoffArtifact {
+                    path: "artifact.json".into(),
+                    bytes: bytes.len() as u64,
+                    claimed_sha256: sha256_hex("artifact-v1", &bytes),
+                });
+                // The descriptor bytes travel as their own whitelisted
+                // out member; the workspace file stays uncommitted
+                // evidence. A planted symlink at the out path is
+                // replaced, never followed.
+                if let Err(e) = write_no_follow(&out_dir.join("artifact.json"), &bytes) {
+                    eprintln!("artifact.json out member: {e}");
+                }
+            }
             Err(e) => eprintln!("handoff.json: artifact.json unreadable: {e}"),
         }
     }
@@ -2039,40 +2073,98 @@ fn write_remote_handoff(request: &WorkerRequestV2, out_dir: &Path, workspace: &P
     }
 }
 
-/// Whether a tracked `artifact.json` is superseded shim evidence
+/// The mode of the committed `HEAD:artifact.json` tree entry, if the
+/// entry exists — the committed tree, not object resolution and not
+/// the index, says whether the slot is repository content. `ls-tree`
+/// answers for every entry type: a gitlink's recorded commit need
+/// not be fetched, where `cat-file -e` would misreport an unfetched
+/// submodule as "absent".
+fn artifact_json_entry_mode(workspace: &Path) -> Option<String> {
+    Command::new("git")
+        .args(["ls-tree", "HEAD", "--", "artifact.json"])
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout).lines().find_map(|line| {
+                let (meta, path) = line.split_once('\t')?;
+                let mode = meta.split_whitespace().next()?;
+                (path == "artifact.json").then(|| mode.to_owned())
+            })
+        })
+}
+
+/// Whether `HEAD` carries an `artifact.json` entry at all —
+/// "tracked" for custody purposes means present in the committed
+/// tree: the committed entry is the repository content the runtime
+/// cannot rewrite. A merely staged (index-only) entry is runtime
+/// state the produced sweep can drop, never repository content — the
+/// pre-run sweep's `artifact_json_tracked` keeps the index notion
+/// because it runs before the runtime, where index and HEAD agree.
+fn artifact_json_at_head(workspace: &Path) -> bool {
+    artifact_json_entry_mode(workspace).is_some()
+}
+
+/// Whether the committed `artifact.json` is superseded shim evidence
 /// rather than repository content — only under remote custody, where
-/// the contract itself puts the produced commit's bound manifest in
-/// the tree. A remote successor's checkout then holds the
-/// *predecessor's* manifest as tracked bytes; the format test, not
-/// the bound identity, decides — a re-run of this invocation over its
-/// own committed manifest must rewrite too, and a manifest the
-/// runtime itself committed is overwritten with the shim's mechanical
-/// claims. Any other tracked bytes — a non-manifest payload, a
-/// symlink leaf, or a body beyond the probe bound — stay untouchable
-/// repository content: the refusal stands and the collection's
-/// `Unfulfillable` verdict applies unchanged. A local launch commits
-/// no manifest, so nothing there is debris.
-fn tracked_manifest_debris(path: &Path) -> bool {
+/// a chain staged before the manifest moved to `out/artifact.json`
+/// (#788) may leave the *predecessor's* manifest in the tree as
+/// tracked bytes. The format test on the committed blob, not the
+/// bound identity, decides — a re-run of this invocation over its own
+/// committed manifest must rewrite too, and a manifest the runtime
+/// itself committed is overwritten with the shim's mechanical claims
+/// (the produced sweep then drops the slot from the index). The probe
+/// reads the HEAD blob, never the workspace file: the workspace bytes
+/// are runtime-writable, so letting them classify the slot would let
+/// an untrusted runtime launder tracked content into the debris
+/// class. Any other committed entry — a non-manifest payload, a
+/// symlink (whose blob body is link-target text), or a body beyond
+/// the probe bound — stays untouchable repository content: the
+/// refusal stands and the collection's `Unfulfillable` verdict
+/// applies unchanged. A local launch commits no manifest, so nothing
+/// there is debris.
+fn tracked_manifest_debris(workspace: &Path) -> bool {
     if !remote_invocation() {
         return false;
     }
-    let regular = fs::symlink_metadata(path)
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    if !regular {
-        return false;
-    }
-    // The canonical manifest is a few hundred bytes; a tracked file
+    let spec = "HEAD:artifact.json";
+    let cat = |args: &[&str]| -> Option<Vec<u8>> {
+        Command::new("git")
+            .args(args)
+            .arg(spec)
+            .current_dir(workspace)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    };
+    // The canonical manifest is a few hundred bytes; a committed blob
     // larger than the probe bound cannot be one — refuse it as
     // content without buffering it.
-    let Ok(bytes) = read_bounded(path, 8192) else {
-        return false;
-    };
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|v| v["format_version"].as_str().map(str::to_owned))
-        .as_deref()
-        == Some("taisan.worker.artifact/1")
+    let bounded = cat(&["cat-file", "-s"])
+        .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok())
+        .is_some_and(|size| size <= 8192);
+    // Only a regular-file entry can be debris: a committed symlink
+    // (mode 120000) stores its link-target text as the blob body, and
+    // a target that happens to be manifest-shaped JSON is still
+    // repository content, never shim debris.
+    let regular_entry = artifact_json_entry_mode(workspace)
+        .is_some_and(|mode| mode == "100644" || mode == "100755");
+    bounded
+        && regular_entry
+        && cat(&["cat-file", "blob"])
+            .and_then(|bytes| {
+                serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v["format_version"].as_str().map(str::to_owned))
+            })
+            .as_deref()
+            == Some("taisan.worker.artifact/1")
 }
 
 /// Whether the workspace repository tracks `artifact.json` — staged
@@ -2231,20 +2323,37 @@ fn run_verification(
         .iter()
         .take(request.budget.max_verification_commands as usize)
     {
-        if argv.is_empty() || runtime_over_budget {
+        if runtime_over_budget {
             continue;
         }
-        checks.push(run_one_check(argv, workspace, &env, request_deadline));
+        // #854: the typed exit-contract marker is stripped before the
+        // spawn — the executable never sees the reserved element,
+        // while the declared argv (marker included) stays verbatim in
+        // the claim. A slot whose only element is the marker has no
+        // command to run — the same empty-slot shape — and records no
+        // claim; the authoritative runner refuses it on the endpoint
+        // (`verify_task.invalid`) and records `Inconclusive` locally.
+        let (contract, exec_argv) = verification_outcome_contract(argv);
+        if exec_argv.is_empty() {
+            continue;
+        }
+        if let Some(check) =
+            run_one_check(argv, exec_argv, contract, workspace, &env, request_deadline)
+        {
+            checks.push(check);
+        }
     }
     checks
 }
 
 fn run_one_check(
     argv: &[String],
+    exec_argv: &[String],
+    contract: VerificationExitContract,
     workspace: &Path,
     env: &[(String, String)],
     request_deadline: Option<Instant>,
-) -> Value {
+) -> Option<Value> {
     let fail = |note: &str| {
         json!({
             "argv": argv,
@@ -2253,8 +2362,16 @@ fn run_one_check(
             "status": "failed",
         })
     };
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
+    // #854: under the typed contract a spawn failure or timeout is the
+    // `Inconclusive` non-verdict the authoritative runners record —
+    // the closed claimed-check vocabulary (`passed`/`failed`) cannot
+    // express it honestly, so no claim is recorded (same rule as
+    // typed exit 2/3 and out-of-contract exits). Legacy argv keeps
+    // the shim's pre-#854 convention: a check that could not run is a
+    // failed claim.
+    let no_claim = contract == VerificationExitContract::TypedV1;
+    let mut cmd = Command::new(&exec_argv[0]);
+    cmd.args(&exec_argv[1..])
         .current_dir(workspace)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -2268,7 +2385,12 @@ fn run_one_check(
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return fail(&format!("spawn failed: {e}")),
+        Err(e) => {
+            if no_claim {
+                return None;
+            }
+            return Some(fail(&format!("spawn failed: {e}")));
+        }
     };
     #[cfg(unix)]
     let pgid = child.id() as i32;
@@ -2342,13 +2464,34 @@ fn run_one_check(
     }
     let status = child.wait();
     match status {
-        Ok(s) if !timed_out => json!({
-            "argv": argv,
-            "exit_code": s.code().unwrap_or(-1),
-            "output_digest": sha256_hex("worker-claimed-check-output-v1", &captured),
-            "status": if s.success() { "passed" } else { "failed" },
-        }),
-        _ => fail("check timed out"),
+        Ok(s) if !timed_out => {
+            if contract == VerificationExitContract::TypedV1
+                && !matches!(s.code(), Some(0) | Some(1))
+            {
+                // #854: typed exits 2/3 are non-verdicts and
+                // any other exit is outside the contract — the closed
+                // claimed-check vocabulary (`passed`/`failed`) has no
+                // honest spelling for them, so no claim is recorded;
+                // the authoritative `VerificationResult` row carries
+                // the honest class. A signal kill (no exit code) is
+                // the same inconclusive shape. Legacy argv keeps the
+                // pre-#854 mapping below byte-for-byte.
+                return None;
+            }
+            Some(json!({
+                "argv": argv,
+                "exit_code": s.code().unwrap_or(-1),
+                "output_digest": sha256_hex("worker-claimed-check-output-v1", &captured),
+                "status": if s.success() { "passed" } else { "failed" },
+            }))
+        }
+        _ => {
+            if no_claim {
+                None
+            } else {
+                Some(fail("check timed out"))
+            }
+        }
     }
 }
 
@@ -2458,5 +2601,119 @@ mod tests {
         assert!(!has_non_empty_line("\u{00a0}\n\u{3000}\n".as_bytes()));
         assert!(!has_non_empty_line("\u{00a0}\nclaude 3.1".as_bytes()));
         assert!(has_non_empty_line("\u{00a0}\nclaude 3.1\n".as_bytes()));
+    }
+
+    /// #854: the claimed-check runner strips the typed exit-contract
+    /// marker before the spawn — the wrapped command actually runs —
+    /// and the closed claimed-check vocabulary never claims a
+    /// pass/fail for the typed non-verdict exits. Legacy argv keeps
+    /// the pre-#854 mapping byte-for-byte.
+    #[test]
+    fn claimed_checks_strip_the_typed_exit_contract_marker_and_keep_legacy_argv_verbatim() {
+        let dir = std::env::temp_dir().join(format!(
+            "taisan-worker-claude-claimed-check-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        )];
+        let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+
+        // Typed argv: the marker is stripped, the wrapped command
+        // runs, and its real exit code is recorded — never a spawn
+        // failure.
+        let declared = argv(&["taisan-verify-exit-contract=v1", "sh", "-c", "exit 0"]);
+        let (contract, exec) = verification_outcome_contract(&declared);
+        assert_eq!(contract, VerificationExitContract::TypedV1);
+        assert_eq!(exec, &declared[1..]);
+        let check = run_one_check(&declared, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(
+            check["argv"],
+            json!(declared),
+            "the claim keeps the declared argv verbatim, marker included"
+        );
+        assert_eq!(check["exit_code"], json!(0));
+        assert_eq!(check["status"], json!("passed"));
+
+        // Typed exit 1 is the one failure claim the vocabulary carries.
+        let declared = argv(&["taisan-verify-exit-contract=v1", "sh", "-c", "exit 1"]);
+        let (contract, exec) = verification_outcome_contract(&declared);
+        let check = run_one_check(&declared, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(check["exit_code"], json!(1));
+        assert_eq!(check["status"], json!("failed"));
+
+        // Typed exits 2/3 are non-verdicts and any other
+        // nonzero exit is out of contract — no claimed-check entry.
+        for code in [2, 3, 4, 255] {
+            let declared = argv(&[
+                "taisan-verify-exit-contract=v1",
+                "sh",
+                "-c",
+                &format!("exit {code}"),
+            ]);
+            let (contract, exec) = verification_outcome_contract(&declared);
+            assert!(
+                run_one_check(&declared, exec, contract, &dir, &env, None).is_none(),
+                "typed exit {code} records no pass/fail claim"
+            );
+        }
+
+        // A marker-only slot has no executable to run.
+        let marker_only = argv(&["taisan-verify-exit-contract=v1"]);
+        let (contract, exec) = verification_outcome_contract(&marker_only);
+        assert_eq!(contract, VerificationExitContract::TypedV1);
+        assert!(exec.is_empty());
+
+        // Typed spawn failure and timeout are the `Inconclusive`
+        // non-verdict the authoritative runners record — no claim.
+        let missing = argv(&[
+            "taisan-verify-exit-contract=v1",
+            "taisan-no-such-binary-xyz",
+        ]);
+        let (contract, exec) = verification_outcome_contract(&missing);
+        assert!(
+            run_one_check(&missing, exec, contract, &dir, &env, None).is_none(),
+            "typed spawn failure records no claim"
+        );
+        let slow = argv(&["taisan-verify-exit-contract=v1", "sh", "-c", "sleep 5"]);
+        let (contract, exec) = verification_outcome_contract(&slow);
+        assert!(
+            run_one_check(&slow, exec, contract, &dir, &env, Some(Instant::now())).is_none(),
+            "typed timeout records no claim"
+        );
+
+        // Legacy argv keeps today's mapping: any nonzero exit (2
+        // included) is a failed claim, and the argv runs verbatim.
+        let legacy = argv(&["sh", "-c", "exit 2"]);
+        let (contract, exec) = verification_outcome_contract(&legacy);
+        assert_eq!(contract, VerificationExitContract::Legacy);
+        let check = run_one_check(&legacy, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(check["argv"], json!(legacy));
+        assert_eq!(check["exit_code"], json!(2));
+        assert_eq!(check["status"], json!("failed"));
+        // Legacy machinery failure stays a failed claim.
+        let legacy_missing = argv(&["taisan-no-such-binary-xyz"]);
+        let (contract, exec) = verification_outcome_contract(&legacy_missing);
+        let check = run_one_check(&legacy_missing, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(check["exit_code"], json!(-1));
+        assert_eq!(check["status"], json!("failed"));
+        let legacy_slow = argv(&["sh", "-c", "sleep 5"]);
+        let (contract, exec) = verification_outcome_contract(&legacy_slow);
+        let check = run_one_check(
+            &legacy_slow,
+            exec,
+            contract,
+            &dir,
+            &env,
+            Some(Instant::now()),
+        )
+        .unwrap();
+        assert_eq!(check["exit_code"], json!(-1));
+        assert_eq!(check["status"], json!("failed"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

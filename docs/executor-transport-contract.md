@@ -298,14 +298,21 @@ bound incarnation. It may not create a new start or infer process exit from
 reboot.
 
 A `stopped` proof's `manner` names how the terminal state was proven:
-`signaled`, `exit`, or `never_started`. The last applies when durable stop
-intent lands on a `prepared` record — start intent commits before spawn
-(identity before effect), so such a record can never have produced a
-process; the proof carries no leader or snapshot identities, binds the
-record's incarnation like every `stopped` answer, and advances the record
-to `stopped`. Both `request_stop` and `observe` return it for that shape,
-so a coordinator driving residue to its verdict closes the reservation the
-`prepared` record held (#756).
+`signaled`, `exit`, `never_started`, or `swept`. `never_started` applies
+when durable stop intent lands on a `prepared` record — start intent
+commits before spawn (identity before effect), so such a record can never
+have produced a process; the proof carries no leader or snapshot
+identities, binds the record's incarnation like every `stopped` answer,
+and advances the record to `stopped`. Both `request_stop` and `observe`
+return it for that shape, so a coordinator driving residue to its verdict
+closes the reservation the `prepared` record held (#756). `swept` is the
+incarnation-settlement sweep's close of a `live_unknown`/`started` record
+whose spawn outcome never durably landed: the bound incarnation is dead
+and a complete custody enumeration — every launch signature the record
+could have exec'd, the request's directory tree, and the sandbox
+workspace root when the launch could have run contained — finds no
+process attributable to it — honest that no writer exists, never that
+the spawn never ran (#758, §8).
 
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the
@@ -314,7 +321,21 @@ stop-proof receipt only when that set is gone. If `request_stop` first returns
 `stop_requested`, the coordinator later issues a new `observe` operation to
 obtain the final stop proof. Replaying the stop operation returns its original
 receipt and does not change its result. `collect` names the stop-proof receipt
-that authorizes output collection.
+that authorizes output collection; the authorizing receipt is the one recorded
+on the operation the proof names as its proving operation. The operation that
+first answers `stopped` for a proof no operation produced — the settlement
+sweep's `swept`/`never_started` carry no proving operation — binds itself as
+that operation when it answers, whether it answered through dispatch or
+through the replay of an operation whose receipt was lost. The durable proof
+is the commit point for the terminal record state: the record's advance to
+`stopped` and the release of its staged grants only follow the proof commit,
+so a lost proof write leaves the record in its provable state for the next
+pass rather than freeing the slot without terminal evidence. The `stopped`
+answer itself is held to the same rule: it is produced only when the durable
+proof is committed and bound to a proving operation — a prove or binding
+write that cannot land answers `unknown`/`unavailable` and leaves the record
+provable, because a stored `stopped` receipt replays byte-for-byte and a
+`stopped` answer over uncommitted evidence could never authorize collection.
 
 Cancellation remains a Core decision. Core records cancellation before it
 sends `request_stop`. If no start was authorized, Core refuses later starts
@@ -391,7 +412,15 @@ the request's declared workspace outputs. The coordinator verifies the
 manifest and objects in quarantine. The descriptor set must cover every
 `required_artifacts` entry. An omitted required output is `Missing`. The
 coordinator derives expected artifact digests from files in the exact verified
-produced commit. A Worker digest is a claim. A mismatch against the commit or
+produced commit — with one exception: the reserved `artifact.json`
+manifest slot is declared evidence that never enters the produced commit
+(#788); the Worker writes its bytes as the whitelisted out member
+`out/artifact.json`, the descriptor's `bytes` and `claimed_sha256` bind that
+collected member's body, and a produced commit that still carries a
+manifest-shaped slot alongside the member is refused `Unfulfillable`. A
+collection without the member resolves the slot from the produced-commit
+blob so a tree produced under the earlier contract still verifies. A Worker
+digest is a claim. A mismatch against the evidence or
 a request-pinned `expected_digest` is `Corrupt`. The coordinator rejects a
 foreign or stale identity, malformed or oversized manifest, unsafe path,
 missing object, or invalid closure. `required_artifacts` and
@@ -411,8 +440,10 @@ the entry count is capped by the Invocation's `max_item_count`. A path is a
 UTF-8 slash-separated relative path. The coordinator rejects an empty path,
 an absolute path, a backslash, NUL, an empty component, `.` or `..` component,
 a duplicate path, a symlink, or a path outside the exact required-artifact
-set. The descriptor's `bytes` must equal the size in the produced commit.
-The coordinator computes the content digest from that commit and compares it
+set. The descriptor's `bytes` must equal the evidence body size — the
+produced-commit blob, or for the reserved `artifact.json` slot the
+collected `artifact` member's body.
+The coordinator computes the content digest from that evidence and compares it
 with the Worker claim and any request-pinned expected digest.
 
 ```json
@@ -436,16 +467,21 @@ with the Worker claim and any request-pinned expected digest.
 The collection digest covers sorted entries with `item_id`, byte count,
 content digest, and source object identity. It uses the
 `taisan.executor.collection.v1\0` domain tag. It covers the report, log,
-`handoff.json`, object closure, and any supervisor-issued verification
+`handoff.json`, `checkpoint.json`, the `artifact.json` declared-evidence
+member, object closure, and any supervisor-issued verification
 evidence required by the request. It excludes transport frame boundaries and
 temporary staging paths.
 
 Remote out-directory contents have an explicit whitelist. `report.json`,
 `runtime.log`, and `checkpoint.json` keep their v0.3 meanings. Remote
 `handoff.json` is an additional transfer-metadata member. It is not a Worker
-report, required workspace artifact, or evidence of durable collection. The
+report, required workspace artifact, or evidence of durable collection.
+`artifact.json` is a declared-evidence member carrying the bound manifest
+bytes the `artifact.json` descriptor names — the produced commit never
+carries them (#788). The
 local v0.3 out-directory whitelist remains unchanged. Retention treats
-`handoff.json` as part of the remote Invocation out-directory unit.
+`handoff.json` and `artifact.json` as part of the remote Invocation
+out-directory unit.
 
 Remote verification evidence is a separate supervisor-authorized collection
 item, never a Worker claim. It binds `verification_id`, `artifact_id`, the
@@ -538,7 +574,7 @@ the `verification.json` collection item, a
     {
       "argv_digest": "<64 lowercase hex>",
       "argv": ["cargo", "test"],
-      "outcome": "pass|fail|inconclusive|unavailable",
+      "outcome": "pass|fail|inconclusive|insufficient|infrastructure_error|unavailable",
       "detail": "<bounded detail>",
       "exit_code": 0,
       "signal": null,
@@ -572,10 +608,23 @@ selected it, the key's SHA-256, and the mounted subtree's measured
 `environment_digest` like every other reported member. Both members are
 absent-on-empty, mirroring the task's declaration rule.
 
-Per-command `outcome` is a closed set of four values. `pass` and `fail`
-are verdicts the command's own exit code earned. `inconclusive` is a run
+Per-command `outcome` is a closed set of six values. `pass` and `fail`
+are verdicts the command's own exit code earned. `insufficient` and
+`infrastructure_error` are the typed exit-code contract classes (#854:
+exit 2 and exit 3 of a command whose declared argv opted in via the
+exact reserved leading element `taisan-verify-exit-contract=v1`):
+non-verdicts — never a violation and never proof — which the
+collector records under the parsed resolved `environment_digest` (never
+the operational marker) and which hold no finality over their binding
+(a post-repair re-verification's verdict supersedes them). The opt-in element is stripped before any
+execution wrapping on the endpoint, while the declared argv (marker
+included) stays verbatim in the task, the argv and command-set digests,
+and the recorded evidence; a marker with no following command is a
+`verify_task.invalid` refusal, and an argv without the exact leading
+marker keeps the legacy mapping (exit 0 → `pass`, any nonzero → `fail`).
+`inconclusive` is a run
 that started but yielded no verdict — a timeout, a signal kill, a missing
-exit code. `unavailable` names an *operational* failure on the endpoint:
+exit code, or an exit outside the declared contract. `unavailable` names an *operational* failure on the endpoint:
 the machinery could not run the command at all — a spawn failure, a typed
 pre-launch refusal, or a relay-reported infrastructure fault — and its
 `detail` names the operational class (`spawn: …`, `relay: …`, the typed
@@ -586,11 +635,12 @@ digest) so the lifecycle classifies the slot `Unavailable` rather than
 `Unproven`. It is also asymmetric-safe: a forged `unavailable` can only
 downgrade a slot, never fabricate a proof. Mixed-version behaviour is
 fail-closed in both directions — an older collector parses the same
-format version with the narrower three-value set and refuses an
-`unavailable` body with a typed `verify_result.invalid` error (the run is
+format version with the narrower outcome set and refuses an `unavailable`
+body (or the #854 tokens) with a typed `verify_result.invalid` error (the run is
 refused, never silently accepted, and no sibling verdict is fabricated);
 a newer collector accepts every outcome an older endpoint emits. The
-`unavailable` vocabulary took effect in Stage C (#602); peers are
+`unavailable` vocabulary took effect in Stage C (#602) and the typed
+classes in #854; peers are
 expected to run matching versions, and the mismatch surface is the
 bounded, operator-visible typed refusal — the same failure class as any
 other wire-contract divergence.
@@ -742,6 +792,53 @@ new incarnation cannot adopt the old request, clear its reservation, or fence
 the old process by declaration alone. Recovery uses the normal Core path and
 a new request identity only after the old writer is proven stopped and
 unresolved effects satisfy their existing release guards.
+
+The endpoint runs a settlement sweep on boot and periodically (#758): a
+request record whose `bound_incarnation_id` differs from the serving
+incarnation is re-evaluated for custody, because a dead-incarnation residue
+can otherwise hold the single execution slot without expiry. The sweep
+settles only provable shapes to a durable `stopped` proof the coordinator's
+terminal path adopts: a `prepared` record is provably never-started (start
+intent commits before spawn, so none ever ran, and the binding can never
+launch — its incarnation is dead and no new incarnation may adopt it); a
+recorded leader and identity set inspected gone is proven terminated; a
+`live_unknown`/`started` record with no process record is proven terminated
+only by a complete empty custody enumeration that has *stood* for the
+bounded spawn-to-visible window — the same bound the coordinator's
+unresolved-launch resolution imposes. The bound's anchor is durable: the
+first pass every custody scan completes empty commits a `sweep_observed`
+marker in the request directory, and `swept` requires that marker's age
+to exceed the window with the current pass again empty — never a single
+instantaneous snapshot. The window must outlast the fork-exec gap, which
+is anchored on observation rather than on the start-intent write because
+the pre-spawn sequence between intent and spawn is itself unbounded —
+intent age alone cannot prove the spawn outlived the gap (a writer still
+inside it — argv not yet installed, cwd still the service's — could
+otherwise produce the empty table that reads as absence). The custody
+evidence is likewise the bound incarnation's: the start-intent commit
+carries every argv shape *its* launch could have exec'd plus whether its
+profile could have run contained, because a later incarnation's
+`worker_argv`/`profile`/`verification` may differ — evidence rebuilt
+from serving configuration would sign a launch that never ran while
+missing the one that did. So the empty enumeration requires: no process
+matching any committed signature (a writer that left its launch
+directory still carries its argv), no unexplained occupant of the
+request's directory tree, and no occupant under the sandbox workspace
+root when the bound launch could have run contained (a contained
+worker's cwd spells `/workspace`, never the host dir). A record whose
+start intent predates the committed-evidence fields cannot prove
+unrecorded custody and keeps the slot. A live recorded
+leader keeps the slot until its recorded deadline enforces, and an
+occupant, a signature match, an inconclusive inspection, or an incomplete
+enumeration stays fail-closed — the sweep never releases on pid-absence,
+elapsed time, or incarnation identity alone. A replayed `start` for a
+settled dead-incarnation record answers the manner-appropriate verdict:
+`never_started` earns `refused:incarnation_mismatch` — the only answer
+the coordinator may adopt as never-started proof — while every other
+manner names a writer that ran or may have, so the record answers
+`unknown` naming `incarnation_mismatch` and the follow-on probe adopts
+the durable stop proof as the terminal verdict; `observe` and
+`request_stop` replay the durable proof.
 
 ## 9. Refusal and failure vocabulary
 

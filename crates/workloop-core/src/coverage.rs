@@ -44,10 +44,12 @@ pub enum CoverageClass {
     Incomplete,
     /// The newest arm for the head dropped
     /// `automatic_time_exhausted` and the bound Work's automatic-time
-    /// ceiling is still spent — the re-arm outcome is already decided
-    /// (a fresh arm could only drop the same way), so the scan records
-    /// the decline instead of emitting. The ceiling is re-evaluated
-    /// each scan, so a raised budget un-declines the head (#694).
+    /// ceiling is still spent — or dropped `arm_bound` while the
+    /// change's armed count still meets the D7 bound — the re-arm
+    /// outcome is already decided (a fresh arm could only drop the
+    /// same way), so the scan records the decline instead of
+    /// emitting. The exhausted condition is re-evaluated each scan,
+    /// so a raised budget or bound un-declines the head (#694, #815).
     Declined,
 }
 
@@ -79,7 +81,8 @@ pub struct ReviewCoverage {
     /// refused the emit outright), `rejected:<reason>` (boundary
     /// validation refused it before any write), `declined:<id>` (the
     /// newest arm for the head dropped `automatic_time_exhausted` and
-    /// the ceiling is still spent — no emit).
+    /// the ceiling is still spent, or dropped `arm_bound` and the D7
+    /// bound is still met — no emit).
     pub decision: String,
     /// The Work the change attributes to, when resolvable — evidence
     /// for the arm's downstream binding, not a gate.
@@ -142,6 +145,7 @@ pub(crate) fn intent_changes(intent: &HostActionIntent) -> Vec<ChangeRequestRef>
     match &intent.action {
         HostAction::UpdateChangeRequest { change: c, .. }
         | HostAction::PostComment { change: c, .. }
+        | HostAction::UpsertComment { change: c, .. }
         | HostAction::PublishReviewFeedback { change: c, .. }
         | HostAction::ReplyToThread { change: c, .. }
         | HostAction::ResolveThread { change: c, .. }
@@ -178,6 +182,7 @@ pub fn classify_coverage(
     change: &ChangeRequestRef,
     head: &CommitRevision,
     work_id: Option<&WorkId>,
+    config: &WorkloopConfig,
     now_unix_seconds: i64,
 ) -> Result<CoverageClass, StoreError> {
     let arms = tx.arms_for_change(&change.repository, change.change_request.as_str())?;
@@ -241,17 +246,26 @@ pub fn classify_coverage(
         .filter(|arm| &arm.event_head == head)
         .max_by_key(|arm| arm.recorded_seq);
     // A `dropped{automatic_time_exhausted}` arm whose bound Work's
-    // ceiling is still spent is a decided verdict for this head:
-    // re-arming mints a copy that can only drop the same way — an
-    // unbounded ledger of arm rows and recovery decisions for one
-    // spent budget (#694). The ceiling is re-evaluated each scan so
-    // a raised budget un-declines the head.
+    // ceiling is still spent, or a `dropped{arm_bound}` arm while the
+    // change's armed count still meets the D7 bound, is a decided
+    // verdict for this head: re-arming mints a copy that can only drop
+    // the same way — an unbounded ledger of arm rows and recovery
+    // decisions for one exhausted obligation (#694, #815). The
+    // exhausted condition is re-evaluated each scan, so a raised
+    // budget or bound un-declines the head.
     if let Some(arm) = latest
         && arm.state == ArmState::Dropped
-        && arm.closed_reason.as_deref() == Some("automatic_time_exhausted")
-        && automatic_ceiling_still_spent(tx, arm, now_unix_seconds)?
     {
-        return Ok(CoverageClass::Declined);
+        let decided = match arm.closed_reason.as_deref() {
+            Some("automatic_time_exhausted") => {
+                automatic_ceiling_still_spent(tx, arm, now_unix_seconds)?
+            }
+            Some("arm_bound") => arm_bound_still_exhausted(&arms, config),
+            _ => false,
+        };
+        if decided {
+            return Ok(CoverageClass::Declined);
+        }
     }
     if let Some(ArmState::Dropped | ArmState::Superseded) = latest.map(|arm| arm.state) {
         return Ok(CoverageClass::Failed);
@@ -283,6 +297,16 @@ fn automatic_ceiling_still_spent(
         .unwrap_or_else(|| WorkUsage::new(&work.id));
     Ok(automatic_seconds_used(&usage, now_unix_seconds)
         .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds))
+}
+
+/// Whether the change's armed-arm count still meets the D7 bound —
+/// the same charge the gate's bound branch applies over the arm
+/// ledger (`armed` is terminal, so the count falls only when the
+/// operator raises `policy.max_review_arms_per_change`). Re-evaluated
+/// each scan so a raised bound un-declines the head (#815).
+fn arm_bound_still_exhausted(arms: &[ReviewArm], config: &WorkloopConfig) -> bool {
+    arms.iter().filter(|a| a.state == ArmState::Armed).count() as u32
+        >= config.policy.max_review_arms_per_change
 }
 
 /// One open pull the host's enumeration returned — the reconciler's
@@ -466,7 +490,7 @@ pub fn scan_repository_coverage(
         }
         let work_id = resolve_change_work(tx, &pull.change)?;
         report.scanned += 1;
-        let class = classify_coverage(tx, &pull.change, &pull.head, work_id.as_ref(), now)?;
+        let class = classify_coverage(tx, &pull.change, &pull.head, work_id.as_ref(), config, now)?;
         let (decision, arm_id) = match class {
             CoverageClass::Covered => {
                 let arms = tx.arms_for_change(
