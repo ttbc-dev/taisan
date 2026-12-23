@@ -259,12 +259,13 @@ pub struct ArmRequest {
     /// `target_revision`.
     pub target_revision: Option<CommitRevision>,
     /// The producer observed the host reporting the change live/open —
-    /// an open-pull enumeration (reconciler) or a routed
-    /// `pull_request.reopened` event. Its head claim is fresh live
-    /// evidence even when a prior close is the newest stored lifecycle
-    /// record, because the host reports the change open again; a merge
-    /// stays irreversible and a stale routed head event on a closed
-    /// lane (no live assertion) still mints no claim.
+    /// an open-pull enumeration (reconciler), i.e. a host read. Its
+    /// head claim is fresh live evidence even when a prior close is the
+    /// newest stored lifecycle record, because the host reports the
+    /// change open again. Routed event payloads are untrusted input and
+    /// their receiver-stamped arrival time cannot assert liveness, so
+    /// they always carry `false`; a merge stays irreversible and a
+    /// stale routed head event on a closed lane still mints no claim.
     pub asserts_live: bool,
 }
 
@@ -419,10 +420,13 @@ pub(crate) fn arm_review_tx(
     // defeat `change_terminal`'s retirement of this pending event. A
     // close is the same dead lane for a stale routed head event: the
     // delivery stamp is receiver time, so it would tie or outrank the
-    // recorded close. A host-confirmed live assertion (the reconciler
-    // enumerated the pull open, or the routed action is `reopened`) is
-    // the reopen path — its fresh claim is exactly what supersedes the
-    // close so `change_terminal` stops skipping the revived lane.
+    // recorded close. Only a host-confirmed live assertion (the
+    // reconciler enumerated the pull open) is the reopen path — its
+    // fresh claim is exactly what supersedes the close so
+    // `change_terminal` stops skipping the revived lane. A routed
+    // payload action never asserts liveness: it is untrusted input,
+    // and a delayed `reopened` delivery arrives after a later close
+    // stamped with receiver time.
     let mut live: Option<(i64, usize)> = None;
     let mut merged: Option<(i64, usize)> = None;
     let mut closed: Option<(i64, usize)> = None;

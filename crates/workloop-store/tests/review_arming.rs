@@ -7477,3 +7477,75 @@ fn a_same_head_reopen_after_close_mints_a_fresher_claim() {
         "the same-head reopened obligation arms"
     );
 }
+
+/// Round-13 finding: a delayed routed `reopened` delivery carries a
+/// receiver-stamped arrival time and asserts no host-confirmed
+/// liveness, so arriving after a recorded close it mints no claim and
+/// the arm retires `skipped{change_terminal}`; the host-confirmed
+/// reopen path is the coverage reconciler's open-pull enumeration.
+#[test]
+fn a_delayed_reopened_webhook_event_after_a_close_mints_no_claim() {
+    let store = store();
+    let (work, execution) = submit(&store, "reopen-delayed-webhook");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeClosed { change: change() },
+        NOW + 10,
+    );
+    assert_eq!(service(&store, NOW + DEBOUNCE as i64).armed, 0);
+
+    // The routed `reopened` delivery was delayed in transport and
+    // arrives after the close: its payload action is untrusted input
+    // and its receiver-stamped stamp cannot outrank the close.
+    let mut reopened = request(None, "reopened");
+    reopened.source = ArmSource::Webhook;
+    reopened.asserts_live = false;
+    reopened.emitted_at_unix_seconds = Some(NOW + 20);
+    let outcome = arm_review(&store, &config(), &reopened, NOW + 20).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the delayed reopened event records its arm: {outcome:?}"
+    );
+    let obs = store
+        .transact(|tx| tx.observations_for_change(&change()))
+        .unwrap();
+    assert!(
+        !obs.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if *head == rev("reopened")
+        )),
+        "the delayed reopened delivery mints no live head claim: {obs:?}"
+    );
+    let report = service(&store, NOW + 20 + DEBOUNCE as i64);
+    assert_eq!(report.armed, 0, "a closed subject never arms");
+    let arm = arm_latest(&store, "cr-1").expect("the arm record stays durable");
+    assert_eq!(arm.state, ArmState::Skipped);
+    assert_eq!(arm.closed_reason.as_deref(), Some("change_terminal"));
+
+    // The host-confirmed reconciler enumeration of the open pull is
+    // the reopen path: its fresh claim supersedes the close and arms.
+    let mut reconcile = request(None, "reopened");
+    reconcile.source = ArmSource::Reconciler;
+    reconcile.asserts_live = true;
+    reconcile.emitted_at_unix_seconds = Some(NOW + 30);
+    let outcome = arm_review(&store, &config(), &reconcile, NOW + 30).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the host-confirmed reopen records a fresh arm: {outcome:?}"
+    );
+    assert_eq!(
+        service(&store, NOW + 30 + DEBOUNCE as i64).armed,
+        1,
+        "the host-confirmed reopened obligation arms"
+    );
+}

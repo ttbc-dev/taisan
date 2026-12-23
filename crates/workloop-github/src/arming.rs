@@ -210,11 +210,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 target_branch: delivery.event.target_branch.clone(),
                 base: None,
                 target_revision: None,
-                // Only the `reopened` action is host attestation that
-                // a closed lane is open again; a delayed synchronize/
-                // ready_for_review delivery on a closed lane stays a
-                // stale head event and mints no claim.
-                asserts_live: delivery.event.action == PullRequestAction::Reopened,
+                // A routed event payload is untrusted input and its
+                // receiver-stamped arrival time cannot supersede a
+                // recorded close: a delayed `reopened` delivery that
+                // arrives after a later close would otherwise mint a
+                // claim newer than the close and revive a dead lane.
+                // The host-confirmed reopen path is the coverage
+                // reconciler's open-pull enumeration (asserts_live).
+                asserts_live: false,
             },
             now_unix_seconds,
         )

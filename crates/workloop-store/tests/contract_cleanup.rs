@@ -1906,3 +1906,81 @@ fn eligible_remaining_excludes_plan_resolved_and_protected_bodies() {
     assert!(fixture.root.join(&rel_b).exists());
     assert!(protected.exists());
 }
+
+/// Round-13 finding: when the body bound stops the candidate loop, the
+/// remaining-work count uses the same eligibility predicate as the
+/// byte-bound stop — protected and unmanageable paths are not bodies a
+/// later bounded pass can reclaim.
+#[test]
+fn eligible_remaining_under_the_body_bound_excludes_protected_bodies() {
+    let fixture = Fixture::new("eligible-remaining-body-bound");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let rel_a = fixture.write_body("free-a", 60);
+    let rel_b = fixture.write_body("free-b", 60);
+    for (id, rel, at) in [
+        ("free-a", &rel_a, NOW - 30_000),
+        ("free-b", &rel_b, NOW - 20_000),
+    ] {
+        store
+            .register_body(&CatalogBody {
+                body_id: id.into(),
+                category: "cas".into(),
+                path: rel.clone(),
+                bytes: 60,
+                registered_unix_seconds: at,
+                eligible_after_unix_seconds: Some(NOW - 10),
+                pinned: false,
+            })
+            .unwrap();
+    }
+    let protected = fixture.root.join("store.sqlite");
+    std::fs::write(&protected, b"db").unwrap();
+    store
+        .register_body(&CatalogBody {
+            body_id: "protected-tail".into(),
+            category: "cas".into(),
+            path: protected.to_string_lossy().into_owned(),
+            bytes: 4,
+            registered_unix_seconds: NOW - 25_000,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+    store
+        .register_body(&CatalogBody {
+            body_id: "unsafe-tail".into(),
+            category: "cas".into(),
+            path: "../outside.bin".into(),
+            bytes: 4,
+            registered_unix_seconds: NOW - 22_000,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+
+    let report = store
+        .retention_sweep(
+            &SweepParams {
+                interval_seconds: 10,
+                max_bodies: 1,
+                max_bytes: 1 << 30,
+                delete_error_limit: 3,
+                protected: vec![protected.clone()],
+                settings: settings(Some(100), None),
+            },
+            &fixture.root,
+            NOW,
+        )
+        .unwrap();
+    // free-a reclaims and pays the body bound; the protected path and
+    // the unmanageable path are not reclaimable work — only free-b
+    // remains eligible for the next bounded pass.
+    assert_eq!(report.reclaimed.len(), 1, "{report:?}");
+    assert_eq!(report.reclaimed[0].body_id, "free-a");
+    assert_eq!(
+        report.eligible_remaining, 1,
+        "only the free deferred body counts as remaining work: {report:?}"
+    );
+    assert!(fixture.root.join(&rel_b).exists());
+    assert!(protected.exists());
+}

@@ -234,11 +234,14 @@ fn deliver_performs_no_host_reads() {
     assert_eq!(adapter.client().pull_reads(), 0);
 }
 
-/// Round-12 finding: a routed `pull_request.reopened` event is host
-/// attestation that a closed lane is open again, so its arm emit mints
-/// the fresh live head claim that supersedes the recorded close.
+/// Round-13 finding: a routed `pull_request.reopened` delivery is
+/// untrusted payload input stamped with receiver arrival time, not a
+/// host read. Delivered after a recorded close it must not mint a
+/// fresh live head claim that outranks the close — the coverage
+/// reconciler's open-pull enumeration is the host-confirmed reopen
+/// path.
 #[test]
-fn a_reopened_event_mints_a_live_head_claim_after_a_close() {
+fn a_reopened_event_on_a_closed_lane_mints_no_live_claim() {
     let remote = InMemoryGitHub::new();
     let adapter = Adapter::new(remote);
     let store = SqliteStore::in_memory(1).unwrap();
@@ -286,10 +289,10 @@ fn a_reopened_event_mints_a_live_head_claim_after_a_close() {
         .transact(|tx| tx.observations_for_change(&change))
         .unwrap();
     assert!(
-        obs.iter().any(|o| matches!(
+        !obs.iter().any(|o| matches!(
             &o.fact,
             ObservationFact::ChangeHead { head, .. } if head.object == "abc123def"
         )),
-        "the reopened event mints its live head claim: {obs:?}"
+        "a routed reopened delivery on a closed lane mints no live head claim: {obs:?}"
     );
 }

@@ -1226,10 +1226,22 @@ impl SqliteStore {
                 continue;
             }
             if attempted_bodies >= params.max_bodies {
-                if candidate.state == "present" {
-                    report.eligible_remaining += 1;
-                }
-                continue;
+                // Same eligibility predicate as the byte-bound stop
+                // below: only a present, unplanned, managed-and-
+                // unprotected body is work a later bounded pass can
+                // actually reclaim. Protected paths and unmanageable
+                // rows are held, not remaining work.
+                report.eligible_remaining += candidates[index..]
+                    .iter()
+                    .filter(|c| c.state == "present")
+                    .filter(|c| !plan_reported.contains(&c.body_id))
+                    .filter(|c| {
+                        managed_path(&root_abs, &c.path)
+                            .map(|p| !is_protected(&p, &params.protected))
+                            .unwrap_or(false)
+                    })
+                    .count();
+                break;
             }
             if pass_bytes.saturating_add(candidate.bytes) > params.max_bytes {
                 if candidate.bytes > params.max_bytes {
