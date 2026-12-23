@@ -12309,7 +12309,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -12374,7 +12374,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12426,7 +12426,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -12519,7 +12519,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -12617,7 +12617,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -12726,7 +12726,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -12786,20 +12786,20 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 41, "the upgrade lands on the current format");
+    assert_eq!(version, 42, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// #831: a v40 store lacks the `work_usage.human_wait_open_since_unix_seconds`
+/// #831: a v41 store lacks the `work_usage.human_wait_open_since_unix_seconds`
 /// marker column; opening it adds the column and — forward-looking only —
 /// anchors the marker at the upgrade instant for every Work that is
 /// already mid-wait (no nonterminal Execution, no open arm able to mint
 /// one). A dead Work still holding an open arm keeps waiting on the
 /// machinery, not the operator: no marker. A live Work is untouched.
 #[test]
-fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
-    let root = temp_root("upgrade-v40-wait-marker");
+fn a_v41_store_anchors_the_wait_marker_on_already_dead_works() {
+    let root = temp_root("upgrade-v41-wait-marker");
     let db = root.join("store.db");
     let (dead_work, armed_dead_work, live_work) = {
         let store = SqliteStore::open(&db, 3).unwrap();
@@ -12857,14 +12857,14 @@ fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
         drop(store);
         (dead_work, armed_dead_work, live_work)
     };
-    // Reshape into a faithful v40 file: the marker column absent, the
+    // Reshape into a faithful v41 file: the marker column absent, the
     // open arm bound to the second dead Work's change.
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
             "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
              ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
-             PRAGMA user_version=40;",
+             PRAGMA user_version=41;",
         )
         .unwrap();
         conn.execute(
@@ -12891,7 +12891,7 @@ fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
     // Reopen: the column lands and the backfill anchors only the Work
     // that has nothing left able to act.
     {
-        let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
         let usage = store
             .transact(|tx| tx.work_usage(&dead_work))
             .unwrap()
@@ -12922,19 +12922,19 @@ fn a_v40_store_anchors_the_wait_marker_on_already_dead_works() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 41, "the upgrade lands on the current format");
+    assert_eq!(version, 42, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// #831 follow-up: the v41 backfill evaluates the runtime's own
+/// #831 follow-up: the v42 backfill evaluates the runtime's own
 /// `execution_less_wait_opens` — a `change_bindings` row shadowed by
 /// the change's live write (a re-bind under another spelling, or a
 /// superseding row) is stale linkage and cannot hold the marker shut.
 /// The live row still holds its Work off.
 #[test]
 fn an_upgrade_backfill_ignores_stale_binding_linkage() {
-    let root = temp_root("upgrade-v40-stale-linkage");
+    let root = temp_root("upgrade-v41-stale-linkage");
     let db = root.join("store.db");
     let (stale_bound, live_bound, plain_dead, orphan_record) = {
         let store = SqliteStore::open(&db, 3).unwrap();
@@ -13062,7 +13062,7 @@ fn an_upgrade_backfill_ignores_stale_binding_linkage() {
         drop(store);
         (stale_bound, live_bound, plain_dead, orphan_record)
     };
-    // Reshape into a faithful v40 file, then stage the stale linkage:
+    // Reshape into a faithful v41 file, then stage the stale linkage:
     // an older raw-spelling row still names the first dead Work while
     // the change's live row (canonical spelling, newer seq) names the
     // second — plus an open arm on the change.
@@ -13071,7 +13071,7 @@ fn an_upgrade_backfill_ignores_stale_binding_linkage() {
         conn.execute_batch(
             "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
              ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
-             PRAGMA user_version=40;",
+             PRAGMA user_version=41;",
         )
         .unwrap();
         conn.execute(
@@ -13119,7 +13119,7 @@ fn an_upgrade_backfill_ignores_stale_binding_linkage() {
         .unwrap();
     }
     {
-        let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
         let stale_usage = store
             .transact(|tx| tx.work_usage(&stale_bound))
             .unwrap()
@@ -13164,7 +13164,7 @@ fn an_upgrade_backfill_ignores_stale_binding_linkage() {
 /// still completes for every other Work.
 #[test]
 fn an_upgrade_backfill_holds_off_works_whose_linkage_fails_to_decode() {
-    let root = temp_root("upgrade-v40-decode-hold");
+    let root = temp_root("upgrade-v41-decode-hold");
     let db = root.join("store.db");
     let (corrupt_bound, plain_dead) = {
         let store = SqliteStore::open(&db, 3).unwrap();
@@ -13222,7 +13222,7 @@ fn an_upgrade_backfill_holds_off_works_whose_linkage_fails_to_decode() {
         conn.execute_batch(
             "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
              ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
-             PRAGMA user_version=40;",
+             PRAGMA user_version=41;",
         )
         .unwrap();
         conn.execute(
@@ -13249,7 +13249,7 @@ fn an_upgrade_backfill_holds_off_works_whose_linkage_fails_to_decode() {
         .unwrap();
     }
     {
-        let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
         let corrupt_usage = store
             .transact(|tx| tx.work_usage(&corrupt_bound))
             .unwrap()
@@ -13271,7 +13271,7 @@ fn an_upgrade_backfill_holds_off_works_whose_linkage_fails_to_decode() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// #831: a v40 row already dispatched before the baseline column
+/// #831: a v41 row already dispatched before the baseline column
 /// existed may already carry a pre-dispatch pause span (#710) in
 /// `human_wait_seconds_total`. The upgrade leaves
 /// `human_wait_seconds_at_first_dispatch` NULL (read as 0) — the
@@ -13279,8 +13279,8 @@ fn an_upgrade_backfill_holds_off_works_whose_linkage_fails_to_decode() {
 /// retroactive usage correction — so the pre-#831 derivation
 /// (`elapsed - human_wait_seconds_total`) is preserved.
 #[test]
-fn a_v40_store_keeps_the_legacy_first_dispatch_baseline() {
-    let root = temp_root("upgrade-v40-legacy-baseline");
+fn a_v41_store_keeps_the_legacy_first_dispatch_baseline() {
+    let root = temp_root("upgrade-v41-legacy-baseline");
     let db = root.join("store.db");
     let (work_id, e1, limit) = {
         let store = SqliteStore::open(&db, 3).unwrap();
@@ -13308,7 +13308,7 @@ fn a_v40_store_keeps_the_legacy_first_dispatch_baseline() {
         drop(store);
         (work_id, e1, limit)
     };
-    // Reshape into a faithful v40 file: the baseline and marker columns
+    // Reshape into a faithful v41 file: the baseline and marker columns
     // absent. The queued Execution keeps the upgrade backfill from
     // anchoring the execution-less wait marker.
     {
@@ -13316,11 +13316,11 @@ fn a_v40_store_keeps_the_legacy_first_dispatch_baseline() {
         conn.execute_batch(
             "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
              ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
-             PRAGMA user_version=40;",
+             PRAGMA user_version=41;",
         )
         .unwrap();
     }
-    let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+    let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
     let usage = store
         .transact(|tx| tx.work_usage(&work_id))
         .unwrap()
@@ -13362,7 +13362,7 @@ fn a_v40_store_keeps_the_legacy_first_dispatch_baseline() {
 }
 
 /// #831 follow-up: a store stamped before v23 genuinely lacks
-/// `works.change_binding` — the v41 backfill reads that column for the
+/// `works.change_binding` — the v42 backfill reads that column for the
 /// adoption-record arm path, so it must run only after the v23 ALTER
 /// has landed. A faithful pre-v23 file (the column dropped, the stamp
 /// re-set) upgrades in place without error.
@@ -13394,7 +13394,7 @@ fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 41, "the upgrade lands on the current format");
+    assert_eq!(version, 42, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -13402,7 +13402,7 @@ fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
 /// #831 follow-up: on stores upgrading from pre-v25/pre-v33 formats the
 /// `review_arms` and `change_bindings` rows ride the *_v21/*_v32 staging
 /// tables and land only in the copy-backs near the end of the upgrade
-/// transaction. The v41 backfill must run after them — before, its
+/// transaction. The v42 backfill must run after them — before, its
 /// open-arm predicates see empty tables and anchor the marker on a dead
 /// Work whose open arm can still mint.
 #[test]
@@ -13505,7 +13505,7 @@ fn a_staged_arm_and_binding_still_hold_the_marker_off() {
                      'h-1', 'h-1', 'reconciler', 'pending', 0, 1, 1, 1); \
              ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
              ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
-             PRAGMA user_version=40;",
+             PRAGMA user_version=41;",
         )
         .unwrap();
     }
@@ -13534,7 +13534,7 @@ fn a_staged_arm_and_binding_still_hold_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 41, "the upgrade lands on the current format");
+    assert_eq!(version, 42, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -13582,7 +13582,7 @@ fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
         conn.execute_batch(
             "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
              ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
-             PRAGMA user_version=40;",
+             PRAGMA user_version=41;",
         )
         .unwrap();
         conn.execute(
@@ -13606,7 +13606,7 @@ fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
         )
         .unwrap();
     }
-    let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+    let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
     let usage = store
         .transact(|tx| tx.work_usage(&dead_work))
         .unwrap()
@@ -13620,17 +13620,17 @@ fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 41, "the upgrade lands on the current format");
+    assert_eq!(version, 42, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
 
 /// #831 follow-up: `repository` columns are TEXT without a JSON CHECK;
 /// the repo-id JOIN and runtime fallbacks must not turn a malformed
-/// legacy repository row into a v41 upgrade failure or a lookup error —
+/// legacy repository row into a v42 upgrade failure or a lookup error —
 /// the guarded json_extract skips it.
 #[test]
-fn a_v40_store_tolerates_malformed_repository_json() {
+fn a_v41_store_tolerates_malformed_repository_json() {
     let root = temp_root("upgrade-malformed-repository-json");
     let db = root.join("store.db");
     let dead_work = {
@@ -13666,7 +13666,7 @@ fn a_v40_store_tolerates_malformed_repository_json() {
         conn.execute_batch(
             "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
              ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
-             PRAGMA user_version=40;",
+             PRAGMA user_version=41;",
         )
         .unwrap();
         conn.execute(
@@ -13764,7 +13764,7 @@ fn a_v40_store_tolerates_malformed_repository_json() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 41, "the upgrade lands on the current format");
+    assert_eq!(version, 42, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -14187,14 +14187,14 @@ fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
         drop(store);
         (dead_work, adopted_work)
     };
-    // Reshape into a faithful v40 file: the marker columns absent, the
+    // Reshape into a faithful v41 file: the marker columns absent, the
     // open arm stored with the canonical repository spelling.
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
             "ALTER TABLE work_usage DROP COLUMN human_wait_open_since_unix_seconds; \
              ALTER TABLE work_usage DROP COLUMN human_wait_seconds_at_first_dispatch; \
-             PRAGMA user_version=40;",
+             PRAGMA user_version=41;",
         )
         .unwrap();
         conn.execute(
@@ -14211,7 +14211,7 @@ fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
         .unwrap();
     }
     {
-        let store = SqliteStore::open(&db, 3).expect("a v40 store upgrades in place");
+        let store = SqliteStore::open(&db, 3).expect("a v41 store upgrades in place");
         let usage = store
             .transact(|tx| tx.work_usage(&dead_work))
             .unwrap()
@@ -14235,7 +14235,7 @@ fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 41, "the upgrade lands on the current format");
+    assert_eq!(version, 42, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -15068,7 +15068,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -19569,7 +19569,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -19675,7 +19675,7 @@ fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
         let parked: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
@@ -22974,4 +22974,82 @@ fn an_empty_replacement_round_requeues_for_review_not_a_writer() {
         })
         .unwrap();
     assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
+}
+
+/// #852: v40 → v41 adds the change-poll service cursor and poll-arrival
+/// columns by guarded ALTER; an existing Work usage row survives and
+/// decodes the new fields empty, sorting least-recently-serviced until
+/// its first poll lands.
+#[test]
+fn a_v40_store_gains_the_fair_refresh_cursors_preserving_rows() {
+    let root = temp_root("upgrade-v40");
+    let db = root.join("store.db");
+    let work_id = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, _e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("upgrade-v40"), NOW).unwrap(),
+        );
+        work_id
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN change_poll_services;
+             ALTER TABLE work_usage DROP COLUMN poll_enqueues;
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 42, "the upgrade lands on the current format");
+    }
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("the existing usage row survives the additive upgrade");
+    assert!(usage.change_poll_services.is_empty());
+    assert!(usage.poll_enqueues.is_empty());
+    assert!(
+        store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .is_some_and(|work| work.id == work_id),
+        "the existing Work row is preserved"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #852: a v40-stamped file missing its v40 review_signals tables is
+/// incomplete/foreign, not a legitimate earlier release — open refuses
+/// it instead of silently repairing the tables during migration.
+#[test]
+fn a_v40_store_missing_its_tables_is_refused() {
+    let root = temp_root("v40-missing-tables");
+    let db = root.join("store.db");
+    drop(SqliteStore::open(&db, 1).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE review_signal_decisions;
+             DROP TABLE review_signals;
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    match SqliteStore::open(&db, 1) {
+        Err(StoreError::UnsupportedFormat { detail }) => {
+            assert!(
+                detail.contains("recognized schema"),
+                "the refusal names the incomplete schema: {detail}"
+            );
+        }
+        Err(e) => panic!("expected UnsupportedFormat, got {e:?}"),
+        Ok(_) => panic!("expected UnsupportedFormat, got an open store"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

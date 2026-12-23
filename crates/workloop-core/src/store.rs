@@ -1712,6 +1712,25 @@ pub trait TxView: ReadView {
         work_id: &WorkId,
         services: &[SourceRefreshService],
     ) -> Result<(), StoreError>;
+    /// Overwrites only the change-poll service cursors on the Work's
+    /// usage row — an in-place position update, deliberately not an
+    /// audited [`Effect`], for the same reason as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// Work instead of one event row per change per pass (#852).
+    fn write_change_poll_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[ChangePollService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the poll-enqueue arrival positions on the Work's
+    /// usage row — the same in-place position update as the service
+    /// cursors, kept separate so a deferred target never fabricates a
+    /// consumed service slot (#852).
+    fn write_poll_enqueues(
+        &mut self,
+        work_id: &WorkId,
+        enqueues: &[PollEnqueue],
+    ) -> Result<(), StoreError>;
     /// Overwrites one per-head coverage-evidence row in place — the
     /// same deliberately-not-an-audited-[`Effect`] choice as
     /// [`Self::write_merge_check_services`]: one bounded cell per

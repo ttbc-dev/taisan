@@ -645,6 +645,27 @@ pub struct WorkUsage {
     /// entry simply sorts least-recently-serviced.
     #[serde(default)]
     pub source_refresh_services: Vec<SourceRefreshService>,
+    /// The "last serviced" record for each change a Work has ever
+    /// polled — one entry per `(Work, change)`, updated in place on
+    /// every consumed change-poll slot including a deduped, closed or
+    /// unavailable read. The source-refresh pass orders its
+    /// change-pair queue by it; the bounded-cursor rationale is the
+    /// same as `merge_check_services` (#852). Empty on rows written
+    /// before the record existed — a pair with no entry simply sorts
+    /// least-recently-serviced.
+    #[serde(default)]
+    pub change_poll_services: Vec<ChangePollService>,
+    /// The durable arrival position for poll targets the source-refresh
+    /// scheduler has sighted — one entry per target awaiting its first
+    /// service, removed when the service cursor is stamped. A newly
+    /// added target joins the queue at its arrival position instead of
+    /// jumping ahead of every serviced target every pass, so continuous
+    /// target additions cannot permanently block existing targets
+    /// (#852). Service cursors remain the authoritative position once a
+    /// target is serviced; this record only supplies the never-serviced
+    /// tie that would otherwise all be `i64::MIN`.
+    #[serde(default)]
+    pub poll_enqueues: Vec<PollEnqueue>,
 }
 
 /// The durable "last serviced" record for one change on a Work: when
@@ -687,6 +708,45 @@ pub struct SourceRefreshService {
     /// the key, so services inside one second still order instead of
     /// freezing on a constant leading set.
     pub serviced_seq: EventSequence,
+}
+
+/// The durable "last serviced" record for one `(Work, change)` pair on
+/// a Work: when the source-refresh pass last consumed a change-poll
+/// slot for it and the sequence position the service consumed. A
+/// deduped, closed or unavailable poll appends no observation, so the
+/// service stamps on every consumed slot and the change-pair queue
+/// rotates instead of pinning the same leading set (#852).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangePollService {
+    /// The change the poll covered.
+    pub change: ChangeRequestRef,
+    /// Wall clock of the polling pass — the coarse half of the
+    /// least-recently-serviced key.
+    pub observed_unix_seconds: i64,
+    /// The sequence position the poll consumed — the fine half of the
+    /// key, so polls inside one second still order instead of
+    /// freezing on a constant leading set.
+    pub serviced_seq: EventSequence,
+}
+
+/// One poll target a Work participates in: a declared issue source,
+/// a `(Work, change)` head poll, or the change's merge-check service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PollTarget {
+    Issue(IssueRef),
+    ChangePoll(ChangeRequestRef),
+    MergeCheck(ChangeRequestRef),
+}
+
+/// The durable arrival position of a never-serviced poll target:
+/// first sighting pass wall clock and the shared poll-service sequence
+/// that orders arrivals inside one second.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollEnqueue {
+    pub target: PollTarget,
+    pub observed_unix_seconds: i64,
+    pub enqueued_seq: EventSequence,
 }
 
 impl WorkUsage {
@@ -763,6 +823,86 @@ impl WorkUsage {
         }
     }
 
+    /// The target's effective least-recently-serviced position: its
+    /// service cursor when serviced, else its durable arrival position
+    /// when first sighted, else `None` (sorts first).
+    pub fn poll_position(&self, target: &PollTarget) -> Option<(i64, EventSequence)> {
+        let serviced = match target {
+            PollTarget::Issue(issue) => self.source_refresh_position(issue),
+            PollTarget::ChangePoll(change) => self.change_poll_position(change),
+            PollTarget::MergeCheck(change) => self.merge_check_position(change),
+        };
+        serviced.or_else(|| self.poll_enqueue_position(target))
+    }
+
+    /// The target's arrival position, or `None` when it has not been
+    /// sighted yet.
+    pub fn poll_enqueue_position(&self, target: &PollTarget) -> Option<(i64, EventSequence)> {
+        self.poll_enqueues
+            .iter()
+            .find(|e| e.target == *target)
+            .map(|e| (e.observed_unix_seconds, e.enqueued_seq))
+    }
+
+    /// Record one target's arrival position, preserving an existing
+    /// record — arrival is immutable.
+    pub fn record_poll_enqueue(
+        &mut self,
+        target: PollTarget,
+        observed_unix_seconds: i64,
+        enqueued_seq: EventSequence,
+    ) {
+        if self.poll_enqueues.iter().any(|e| e.target == target) {
+            return;
+        }
+        self.poll_enqueues.push(PollEnqueue {
+            target,
+            observed_unix_seconds,
+            enqueued_seq,
+        });
+    }
+
+    /// Drop a target's arrival position once its service cursor lands —
+    /// the service cursor is then the authoritative ordering key.
+    pub fn clear_poll_enqueue(&mut self, target: &PollTarget) {
+        self.poll_enqueues.retain(|e| e.target != *target);
+    }
+
+    /// The change pair's least-recently-serviced key
+    /// `(observed, serviced_seq)`, or `None` when the pair has never
+    /// been polled. `None` sorts before every recorded service.
+    pub fn change_poll_position(&self, change: &ChangeRequestRef) -> Option<(i64, EventSequence)> {
+        self.change_poll_services
+            .iter()
+            .find(|s| s.change == *change)
+            .map(|s| (s.observed_unix_seconds, s.serviced_seq))
+    }
+
+    /// Record one change-poll service for the pair, replacing any
+    /// earlier record — the record is a position, not history.
+    pub fn record_change_poll_service(
+        &mut self,
+        change: &ChangeRequestRef,
+        observed_unix_seconds: i64,
+        serviced_seq: EventSequence,
+    ) {
+        match self
+            .change_poll_services
+            .iter_mut()
+            .find(|s| s.change == *change)
+        {
+            Some(service) => {
+                service.observed_unix_seconds = observed_unix_seconds;
+                service.serviced_seq = serviced_seq;
+            }
+            None => self.change_poll_services.push(ChangePollService {
+                change: change.clone(),
+                observed_unix_seconds,
+                serviced_seq,
+            }),
+        }
+    }
+
     pub fn new(work_id: &WorkId) -> Self {
         Self {
             work_id: work_id.clone(),
@@ -779,6 +919,8 @@ impl WorkUsage {
             human_wait_seconds_at_first_dispatch: None,
             merge_check_services: Vec::new(),
             source_refresh_services: Vec::new(),
+            change_poll_services: Vec::new(),
+            poll_enqueues: Vec::new(),
         }
     }
 }

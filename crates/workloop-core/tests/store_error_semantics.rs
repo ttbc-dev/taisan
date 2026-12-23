@@ -417,6 +417,20 @@ impl TxView for FailingTx<'_> {
     ) -> Result<(), StoreError> {
         Err(self.fail.clone())
     }
+    fn write_change_poll_services(
+        &mut self,
+        _work_id: &WorkId,
+        _services: &[ChangePollService],
+    ) -> Result<(), StoreError> {
+        Err(self.fail.clone())
+    }
+    fn write_poll_enqueues(
+        &mut self,
+        _work_id: &WorkId,
+        _enqueues: &[PollEnqueue],
+    ) -> Result<(), StoreError> {
+        Err(self.fail.clone())
+    }
     fn alloc_id(&mut self, prefix: &str) -> Result<String, StoreError> {
         Ok(format!("{prefix}-1"))
     }

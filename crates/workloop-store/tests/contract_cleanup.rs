@@ -590,7 +590,7 @@ fn a_v40_store_missing_its_signal_ledger_is_refused() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the v39 upgrade lands on the current format");
+        assert_eq!(version, 42, "the v39 upgrade lands on the current format");
         drop(upgraded);
     }
     let _ = std::fs::remove_dir_all(&root);
@@ -631,7 +631,7 @@ fn a_previous_format_store_missing_reclaim_tables_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     drop(store);
     // A stamp-4 file (the worker-request-export format, reclaim tables
@@ -651,7 +651,7 @@ fn a_previous_format_store_missing_reclaim_tables_is_upgraded_in_place() {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, 41,
+            version, 42,
             "the stamp-4 upgrade lands on the current format"
         );
     }
@@ -725,7 +725,7 @@ fn a_v28_store_upgrades_to_v32_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 41, "the v28 upgrade lands on the current format");
+        assert_eq!(version, 42, "the v28 upgrade lands on the current format");
         for index in [
             "observations_work",
             "observations_fact_kind",

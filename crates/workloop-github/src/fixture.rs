@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use workloop_core::coverage::{CoverageReport, ObservedPull, ScanBounds};
-use workloop_core::domain::{ExecutionId, ExecutionState, WorkId, new_id};
+use workloop_core::domain::{ExecutionId, ExecutionState, PollTarget, WorkId, new_id};
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget, HostActorRef,
     IssueRef, RepositoryRef, SourceSnapshot,
@@ -489,6 +489,52 @@ pub struct SourceRefreshReport {
     /// retention stamps on the bodies this report's snapshots produce,
     /// so downstream work never needs a second clock call.
     pub now_unix_seconds: i64,
+}
+
+/// One merge-check/merge-scan candidate in the fixture: derived per
+/// change (#744) with its durable least-recently-serviced key and its
+/// liveness class for the shared fair scheduler (#852).
+struct FixtureMergeService {
+    change: ChangeRequestRef,
+    members: Vec<WorkId>,
+    merged: bool,
+}
+
+/// Pass-wide merge budgets and scanned-target set carried across the
+/// individual merge candidates the fair scheduler interleaves.
+struct FixtureMergeState {
+    scanned_targets: BTreeMap<String, CommitRevision>,
+    merge_scans: usize,
+    rechecked: usize,
+    detections: usize,
+    check_epoch: String,
+}
+
+/// One queue item the fixture's source-refresh scheduler orders by its
+/// durable least-recently-serviced key across every polled kind (#852).
+struct FixturePollTask {
+    position: (i64, i64),
+    live: bool,
+    kind: u8,
+    body: FixturePollTaskBody,
+}
+
+enum FixturePollTaskBody {
+    Issue {
+        work_id: WorkId,
+        execution_id: ExecutionId,
+        source: SourceSnapshot,
+    },
+    Change {
+        change_id: String,
+        change: ChangeRequestRef,
+        head: String,
+        work_id: WorkId,
+        live_members: Vec<WorkId>,
+    },
+    Merge {
+        service: FixtureMergeService,
+    },
 }
 
 /// What one host-outbox pass attempted, with the untouched remainder.
@@ -2412,102 +2458,22 @@ impl FixtureGithub {
             now_unix_seconds: now,
             ..SourceRefreshReport::default()
         };
-        // Authoritative reads of the declared issue sources feed the
-        // source gate: a matching read unblocks admission, a changed or
-        // closed source and an unreadable one both hold dispatch. Only
-        // declared sources are ever read — broader remote activity is
-        // never ingested as a substitute.
         let mut deduped = BTreeSet::new();
-        for (work_id, execution_id, source) in declared_sources(store, scope)? {
-            let key = source.issue.to_string();
-            if let Some(d) = deadline {
-                let tick_now = clock();
-                if tick_now >= d {
-                    report.deferred.push(key);
-                    continue;
-                }
-            }
-            let read = self.issues.get(&key);
-            let (revision, digest, state) = match read {
-                Some(read) => (
-                    read.source_revision.clone(),
-                    read.content_digest.clone(),
-                    read.state.clone(),
-                ),
-                None => (String::new(), String::new(), IssueState::Unavailable),
-            };
-            // Every completed authoritative read is carried out for
-            // retention — even when the recorded observation is
-            // unchanged — so the composition root can (re)retain the
-            // immutable snapshot body a bound request resolves.
-            if let Some(read) = read {
-                report.snapshots.push(crate::api::IssueSnapshotRead {
-                    issue: source.issue.clone(),
-                    source_revision: read.source_revision.clone(),
-                    content_digest: read.content_digest.clone(),
-                    title: read.title.clone(),
-                    body: read.body.clone(),
-                });
-            }
-            // The consumed slot stamps the source's durable service
-            // cursor — including a deduped or unavailable read, which
-            // appends no `Issue` fact — so the deferred tail rotates
-            // least-recently-serviced instead of the same leading set
-            // winning every pass (#809). The fact is a service
-            // envelope only: ingest stamps the cursor and appends no
-            // observation row.
-            self.emit(
-                store,
-                config,
-                Observation {
-                    delivery: None,
-                    subject_work_id: Some(work_id.clone()),
-                    // The service record is a position, not history —
-                    // it carries no execution subject, same as the
-                    // `MergeCheck` envelope.
-                    subject_execution_id: None,
-                    fact: ObservationFact::SourceRefresh {
-                        issue: source.issue.clone(),
-                    },
-                    observed_unix_seconds: now,
+        let mut tasks: Vec<FixturePollTask> = Vec::new();
+        for (_position, work_id, execution_id, source) in
+            declared_sources_with_position(store, scope)?
+        {
+            tasks.push(FixturePollTask {
+                position: (i64::MIN, 0),
+                live: true,
+                kind: 0,
+                body: FixturePollTaskBody::Issue {
+                    work_id,
+                    execution_id,
+                    source,
                 },
-                now,
-            )?;
-            let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
-            if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
-                // The read itself still happened: the recorded gate
-                // re-derives on it after the pass (below). No new fact
-                // is ingested — the reread stays a no-op for the log.
-                deduped.insert(work_id);
-                report.unchanged += 1;
-                continue;
-            }
-            self.emit(
-                store,
-                config,
-                Observation {
-                    delivery: None,
-                    subject_work_id: Some(work_id),
-                    subject_execution_id: Some(execution_id),
-                    fact: ObservationFact::Issue {
-                        issue: source.issue,
-                        source_revision: revision,
-                        content_digest: digest,
-                        state,
-                    },
-                    observed_unix_seconds: now,
-                },
-                now,
-            )?;
-            report.ingested += 1;
+            });
         }
-        // A deduped read still re-evaluates the recorded gate: a gate
-        // recorded under an older basis re-derives on it rather than
-        // holding a stale classification until the remote moves again
-        // (#703) — one transaction for the whole pass. An ingest error
-        // above aborts the pass before this runs; the stale gate fails
-        // closed (held, never released) and the next pass re-derives it.
-        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         // Attribute each known change to the Work that recorded an
         // intent carrying it; an unattributable change is never read
         // into this installation's facts. `members` keeps every Work
@@ -2594,167 +2560,356 @@ impl FixtureGithub {
             // active-execution scope. The merge services below still
             // see it — a terminal Work's open change can still merge —
             // deprioritized below every live-bound candidate (#794).
-            let Some(work_id) = members
+            let bound = members
                 .get(change_id)
-                .expect("every owned change carries its member list")
+                .expect("every owned change carries its member list");
+            let live_members: Vec<WorkId> = bound
                 .iter()
-                .find(|member| live.contains(*member))
-            else {
+                .filter(|member| live.contains(*member))
+                .cloned()
+                .collect();
+            let Some(work_id) = live_members.first().cloned() else {
                 continue;
             };
-            if let Some(d) = deadline {
-                let tick_now = clock();
-                if tick_now >= d {
-                    report.deferred.push(change_id.clone());
-                    continue;
-                }
-            }
-            // A closed-without-merge change is dead history for the
-            // lane: the close observation retires the bound open stage
-            // in place of another live-head read (#578), deduped on the
-            // same lifecycle ordering the production poll applies.
-            if self.closed_changes.contains(change_id) {
-                if change_currently_closed(store, work_id, change)? {
-                    report.unchanged += 1;
-                    continue;
-                }
-                let execution = store.transact(|tx| {
-                    Ok(tx
-                        .executions_for_work(work_id)?
-                        .into_iter()
-                        .max_by_key(|e| e.ordinal))
-                })?;
-                self.emit(
-                    store,
-                    config,
-                    Observation {
-                        delivery: None,
-                        subject_work_id: Some(work_id.clone()),
-                        subject_execution_id: execution.map(|e| e.id),
-                        fact: ObservationFact::ChangeClosed {
-                            change: change.clone(),
-                        },
-                        observed_unix_seconds: now,
-                    },
-                    now,
-                )?;
-                report.ingested += 1;
-                continue;
-            }
-            let latest = latest_recorded_head(store, work_id, change)?;
-            if latest.as_deref() == Some(head.as_str()) {
-                report.unchanged += 1;
-                continue;
-            }
-            let execution = store.transact(|tx| {
-                Ok(tx
-                    .executions_for_work(work_id)?
-                    .into_iter()
-                    .max_by_key(|e| e.ordinal))
-            })?;
-            let head_revision = CommitRevision::new(change.repository.clone(), head.clone())
-                .map_err(|detail| StoreError::Internal { detail })?;
-            self.emit(
-                store,
-                config,
-                Observation {
-                    delivery: None,
-                    subject_work_id: Some(work_id.clone()),
-                    subject_execution_id: execution.map(|e| e.id),
-                    fact: ObservationFact::ChangeHead {
-                        change: change.clone(),
-                        head: head_revision,
-                    },
-                    observed_unix_seconds: now,
+            tasks.push(FixturePollTask {
+                position: (i64::MIN, 0),
+                live: true,
+                kind: 1,
+                body: FixturePollTaskBody::Change {
+                    change_id: change_id.clone(),
+                    change: change.clone(),
+                    head: head.clone(),
+                    work_id,
+                    live_members,
                 },
-                now,
-            )?;
-            report.ingested += 1;
+            });
         }
-        // A recorded managed merge re-checks the remaining open managed
-        // changes on the same target. Every historical merge on one
-        // branch re-reads the same fresh base and the same open
-        // siblings, so the scan is collapsed to one per target per pass
-        // and bounded over the whole pass. The stable observation
-        // identity makes a steady conflicted pair one trigger, not one
-        // per pass.
-        let mut scanned_targets: BTreeMap<String, CommitRevision> = BTreeMap::new();
-        let mut merge_scans = 0usize;
-        // The sibling budget is pass-wide, not per merge: accumulated
-        // merge history cannot multiply the remote verdict reads.
-        let mut rechecked = 0usize;
-        let check_epoch = new_id("merge-check");
         // The same bound the production adapter applies to merge
         // detection and merge scans: merged and unmerged recorded
         // changes share one least-recently-serviced ordering — a
         // consumed detection read and a consumed scan slot both stamp
-        // the same durable service cursor, so the deferred tail
-        // is reached on a later pass instead of the same leading set
-        // re-scanning or re-reading every pass. Scans and detection
-        // reads interleave in key order the way the production
-        // candidate list does, so a mid-pass deadline defers the same
-        // tail; the service sequence breaks the same-second tie so
-        // the rotation keeps moving once every pair is serviced.
-        // One entry per change — the same change-keyed worklist the
-        // production adapter derives (#744): the member list is every
-        // bound Work, and one check records the service on all of them.
-        struct MergeService {
-            key: (i64, i64),
-            change: ChangeRequestRef,
-            members: Vec<WorkId>,
-            merged: bool,
-        }
-        let mut merge_services: Vec<MergeService> = Vec::new();
+        // the same durable service cursor, so the deferred tail is
+        // reached on a later pass instead of the same leading set
+        // re-scanning or re-reading every pass.
         for (change_id, (_, change)) in &owners {
             let bound = members
                 .get(change_id)
                 .expect("every owned change carries its member list");
-            let key = bound
-                .iter()
-                .map(|member| {
-                    latest_recorded_merge_check(store, member, change)
-                        .map(|record| record.unwrap_or((i64::MIN, 0)))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .min()
-                .unwrap_or((i64::MIN, 0));
-            merge_services.push(MergeService {
-                key,
-                change: change.clone(),
-                members: bound.clone(),
-                merged: self.merged_changes.contains(change_id.as_str()),
+            let live_bound = bound.iter().any(|member| live.contains(member));
+            tasks.push(FixturePollTask {
+                position: (i64::MIN, 0),
+                live: live_bound,
+                kind: 2,
+                body: FixturePollTaskBody::Merge {
+                    service: FixtureMergeService {
+                        change: change.clone(),
+                        members: bound.clone(),
+                        merged: self.merged_changes.contains(change_id.as_str()),
+                    },
+                },
             });
         }
-        // The same ordering the production adapter applies: each
-        // liveness class is ordered least-recently-serviced and the
-        // two classes are interleaved, live leading — neither class
-        // can starve the other past the per-pass bound (#794).
-        merge_services.sort_by_key(|service| service.key);
-        let (live_services, dead_services): (Vec<MergeService>, Vec<MergeService>) = merge_services
-            .into_iter()
-            .partition(|service| service.members.iter().any(|member| live.contains(member)));
-        let mut live_iter = live_services.into_iter();
-        let mut dead_iter = dead_services.into_iter();
-        let mut merge_services: Vec<MergeService> = Vec::new();
+        if !deadline.is_some_and(|d| now >= d) {
+            let mut ranges: Vec<(usize, usize)> = vec![(0, 0); tasks.len()];
+            let mut registration: Vec<(WorkId, PollTarget)> = Vec::new();
+            let order: Vec<usize> = tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| task.live)
+                .chain(tasks.iter().enumerate().filter(|(_, task)| !task.live))
+                .map(|(index, _)| index)
+                .collect();
+            for index in order {
+                let start = registration.len();
+                match &tasks[index].body {
+                    FixturePollTaskBody::Issue {
+                        work_id, source, ..
+                    } => registration
+                        .push((work_id.clone(), PollTarget::Issue(source.issue.clone()))),
+                    FixturePollTaskBody::Change {
+                        change,
+                        live_members,
+                        ..
+                    } => {
+                        for member in live_members {
+                            registration
+                                .push((member.clone(), PollTarget::ChangePoll(change.clone())));
+                        }
+                    }
+                    FixturePollTaskBody::Merge { service } => {
+                        for member in &service.members {
+                            registration.push((
+                                member.clone(),
+                                PollTarget::MergeCheck(service.change.clone()),
+                            ));
+                        }
+                    }
+                }
+                ranges[index] = (start, registration.len());
+            }
+            let positions = register_poll_targets(store, now, &registration)?;
+            for (index, (start, end)) in ranges.into_iter().enumerate() {
+                if start == end {
+                    continue;
+                }
+                tasks[index].position = positions[start..end]
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or((i64::MIN, 0));
+            }
+        }
+        let (mut live_tasks, mut dead_tasks): (Vec<FixturePollTask>, Vec<FixturePollTask>) =
+            tasks.into_iter().partition(|task| task.live);
+        live_tasks.sort_by_key(|task| (task.position, task.kind));
+        dead_tasks.sort_by_key(|task| (task.position, task.kind));
+        let mut live_iter = live_tasks.into_iter();
+        let mut dead_iter = dead_tasks.into_iter();
+        let mut ordered: Vec<FixturePollTask> = Vec::new();
         loop {
             match (live_iter.next(), dead_iter.next()) {
                 (Some(live), Some(dead)) => {
-                    merge_services.push(live);
-                    merge_services.push(dead);
+                    ordered.push(live);
+                    ordered.push(dead);
                 }
-                (Some(live), None) => merge_services.push(live),
-                (None, Some(dead)) => merge_services.push(dead),
+                (Some(live), None) => ordered.push(live),
+                (None, Some(dead)) => ordered.push(dead),
                 (None, None) => break,
             }
         }
-        let mut detections = 0usize;
-        for MergeService {
+        let mut merge_state = FixtureMergeState {
+            scanned_targets: BTreeMap::new(),
+            merge_scans: 0,
+            rechecked: 0,
+            detections: 0,
+            check_epoch: new_id("merge-check"),
+        };
+        for task in ordered {
+            match task.body {
+                FixturePollTaskBody::Issue {
+                    work_id,
+                    execution_id,
+                    source,
+                } => {
+                    let key = source.issue.to_string();
+                    if let Some(d) = deadline {
+                        let tick_now = clock();
+                        if tick_now >= d {
+                            report.deferred.push(key);
+                            continue;
+                        }
+                    }
+                    let read = self.issues.get(&key);
+                    let (revision, digest, state) = match read {
+                        Some(read) => (
+                            read.source_revision.clone(),
+                            read.content_digest.clone(),
+                            read.state.clone(),
+                        ),
+                        None => (String::new(), String::new(), IssueState::Unavailable),
+                    };
+                    if let Some(read) = read {
+                        report.snapshots.push(crate::api::IssueSnapshotRead {
+                            issue: source.issue.clone(),
+                            source_revision: read.source_revision.clone(),
+                            content_digest: read.content_digest.clone(),
+                            title: read.title.clone(),
+                            body: read.body.clone(),
+                        });
+                    }
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::SourceRefresh {
+                                issue: source.issue.clone(),
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
+                    if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
+                        deduped.insert(work_id);
+                        report.unchanged += 1;
+                        continue;
+                    }
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id),
+                            subject_execution_id: Some(execution_id),
+                            fact: ObservationFact::Issue {
+                                issue: source.issue,
+                                source_revision: revision,
+                                content_digest: digest,
+                                state,
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    report.ingested += 1;
+                }
+                FixturePollTaskBody::Change {
+                    change_id,
+                    change,
+                    head,
+                    work_id,
+                    live_members,
+                } => {
+                    if let Some(d) = deadline {
+                        let tick_now = clock();
+                        if tick_now >= d {
+                            report.deferred.push(change_id);
+                            continue;
+                        }
+                    }
+                    // The consumed slot stamps every bound live Work's
+                    // durable change-poll cursor — including a deduped
+                    // or closed head that appends no observation — so
+                    // the deferred tail rotates (#852).
+                    for member in &live_members {
+                        self.emit(
+                            store,
+                            config,
+                            Observation {
+                                delivery: None,
+                                subject_work_id: Some(member.clone()),
+                                subject_execution_id: None,
+                                fact: ObservationFact::ChangePoll {
+                                    change: change.clone(),
+                                },
+                                observed_unix_seconds: now,
+                            },
+                            now,
+                        )?;
+                    }
+                    let change_ref = &change;
+                    // A closed-without-merge change is dead history for the
+                    // lane: the close observation retires the bound open stage
+                    // in place of another live-head read (#578), deduped on the
+                    // same lifecycle ordering the production poll applies.
+                    if self.closed_changes.contains(&change_id) {
+                        if change_currently_closed(store, &work_id, change_ref)? {
+                            report.unchanged += 1;
+                            continue;
+                        }
+                        let execution = store.transact(|tx| {
+                            Ok(tx
+                                .executions_for_work(&work_id)?
+                                .into_iter()
+                                .max_by_key(|e| e.ordinal))
+                        })?;
+                        self.emit(
+                            store,
+                            config,
+                            Observation {
+                                delivery: None,
+                                subject_work_id: Some(work_id.clone()),
+                                subject_execution_id: execution.map(|e| e.id),
+                                fact: ObservationFact::ChangeClosed {
+                                    change: change_ref.clone(),
+                                },
+                                observed_unix_seconds: now,
+                            },
+                            now,
+                        )?;
+                        report.ingested += 1;
+                        continue;
+                    }
+                    let latest = latest_recorded_head(store, &work_id, change_ref)?;
+                    if latest.as_deref() == Some(head.as_str()) {
+                        report.unchanged += 1;
+                        continue;
+                    }
+                    let execution = store.transact(|tx| {
+                        Ok(tx
+                            .executions_for_work(&work_id)?
+                            .into_iter()
+                            .max_by_key(|e| e.ordinal))
+                    })?;
+                    let head_revision =
+                        CommitRevision::new(change_ref.repository.clone(), head.clone())
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id.clone()),
+                            subject_execution_id: execution.map(|e| e.id),
+                            fact: ObservationFact::ChangeHead {
+                                change: change_ref.clone(),
+                                head: head_revision,
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    report.ingested += 1;
+                }
+                FixturePollTaskBody::Merge { service } => {
+                    self.service_fixture_merge(
+                        store,
+                        config,
+                        &owners,
+                        deadline,
+                        clock,
+                        now,
+                        &mut report,
+                        &mut merge_state,
+                        service,
+                    )?;
+                }
+            }
+        }
+        // A deduped read still re-evaluates the recorded gate: a gate
+        // recorded under an older basis re-derives on it rather than
+        // holding a stale classification until the remote moves again
+        // (#703) — one transaction for the whole pass. An ingest error
+        // above aborts the pass before this runs; the stale gate fails
+        // closed (held, never released) and the next pass re-derives it.
+        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
+        Ok(report)
+    }
+
+    /// Service one fixture merge candidate: bounded merge-detection
+    /// check or base/sibling scan. The pass-wide budgets and scanned
+    /// target map ride `state`, so the fair scheduler can interleave
+    /// candidates with other polled kinds (#852).
+    #[allow(clippy::too_many_arguments)]
+    fn service_fixture_merge(
+        &self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        owners: &BTreeMap<String, (WorkId, ChangeRequestRef)>,
+        deadline: Option<i64>,
+        clock: &mut dyn FnMut() -> i64,
+        now: i64,
+        report: &mut SourceRefreshReport,
+        state: &mut FixtureMergeState,
+        service: FixtureMergeService,
+    ) -> Result<(), StoreError> {
+        let FixtureMergeState {
+            scanned_targets,
+            merge_scans,
+            rechecked,
+            detections,
+            check_epoch,
+        } = state;
+        let check_epoch = check_epoch.as_str();
+        for FixtureMergeService {
             change,
             members,
             merged,
             ..
-        } in merge_services
+        } in std::iter::once(service)
         {
             let change_id = change.change_request.as_str();
             if !merged {
@@ -2767,11 +2922,11 @@ impl FixtureGithub {
                     report.deferred.push(format!("merge-check:{change_id}"));
                     continue;
                 }
-                if detections >= MAX_MERGE_CHECKS_PER_PASS {
+                if *detections >= MAX_MERGE_CHECKS_PER_PASS {
                     report.deferred.push(format!("merge-check:{change_id}"));
                     continue;
                 }
-                detections += 1;
+                *detections += 1;
                 report.merge_detections += 1;
                 // The same fallback the production adapter applies: a head
                 // that cannot build a revision still consumed the check,
@@ -2940,7 +3095,7 @@ impl FixtureGithub {
                 report.deferred.push(format!("merge:{change_id}"));
                 continue;
             }
-            if merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
+            if *merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
                 report.deferred.push(format!("merge:{change_id}"));
                 continue;
             }
@@ -3004,7 +3159,7 @@ impl FixtureGithub {
                 )?;
             }
             report.merge_rechecks += 1;
-            merge_scans += 1;
+            *merge_scans += 1;
             scanned_targets.insert(target_branch.clone(), base.clone());
             // A consumed scan slot stamps the same durable service
             // cursor a detection read does — on every bound Work: the
@@ -3044,7 +3199,7 @@ impl FixtureGithub {
             // verdicts are checked first, least recently recorded
             // first, so the deferred tail is reached on a later pass.
             let mut candidates: Vec<(i64, &String, &WorkId, &ChangeRequestRef)> = Vec::new();
-            for (sibling_id, (sibling_work, sibling)) in &owners {
+            for (sibling_id, (sibling_work, sibling)) in owners {
                 if sibling_id == change_id {
                     continue;
                 }
@@ -3083,7 +3238,7 @@ impl FixtureGithub {
             }
             candidates.sort_by_key(|candidate| candidate.0);
             for (_, sibling_id, sibling_work, sibling) in candidates {
-                if rechecked >= MAX_CONFLICT_RECHECKS_PER_PASS {
+                if *rechecked >= MAX_CONFLICT_RECHECKS_PER_PASS {
                     report.deferred.push(format!("merge-siblings:{change_id}"));
                     break;
                 }
@@ -3099,7 +3254,7 @@ impl FixtureGithub {
                 // Every verdict read consumes the pass-wide sibling
                 // bound — re-reading a provisional `Unknown` pair is
                 // still a re-check.
-                rechecked += 1;
+                *rechecked += 1;
                 let Some(sibling_head_object) = self.changes.get(sibling_id).cloned() else {
                     continue;
                 };
@@ -3160,7 +3315,7 @@ impl FixtureGithub {
                 }
             }
         }
-        Ok(report)
+        Ok(())
     }
 
     fn attempt(
@@ -4218,20 +4373,53 @@ impl FixtureGithub {
     }
 }
 
+/// Register any never-serviced poll targets with a durable arrival
+/// position in one transaction and return each target's effective
+/// `(observed, seq)` ordering key. A target with a service cursor or an
+/// existing arrival record keeps that position; a new target gets the
+/// current shared poll-service counter, so it joins the queue at its
+/// arrival point instead of jumping ahead of every serviced target on
+/// every later pass (#852).
+pub(crate) fn register_poll_targets(
+    store: &impl Store,
+    now: i64,
+    targets: &[(WorkId, PollTarget)],
+) -> Result<Vec<(i64, i64)>, StoreError> {
+    store.transact(|tx| {
+        let mut out = Vec::with_capacity(targets.len());
+        for (work_id, target) in targets {
+            let Some(mut usage) = tx.work_usage(work_id)? else {
+                out.push((i64::MIN, 0));
+                continue;
+            };
+            if let Some(position) = usage.poll_position(target) {
+                out.push(position);
+                continue;
+            }
+            let seq = tx.next_counter("poll-service")?;
+            usage.record_poll_enqueue(target.clone(), now, seq);
+            tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
+            out.push((now, seq));
+        }
+        Ok(out)
+    })
+}
+
+/// One declared issue source with its `(observed, serviced_seq)`
+/// durable least-recently-serviced key.
+pub(crate) type SourceTaskEntry = ((i64, i64), WorkId, ExecutionId, SourceSnapshot);
+
 /// The spec-declared issue sources of in-scope Works that still have an
 /// active Execution — the exact set phase 1 owes an authoritative read,
-/// paired with the Execution the read's Observation binds to. The
-/// queue is ordered least-recently-serviced by each source's durable
-/// `source_refresh_services` cursor — `(observed, serviced_seq)` — the
-/// same `(time, seq)` key the merge-check queues apply (#809): a pass
-/// that runs out of its deadline window defers the tail, and a fixed
-/// `works()` order would starve the same trailing sources every pass.
-/// A source never serviced sorts first; equal keys keep declaration
-/// order.
-pub(crate) fn declared_sources(
+/// paired with the Execution the read's Observation binds to and the
+/// source's durable least-recently-serviced key — `(observed,
+/// serviced_seq)` from `source_refresh_services` — for the shared fair
+/// scheduler (#809, #852). A source never serviced sorts first; equal
+/// keys keep declaration order.
+pub(crate) fn declared_sources_with_position(
     store: &impl Store,
     scope: Option<&WorkId>,
-) -> Result<Vec<(WorkId, ExecutionId, SourceSnapshot)>, StoreError> {
+) -> Result<Vec<SourceTaskEntry>, StoreError> {
     store.transact(|tx| {
         let mut out = Vec::new();
         for work in tx.works()? {
@@ -4261,10 +4449,7 @@ pub(crate) fn declared_sources(
             }
         }
         out.sort_by_key(|(position, ..)| *position);
-        Ok(out
-            .into_iter()
-            .map(|(_, work_id, execution_id, source)| (work_id, execution_id, source))
-            .collect())
+        Ok(out)
     })
 }
 
