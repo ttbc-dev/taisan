@@ -975,6 +975,7 @@ fn contract_oversized_response_is_rejected_identically() {
             deadline_unix_ms: deadline_ms(),
             task_constraints: Box::leak(constraints.into_boxed_slice()),
             verification_argv: Box::leak(vec!["true".to_string()].into_boxed_slice()),
+            additional_verification_argv: Box::leak(vec![].into_boxed_slice()),
             verification_writable_paths: Box::leak(vec![].into_boxed_slice()),
             required_permissions: Box::leak(vec!["source:read".to_string()].into_boxed_slice()),
         };
@@ -1007,6 +1008,64 @@ fn contract_oversized_response_is_rejected_identically() {
                 protocol::Violation::Contract("response_too_large")
             ),
             "{}: unexpected violation {violation:?}",
+            adapter.name
+        );
+    }
+}
+
+/// #855: both independent adapters echo declared additional verification
+/// commands verbatim and bind them into proposal identity.
+#[test]
+fn contract_additional_verification_commands_echo_verbatim() {
+    for adapter in ADAPTERS {
+        let dir = tmp_dir(adapter, "additional-argv");
+        let r = repo();
+        let issues = vec![fact(
+            issue(1, "i-a"),
+            IssueState::Open,
+            &["intake"],
+            100,
+            "shadow-safe",
+        )];
+        let sources = write_sources(
+            &dir,
+            serde_json::json!({ repo_key(&r): { "pages": pages(issues) } }),
+        );
+        let verification_argv = vec!["npm".to_string(), "run".to_string(), "lint".to_string()];
+        let additional = vec![
+            vec!["npm".to_string(), "test".to_string()],
+            vec![
+                "npm".to_string(),
+                "run".to_string(),
+                "verify:shadow-read-only".to_string(),
+            ],
+        ];
+        let repositories = vec![r];
+        let mut spec = request_spec(adapter, "req-add", &repositories, &[], 4, deadline_ms());
+        spec.verification_argv = &verification_argv;
+        spec.additional_verification_argv = &additional;
+        let mut args = sources_arg(&sources);
+        args.extend(intake_label_arg());
+        let now = deadline_ms() - 30_000;
+        let request = protocol::prepare_request(&spec, now).unwrap();
+        let request_text = String::from_utf8(request.bytes.clone()).unwrap();
+        assert!(
+            request_text.contains("additional_verification_argv"),
+            "{}: request carries the declared member",
+            adapter.name
+        );
+        let (stdout, stderr, code) = run_exe(adapter, &args, &request.bytes);
+        assert_eq!(code, Some(0), "{} stderr: {stderr}", adapter.name);
+        let reply = protocol::validate_response(&stdout, &request)
+            .unwrap_or_else(|v| panic!("{}: non-conforming response: {v:?}", adapter.name));
+        let SelectorReply::Success { candidates } = reply else {
+            panic!("{}: expected success", adapter.name);
+        };
+        assert_eq!(candidates.len(), 1, "{}", adapter.name);
+        assert_eq!(candidates[0].task.verification_argv, verification_argv[..]);
+        assert_eq!(
+            candidates[0].task.additional_verification_argv, additional,
+            "{}: additional commands echo verbatim in order",
             adapter.name
         );
     }

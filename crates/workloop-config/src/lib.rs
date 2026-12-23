@@ -466,6 +466,10 @@ pub struct SelectorSection {
     /// The verification argv every proposal's task input carries.
     #[serde(default)]
     pub verification_argv: Vec<String>,
+    /// #855 additional verification commands after the primary
+    /// `verification_argv` command in every admitted spec.
+    #[serde(default)]
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// The writable output areas every proposal's spec declares
     /// (#672) — relative in-tree paths under the verified tree's
     /// grammar. Absent keeps the recorded read-only behavior.
@@ -1842,6 +1846,11 @@ impl Installation {
                     .map_err(|e| format!("installation selector.allowlist[{repo_id}]: {e}"))?,
             ));
         }
+        let additional_verification_argv = profile::check_additional_verification_argv(
+            "installation selector.additional_verification_argv",
+            &section.verification_argv,
+            &section.additional_verification_argv,
+        )?;
         let mut excluded = BTreeSet::new();
         for entry in &section.excluded {
             let (repo, number) = entry.rsplit_once(':').ok_or_else(|| {
@@ -1873,6 +1882,7 @@ impl Installation {
                 max_proposals: section.max_proposals,
                 task_constraints: section.task_constraints.iter().cloned().collect(),
                 verification_argv: section.verification_argv.clone(),
+                additional_verification_argv,
                 verification_writable_paths:
                     workloop_core::domain::validate_verification_writable_paths(
                         &section.verification_writable_paths,

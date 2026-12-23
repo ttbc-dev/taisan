@@ -46,6 +46,8 @@ pub struct SelectorConfig {
     pub binding: SelectorBinding,
     pub task_constraints: Vec<String>,
     pub verification_argv: Vec<String>,
+    /// #855 additional verification commands after the primary one.
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// The request's `verification_writable_paths` (#672).
     pub verification_writable_paths: Vec<String>,
     pub required_permissions: Vec<String>,
@@ -115,6 +117,7 @@ fn selector_config(binding: &IntakeSelectorBinding) -> Result<SelectorConfig, St
         },
         task_constraints: binding.task_constraints.clone(),
         verification_argv: binding.verification_argv.clone(),
+        additional_verification_argv: binding.additional_verification_argv.clone(),
         verification_writable_paths: binding.verification_writable_paths.clone(),
         required_permissions: binding.required_permissions.clone(),
     })
@@ -130,6 +133,7 @@ struct OwnedInvocation {
     binding: SelectorBinding,
     task_constraints: Vec<String>,
     verification_argv: Vec<String>,
+    additional_verification_argv: Vec<Vec<String>>,
     verification_writable_paths: Vec<String>,
     required_permissions: Vec<String>,
     actor: Actor,
@@ -636,6 +640,7 @@ impl IntakeDriver {
             binding: selector.binding,
             task_constraints: selector.task_constraints,
             verification_argv: selector.verification_argv,
+            additional_verification_argv: selector.additional_verification_argv,
             verification_writable_paths: selector.verification_writable_paths,
             required_permissions: selector.required_permissions,
             actor: self.actor.clone(),
@@ -779,6 +784,7 @@ fn run_owned(owned: OwnedInvocation) -> InvocationOutcome {
         repositories: &owned.repositories,
         task_constraints: &owned.task_constraints,
         verification_argv: &owned.verification_argv,
+        additional_verification_argv: &owned.additional_verification_argv,
         verification_writable_paths: &owned.verification_writable_paths,
         required_permissions: &owned.required_permissions,
         settings_revision: Some(&owned.settings_revision),

@@ -510,6 +510,14 @@ pub struct IntakeSelectorSection {
     /// Empty means no verification is required.
     #[serde(default)]
     pub verification_argv: Vec<String>,
+    /// #855: additional verification commands appended after the
+    /// primary `verification_argv` command in every admitted spec.
+    /// Each entry is one complete argv; the primary command occupies
+    /// `verification_argv[0]` and these occupy the following slots in
+    /// order. Absent/empty keeps the pre-#855 request and settings
+    /// revision byte-identical.
+    #[serde(default)]
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// The permission declaration every returned candidate must carry
     /// — the request's `required_permissions`. Provenance only, never
     /// a grant. Treated as a set like `task_constraints`.
@@ -534,6 +542,11 @@ pub struct IntakeSelectorBinding {
     pub task_constraints: Vec<String>,
     /// The request's `verification_argv`, verbatim order.
     pub verification_argv: Vec<String>,
+    /// #855 additional verification commands, verbatim order.
+    /// Omitted from the snapshot when empty so pre-#855 settings
+    /// revisions stay byte-identical.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_verification_argv: Vec<Vec<String>>,
     /// The request's `required_permissions`, sorted and deduplicated.
     pub required_permissions: Vec<String>,
     /// The request's `verification_writable_paths`, verbatim order
@@ -1274,6 +1287,11 @@ fn resolve_intake_selector(
         MAX_CONSTRAINT_BYTES,
     )?;
     let verification_argv = check_verification_argv(&section.verification_argv)?;
+    let additional_verification_argv = check_additional_verification_argv(
+        "intake.selector.additional_verification_argv",
+        &verification_argv,
+        &section.additional_verification_argv,
+    )?;
     let required_permissions = check_task_strings(
         "intake.selector.required_permissions",
         &section.required_permissions,
@@ -1294,6 +1312,7 @@ fn resolve_intake_selector(
         argv: argv.clone(),
         task_constraints,
         verification_argv,
+        additional_verification_argv,
         required_permissions,
         verification_writable_paths,
     })
@@ -1350,9 +1369,13 @@ fn check_task_strings(
 /// selector `argv` itself — keeping the configured order verbatim:
 /// argv order is semantic, never sorted.
 fn check_verification_argv(argv: &[String]) -> Result<Vec<String>, String> {
+    check_argv("intake.selector.verification_argv", argv)
+}
+
+fn check_argv(path: &str, argv: &[String]) -> Result<Vec<String>, String> {
     if argv.len() > MAX_ARGV_ITEMS {
         return Err(format!(
-            "intake.selector.verification_argv: expected at most {MAX_ARGV_ITEMS} entries, got {}",
+            "{path}: expected at most {MAX_ARGV_ITEMS} entries, got {}",
             argv.len()
         ));
     }
@@ -1360,22 +1383,53 @@ fn check_verification_argv(argv: &[String]) -> Result<Vec<String>, String> {
     for (index, arg) in argv.iter().enumerate() {
         if arg.is_empty() || arg.len() > MAX_ARGV_ITEM_BYTES {
             return Err(format!(
-                "intake.selector.verification_argv[{index}]: must be 1–{MAX_ARGV_ITEM_BYTES} bytes"
+                "{path}[{index}]: must be 1–{MAX_ARGV_ITEM_BYTES} bytes"
             ));
         }
         if arg.chars().any(char::is_control) {
             return Err(format!(
-                "intake.selector.verification_argv[{index}]: <redacted> contains control characters"
+                "{path}[{index}]: <redacted> contains control characters"
             ));
         }
         total += arg.len();
     }
     if total > MAX_ARGV_TOTAL_BYTES {
         return Err(format!(
-            "intake.selector.verification_argv: total exceeds {MAX_ARGV_TOTAL_BYTES} bytes"
+            "{path}: total exceeds {MAX_ARGV_TOTAL_BYTES} bytes"
         ));
     }
     Ok(argv.to_vec())
+}
+
+/// Validate #855 additional verification commands under the same argv
+/// bounds as the primary command. Order is semantic and kept verbatim;
+/// a declared tail requires a nonempty primary command so spec slot 0
+/// is always the primary command and additional commands begin at 1.
+pub(crate) fn check_additional_verification_argv(
+    path: &str,
+    primary: &[String],
+    additional: &[Vec<String>],
+) -> Result<Vec<Vec<String>>, String> {
+    if additional.len() > workloop_selector::protocol::MAX_ADDITIONAL_VERIFICATION_COMMANDS {
+        return Err(format!(
+            "{path}: expected at most {} commands, got {}",
+            workloop_selector::protocol::MAX_ADDITIONAL_VERIFICATION_COMMANDS,
+            additional.len()
+        ));
+    }
+    if !additional.is_empty() && primary.is_empty() {
+        return Err(format!(
+            "{path}: requires a nonempty primary verification_argv so slot 0 is the primary command"
+        ));
+    }
+    let mut validated = Vec::with_capacity(additional.len());
+    for (index, command) in additional.iter().enumerate() {
+        if command.is_empty() {
+            return Err(format!("{path}[{index}]: must not be empty"));
+        }
+        validated.push(check_argv(&format!("{path}[{index}]"), command)?);
+    }
+    Ok(validated)
 }
 
 /// Validate a `credential_ref`'s shape only — never its value. The
