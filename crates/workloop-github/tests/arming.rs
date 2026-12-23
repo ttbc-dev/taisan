@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use workloop_core::arm::{ArmOutcome, ArmSource};
 use workloop_core::domain::*;
 use workloop_core::identity::*;
+use workloop_core::observation::{Observation, ObservationFact};
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig};
 use workloop_github::adapter::GitHubAdapter;
@@ -231,4 +232,64 @@ fn deliver_performs_no_host_reads() {
         .unwrap();
     assert!(matches!(replay, ArmOutcome::Duplicate { .. }));
     assert_eq!(adapter.client().pull_reads(), 0);
+}
+
+/// Round-12 finding: a routed `pull_request.reopened` event is host
+/// attestation that a closed lane is open again, so its arm emit mints
+/// the fresh live head claim that supersedes the recorded close.
+#[test]
+fn a_reopened_event_mints_a_live_head_claim_after_a_close() {
+    let remote = InMemoryGitHub::new();
+    let adapter = Adapter::new(remote);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("PR_node_1"),
+        display_number: Some(7),
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeClosed {
+                        change: change.clone(),
+                    },
+                    observed_unix_seconds: NOW + 10,
+                },
+            })
+        })
+        .unwrap();
+
+    let event = parse_pull_request_event(&host(), &payload("reopened"))
+        .unwrap()
+        .unwrap();
+    let outcome = adapter
+        .deliver_pull_request_event(
+            &store,
+            &config(),
+            &PullRequestDelivery {
+                event_id: "guid-reopen".into(),
+                emitted_at: NOW + 20,
+                event,
+            },
+            NOW + 20,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the reopened event records its arm: {outcome:?}"
+    );
+    let obs = store
+        .transact(|tx| tx.observations_for_change(&change))
+        .unwrap();
+    assert!(
+        obs.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if head.object == "abc123def"
+        )),
+        "the reopened event mints its live head claim: {obs:?}"
+    );
 }

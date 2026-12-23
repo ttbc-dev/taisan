@@ -3113,6 +3113,7 @@ mod tests {
                 target_branch: Some("main".into()),
                 base: None,
                 target_revision: None,
+                asserts_live: false,
             },
             NOW - 400,
         )

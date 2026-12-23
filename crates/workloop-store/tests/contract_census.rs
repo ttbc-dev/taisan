@@ -1701,6 +1701,7 @@ fn the_reconciler_census_counts_every_record_store() {
             target_branch: Some("main".into()),
             base: None,
             target_revision: None,
+            asserts_live: false,
         },
         NOW,
     )
@@ -1815,6 +1816,86 @@ fn the_reconciler_census_counts_every_record_store() {
 
     store.release_run_lease(&lease_owner).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round-12 finding: `capacity_deferred` is terminal as a stored status
+/// (never retried by mutating the row, not recovery work) — the
+/// intake_candidates census must not report it as unrevisited
+/// non-terminal work forever.
+#[test]
+fn a_capacity_deferred_intake_candidate_is_not_counted_as_unrevisited() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq().unwrap();
+            tx.apply(&Effect::InsertIntakeRun {
+                run: IntakeRun {
+                    run_id: "run-defer".into(),
+                    trigger: IntakeTrigger::ScheduledInterval,
+                    selector_id: AdapterId::trusted("ref-selector"),
+                    selector_version: 1,
+                    policy_revision: 7,
+                    settings_revision: None,
+                    state: IntakeRunState::Open,
+                    detail_code: None,
+                    request_payload: br#"{"schema_version":1}"#.to_vec(),
+                    request_digest: "req-defer".into(),
+                    owner_pid: 4242,
+                    owner_started_at: "Mon Jan  1 00:00:00 2024".into(),
+                    owner_nonce: "nonce-defer".into(),
+                    created_unix_seconds: NOW,
+                    finished_unix_seconds: None,
+                    recorded_seq: seq,
+                },
+            })?;
+            let seq = tx.alloc_seq().unwrap();
+            tx.apply(&Effect::AdmitIntakeBatch {
+                run_id: "run-defer".into(),
+                candidates: vec![IntakeCandidate {
+                    run_id: "run-defer".into(),
+                    ordinal: 0,
+                    proposal_key: "pk-defer".into(),
+                    replay_key: "proposal/ref-selector:pk-defer".into(),
+                    payload: br#"{"schema_version":1}"#.to_vec(),
+                    payload_digest: "p-defer".into(),
+                    status: IntakeCandidateStatus::Pending,
+                    status_reason: None,
+                    command_id: None,
+                    work_id: None,
+                    committed_seq: None,
+                    recorded_seq: seq,
+                }],
+            })?;
+            let seq = tx.alloc_seq().unwrap();
+            tx.apply(&Effect::UpdateIntakeCandidate {
+                candidate: IntakeCandidate {
+                    run_id: "run-defer".into(),
+                    ordinal: 0,
+                    proposal_key: "pk-defer".into(),
+                    replay_key: "proposal/ref-selector:pk-defer".into(),
+                    payload: br#"{"schema_version":1}"#.to_vec(),
+                    payload_digest: "p-defer".into(),
+                    status: IntakeCandidateStatus::CapacityDeferred,
+                    status_reason: Some("capacity_exhausted".into()),
+                    command_id: None,
+                    work_id: None,
+                    committed_seq: None,
+                    recorded_seq: seq,
+                },
+                expected_status: IntakeCandidateStatus::Pending,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let c = census(&store);
+    let item = class_count(&c, "intake_candidates");
+    assert!(item.error.is_none(), "{item:?}");
+    assert_eq!(
+        item.count,
+        Some(0),
+        "a deferred candidate is terminal, not unrevisited work: {item:?}"
+    );
 }
 
 /// INV-005: a dispatch-pending request and a fenced reconcile cursor

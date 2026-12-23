@@ -509,6 +509,10 @@ pub fn scan_repository_coverage(
                         target_branch: None,
                         base: None,
                         target_revision: None,
+                        // The scan enumerated open pulls: the host
+                        // reports this change live now, so a reopen
+                        // supersedes an older close record.
+                        asserts_live: true,
                     },
                     now,
                 )?;

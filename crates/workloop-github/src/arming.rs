@@ -210,6 +210,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 target_branch: delivery.event.target_branch.clone(),
                 base: None,
                 target_revision: None,
+                // Only the `reopened` action is host attestation that
+                // a closed lane is open again; a delayed synchronize/
+                // ready_for_review delivery on a closed lane stays a
+                // stale head event and mints no claim.
+                asserts_live: delivery.event.action == PullRequestAction::Reopened,
             },
             now_unix_seconds,
         )

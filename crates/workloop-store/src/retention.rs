@@ -1257,6 +1257,12 @@ impl SqliteStore {
                 report.eligible_remaining += candidates[index..]
                     .iter()
                     .filter(|c| c.state == "present")
+                    .filter(|c| !plan_reported.contains(&c.body_id))
+                    .filter(|c| {
+                        managed_path(&root_abs, &c.path)
+                            .map(|p| !is_protected(&p, &params.protected))
+                            .unwrap_or(false)
+                    })
                     .count();
                 break;
             }

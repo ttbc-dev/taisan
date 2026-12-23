@@ -1804,3 +1804,105 @@ fn a_plan_held_body_is_reported_once_per_pass() {
     assert_eq!(report.eligible_remaining, 0, "{report:?}");
     assert!(fixture.root.join(&rel).exists());
 }
+
+/// Round-12 finding: when the byte bound stops the candidate loop, the
+/// remaining-work count excludes bodies the plan phase already reported
+/// this pass and protected paths — only bodies a later bounded pass can
+/// actually reclaim are eligible.
+#[test]
+fn eligible_remaining_excludes_plan_resolved_and_protected_bodies() {
+    let fixture = Fixture::new("eligible-remaining-tail");
+    let store = SqliteStore::in_memory(1).unwrap();
+
+    // The open plan's only entry: over the sweep's 100-byte bound, so
+    // the plan phase reports it transiently and leaves it pending.
+    let rel_plan = fixture.write_body("body-plan", 200);
+    store
+        .register_body(&CatalogBody {
+            body_id: "body-plan".into(),
+            category: "cas".into(),
+            path: rel_plan.clone(),
+            bytes: 200,
+            registered_unix_seconds: NOW - 1_000,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+    let plan = store
+        .reclaim_plan_create(
+            &settings(Some(100), None),
+            &PlanBounds {
+                max_bodies: 256,
+                max_bytes: 1024,
+            },
+            &fixture.root,
+            &[],
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries[0].body_id, "body-plan");
+
+    // Free candidates and a protected path registered after planning,
+    // all older than the plan body so they order first in the sweep's
+    // candidate list; the protected path lands after the byte-bound
+    // stop point.
+    let rel_a = fixture.write_body("free-a", 60);
+    let rel_b = fixture.write_body("free-b", 60);
+    for (id, rel, at) in [
+        ("free-a", &rel_a, NOW - 30_000),
+        ("free-b", &rel_b, NOW - 20_000),
+    ] {
+        store
+            .register_body(&CatalogBody {
+                body_id: id.into(),
+                category: "cas".into(),
+                path: rel.clone(),
+                bytes: 60,
+                registered_unix_seconds: at,
+                eligible_after_unix_seconds: Some(NOW - 10),
+                pinned: false,
+            })
+            .unwrap();
+    }
+    let protected = fixture.root.join("store.sqlite");
+    std::fs::write(&protected, b"db").unwrap();
+    store
+        .register_body(&CatalogBody {
+            body_id: "protected-tail".into(),
+            category: "cas".into(),
+            path: protected.to_string_lossy().into_owned(),
+            bytes: 4,
+            registered_unix_seconds: NOW - 5_000,
+            eligible_after_unix_seconds: Some(NOW - 10),
+            pinned: false,
+        })
+        .unwrap();
+
+    let report = store
+        .retention_sweep(
+            &SweepParams {
+                interval_seconds: 10,
+                max_bodies: 256,
+                max_bytes: 100,
+                delete_error_limit: 3,
+                protected: vec![protected.clone()],
+                settings: settings(Some(100), None),
+            },
+            &fixture.root,
+            NOW,
+        )
+        .unwrap();
+    // free-a (60) reclaims; free-b (60) trips the byte bound. The plan
+    // body was already reported by the plan phase and the protected
+    // path is not reclaimable — only free-b remains eligible.
+    assert_eq!(report.reclaimed.len(), 1, "{report:?}");
+    assert_eq!(report.reclaimed[0].body_id, "free-a");
+    assert_eq!(
+        report.eligible_remaining, 1,
+        "only the free deferred body counts as remaining work: {report:?}"
+    );
+    assert!(fixture.root.join(&rel_plan).exists());
+    assert!(fixture.root.join(&rel_b).exists());
+    assert!(protected.exists());
+}

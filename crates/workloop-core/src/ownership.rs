@@ -264,7 +264,7 @@ pub const RECORD_CLASSES: &[RecordClass] = &[
     RecordClass {
         name: "intake_candidates",
         tables: &["intake_candidates"],
-        non_terminal: "pending|unknown|capacity_deferred",
+        non_terminal: "pending|unknown",
         owner: Reconciler::IntakeRecovery,
         revisit: &[Revisit::EveryPass, Revisit::Attention],
     },

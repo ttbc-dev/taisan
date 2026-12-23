@@ -2524,6 +2524,7 @@ fn an_adopted_review_pins_the_target_head_as_its_workspace_base() {
         target_branch: Some("main".into()),
         base: Some(CommitRevision::new(repo(), base.clone()).unwrap()),
         target_revision: Some(CommitRevision::new(repo(), tip.clone()).unwrap()),
+        asserts_live: false,
     };
     arm_review(&store, &config(), &req, NOW).unwrap();
     service_review_arms(&store, &config(), NOW + 300, &mut || NOW + 300, None, None).unwrap();

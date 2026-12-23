@@ -87,6 +87,7 @@ fn request(change: &ChangeRequestRef, head: &CommitRevision) -> ArmRequest {
         target_branch: None,
         base: None,
         target_revision: None,
+        asserts_live: true,
     }
 }
 

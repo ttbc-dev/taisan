@@ -258,6 +258,7 @@ fn request(source_branch: Option<&str>, head: &str) -> ArmRequest {
         target_branch: Some("main".into()),
         base: None,
         target_revision: None,
+        asserts_live: false,
     }
 }
 
@@ -7373,4 +7374,106 @@ fn a_post_close_head_event_mints_no_claim_and_retires() {
     let arm = arm_latest(&store, "cr-1").expect("the arm record stays durable");
     assert_eq!(arm.state, ArmState::Skipped);
     assert_eq!(arm.closed_reason.as_deref(), Some("change_terminal"));
+}
+
+/// Round-12 finding: the reconciler's open-pull enumeration is a
+/// host-confirmed live assertion. After a recorded close its emit is
+/// the only fresh live-head write (the scan records no separate
+/// ChangeHead), so the claim must mint and the reopened obligation
+/// must arm — never loop on `skipped{change_terminal}` forever.
+#[test]
+fn a_reopened_change_arms_without_a_separate_head_observation() {
+    let store = store();
+    let (work, execution) = submit(&store, "reopen-claim");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeClosed { change: change() },
+        NOW + 10,
+    );
+    let report = service(&store, NOW + DEBOUNCE as i64);
+    assert_eq!(report.armed, 0, "a closed subject never arms");
+
+    // The pull reopens on the host; the coverage reconciler emits the
+    // enumerated live head with a live assertion, no separate
+    // ChangeHead observation having landed.
+    let mut reopen = request(None, "reopened");
+    reopen.source = ArmSource::Reconciler;
+    reopen.asserts_live = true;
+    reopen.emitted_at_unix_seconds = Some(NOW + 20);
+    let outcome = arm_review(&store, &config(), &reopen, NOW + 20).unwrap();
+    let ArmOutcome::Recorded { .. } = outcome else {
+        panic!("a reopened change records a fresh arm: {outcome:?}")
+    };
+    let obs = store
+        .transact(|tx| tx.observations_for_change(&change()))
+        .unwrap();
+    assert!(
+        obs.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if *head == rev("reopened")
+        )),
+        "the live assertion mints its head claim: {obs:?}"
+    );
+    let report = service(&store, NOW + 20 + DEBOUNCE as i64);
+    assert_eq!(report.armed, 1, "the reopened obligation arms");
+}
+
+/// The common reopen keeps the same head (no new commit): the existing
+/// pre-close claim is older than the reopen's host-confirmed stamp, so
+/// the fresh claim still writes and supersedes the close.
+#[test]
+fn a_same_head_reopen_after_close_mints_a_fresher_claim() {
+    let store = store();
+    let (work, execution) = submit(&store, "reopen-same-head");
+    bind_change(&store, &work);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Waiting,
+    );
+
+    arm_review(&store, &config(), &request(None, "aaa"), NOW).unwrap();
+    emit_fact(
+        &store,
+        &work,
+        ObservationFact::ChangeClosed { change: change() },
+        NOW + 10,
+    );
+    assert_eq!(service(&store, NOW + DEBOUNCE as i64).armed, 0);
+
+    let mut reopen = request(None, "aaa");
+    reopen.source = ArmSource::Reconciler;
+    reopen.asserts_live = true;
+    reopen.emitted_at_unix_seconds = Some(NOW + 20);
+    let outcome = arm_review(&store, &config(), &reopen, NOW + 20).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "a same-head reopen records a fresh arm: {outcome:?}"
+    );
+    let obs = store
+        .transact(|tx| tx.observations_for_change(&change()))
+        .unwrap();
+    assert!(
+        obs.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::ChangeHead { head, .. } if *head == rev("aaa")
+        ) && o.observed_unix_seconds >= NOW + 20),
+        "the reopen mints a claim fresher than the close: {obs:?}"
+    );
+    assert_eq!(
+        service(&store, NOW + 20 + DEBOUNCE as i64).armed,
+        1,
+        "the same-head reopened obligation arms"
+    );
 }

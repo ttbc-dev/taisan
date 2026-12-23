@@ -1147,7 +1147,6 @@ fn record_class_count(
             .intake_candidates_by_status(&[
                 crate::store::IntakeCandidateStatus::Pending,
                 crate::store::IntakeCandidateStatus::Unknown,
-                crate::store::IntakeCandidateStatus::CapacityDeferred,
             ])?
             .len()),
         "review_arms" => Ok(tx.open_arms()?.len()),
