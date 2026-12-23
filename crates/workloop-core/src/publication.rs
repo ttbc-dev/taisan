@@ -1305,6 +1305,18 @@ mod tests {
         assert!(!body.contains("- [X] "));
         assert!(body.contains("- [x\u{200B}] a.rs:1: lower severity"));
         assert!(body.contains("- [X\u{200B}] b.rs:2: upper severity"));
+
+        // A `]` in the field escapes, so `x] foo` renders as literal
+        // `[x] foo]` text — no literal `[x]`/`[X]`/`[ ]` marker can
+        // survive in the source either (the task-list scanner matches
+        // the raw line before escape resolution).
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(Some("x] foo"), Some("a.rs:1"), Some("s"))];
+        let body = artifact_body(&p, &findings);
+        assert!(!body.contains("[x]"));
+        assert!(!body.contains("[X]"));
+        assert!(!body.contains("[ ]"));
+        assert!(body.contains("- [x\\] foo] a.rs:1: s"));
     }
 
     #[test]
