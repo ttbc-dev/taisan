@@ -82,12 +82,36 @@ enum Clearance {
 /// signal so a reused pid is never signaled.
 pub struct PosixProcessControl;
 
+/// Bounded retries for a transient `ps` failure. A process-table read
+/// that fails to spawn or exits nonzero can be a passing resource or
+/// scheduling gap under load — it proves neither liveness nor absence,
+/// so one retry burst resolves it before the observation degrades to
+/// `Unknown`/uncertain. Exhaustion still surfaces the honest error;
+/// absence (an empty `-p` lookup) is never retried here.
+const PS_RETRIES: usize = 3;
+const PS_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+fn retry_transient<T>(mut call: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut remaining = PS_RETRIES;
+    loop {
+        match call() {
+            Err(_) if remaining > 0 => {
+                remaining -= 1;
+                std::thread::sleep(PS_RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn ps_output(args: &[&str]) -> std::io::Result<String> {
     // The row/lstart parsers below are written for the C locale's ctime
     // format; a localized `ps` renders different field text (e.g. a CJK
     // weekday), which must not read back as an incomplete table row.
-    let out = Command::new("ps").args(args).env("LC_ALL", "C").output()?;
-    checked_ps_output(out, args.contains(&"-p"))
+    retry_transient(|| {
+        let out = Command::new("ps").args(args).env("LC_ALL", "C").output()?;
+        checked_ps_output(out, args.contains(&"-p"))
+    })
 }
 
 fn checked_ps_output(out: Output, allows_absence: bool) -> std::io::Result<String> {
@@ -1014,26 +1038,33 @@ impl ProcessControlPort for PosixProcessControl {
     fn group_members(&self, pgid: i32) -> Result<Vec<ProcessIdentity>, String> {
         // pid, pgid, lstart(5 fields). Orphans keep the leader's group
         // after reparenting, which is exactly the coverage the ppid-tree
-        // snapshot cannot give once the leader is gone.
-        let table = ps_output(&["-Ao", "pid=,pgid=,lstart="])
-            .map_err(|e| format!("group enumeration failed: {e}"))?;
-        let mut out = Vec::new();
-        for line in table.lines() {
-            // Same variable-width lstart handling as
-            // `snapshot_descendants`: pid/pgid are numeric prefixes,
-            // everything after is the start time.
-            let Some(([pid, g], lstart)) = parse_table_row::<2>(line)? else {
-                continue;
-            };
-            if g == pgid {
-                out.push(ProcessIdentity {
-                    pid,
-                    started_at: lstart,
-                    pgid: Some(g),
-                });
+        // snapshot cannot give once the leader is gone. A malformed
+        // table row from a vanished process also rides the bounded
+        // transient retry: an incomplete table is never proof, but one
+        // transient read gap must not poison a healthy stop proof.
+        retry_transient(|| {
+            let table = ps_output(&["-Ao", "pid=,pgid=,lstart="])?;
+            let mut out = Vec::new();
+            for line in table.lines() {
+                // Same variable-width lstart handling as
+                // `snapshot_descendants`: pid/pgid are numeric prefixes,
+                // everything after is the start time.
+                let Some(([pid, g], lstart)) =
+                    parse_table_row::<2>(line).map_err(std::io::Error::other)?
+                else {
+                    continue;
+                };
+                if g == pgid {
+                    out.push(ProcessIdentity {
+                        pid,
+                        started_at: lstart,
+                        pgid: Some(g),
+                    });
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
+        .map_err(|e| format!("group enumeration failed: {e}"))
     }
 
     fn matching_processes(&self, command: &str) -> Result<Vec<ProcessMatch>, String> {
@@ -7694,6 +7725,33 @@ mod tests {
         let (retained, truncated) = drained.join().expect("abandon released the drain");
         assert!(retained.is_empty());
         assert!(truncated);
+    }
+
+    #[test]
+    fn transient_ps_failures_retry_before_reporting_incomplete() {
+        let mut attempts = 0;
+        let value = retry_transient(|| {
+            attempts += 1;
+            if attempts <= PS_RETRIES {
+                Err(std::io::Error::other(
+                    "process table temporarily unavailable",
+                ))
+            } else {
+                Ok("complete".to_string())
+            }
+        })
+        .expect("a transient failure resolves inside the retry bound");
+        assert_eq!(value, "complete");
+        assert_eq!(attempts, PS_RETRIES + 1);
+
+        let mut exhausted = 0;
+        let error = retry_transient::<String>(|| {
+            exhausted += 1;
+            Err(std::io::Error::other("process table unavailable"))
+        })
+        .expect_err("persistent failures still surface, never an empty table");
+        assert_eq!(exhausted, PS_RETRIES + 1);
+        assert!(error.to_string().contains("process table unavailable"));
     }
 
     #[test]
