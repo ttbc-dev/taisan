@@ -391,19 +391,38 @@ pub(crate) fn derivable_attention_ids(
     work_id: &WorkId,
     now_unix_seconds: i64,
 ) -> Result<Vec<String>, StoreError> {
-    Ok(derivable_attention_views(tx, work_id, now_unix_seconds)?
+    Ok(derivable_attention_entries(tx, work_id, now_unix_seconds)?
         .into_iter()
-        .map(|a| a.attention_id)
+        .map(|entry| entry.view.attention_id)
         .collect())
 }
 
-/// The derivable bound versions themselves, with their reason class —
-/// the bulk-acknowledge candidate set (#806).
-pub(crate) fn derivable_attention_views(
+/// One derivable bound Attention version plus the pre-aggregation
+/// acknowledgement ids that named the same condition. The
+/// `review_arm_dropped` anchor changed from `<decision.id>` to
+/// `<reason>:<decision.id>`; an existing `attention_acks` row written
+/// under the old anchor still retires the grouped version when it
+/// covers every decision the group aggregates.
+pub(crate) struct DerivedAttention {
+    pub(crate) view: AttentionView,
+    legacy_ack_ids: Vec<String>,
+}
+
+impl DerivedAttention {
+    pub(crate) fn is_acknowledged(&self, acked: &[String]) -> bool {
+        acked.contains(&self.view.attention_id)
+            || (!self.legacy_ack_ids.is_empty()
+                && self.legacy_ack_ids.iter().all(|id| acked.contains(id)))
+    }
+}
+
+/// The derivable bound versions, with their reason class — the
+/// bulk-acknowledge candidate set (#806).
+pub(crate) fn derivable_attention_entries(
     tx: &dyn ReadView,
     work_id: &WorkId,
     now_unix_seconds: i64,
-) -> Result<Vec<AttentionView>, StoreError> {
+) -> Result<Vec<DerivedAttention>, StoreError> {
     let Some(execution) = current_execution(tx, work_id)? else {
         return Ok(vec![]);
     };
@@ -531,37 +550,6 @@ pub struct SupersededAttention {
     pub bound: bool,
 }
 
-/// The derivable Attention versions a Work's current state supersedes
-/// (#806): a decided Work — `Succeeded` completed or `Cancelled`
-/// operator-stopped — owes no re-arm decision, so its recorded arm
-/// drops are stale by construction. `review_arm_dropped` is the only
-/// reason that derives under a terminal Execution at all; every other
-/// reason is state-gated. A `Failed` Execution is deliberately not
-/// covered: the retry/repair decision is still open, and the arm items
-/// stay actionable (aggregated) until the Work resolves either way.
-fn bound_superseded(
-    work_id: &WorkId,
-    views: &[AttentionView],
-    execution: &Execution,
-) -> Vec<SupersededAttention> {
-    if !matches!(
-        execution.state,
-        ExecutionState::Succeeded | ExecutionState::Cancelled
-    ) {
-        return vec![];
-    }
-    views
-        .iter()
-        .filter(|v| v.reason == "review_arm_dropped")
-        .map(|v| SupersededAttention {
-            scope: work_id.clone(),
-            attention_id: v.attention_id.clone(),
-            superseded: AttentionSupersession::WorkTerminal,
-            bound: true,
-        })
-        .collect()
-}
-
 /// Attention derived from a decidable condition: paused human judgment,
 /// confirmed failure with an eligible retry, or `uncertain` unresolved
 /// beyond its investigation threshold. Queue/CI waits are not Attention.
@@ -579,26 +567,42 @@ fn derive_attention(
 /// actionable enumeration lists, and the superseded versions the
 /// attention reconciler owes a durable retirement — acked versions are
 /// excluded from the retire set since they already left the surface.
+/// A decided Work — `Succeeded` completed or `Cancelled`
+/// operator-stopped — owes no re-arm decision, so its recorded arm
+/// drops are stale by construction. `review_arm_dropped` is the only
+/// reason that derives under a terminal Execution at all; every other
+/// reason is state-gated. A `Failed` Execution is deliberately not
+/// covered: the retry/repair decision is still open, and the arm items
+/// stay actionable (aggregated) until the Work resolves either way.
 fn partition_attention(
     tx: &dyn ReadView,
     work_id: &WorkId,
     execution: &Execution,
     now_unix_seconds: i64,
 ) -> Result<(Vec<AttentionView>, Vec<SupersededAttention>), StoreError> {
-    let views = attention_views(tx, work_id, execution, now_unix_seconds)?;
-    let superseded = bound_superseded(work_id, &views, execution);
+    let entries = attention_views(tx, work_id, execution, now_unix_seconds)?;
     let acked = tx.attention_acks(work_id)?;
-    let open = views
-        .into_iter()
-        .filter(|a| {
-            !acked.contains(&a.attention_id)
-                && !superseded.iter().any(|s| s.attention_id == a.attention_id)
-        })
-        .collect();
-    let retired = superseded
-        .into_iter()
-        .filter(|s| !acked.contains(&s.attention_id))
-        .collect();
+    let work_decided = matches!(
+        execution.state,
+        ExecutionState::Succeeded | ExecutionState::Cancelled
+    );
+    let mut open = Vec::new();
+    let mut retired = Vec::new();
+    for entry in entries {
+        if entry.is_acknowledged(&acked) {
+            continue;
+        }
+        if work_decided && entry.view.reason == "review_arm_dropped" {
+            retired.push(SupersededAttention {
+                scope: work_id.clone(),
+                attention_id: entry.view.attention_id,
+                superseded: AttentionSupersession::WorkTerminal,
+                bound: true,
+            });
+        } else {
+            open.push(entry.view);
+        }
+    }
     Ok((open, retired))
 }
 
@@ -609,7 +613,7 @@ fn attention_views(
     work_id: &WorkId,
     execution: &Execution,
     now_unix_seconds: i64,
-) -> Result<Vec<AttentionView>, StoreError> {
+) -> Result<Vec<DerivedAttention>, StoreError> {
     let execution_evidence = tx.observations_for_execution(&execution.id)?.len();
     let work_evidence = tx
         .observations_for_work(work_id)?
@@ -637,7 +641,7 @@ fn attention_views(
         execution.enqueued_seq,
         execution_evidence + work_evidence
     );
-    let mut out = Vec::new();
+    let mut out: Vec<(AttentionView, Vec<String>)> = Vec::new();
     let outcome_evidence: Vec<String> = execution
         .outcome
         .as_ref()
@@ -652,16 +656,21 @@ fn attention_views(
                     anchor: String,
                     threshold: Option<u64>,
                     action: &str,
-                    evidence: Vec<String>| {
-        out.push(AttentionView {
-            attention_id: format!("att:{}:{}:{}:{}", work_id.0, reason, anchor, occurrence),
-            work_id: Some(work_id.clone()),
-            reason: reason.to_string(),
-            evidence,
-            investigation_threshold_seconds: threshold,
-            next_actor: "operator".into(),
-            next_action: action.to_string(),
-        });
+                    evidence: Vec<String>,
+                    legacy_ack_ids: Vec<String>| {
+        let attention_id = format!("att:{}:{}:{}:{}", work_id.0, reason, anchor, occurrence);
+        out.push((
+            AttentionView {
+                attention_id,
+                work_id: Some(work_id.clone()),
+                reason: reason.to_string(),
+                evidence,
+                investigation_threshold_seconds: threshold,
+                next_actor: "operator".into(),
+                next_action: action.to_string(),
+            },
+            legacy_ack_ids,
+        ));
     };
     match execution.state {
         ExecutionState::Paused => {
@@ -675,6 +684,7 @@ fn attention_views(
                 None,
                 "submit a judgment or resume",
                 outcome_evidence.clone(),
+                Vec::new(),
             );
         }
         ExecutionState::Failed => {
@@ -715,6 +725,7 @@ fn attention_views(
                             ship.id.0
                         ),
                         evidence,
+                        Vec::new(),
                     );
                 }
             } else {
@@ -729,6 +740,7 @@ fn attention_views(
                     None,
                     "decide retry or repair for the failed Execution",
                     outcome_evidence.clone(),
+                    Vec::new(),
                 );
             }
         }
@@ -744,6 +756,7 @@ fn attention_views(
                     Some(threshold),
                     "investigate the unresolved writer and reconcile process evidence",
                     outcome_evidence.clone(),
+                    Vec::new(),
                 );
             }
         }
@@ -781,6 +794,7 @@ fn attention_views(
                 None,
                 "decide the escalated conflict episode or dismiss it",
                 vec![decision.detail.clone()],
+                Vec::new(),
             );
         }
     }
@@ -810,6 +824,7 @@ fn attention_views(
                 None,
                 "reconcile the moved recorded head, then resume or retire the Execution",
                 vec![decision.detail.clone()],
+                Vec::new(),
             );
         }
     }
@@ -848,6 +863,7 @@ fn attention_views(
                 None,
                 "decide the fenced remote writer: stop, rebind, or abandon it",
                 vec![decision.detail.clone()],
+                Vec::new(),
             );
         }
     }
@@ -895,12 +911,25 @@ fn attention_views(
                 newest.detail.clone(),
             ]
         };
+        // Pre-aggregation anchors were `<decision.id>`: keep every
+        // covered decision's old id as a legacy alias so an existing
+        // `attention_acks` row still retires the group.
+        let legacy_ack_ids = decisions
+            .iter()
+            .map(|decision| {
+                format!(
+                    "att:{}:review_arm_dropped:{}:{}",
+                    work_id.0, decision.id, occurrence
+                )
+            })
+            .collect();
         push(
             "review_arm_dropped",
             format!("{reason}:{}", newest.id),
             None,
             "investigate the dropped review arm; re-arm manually if review is still wanted",
             evidence,
+            legacy_ack_ids,
         );
     }
     // No-progress: durable usage says nothing material happened inside the
@@ -927,6 +956,7 @@ fn attention_views(
                         Some(work.policy.no_progress_seconds),
                         "investigate progress; the Work has produced no material evidence",
                         outcome_evidence.clone(),
+                        Vec::new(),
                     );
                 }
             }
@@ -938,11 +968,18 @@ fn attention_views(
                     None,
                     "inspect the progress evidence; it cannot be classified and proves neither progress nor termination",
                     outcome_evidence.clone(),
+                    Vec::new(),
                 );
             }
         }
     }
-    Ok(out)
+    Ok(out
+        .into_iter()
+        .map(|(view, legacy_ack_ids)| DerivedAttention {
+            view,
+            legacy_ack_ids,
+        })
+        .collect())
 }
 
 pub fn work_list(

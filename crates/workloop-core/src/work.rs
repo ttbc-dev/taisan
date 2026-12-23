@@ -4591,13 +4591,15 @@ fn decide_acknowledge_many(
                 }
             };
             let acked = tx.attention_acks(w)?;
-            let candidates = crate::projection::derivable_attention_views(tx, w, now_unix_seconds)?
-                .into_iter()
-                .filter(|view| {
-                    reason.is_none_or(|r| view.reason == r) && !acked.contains(&view.attention_id)
-                })
-                .map(|view| (w.clone(), view.attention_id))
-                .collect();
+            let candidates =
+                crate::projection::derivable_attention_entries(tx, w, now_unix_seconds)?
+                    .into_iter()
+                    .filter(|entry| {
+                        reason.is_none_or(|r| entry.view.reason == r)
+                            && !entry.is_acknowledged(&acked)
+                    })
+                    .map(|entry| (w.clone(), entry.view.attention_id))
+                    .collect();
             (Some(work.version), Some(w.clone()), candidates)
         }
         (None, None) => {

@@ -899,6 +899,38 @@ fn retain_issue_snapshots(
     Ok(())
 }
 
+/// One Attention derivation pass plus the reconciler's bounded
+/// retirements (#806). This runs as an immediate transaction: the
+/// retirement writes share the transaction with the scan's reads, and a
+/// deferred transaction upgrading its read snapshot after another CLI
+/// writer commits would fail with `SQLITE_BUSY_SNAPSHOT` instead of
+/// waiting on the writer lock.
+fn attention_scan_and_retire(
+    store: &SqliteStore,
+    scope: Option<&WorkId>,
+    now: i64,
+    cursor: usize,
+) -> Result<QueryResult<projection::AttentionScan>, StoreError> {
+    store.transact(|tx| {
+        let scan = projection::attention_bounded(tx, scope, now, ATTENTION_WORKS_PER_TICK, cursor)?;
+        // The attention reconciler (#806): versions the scan proved
+        // superseded leave the actionable enumeration on read, and
+        // retire durably here through the ordinary ack effect — bounded
+        // per pass so a deep backlog drains over passes instead of in
+        // one write.
+        if let QueryResult::Found { value, .. } = &scan {
+            for s in value.superseded.iter().take(ATTENTION_RETIRES_PER_TICK) {
+                tx.apply(&Effect::InsertAttentionAck {
+                    work_id: s.scope.clone(),
+                    attention_id: s.attention_id.clone(),
+                    actor_id: ATTENTION_RECONCILER_ACTOR.into(),
+                })?;
+            }
+        }
+        Ok(scan)
+    })
+}
+
 /// Run exactly one bounded pass over the nine ordered phases.
 /// `clock` is supplied by the caller so tests can script deadlines; in
 /// production it reads the wall clock. `shutdown` is checked at every
@@ -1592,9 +1624,9 @@ pub fn run_pass<H: HostDriver>(
         }
     }
 
-    // Phase 9 — Attention derivation (recomputed read-only; always runs —
-    // it starts no work and must reflect this pass's durable state —
-    // unless the pass is aborted or the driver is shutting down). The
+    // Phase 9 — Attention derivation (always runs — it starts no work
+    // and must reflect this pass's durable state — unless the pass is
+    // aborted or the driver is shutting down). The
     // unscoped scan is amortised (#721): at most
     // `ATTENTION_WORKS_PER_TICK` Works derive per pass, rotating
     // least-recently-serviced over the store's ordering so a growing
@@ -1611,30 +1643,7 @@ pub fn run_pass<H: HostDriver>(
         } else {
             let now = clock();
             let cursor = pass.schedule.attention_cursor;
-            let result = pass.store.transact_deferred(|tx| {
-                let scan = projection::attention_bounded(
-                    tx,
-                    scope,
-                    now,
-                    ATTENTION_WORKS_PER_TICK,
-                    cursor,
-                )?;
-                // The attention reconciler (#806): versions the scan
-                // proved superseded leave the actionable enumeration
-                // on read, and retire durably here through the
-                // ordinary ack effect — bounded per pass so a deep
-                // backlog drains over passes instead of in one write.
-                if let QueryResult::Found { value, .. } = &scan {
-                    for s in value.superseded.iter().take(ATTENTION_RETIRES_PER_TICK) {
-                        tx.apply(&Effect::InsertAttentionAck {
-                            work_id: s.scope.clone(),
-                            attention_id: s.attention_id.clone(),
-                            actor_id: ATTENTION_RECONCILER_ACTOR.into(),
-                        })?;
-                    }
-                }
-                Ok(scan)
-            });
+            let result = attention_scan_and_retire(pass.store, scope, now, cursor);
             push!(match result {
                 Ok(QueryResult::Found { value, .. }) => {
                     // The rotation commits only on a committed scan:
@@ -2606,6 +2615,86 @@ mod tests {
             panic!("the scan resolves")
         };
         assert!(value.views.is_empty() && value.superseded.is_empty());
+    }
+
+    /// Shadow review of #806: the attention phase reads and then writes
+    /// `attention_acks`; a concurrent CLI writer committing between
+    /// those steps must not fail the phase with a stale WAL snapshot
+    /// (`SQLITE_BUSY_SNAPSHOT`). The immediate transaction waits for
+    /// the writer lock, reads the committed state, and retires cleanly.
+    #[test]
+    fn a_concurrent_cli_writer_does_not_fail_attention_retirement() {
+        let dir = tmp_root("attention-concurrent");
+        let db = dir.join("workloop.db");
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (work, eid) = submit(&store, "k-concurrent");
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: "rd-concurrent".into(),
+                        work_id: work.clone(),
+                        execution_id: Some(eid.clone()),
+                        classification: "review_arm_dropped:arm_bound".into(),
+                        signature: None,
+                        prerequisites: vec![],
+                        detail: "review arm a-1 dropped: arm_bound".into(),
+                        usage_after: serde_json::to_value(WorkUsage::new(&work))
+                            .unwrap_or_default(),
+                        seq,
+                    },
+                })
+            })
+            .unwrap();
+        store
+            .transact(|tx| {
+                let mut e = tx.execution(&eid)?.unwrap();
+                e.state = ExecutionState::Succeeded;
+                tx.apply(&Effect::UpdateExecution {
+                    execution: e,
+                    expected_state: ExecutionState::Queued,
+                })
+            })
+            .unwrap();
+
+        let writer = SqliteStore::open(&db, 2).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let committing = std::thread::spawn(move || {
+            writer
+                .transact(|tx| -> Result<(), StoreError> {
+                    tx.alloc_seq()?;
+                    locked_tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    Ok(())
+                })
+                .expect("the concurrent writer commits");
+        });
+        locked_rx.recv().unwrap();
+        let result = attention_scan_and_retire(&store, None, NOW, 0);
+        committing.join().unwrap();
+        let scan = result.expect("the attention phase waits out the writer and commits");
+        let projection::QueryResult::Found { value, .. } = scan else {
+            panic!("the scan resolves")
+        };
+        assert_eq!(
+            value.superseded.len(),
+            1,
+            "the decided Work's drop is retired: {value:?}"
+        );
+        let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
+        assert_eq!(
+            acks.len(),
+            1,
+            "the retirement ack committed despite the concurrent writer: {acks:?}"
+        );
+        let after = store
+            .transact(|tx| projection::attention_bounded(tx, None, NOW, usize::MAX, 0))
+            .unwrap();
+        let projection::QueryResult::Found { value, .. } = after else {
+            panic!("the rescan resolves")
+        };
+        assert!(value.superseded.is_empty());
     }
 
     /// The window's remainder is named in service order — the entry

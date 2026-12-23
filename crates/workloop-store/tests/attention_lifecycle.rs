@@ -422,6 +422,79 @@ fn arm_drop_fan_out_aggregates_per_execution_and_reason() {
     assert_ne!(reopened.attention_id, first_version);
 }
 
+/// Shadow review of #806: the `review_arm_dropped` anchor changed from
+/// `<decision.id>` to `<reason>:<decision.id>` when per-cause fan-out
+/// was aggregated. Acks persisted under the legacy anchor still retire
+/// the grouped version once they cover every decision it aggregates, so
+/// an already-acknowledged drop does not resurface on upgrade.
+#[test]
+fn a_legacy_review_arm_drop_ack_retires_the_aggregated_version() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, eid) = submit(&store, "t-legacy-ack");
+    drop_decision(&store, "a-0", &work, &eid, "arm_bound");
+    drop_decision(&store, "a-1", &work, &eid, "arm_bound");
+    let views = open_attention(&store);
+    let view = views
+        .iter()
+        .find(|v| v.reason == "review_arm_dropped")
+        .expect("the aggregated arm drop is open");
+    assert!(
+        view.attention_id
+            .contains(":review_arm_dropped:arm_bound:rd-a-1:"),
+        "the new anchor is <reason>:<decision.id>: {}",
+        view.attention_id
+    );
+    let segments: Vec<&str> = view.attention_id.split(':').collect();
+    let occurrence = segments[segments.len() - 3..].join(":");
+    let legacy_id = |decision: &str| {
+        format!(
+            "att:{}:review_arm_dropped:{}:{}",
+            work.0, decision, occurrence
+        )
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id: work.clone(),
+                attention_id: legacy_id("rd-a-0"),
+                actor_id: "op".into(),
+            })
+        })
+        .unwrap();
+    assert!(
+        open_attention(&store)
+            .iter()
+            .any(|v| v.reason == "review_arm_dropped"),
+        "one legacy ack must not hide the still-unacknowledged decision"
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id: work.clone(),
+                attention_id: legacy_id("rd-a-1"),
+                actor_id: "op".into(),
+            })
+        })
+        .unwrap();
+    assert!(
+        open_attention(&store)
+            .iter()
+            .all(|v| v.reason != "review_arm_dropped"),
+        "legacy acks covering every decision retire the group"
+    );
+
+    set_state(
+        &store,
+        &eid,
+        ExecutionState::Queued,
+        ExecutionState::Succeeded,
+    );
+    assert!(
+        scan(&store).superseded.iter().all(|s| s.scope != work),
+        "an already legacy-acked version is not re-queued for retirement"
+    );
+}
+
 /// A re-armed change's older dropped arms are debris: the newest arm's
 /// own lifecycle owns the surface and the earlier drop is
 /// `arm_superseded`.
