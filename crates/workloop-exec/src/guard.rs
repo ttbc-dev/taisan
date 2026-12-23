@@ -1448,16 +1448,12 @@ fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
         // twin. Parse the cluster rather than only the exact one-letter
         // spellings so a clustered value-taking option cannot shift the
         // next word into the operand position and hide a later `-c`.
-        let cluster = if let Some(rest) = arg.strip_prefix('-') {
-            if arg.starts_with("--") || rest.is_empty() {
-                None
-            } else {
-                Some(rest)
-            }
-        } else if let Some(rest) = arg.strip_prefix('+') {
-            if rest.is_empty() { None } else { Some(rest) }
-        } else {
+        let cluster = if arg.starts_with("--") {
             None
+        } else {
+            arg.strip_prefix('-')
+                .or_else(|| arg.strip_prefix('+'))
+                .filter(|rest| !rest.is_empty())
         };
         if let Some(cluster) = cluster {
             if let Some(offset) = cluster.find('c') {
