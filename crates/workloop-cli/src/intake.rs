@@ -281,6 +281,15 @@ pub struct IntakeDriver {
     work_config: WorkloopConfig,
     db_path: PathBuf,
     capacity: u32,
+    /// The installation record's dispatch budget bound on the
+    /// profile binding's verification commands (#855):
+    /// `worker_dispatch.budget.max_verification_commands`, or `None`
+    /// when the record declares no `worker_dispatch` — no v2 request
+    /// bound exists to fit. Held by the driver because the TOML
+    /// profile cannot see the installation record; every tick checks
+    /// the live binding against this bound before spawning an
+    /// invocation that could only admit undispatchable Work.
+    max_verification_commands: Option<u64>,
     /// The adapter's working directory: the installation state root —
     /// a stable, installation-owned directory, never the ambient cwd.
     selector_cwd: PathBuf,
@@ -329,6 +338,7 @@ impl IntakeDriver {
         db_path: PathBuf,
         capacity: u32,
         selector_cwd: PathBuf,
+        max_verification_commands: Option<u64>,
     ) -> Self {
         Self {
             scheduler: IntakeScheduler::new(),
@@ -338,6 +348,7 @@ impl IntakeDriver {
             work_config,
             db_path,
             capacity,
+            max_verification_commands,
             selector_cwd,
             // First check fires on the first boundary — an enabled
             // profile is immediately due at startup by contract.
@@ -530,17 +541,32 @@ impl IntakeDriver {
         let resolved = match resolve_intake(self.config_flag.as_deref(), self.state_flag.as_deref())
         {
             Ok(config) => {
-                self.report_diagnostic(None);
-                // Persist before the due decision so an invocation
-                // launched this tick admits under the fresh limit.
-                // A write fault is reported and retried next tick —
-                // it never suppresses the schedule itself.
-                if let Some(cfg) = &config
-                    && let Err(e) = persist_settings(store, &cfg.settings)
-                {
-                    eprintln!("taisan: intake settings persist: {e}");
+                // #855: a profile binding whose declared verification
+                // commands exceed the installation's dispatch budget
+                // could only admit Work that fails every dispatch
+                // (`request.invalid` at the Worker request bound), so
+                // the tick treats it exactly like a malformed profile:
+                // a bounded diagnostic, no spawn, scheduler state
+                // untouched — retried next tick against the reloaded
+                // profile. The budget bound itself is read once at
+                // `run` startup, so a record-side budget change needs
+                // the restart the dispatch profile already requires.
+                if let Some(e) = self.budget_refusal(config.as_ref()) {
+                    self.report_diagnostic(Some(e));
+                    None
+                } else {
+                    self.report_diagnostic(None);
+                    // Persist before the due decision so an invocation
+                    // launched this tick admits under the fresh limit.
+                    // A write fault is reported and retried next tick —
+                    // it never suppresses the schedule itself.
+                    if let Some(cfg) = &config
+                        && let Err(e) = persist_settings(store, &cfg.settings)
+                    {
+                        eprintln!("taisan: intake settings persist: {e}");
+                    }
+                    config
                 }
-                config
             }
             Err(e) => {
                 // A profile that fails to load or validate suppresses
@@ -655,6 +681,26 @@ impl IntakeDriver {
 
     fn workloop_config_clone(&self) -> WorkloopConfig {
         self.work_config.clone()
+    }
+
+    /// #855: the bounded refusal for a profile binding whose declared
+    /// verification commands exceed the installation record's dispatch
+    /// budget — `None` when the record declares no `worker_dispatch`
+    /// (no v2 bound to fit) or the binding fits. The TOML profile
+    /// cannot see the installation record, so the driver holds the
+    /// bound (read once at `run` startup) and applies the shared
+    /// config-side check to each tick's reloaded profile before any
+    /// invocation spawns.
+    fn budget_refusal(&self, config: Option<&IntakeConfig>) -> Option<String> {
+        let budget = self.max_verification_commands?;
+        let selector = config?.selector.as_ref()?;
+        workloop_config::profile::check_verification_command_budget(
+            "intake.selector",
+            &selector.verification_argv,
+            &selector.additional_verification_argv,
+            budget,
+        )
+        .err()
     }
 
     /// Join the invocation thread before the driver exits — `run
@@ -923,6 +969,7 @@ mod tests {
             PathBuf::from("/nonexistent/workloop.db"),
             4,
             PathBuf::from("/tmp"),
+            None,
         );
         driver.maybe_tick(&store, 1_700_000_000);
 
@@ -1137,6 +1184,33 @@ pending_queue_limit = {limit}
             dir.join("workloop.db"),
             4,
             dir.to_path_buf(),
+            None,
+        )
+    }
+
+    fn driver_with_budget(profile: &Path, dir: &Path, budget: Option<u64>) -> IntakeDriver {
+        IntakeDriver::new(
+            Some(profile.to_path_buf()),
+            None,
+            actor(),
+            workloop_config(),
+            dir.join("workloop.db"),
+            4,
+            dir.to_path_buf(),
+            budget,
+        )
+    }
+
+    /// An enabled profile whose `[intake.selector]` declares the
+    /// documented maximum of 8 additional verification commands after
+    /// the primary `verification_argv` command (#855) — 9 spec
+    /// commands total.
+    fn verification_profile_toml(selector: &str, limit: u32) -> String {
+        let commands = ["[\"npm\", \"test\"]"; 8].join(",\n  ");
+        format!(
+            "{}\nverification_argv = [\"npm\", \"run\", \"lint\"]\n\
+             additional_verification_argv = [\n  {commands}\n]\n",
+            enabled_profile_toml(selector, limit)
         )
     }
 
@@ -1302,6 +1376,53 @@ pending_queue_limit = {limit}
         driver.maybe_tick(&store, TICK_NOW);
 
         assert!(settings_record(&store).is_none());
+    }
+
+    /// #855: the profile binding's verification commands must fit the
+    /// installation record's dispatch budget. A binding declaring the
+    /// documented maximum (1 primary + 8 additional = 9 commands)
+    /// against a budget of 8 could only admit Work that fails every
+    /// dispatch with `request.invalid`; the tick suppresses it exactly
+    /// like a malformed profile — bounded diagnostic, no invocation
+    /// spawned, no settings persisted — while a fitting budget still
+    /// spawns the due invocation.
+    #[test]
+    fn intake_binding_over_the_dispatch_budget_is_suppressed() {
+        let dir = root("budget-over");
+        let selector = selector_empty_success_script(&dir);
+        let profile = dir.join("config.toml");
+        std::fs::write(&profile, verification_profile_toml(&selector, 4)).unwrap();
+        let store = SqliteStore::open(&dir.join("workloop.db"), 4).unwrap();
+
+        // Budget 8 < 9 declared commands: suppressed with a bounded
+        // diagnostic naming the budget knob.
+        let mut over = driver_with_budget(&profile, &dir, Some(8));
+        over.maybe_tick(&store, TICK_NOW);
+        assert!(
+            over.invocation.is_none(),
+            "no invocation may spawn under a binding the dispatch budget cannot fit"
+        );
+        assert!(
+            over.last_diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("worker_dispatch.budget.max_verification_commands")),
+            "the suppression names the budget knob: {:?}",
+            over.last_diagnostic
+        );
+        assert!(
+            settings_record(&store).is_none(),
+            "a suppressed tick persists no settings, like a malformed profile"
+        );
+        over.finish(&store, TICK_NOW);
+
+        // Budget 9 fits the declaration: the ordinary due path spawns.
+        let mut fits = driver_with_budget(&profile, &dir, Some(9));
+        fits.maybe_tick(&store, TICK_NOW + SETTINGS_TICK_SECONDS);
+        assert!(
+            fits.invocation.is_some(),
+            "a fitting dispatch budget keeps the scheduled due"
+        );
+        fits.finish(&store, TICK_NOW + SETTINGS_TICK_SECONDS);
     }
 
     /// Regression (#326): a durable run past its declared bound under

@@ -1827,3 +1827,55 @@ fn shadow_read_only_proof_rollout_examples_load() {
         "{err}"
     );
 }
+
+/// #855: the record's own dispatch budget bounds the selector's
+/// declared verification commands. The protocol's per-member max
+/// (8 additional + the primary = 9) can exceed the record's
+/// `worker_dispatch.budget.max_verification_commands` (8 in the
+/// rollout example); a declaration the budget can never fit must
+/// refuse at the selector-run boundary — before any Work is admitted
+/// under a spec the Worker request bound would reject with
+/// `request.invalid` on every dispatch.
+#[test]
+fn selector_verification_commands_must_fit_the_dispatch_budget() {
+    let docs =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/shadow-read-only-proof");
+    let base = std::fs::read_to_string(docs.join("workloop.config.json")).unwrap();
+    let record = |selector_tail: serde_json::Value, budget: Option<u64>| {
+        let mut value: serde_json::Value = serde_json::from_str(&base).unwrap();
+        value["selector"]["additional_verification_argv"] = selector_tail;
+        if let Some(budget) = budget {
+            value["worker_dispatch"]["budget"]["max_verification_commands"] =
+                serde_json::json!(budget);
+        } else {
+            value.as_object_mut().unwrap().remove("worker_dispatch");
+        }
+        let installation: workloop_config::Installation = serde_json::from_value(value).unwrap();
+        installation.selection_policy().map(|_| ())
+    };
+
+    // The documented maximum: primary slot 0 plus 8 additional — 9
+    // commands. The rollout record's budget of 8 can never dispatch
+    // it, so the selector-run boundary refuses naming both sides.
+    let tail = serde_json::Value::Array((0..8).map(|_| serde_json::json!(["true"])).collect());
+    let err = record(tail.clone(), Some(8)).unwrap_err();
+    assert!(
+        err.contains("worker_dispatch.budget.max_verification_commands")
+            && err.contains("9 commands")
+            && err.contains("installation selector"),
+        "{err}"
+    );
+
+    // A budget that fits the declaration resolves — the refusal is a
+    // consistency check, not a smaller per-member cap.
+    record(tail, Some(9)).expect("a fitting budget resolves the selector");
+
+    // Exactly at the budget (1 primary + 7 additional = 8) resolves.
+    let seven = serde_json::Value::Array((0..7).map(|_| serde_json::json!(["true"])).collect());
+    record(seven, Some(8)).expect("a declaration equal to the budget resolves");
+
+    // No `worker_dispatch` means no v2 request bound to fit — the
+    // declaration resolves as before #855's cross-check.
+    let eight = serde_json::Value::Array((0..8).map(|_| serde_json::json!(["true"])).collect());
+    record(eight, None).expect("an absent dispatch budget leaves the selector path unchanged");
+}

@@ -1851,6 +1851,20 @@ impl Installation {
             &section.verification_argv,
             &section.additional_verification_argv,
         )?;
+        // #855: the record's own dispatch budget is the final authority
+        // on how many verification commands a spec may carry; a
+        // declaration it can never fit would admit Work that fails
+        // every dispatch with `request.invalid`, so the selector-run
+        // boundary refuses it up front. An absent `worker_dispatch`
+        // has no v2 budget to fit.
+        if let Some(dispatch) = &self.worker_dispatch {
+            profile::check_verification_command_budget(
+                "installation selector",
+                &section.verification_argv,
+                &additional_verification_argv,
+                dispatch.budget.max_verification_commands,
+            )?;
+        }
         let mut excluded = BTreeSet::new();
         for entry in &section.excluded {
             let (repo, number) = entry.rsplit_once(':').ok_or_else(|| {

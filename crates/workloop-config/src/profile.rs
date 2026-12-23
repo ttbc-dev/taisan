@@ -1432,6 +1432,41 @@ pub(crate) fn check_additional_verification_argv(
     Ok(validated)
 }
 
+/// The total verification command count a declaration produces on a
+/// spec: the primary `verification_argv` command (slot 0 when
+/// non-empty) plus each additional command. This is the count the
+/// Worker request's `budget.max_verification_commands` bound judges
+/// (`workloop-core` `WorkerRequestV2::validate`), not the protocol's
+/// per-member bounds above.
+pub fn verification_command_count(primary: &[String], additional: &[Vec<String>]) -> usize {
+    usize::from(!primary.is_empty()) + additional.len()
+}
+
+/// #855: refuse a verification-command declaration whose total
+/// (primary plus additional) exceeds the installation's dispatch
+/// budget. The Worker request bound (`request.invalid`) is the final
+/// authority, but a declaration the installation's own budget can
+/// never fit would admit Work that fails every dispatch — the
+/// refusal belongs at the configuration boundary, before any Work
+/// exists under the binding. `path` names the declaration; the error
+/// names both sides so the operator knows which knob to move.
+pub fn check_verification_command_budget(
+    path: &str,
+    primary: &[String],
+    additional: &[Vec<String>],
+    max_verification_commands: u64,
+) -> Result<(), String> {
+    let total = verification_command_count(primary, additional);
+    if total as u64 > max_verification_commands {
+        return Err(format!(
+            "{path}: verification_argv plus additional_verification_argv declares {total} \
+             commands, exceeding worker_dispatch.budget.max_verification_commands \
+             ({max_verification_commands}) — no spec under this binding could dispatch"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a `credential_ref`'s shape only — never its value. The
 /// three owner-approved providers are `env:`, `file:` (absolute path;
 /// `~` is never expanded), and `command:`. Refusals name the role and
