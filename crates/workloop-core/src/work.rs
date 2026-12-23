@@ -9553,6 +9553,13 @@ pub enum VerificationRecordOutcome {
 /// unconstrained — those are different slots. Returns the row that
 /// stands in the slot afterwards (the inserted row, or the recorded
 /// row the write preserved/deduplicated against).
+///
+/// Terminal means a verdict (`Pass`/`Fail`) — the only outcomes that
+/// assert something about the artifact (#854: the typed exit classes
+/// `Insufficient`/`InfrastructureError` are non-verdicts, so they are
+/// non-terminal here; after the operator repairs the verifier's
+/// input or infrastructure, the re-run's verdict legitimately
+/// supersedes the typed row under the same binding).
 pub fn record_verification_result(
     store: &impl Store,
     mut result: crate::domain::VerificationResult,
@@ -9587,14 +9594,17 @@ pub fn record_verification_result(
             // verdict under the same binding (#602 Stage D final, L1;
             // the remote `unavailable` path's `Inconclusive` marker
             // rows already read non-terminal here).
-            let recorded_terminal =
-                matches!(
-                    recorded.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) && !crate::domain::is_bound_marker(&recorded.environment_digest);
+            let recorded_terminal = recorded.result.is_terminal()
+                && !crate::domain::is_bound_marker(&recorded.environment_digest);
             if recorded_terminal && same_binding {
                 match result.result {
-                    VerificationOutcome::Inconclusive => {
+                    // A non-verdict delivery never dislodges a recorded
+                    // verdict: `Inconclusive` and the typed exit-contract
+                    // non-verdicts assert nothing about the artifact, so
+                    // the standing `Pass`/`Fail` is preserved.
+                    VerificationOutcome::Inconclusive
+                    | VerificationOutcome::Insufficient
+                    | VerificationOutcome::InfrastructureError => {
                         return Ok((VerificationRecordOutcome::Preserved, recorded));
                     }
                     outcome if outcome == recorded.result => {
@@ -9893,6 +9903,13 @@ enum RequirementLifecycle {
     /// Environment or custody repair is owed before verification can
     /// run — the `invariant_verification_unavailable` repair class.
     Unavailable,
+    /// The verifier reported its own input/target was insufficient
+    /// (typed exit contract exit 2) — a repair-owed class distinct
+    /// from a violation and from unproven exhaustion.
+    Insufficient,
+    /// The verifier reported its verification infrastructure failed
+    /// (typed exit contract exit 3) — repair-owed, never a violation.
+    InfrastructureError,
     /// Two terminal verdicts under one binding contradict — the
     /// `invariant_verification_conflict` repair class (#602 Stage C,
     /// M11): contested evidence is never proof in either direction.
@@ -9912,9 +9929,11 @@ fn repair_rank(class: RequirementLifecycle) -> u8 {
     match class {
         RequirementLifecycle::Contested => 0,
         RequirementLifecycle::Unavailable => 1,
-        RequirementLifecycle::Unsupported => 2,
-        RequirementLifecycle::Unproven => 3,
-        RequirementLifecycle::Pending => 4,
+        RequirementLifecycle::InfrastructureError => 2,
+        RequirementLifecycle::Insufficient => 3,
+        RequirementLifecycle::Unsupported => 4,
+        RequirementLifecycle::Unproven => 5,
+        RequirementLifecycle::Pending => 6,
     }
 }
 
@@ -9949,6 +9968,18 @@ fn mechanical_requirement_lifecycle(
             && crate::domain::is_conflict_bound_marker(&r.environment_digest)
         {
             return RequirementLifecycle::Contested;
+        }
+        // A recorded typed exit-contract non-verdict under this
+        // binding is repair-owed now — never pending until attempt
+        // exhaustion (#854). The row itself is not final: the drives
+        // re-run the slot, so once the operator repairs, a fresh
+        // verdict under the same binding supersedes it (a recorded
+        // verdict still stands over an incoming non-verdict).
+        if let Some(r) = newest_result_for(results, requirement, argv, &artifact.produced)
+            && r.result.is_typed_non_verdict()
+            && !is_bound_marker(&r.environment_digest)
+        {
+            return requirement_row_lifecycle(r, argv, artifact);
         }
         let mut attempts: Vec<&VerificationRunRecord> = runs.iter().collect();
         attempts.sort_by_key(|r| r.updated_seq);
@@ -10037,6 +10068,17 @@ fn requirement_row_lifecycle(
         // failure) — no environment ever resolved: repair owed.
         return RequirementLifecycle::Unavailable;
     }
+    // Typed exit-contract non-verdicts (#854): the command ran under
+    // a resolved environment and explicitly reported its own input or
+    // infrastructure failure — repair owed, distinct from a violation
+    // and from the honest unproven of an exhausted conclusive run.
+    match r.result {
+        VerificationOutcome::Insufficient => return RequirementLifecycle::Insufficient,
+        VerificationOutcome::InfrastructureError => {
+            return RequirementLifecycle::InfrastructureError;
+        }
+        _ => {}
+    }
     // A concluded row under a resolved environment: the command ran
     // and could not prove — honest unproven.
     RequirementLifecycle::Unproven
@@ -10078,16 +10120,16 @@ fn verification_evidence_pending(tx: &dyn ReadView, work: &Work) -> Result<bool,
         let requirement = format!("verification_argv[{index}]");
         // A verdict under a resolved environment — or a contested
         // slot — is evidence the run owes nothing further (#602
-        // Stage C, M11). A bound-marker row carries no proof
+        // Stage C, M11). A typed non-verdict row is repair-owed (its
+        // lifecycle class is not `Pending`), so it holds no unproven
+        // terminal either. A bound-marker row carries no proof
         // authority even when its outcome field reads a verdict
         // (D-7): it falls through to the lifecycle, which reads the
         // live run behind it.
         if newest_result_for(&results, &requirement, argv, &artifact.produced).is_some_and(|r| {
             crate::domain::is_conflict_bound_marker(&r.environment_digest)
-                || (matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) && !is_bound_marker(&r.environment_digest))
+                || ((r.result.is_terminal() || r.result.is_typed_non_verdict())
+                    && !is_bound_marker(&r.environment_digest))
         }) {
             continue;
         }
@@ -10650,6 +10692,38 @@ fn mechanical_lane_settle(
                     &format!(
                         "bound item {item_id}'s verification is unavailable: \
                          environment or custody repair required"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+            }
+            // The verifier reported insufficient verification input or
+            // target (typed exit contract exit 2) — repair-owed, never
+            // an invariant violation or an unproven exhaustion.
+            RequirementLifecycle::Insufficient => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "invariant_verification_insufficient",
+                    &format!(
+                        "bound item {item_id}'s verifier reported insufficient \
+                         verification input or target"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+            }
+            // The verifier reported its own infrastructure failure
+            // (typed exit contract exit 3) — repair-owed, never a
+            // certified negative for a check that could not judge.
+            RequirementLifecycle::InfrastructureError => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "invariant_verification_infrastructure_error",
+                    &format!(
+                        "bound item {item_id}'s verification infrastructure \
+                         reported a failure (no invariant verdict)"
                     ),
                     vec![RepairPrerequisite::OperatorDecision],
                     now_unix_seconds,
@@ -12603,11 +12677,7 @@ fn unjudged_conclusive_evidence(
         .max()
         .unwrap_or(0);
     Ok(results.iter().any(|r| {
-        matches!(
-            r.result,
-            VerificationOutcome::Pass | VerificationOutcome::Fail
-        ) && !bound.contains(r.id.as_str())
-            && r.recorded_seq > bound_newest
+        r.result.is_terminal() && !bound.contains(r.id.as_str()) && r.recorded_seq > bound_newest
     }))
 }
 

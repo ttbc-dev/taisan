@@ -1704,7 +1704,14 @@ fn emit_verification(
     let state = match result.result {
         VerificationOutcome::Pass => State::Passed,
         VerificationOutcome::Fail => State::Failed,
-        VerificationOutcome::Inconclusive => State::Unknown,
+        // The frozen rui-evidence/1 State vocabulary has no separate
+        // class for an inconclusive/insufficient/infrastructure
+        // verifier outcome: none is a passed verdict or a violation,
+        // so all render `Unknown`; the durable VerificationResult row
+        // keeps the distinct outcome.
+        VerificationOutcome::Inconclusive
+        | VerificationOutcome::Insufficient
+        | VerificationOutcome::InfrastructureError => State::Unknown,
     };
     let Some(work_id) = rep.handoff_work(&result.artifact_id) else {
         // The tested artifact names no recorded handoff: the Work a

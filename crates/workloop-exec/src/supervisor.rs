@@ -2714,10 +2714,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
             if recorded.get(&requirement).is_some_and(|r| {
                 r.argv == *argv
                     && r.produced == produced
-                    && (matches!(
-                        r.result,
-                        VerificationOutcome::Pass | VerificationOutcome::Fail
-                    ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+                    && (r.result.is_terminal()
+                        || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
             }) {
                 continue;
             }

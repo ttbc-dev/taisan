@@ -738,7 +738,8 @@ pub struct FailedEvidenceBody {
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`fail`, `inconclusive`, ...).
+    /// The recorded outcome token (`fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`, ...).
     pub result: String,
     /// The bounded captured output tail, verbatim.
     pub output: String,
@@ -797,7 +798,8 @@ pub struct VerificationEvidenceBody {
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`pass`, `fail`, `inconclusive`).
+    /// The recorded outcome token (`pass`, `fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`; #854).
     pub result: String,
     /// A bounded tail of the recorded output — the captured tail is
     /// itself bounded, and the end is where a run's verdict summary

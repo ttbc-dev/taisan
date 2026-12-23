@@ -8082,6 +8082,106 @@ fn a_real_relay_listen_failure_records_unavailable_not_fail() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #854: the endpoint verifier obeys the typed exit-code contract
+/// opt-in, strips the reserved marker before executing, and records
+/// exit 2/3 as distinct non-verdict outcomes while legacy argv keeps
+/// every nonzero exit as `fail`.
+#[test]
+fn a_typed_exit_contract_marker_is_stripped_and_exit_2_3_record_distinct_outcomes() {
+    use workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN;
+    use workloop_core::executor::{
+        HandoffRepository, VERIFY_TASK_V1_FORMAT, VerifyBounds, VerifyResultV1,
+        VerifyTaskEnvironment, VerifyTaskV1,
+    };
+    use workloop_executor::verify_run::{self, VerifyRun};
+
+    let dir = test_dir("typed-exit-contract");
+    let workspace = dir.join("workspace");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let typed = |code: &str| {
+        vec![
+            VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("exit {code}"),
+        ]
+    };
+    let declared = vec![
+        typed("0"),
+        typed("1"),
+        typed("2"),
+        typed("3"),
+        typed("4"),
+        vec!["sh".to_string(), "-c".to_string(), "exit 2".to_string()],
+    ];
+    let task = VerifyTaskV1 {
+        format_version: VERIFY_TASK_V1_FORMAT.into(),
+        verification_id: "verify/inv-t/patch".into(),
+        artifact_id: "inv-t/patch".into(),
+        repository: HandoffRepository {
+            host: "local".into(),
+            repository: "inv-t/patch".into(),
+        },
+        base_commit: "a".repeat(40),
+        produced_commit: "b".repeat(40),
+        argv: declared.clone(),
+        environment: VerifyTaskEnvironment {
+            profile_id: PROFILE.into(),
+            egress_hosts: vec![],
+            writable_paths: vec![],
+        },
+        bounds: VerifyBounds {
+            per_command_timeout_ms: 30_000,
+            output_cap_bytes: 64 * 1024,
+        },
+    };
+    let task_path = dir.join("task.json");
+    std::fs::write(&task_path, task.to_canonical_bytes().unwrap()).unwrap();
+    let params = VerifyRun {
+        task_path,
+        workspace,
+        out_dir: out_dir.clone(),
+        enforcement: "hygiene".into(),
+        toolchain: None,
+        caches: vec![],
+        egress_proxy: None,
+        sandbox: None,
+    };
+    assert_eq!(verify_run::run(&params), 0);
+    let bytes = std::fs::read(out_dir.join("verification.json")).unwrap();
+    let result = VerifyResultV1::parse(&bytes, 64).expect("the evidence validates");
+    assert_eq!(result.status, "complete");
+    assert_eq!(
+        result
+            .results
+            .iter()
+            .map(|r| r.outcome.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "pass",
+            "fail",
+            "insufficient",
+            "infrastructure_error",
+            "inconclusive",
+            "fail",
+        ]
+    );
+    assert_eq!(
+        result
+            .results
+            .iter()
+            .map(|r| r.argv.clone())
+            .collect::<Vec<_>>(),
+        declared,
+        "evidence carries the declared argv verbatim, marker included"
+    );
+    assert_eq!(result.results[2].exit_code, Some(2));
+    assert_eq!(result.results[3].exit_code, Some(3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #672 wire compat: a verify task serialized before the member
 /// existed — no `writable_paths` in `environment` — parses to the
 /// empty declaration and reproduces its original behavior verbatim;

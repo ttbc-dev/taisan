@@ -5,7 +5,9 @@
 //! a pipe, a process-group kill on timeout, and a bounded tail read
 //! back. Both sides derive the same honest evidence vocabulary —
 //! `Pass`/`Fail` from an exit code, `Inconclusive` for everything
-//! else; an invented exit code is never evidence.
+//! else; an invented exit code is never evidence. An argv that opts
+//! into the typed exit-code contract maps exit 2/3 to the distinct
+//! `Insufficient`/`InfrastructureError` classes instead of `Fail`.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
@@ -13,7 +15,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use workloop_core::domain::{VerificationOutcome, canonical_json, sha256_hex};
+use workloop_core::domain::{
+    VerificationExitContract, VerificationOutcome, canonical_json, sha256_hex,
+};
 use workloop_core::ports::WorkerEnv;
 
 use crate::spawn_retry::spawn_with_retry;
@@ -113,23 +117,40 @@ pub fn read_log_tail(log_path: &Path, output_cap: u64) -> String {
 /// The honest `(outcome, output)` a settled [`VerificationRun`]
 /// yields: `Pass`/`Fail` from a real exit code, `Inconclusive` for a
 /// signal kill, timeout, spawn failure, or typed refusal — each with
-/// the bounded captured tail as evidence.
+/// the bounded captured tail as evidence. Under the typed exit-code
+/// contract (#854), exit 2 is `Insufficient` and exit 3 is
+/// `InfrastructureError`; an exit outside the declared contract is
+/// `Inconclusive` rather than a fabricated `Fail`.
 pub fn settle_outcome(
     run: VerificationRun,
     captured: &str,
     timeout: Duration,
+    contract: VerificationExitContract,
 ) -> (VerificationOutcome, String) {
     match run {
-        VerificationRun::Finished(status) => (
-            match status.code() {
-                Some(0) => VerificationOutcome::Pass,
-                Some(_) => VerificationOutcome::Fail,
-                // A signal-killed runner is incomplete, never a
-                // fabricated exit code.
-                None => VerificationOutcome::Inconclusive,
-            },
-            captured.to_string(),
-        ),
+        VerificationRun::Finished(status) => match status.code() {
+            Some(0) => (VerificationOutcome::Pass, captured.to_string()),
+            Some(1) => (VerificationOutcome::Fail, captured.to_string()),
+            Some(2) if contract == VerificationExitContract::TypedV1 => {
+                (VerificationOutcome::Insufficient, captured.to_string())
+            }
+            Some(3) if contract == VerificationExitContract::TypedV1 => (
+                VerificationOutcome::InfrastructureError,
+                captured.to_string(),
+            ),
+            Some(_) if contract == VerificationExitContract::Legacy => {
+                (VerificationOutcome::Fail, captured.to_string())
+            }
+            Some(code) => (
+                VerificationOutcome::Inconclusive,
+                format!(
+                    "exit code {code} is outside the typed verification exit contract\n{captured}"
+                ),
+            ),
+            // A signal-killed runner is incomplete, never a
+            // fabricated exit code.
+            None => (VerificationOutcome::Inconclusive, captured.to_string()),
+        },
         VerificationRun::TimedOut => (
             VerificationOutcome::Inconclusive,
             format!("runner exceeded {}s\n{captured}", timeout.as_secs()),
@@ -258,8 +279,145 @@ fn collect_path_manifest(
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
 
     use super::*;
+    use workloop_core::domain::{
+        VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN, VerificationExitContract,
+        verification_outcome_contract,
+    };
+
+    fn exited(code: i32) -> VerificationRun {
+        VerificationRun::Finished(ExitStatus::from_raw(code << 8))
+    }
+
+    fn signaled(signal: i32) -> VerificationRun {
+        VerificationRun::Finished(ExitStatus::from_raw(signal))
+    }
+
+    #[test]
+    fn legacy_exit_contract_maps_every_nonzero_exit_to_fail() {
+        let captured = "out";
+        for code in [0, 1, 2, 3, 4, 127, 255] {
+            let (outcome, output) = settle_outcome(
+                exited(code),
+                captured,
+                Duration::from_secs(10),
+                VerificationExitContract::Legacy,
+            );
+            assert_eq!(
+                outcome,
+                if code == 0 {
+                    VerificationOutcome::Pass
+                } else {
+                    VerificationOutcome::Fail
+                },
+                "legacy exit {code}"
+            );
+            assert_eq!(output, captured);
+        }
+        // Signal, timeout, spawn failure, and typed refusal stay
+        // Inconclusive under the legacy contract too.
+        for run in [
+            signaled(9),
+            VerificationRun::TimedOut,
+            VerificationRun::SpawnFailed(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing",
+            )),
+            VerificationRun::Refused("refused".into()),
+        ] {
+            let (outcome, _) = settle_outcome(
+                run,
+                captured,
+                Duration::from_secs(10),
+                VerificationExitContract::Legacy,
+            );
+            assert_eq!(outcome, VerificationOutcome::Inconclusive);
+        }
+    }
+
+    #[test]
+    fn typed_exit_contract_maps_1_2_3_to_distinct_outcomes_and_strips_marker() {
+        let declared: Vec<String> = [
+            VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN,
+            "npm",
+            "run",
+            "verify:shadow-read-only",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (contract, exec) = verification_outcome_contract(&declared);
+        assert_eq!(contract, VerificationExitContract::TypedV1);
+        assert_eq!(exec, &declared[1..], "the marker is stripped before exec");
+
+        for (argv, expected) in [
+            (
+                vec!["npm".to_string(), "test".to_string()],
+                VerificationExitContract::Legacy,
+            ),
+            (
+                vec![
+                    "taisan-verify-exit-contract=v2".to_string(),
+                    "true".to_string(),
+                ],
+                VerificationExitContract::Legacy,
+            ),
+            (
+                vec![
+                    "true".to_string(),
+                    VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+                ],
+                VerificationExitContract::Legacy,
+            ),
+        ] {
+            let (contract, exec) = verification_outcome_contract(&argv);
+            assert_eq!(contract, expected, "{argv:?}");
+            assert_eq!(exec, &argv[..], "legacy argv runs verbatim");
+        }
+
+        let captured = "verifier output";
+        for (code, expected) in [
+            (0, VerificationOutcome::Pass),
+            (1, VerificationOutcome::Fail),
+            (2, VerificationOutcome::Insufficient),
+            (3, VerificationOutcome::InfrastructureError),
+            (4, VerificationOutcome::Inconclusive),
+            (255, VerificationOutcome::Inconclusive),
+        ] {
+            let (outcome, output) = settle_outcome(
+                exited(code),
+                captured,
+                Duration::from_secs(10),
+                VerificationExitContract::TypedV1,
+            );
+            assert_eq!(outcome, expected, "typed exit {code}");
+            if code <= 3 {
+                assert_eq!(output, captured);
+            } else {
+                assert!(output.contains("outside the typed verification exit contract"));
+            }
+        }
+        for run in [
+            signaled(9),
+            VerificationRun::TimedOut,
+            VerificationRun::SpawnFailed(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing",
+            )),
+            VerificationRun::Refused("refused".into()),
+        ] {
+            let (outcome, _) = settle_outcome(
+                run,
+                captured,
+                Duration::from_secs(10),
+                VerificationExitContract::TypedV1,
+            );
+            assert_eq!(outcome, VerificationOutcome::Inconclusive);
+        }
+    }
     use crate::spawn_retry::{ETXTBSY_RETRIES, ETXTBSY_RETRY_DELAY, hold_program_busy};
 
     /// #530: the runner's retry gate reads the runner's own wall

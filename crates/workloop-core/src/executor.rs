@@ -1538,6 +1538,17 @@ impl VerifyTaskV1 {
                     )));
                 }
             }
+            // The typed exit-code contract marker is an argv element
+            // the runner strips before execution — it is not a
+            // program on its own.
+            if argv.first().map(String::as_str)
+                == Some(crate::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN)
+                && argv.len() < 2
+            {
+                return Err(invalid(
+                    "typed exit-contract marker must be followed by the command".into(),
+                ));
+            }
         }
         if self.environment.profile_id.is_empty() {
             return Err(invalid("environment.profile_id is absent".into()));
@@ -1632,14 +1643,21 @@ pub struct VerifyCommandEvidence {
     /// The declared argv verbatim — bound-checked against the digest
     /// and the coordinator's own command set.
     pub argv: Vec<String>,
-    /// `pass` | `fail` | `inconclusive` | `unavailable` — the closed
-    /// outcome set. `unavailable` names an operational failure on the
-    /// endpoint: the machinery could not run the command (spawn
-    /// failure, typed pre-launch refusal, or relay-reported
-    /// infrastructure fault). It is honest non-evidence, never a
-    /// verdict — the collector records it under the typed
-    /// operational marker, and a forged `unavailable` can only
-    /// *downgrade* a slot, never fabricate a proof (#602 Stage C).
+    /// `pass` | `fail` | `inconclusive` | `insufficient` |
+    /// `infrastructure_error` | `unavailable` — the closed outcome
+    /// set. `insufficient`/`infrastructure_error` are the typed
+    /// exit-code contract classes (#854: exit 2/3 of a command that
+    /// opted in via the reserved leading argv element); they are
+    /// non-verdicts — never a violation and never proof — that hold
+    /// no finality over their binding, so a post-repair
+    /// re-verification's verdict supersedes them.
+    /// `unavailable` names an operational failure on the endpoint:
+    /// the machinery could not run the command (spawn failure, typed
+    /// pre-launch refusal, or relay-reported infrastructure fault). It
+    /// is honest non-evidence, never a verdict — the collector records
+    /// it under the typed operational marker, and a forged
+    /// `unavailable` can only *downgrade* a slot, never fabricate a
+    /// proof (#602 Stage C).
     pub outcome: String,
     /// Bounded refusal/timeout detail — never carries host content
     /// the command could not produce.
@@ -1773,7 +1791,12 @@ impl VerifyResultV1 {
             }
             if !matches!(
                 entry.outcome.as_str(),
-                "pass" | "fail" | "inconclusive" | "unavailable"
+                "pass"
+                    | "fail"
+                    | "inconclusive"
+                    | "insufficient"
+                    | "infrastructure_error"
+                    | "unavailable"
             ) {
                 return Err(invalid(format!(
                     "outcome {:?} is outside the closed set",
@@ -3660,5 +3683,99 @@ mod tests {
             S::Collected,
             S::Collecting
         ));
+    }
+
+    #[test]
+    fn verify_result_accepts_typed_exit_contract_outcomes_and_rejects_unknown() {
+        let argv = vec![vec![
+            crate::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "npm".to_string(),
+            "run".to_string(),
+            "verify:shadow-read-only".to_string(),
+        ]];
+        let command_set_digest = verify_command_set_digest(&argv).unwrap();
+        let environment = VerifyEnvironmentReport {
+            profile_id: "profile-1".into(),
+            enforcement: "hygiene".into(),
+            egress_hosts: vec![],
+            toolchain_digest: None,
+            cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
+        };
+        let environment_digest = verify_environment_digest(
+            &environment,
+            "inv-1/patch",
+            &"b".repeat(40),
+            &command_set_digest,
+            "verify/inv-1/patch",
+        )
+        .unwrap();
+        let evidence = |outcome: &str, exit_code: Option<i64>| VerifyCommandEvidence {
+            argv_digest: verify_argv_digest(&argv[0]).unwrap(),
+            argv: argv[0].clone(),
+            outcome: outcome.into(),
+            detail: String::new(),
+            exit_code,
+            signal: None,
+            elapsed_ms: 1,
+            output_bytes: 2,
+            output_digest: item_content_digest(b"ok"),
+            output_tail: "ok".into(),
+        };
+        for (outcome, exit_code) in [
+            ("insufficient", Some(2)),
+            ("infrastructure_error", Some(3)),
+            ("pass", Some(0)),
+            ("fail", Some(1)),
+        ] {
+            let results = vec![evidence(outcome, exit_code)];
+            let result = VerifyResultV1 {
+                format_version: VERIFY_RESULT_V1_FORMAT.into(),
+                verification_id: "verify/inv-1/patch".into(),
+                artifact_id: "inv-1/patch".into(),
+                repository: HandoffRepository {
+                    host: "local".into(),
+                    repository: "inv-1/patch".into(),
+                },
+                produced_commit: "b".repeat(40),
+                command_set_digest: command_set_digest.clone(),
+                environment: environment.clone(),
+                environment_digest: environment_digest.clone(),
+                status: "complete".into(),
+                refusal_reason: None,
+                result_set_digest: verify_result_set_digest(&results).unwrap(),
+                results,
+            };
+            let bytes = result.to_canonical_bytes().unwrap();
+            let parsed = VerifyResultV1::parse(&bytes, 64).unwrap();
+            assert_eq!(parsed.results[0].outcome, outcome);
+            assert_eq!(
+                parsed.results[0].argv[0],
+                crate::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN,
+                "the declared argv stays verbatim including the marker"
+            );
+        }
+        // An outcome outside the closed set is a parse refusal, never
+        // a silently coerced class.
+        let results = vec![evidence("insufficient_typo", Some(2))];
+        let result = VerifyResultV1 {
+            format_version: VERIFY_RESULT_V1_FORMAT.into(),
+            verification_id: "verify/inv-1/patch".into(),
+            artifact_id: "inv-1/patch".into(),
+            repository: HandoffRepository {
+                host: "local".into(),
+                repository: "inv-1/patch".into(),
+            },
+            produced_commit: "b".repeat(40),
+            command_set_digest,
+            environment,
+            environment_digest,
+            status: "complete".into(),
+            refusal_reason: None,
+            result_set_digest: verify_result_set_digest(&results).unwrap(),
+            results,
+        };
+        assert!(VerifyResultV1::parse(&result.to_canonical_bytes().unwrap(), 64).is_err());
     }
 }
