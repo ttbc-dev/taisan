@@ -98,8 +98,10 @@ after normalization:
 3. Otherwise cut at the last whitespace within the first 70 characters
    whose prefix trims to non-empty, else hard-cut at 70, trim trailing
    punctuation, and append `…`. When the first 70 characters are only
-   punctuation/whitespace, leading punctuation is skipped and the
-   remaining text is bounded to 70 characters.
+   punctuation/whitespace, leading punctuation is skipped and the same
+   rule is applied to the remaining text (cut at the last whitespace
+   within 70 characters or hard-cut at 70, and append `…` when that
+   remaining text still exceeds 70 characters).
 
 The derivation is deterministic for an identical spec, so the action
 payload and its `payload_digest` stay stable across re-mints; dedup,

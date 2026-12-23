@@ -11267,6 +11267,26 @@ fn trim_title_punctuation(s: &str) -> &str {
     s.trim_end_matches(|c: char| c.is_whitespace() || is_title_punctuation(c))
 }
 
+/// Bound an overlong title to `MAX_CHANGE_REQUEST_TITLE_CHARS`
+/// characters: cut at the last whitespace within the first 70 chars
+/// whose prefix survives punctuation trimming, else hard-cut at 70,
+/// and append `…`. Returns empty when the first 70 chars are only
+/// punctuation/whitespace.
+fn bound_overlong_title(s: &str) -> String {
+    let prefix: String = s.chars().take(MAX_CHANGE_REQUEST_TITLE_CHARS).collect();
+    if let Some(index) = prefix.rfind(char::is_whitespace) {
+        let word_cut = trim_title_punctuation(&prefix[..index]);
+        if !word_cut.is_empty() {
+            return format!("{word_cut}…");
+        }
+    }
+    let hard_cut = trim_title_punctuation(&prefix);
+    if !hard_cut.is_empty() {
+        return format!("{hard_cut}…");
+    }
+    String::new()
+}
+
 /// Derive the stage-2 change-request title from the work intent's
 /// first non-empty line (#702): collapse whitespace, trim trailing
 /// punctuation, and when longer than 70 chars cut at the last
@@ -11292,34 +11312,27 @@ fn change_request_title(intent: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() <= MAX_CHANGE_REQUEST_TITLE_CHARS {
+    if trimmed.chars().count() <= MAX_CHANGE_REQUEST_TITLE_CHARS {
         return trimmed;
     }
-    let prefix: String = chars[..MAX_CHANGE_REQUEST_TITLE_CHARS].iter().collect();
-    let word_cut = prefix
-        .rfind(char::is_whitespace)
-        .map(|index| trim_title_punctuation(&prefix[..index]))
-        .unwrap_or("");
-    if !word_cut.is_empty() {
-        return format!("{word_cut}…");
-    }
-    let hard_cut = trim_title_punctuation(&prefix);
-    if !hard_cut.is_empty() {
-        return format!("{hard_cut}…");
+    let bounded = bound_overlong_title(&trimmed);
+    if !bounded.is_empty() {
+        return bounded;
     }
     // Pathological: the first 70 chars are only punctuation/whitespace.
-    // Skip that run and bound the remaining meaningful text.
-    let start = trimmed
+    // Skip that run and apply the same length bound to the remaining
+    // text, including the ellipsis when the remainder still exceeds 70.
+    let Some((start, _)) = trimmed
         .char_indices()
         .find(|(_, c)| !c.is_whitespace() && !is_title_punctuation(*c))
-        .map(|(index, _)| index)
-        .unwrap_or(0);
-    let suffix: String = trimmed[start..]
-        .chars()
-        .take(MAX_CHANGE_REQUEST_TITLE_CHARS)
-        .collect();
-    trim_title_punctuation(&suffix).to_string()
+    else {
+        return String::new();
+    };
+    let remainder = &trimmed[start..];
+    if remainder.chars().count() <= MAX_CHANGE_REQUEST_TITLE_CHARS {
+        return trim_title_punctuation(remainder).to_string();
+    }
+    bound_overlong_title(remainder)
 }
 
 /// Characters stripped from a derived title's end (#702: no trailing
@@ -11370,25 +11383,22 @@ fn render_verification_line(argv: &[String]) -> String {
     if command.trim().is_empty() {
         return "- (empty command)".to_string();
     }
-    // Start from the full per-item budget and shrink only when the
-    // rendered span (whose fence length depends on the longest backtick
-    // run) overflows, so commands that fit are never truncated early.
-    let mut budget = MAX_BODY_ITEM_BYTES;
-    loop {
+    // Try the largest raw-command budget that renders a closed code
+    // span within the per-item cap. Shrinking the content shrinks the
+    // fence length too, so even a pathological backtick run converges to
+    // a valid span instead of dropping the command or its closing fence.
+    let ellipsis_bytes = '…'.len_utf8();
+    for budget in (ellipsis_bytes..=MAX_BODY_ITEM_BYTES).rev() {
         let (bounded, _) = truncate_body_bytes(&command, budget);
         let line = format!("- {}", markdown_code_span(&bounded));
         if line.len() <= MAX_BODY_ITEM_BYTES {
             return line;
         }
-        let excess = line.len() - MAX_BODY_ITEM_BYTES;
-        if budget <= excess + 2 {
-            // Pathological backtick runs: fall back to the shortest
-            // renderable span rather than looping forever.
-            let (bounded, _) = truncate_body_bytes(&command, 2);
-            return format!("- {}", markdown_code_span(&bounded));
-        }
-        budget -= excess + 1;
     }
+    // Budget `ellipsis_bytes` yields `…`, whose span always fits, so
+    // this is unreachable; keep a valid non-empty span defensively.
+    let first: String = command.chars().next().map(String::from).unwrap_or_default();
+    format!("- {}", markdown_code_span(&first))
 }
 
 /// Render a list section within `max_bytes`, deterministically omitting
@@ -15784,6 +15794,22 @@ mod lifecycle_tests {
             change_request_title(&format!("{}word", "!".repeat(70))),
             "word"
         );
+        // After skipping a pathological punctuation-only 70-char prefix,
+        // a remainder that still exceeds 70 chars uses the same
+        // word-boundary/hard-cut rule and appends `…`.
+        assert_eq!(
+            change_request_title(&format!("{}{}", "!".repeat(70), "a".repeat(80))),
+            format!("{}…", "a".repeat(70))
+        );
+        assert_eq!(
+            change_request_title(&format!(
+                "{}{} {}",
+                "!".repeat(70),
+                "a".repeat(50),
+                "b".repeat(40)
+            )),
+            format!("{}…", "a".repeat(50))
+        );
     }
 
     #[test]
@@ -15812,9 +15838,23 @@ mod lifecycle_tests {
         let backticks = "`".repeat(400);
         let fenced = render_verification_line(&[backticks]);
         assert!(fenced.len() <= MAX_BODY_ITEM_BYTES);
+        assert_ne!(fenced, "- ``", "empty command must not yield a broken span");
         let fence = fenced.trim_start_matches("- ");
         let opening: String = fence.chars().take_while(|c| *c == '`').collect();
-        assert!(fence.ends_with(&opening), "fence closes: {fenced}");
+        assert!(opening.len() >= 2, "fence opens: {fenced}");
+        assert!(
+            fence[opening.len()..].ends_with(&opening),
+            "fence closes: {fenced}"
+        );
+        let interior = &fence[opening.len()..fence.len() - opening.len()];
+        assert!(
+            !interior.trim().is_empty(),
+            "span keeps command content: {fenced}"
+        );
+        assert!(
+            interior.contains('…'),
+            "long command truncated explicitly: {fenced}"
+        );
         // A list that fits exactly renders whole with no omission note.
         let items: Vec<String> = (0..10)
             .map(|i| format!("- {i}-{}", "y".repeat(45)))
