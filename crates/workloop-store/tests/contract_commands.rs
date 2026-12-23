@@ -17617,6 +17617,201 @@ fn an_expired_claim_on_the_minted_ref_forfeits_to_the_republish() {
     );
 }
 
+/// The capability gate precedes every reservation mutation (#470): a
+/// republish mint refused for want of `push_ref` authorization records
+/// no intent and neither inserts a branch reservation nor retargets or
+/// deletes a held claim — a queued Execution parking on the Capability
+/// prerequisite never acquires a reservation it was never admitted for.
+/// A live foreign claim on the minted ref keeps its own priority: the
+/// mint holds as the dispatch recheck's `resource_conflict` deferral
+/// with nothing moved, capability or not.
+#[test]
+fn a_capability_refused_republish_mint_mutates_no_reservations() {
+    for (legacy_held, live_foreign) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let config = config();
+        let (w, e1) = accepted_with_execution(
+            &handle_command(&store, &config, &submit("cap-1"), NOW).unwrap(),
+        );
+        seed_change(&store, &w, "h1", NOW);
+        seal_review_digested(&store, &w, "h1", &["f1"]);
+        accepted(
+            &handle_command(
+                &store,
+                &config,
+                &judge_request(&store, "cap-2", &w, 2, "h1", FindingChoice::Fix),
+                NOW,
+            )
+            .unwrap(),
+        );
+        acknowledge_unpublished_produced(&store, &w, &e1, "cap-fix", "p2");
+
+        let legacy = WriteResource::Branch {
+            repository: repo(),
+            branch: format!("work/{}", w.0),
+        };
+        let minted = WriteResource::Branch {
+            repository: repo(),
+            branch: publish_ref(&store, &w),
+        };
+        let foreign = ReservationHolder::External {
+            actor_id: "manual".into(),
+        };
+        // The foreign claim on the minted ref: expired (forfeited) or
+        // live (a conflict that holds the mint), with or without a
+        // pre-namespace legacy hold.
+        if live_foreign {
+            apply_effects(
+                &store,
+                &[Effect::InsertReservation {
+                    reservation: ResourceReservation {
+                        resource_key: minted.key(),
+                        resource: minted.clone(),
+                        holder: foreign.clone(),
+                        expires_at_unix_seconds: Some(NOW + 3600),
+                    },
+                }],
+            );
+        }
+        if legacy_held {
+            // Pre-namespace in-flight state: the Execution holds the
+            // legacy claim while a dead push moved the mint to the
+            // namespaced ref, and an expired foreign claim sits on it.
+            let mut effects = vec![
+                Effect::InsertReservation {
+                    reservation: ResourceReservation {
+                        resource_key: legacy.key(),
+                        resource: legacy.clone(),
+                        holder: ReservationHolder::Execution {
+                            execution_id: e1.clone(),
+                        },
+                        expires_at_unix_seconds: None,
+                    },
+                },
+                Effect::InsertHostActionIntent {
+                    intent: HostActionIntent {
+                        action_id: "act-cap-push".into(),
+                        work_id: w.clone(),
+                        host: host(),
+                        repository: repo(),
+                        role: ActorRole::Publication,
+                        actor: publisher(),
+                        action: HostAction::PushRef {
+                            branch: format!("work/{}", w.0),
+                            produced: rev("p1"),
+                            expected_prior: None,
+                        },
+                        payload_digest: "test".into(),
+                        status: HostActionStatus::Failed {
+                            reason: "stale_head".into(),
+                        },
+                        authenticated_actor: None,
+                        effects: vec![],
+                        created_seq: 0,
+                    },
+                },
+            ];
+            if !live_foreign {
+                effects.push(Effect::InsertReservation {
+                    reservation: ResourceReservation {
+                        resource_key: minted.key(),
+                        resource: minted.clone(),
+                        holder: foreign.clone(),
+                        expires_at_unix_seconds: Some(NOW - 1),
+                    },
+                });
+            }
+            apply_effects(&store, &effects);
+        }
+
+        // No capability report authorizes push_ref on this host.
+        let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+        assert!(
+            admitted.is_none(),
+            "legacy_held={legacy_held} live_foreign={live_foreign}: the mint holds"
+        );
+        let execution = read_execution(&store, &e1);
+        if live_foreign {
+            assert_eq!(
+                execution.state,
+                ExecutionState::Queued,
+                "a live foreign claim defers the queued Execution"
+            );
+            assert!(
+                execution.repair_prerequisites.is_empty(),
+                "the conflict deferral parks on no capability prerequisite"
+            );
+            let deferrals = store.transact(|tx| tx.deferrals()).unwrap();
+            let deferral = deferrals
+                .iter()
+                .find(|d| d.execution_id == e1)
+                .expect("the blocked mint leaves a diagnostic");
+            assert_eq!(deferral.reason, "resource_conflict");
+        } else {
+            assert_eq!(execution.state, ExecutionState::Paused);
+            assert_eq!(
+                execution.repair_prerequisites,
+                vec![RepairPrerequisite::Capability {
+                    capability: HostCapability::PushRef,
+                }],
+                "the park names the capability prerequisite"
+            );
+        }
+
+        let (intents, reservations) = store
+            .transact(|tx| Ok((tx.action_intents()?, tx.reservations()?)))
+            .unwrap();
+        assert!(
+            !intents.iter().any(|i| matches!(
+                &i.action,
+                HostAction::PushRef { produced, .. } if produced.object == "p2"
+            )),
+            "legacy_held={legacy_held} live_foreign={live_foreign}: no push intent records"
+        );
+        if legacy_held {
+            assert!(
+                reservations.iter().any(|r| r.resource_key == legacy.key()
+                    && r.holder
+                        == ReservationHolder::Execution {
+                            execution_id: e1.clone()
+                        }),
+                "the refused mint does not delete or move the held legacy claim"
+            );
+            assert!(
+                reservations
+                    .iter()
+                    .any(|r| r.resource_key == minted.key() && r.holder == foreign),
+                "the refused mint leaves the foreign claim its owner's record"
+            );
+            assert!(
+                reservations.iter().all(|r| !(r.resource_key == minted.key()
+                    && r.holder
+                        == ReservationHolder::Execution {
+                            execution_id: e1.clone()
+                        })),
+                "no Execution claim lands on the minted ref"
+            );
+        } else if live_foreign {
+            assert!(
+                reservations.iter().all(|r| r.holder == foreign),
+                "the queued Execution holds no reservation over the live foreign claim: {reservations:?}"
+            );
+            assert!(
+                reservations
+                    .iter()
+                    .any(|r| r.resource_key == minted.key() && r.holder == foreign),
+                "the live foreign claim stays its owner's record"
+            );
+        } else {
+            assert!(
+                reservations.is_empty(),
+                "the queued Execution parks without acquiring any reservation: {reservations:?}"
+            );
+        }
+    }
+}
+
 // ---- #709: extend-budget — the recorded operator answer to automatic_time_exhausted ----
 
 fn extend_budget(

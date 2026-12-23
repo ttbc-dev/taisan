@@ -609,6 +609,40 @@ enum PublishClaim {
     Conflict(ResourceReservation),
 }
 
+/// The live reservation a different holder owns on `minted`, if any —
+/// read-only. The mint checks this before the capability gate so a
+/// capability-refused mint still reports a live foreign conflict as
+/// the queued deferral the dispatch recheck applies, while mutating
+/// nothing (#470). A claim this Execution itself holds is already-held,
+/// not a conflict; an expired claim forfeits exclusion under its own
+/// holder — the same forfeiture the dispatch recheck applies.
+fn minted_claim_conflict(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution: &Execution,
+    minted: &str,
+    now_unix_seconds: i64,
+) -> Result<Option<ResourceReservation>, StoreError> {
+    let resource = WriteResource::Branch {
+        repository: work.binding.repository.clone(),
+        branch: minted.to_string(),
+    };
+    Ok(match tx.reservation(&resource.key())? {
+        // A claim this Execution itself holds is already-held, not a
+        // conflict — the same rule the dispatch recheck applies.
+        Some(existing)
+            if matches!(
+                &existing.holder,
+                ReservationHolder::Execution { execution_id } if *execution_id == execution.id
+            ) =>
+        {
+            None
+        }
+        Some(existing) if !is_expired(&existing, now_unix_seconds) => Some(existing),
+        _ => None,
+    })
+}
+
 /// Move the Work's held publish-lane claim to `minted` when the mint
 /// has moved off it — all-or-nothing. A pre-namespace in-flight
 /// Execution holds the legacy `work/<work-id>` reservation in the
@@ -637,17 +671,17 @@ fn retarget_publish_reservation(
         repository: work.binding.repository.clone(),
         branch: minted.to_string(),
     };
+    if let Some(existing) = minted_claim_conflict(tx, work, execution, minted, now_unix_seconds)? {
+        return Ok(PublishClaim::Conflict(existing));
+    }
     match tx.reservation(&resource.key())? {
-        // A claim this Execution itself holds is already-held, not a
-        // conflict — the same rule the dispatch recheck applies.
+        // A claim this Execution itself holds is already-held — keep
+        // the row.
         Some(existing)
             if matches!(
                 &existing.holder,
                 ReservationHolder::Execution { execution_id } if *execution_id == execution.id
             ) => {}
-        Some(existing) if !is_expired(&existing, now_unix_seconds) => {
-            return Ok(PublishClaim::Conflict(existing));
-        }
         // An expired claim forfeits; remove it under its own holder
         // before ours records.
         Some(expired) => {
@@ -10787,9 +10821,11 @@ enum RepublishMint {
 /// stage-1 mechanics the publish chain drives: the branch is the
 /// adopted binding's source branch or `work/<install-id>/<id>` (#470),
 /// and the guard's expected prior is the freshest remote position
-/// observed for it. The mint records nothing when the capability gate
-/// refuses, and nothing — not even the claim retarget — when a live
-/// reservation the Execution does not own claims the minted ref.
+/// observed for it. The capability gate runs before any reservation
+/// mutation, so a refused mint records nothing and leaves every claim
+/// untouched (no insert, retarget, or delete); a live reservation the
+/// Execution does not own on the minted ref also holds the mint — no
+/// intent records and no held claim moves (#470).
 fn mint_republish_push(
     tx: &mut dyn TxView,
     work: &Work,
@@ -10799,6 +10835,20 @@ fn mint_republish_push(
     now_unix_seconds: i64,
 ) -> Result<RepublishMint, StoreError> {
     let branch = mint_publish_branch(&*tx, work, work_intents)?;
+    // A live foreign claim holds the mint as the queued deferral the
+    // dispatch recheck applies — checked read-only before the
+    // capability gate so the conflict priority is unchanged and no
+    // reservation moves on either refused path (#470).
+    if let Some(existing) = minted_claim_conflict(tx, work, execution, &branch, now_unix_seconds)? {
+        return Ok(RepublishMint::ClaimConflict(existing));
+    }
+    // The retarget accompanies the recorded republish intent, never a
+    // capability-refused mint: a queued Execution parking on the
+    // Capability prerequisite must not acquire (or move/delete) a
+    // reservation without an admitted intent (#470).
+    if !capability_held(tx, &work.binding.repository.host, &HostCapability::PushRef)? {
+        return Ok(RepublishMint::Unauthorized);
+    }
     if let PublishClaim::Conflict(existing) =
         retarget_publish_reservation(tx, work, execution, &branch, now_unix_seconds)?
     {
