@@ -12156,6 +12156,97 @@ fn seal_review_marked_for_target(
     .unwrap();
 }
 
+/// The durable v2 `CodeReview` body a real dispatch records for a
+/// Review Invocation — the proof `review_binds_target` reads to know
+/// which `(change, head, target_revision)` the review examined (#860).
+fn bind_review_request_body_for_target(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    request_id: &str,
+    review_invocation_id: &str,
+    head: &str,
+    target_revision: &str,
+) {
+    use workloop_core::worker_v2::*;
+    let repository = WireRepository {
+        host: "test-host".into(),
+        repository: "local-repo".into(),
+    };
+    let mut request = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: request_id.into(),
+        invocation_id: review_invocation_id.into(),
+        request_digest: String::new(),
+        store_id: "store".into(),
+        work_id: w.0.clone(),
+        execution_id: eid.0.clone(),
+        role: InvocationRole::Review,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: "0".repeat(40),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: "0".repeat(64),
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", w.0),
+            mount: "/workspace".into(),
+            read_only: true,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: NOW + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1_048_576,
+            max_log_bytes: 33_554_432,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Review,
+            protocol_versions: vec![
+                "taisan.worker.request/2".into(),
+                "taisan.worker.report/2".into(),
+            ],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::CodeReview {
+            target: DiffTarget {
+                change: change().change_request.as_str().to_string(),
+                base: "0".repeat(40),
+                head: head.to_string(),
+                diff_digest: "5".repeat(64),
+                target_revision: Some(target_revision.to_string()),
+            },
+            review_source: ReviewSourceRef {
+                source: "reviewer".into(),
+                bytes: 0,
+                digest: "6".repeat(64),
+                source_revision: "0".repeat(40),
+            },
+        },
+    };
+    request.request_digest = request.digest();
+    apply_effects(
+        store,
+        &[Effect::InsertWorkerRequestBody {
+            body: workloop_core::worker_v2::WorkerRequestBody {
+                request_id: request.request_id.clone(),
+                format_version: workloop_core::worker_v2::WORKER_REQUEST_V2_FORMAT.into(),
+                canonical_body: request.to_canonical_bytes(),
+                body_digest: request.digest(),
+            },
+        }],
+    );
+}
+
 /// #860: a target-branch-only move after a complete round with
 /// undispositioned findings does not leave the waiting Execution
 /// silently held — the old same-head round still reaches the human
@@ -12210,6 +12301,18 @@ fn waiting_execution_with_moved_target_gates_old_findings() {
         round_decisions(&store, &old_round).is_empty(),
         "undecidable findings record no machine disposition"
     );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the disposition gate must not mint a Review past the hold"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).review_rounds_used,
+        0,
+        "no review round is charged while the disposition gate holds"
+    );
 }
 
 /// #860: producer-decidable findings on the stale same-head round are
@@ -12242,6 +12345,18 @@ fn waiting_execution_auto_dispositions_moved_target_findings() {
         vec![RepairPrerequisite::AutomaticRequeue]
     );
     assert_eq!(e.next_role, Some(InvocationRole::Review));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the automatic finding gate holds before the due intent fires"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).review_rounds_used,
+        0,
+        "no review round is charged at pause time"
+    );
     let records = round_decisions(&store, &old_round);
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0].choice, FindingChoice::Fix);
@@ -12260,13 +12375,14 @@ fn waiting_execution_auto_dispositions_moved_target_findings() {
             Ok(())
         })
         .unwrap();
-    assert!(
-        store
-            .transact(|tx| tx.pending_requests())
-            .unwrap()
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending
             .iter()
-            .any(|r| r.role == InvocationRole::Review),
-        "the continuation mints a Review bound to the moved target"
+            .filter(|r| r.role == InvocationRole::Review)
+            .count(),
+        1,
+        "the continuation mints exactly one Review bound to the moved target: {pending:?}"
     );
 }
 
@@ -12322,6 +12438,102 @@ fn unchanged_target_does_not_mint_extra_review() {
             .is_empty(),
         "a complete current-target round mints no extra review"
     );
+}
+
+/// #860: reassessing the same moved target never mints a duplicate
+/// Review — neither while the first Review request is still pending nor
+/// once a Review Invocation bound to the current target exists.
+#[test]
+fn moved_target_reassessment_does_not_mint_duplicate_review() {
+    // Pending-request branch.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-d1"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config(), &work_id, &moved_target("h1", "r1"), &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    let first_request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the first Review request minted");
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "a pending Review request suppresses a duplicate mint: {pending:?}"
+    );
+    assert_eq!(pending[0].request_id, first_request.request_id);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.review_rounds_used, 1);
+    assert_eq!(e.state, ExecutionState::Waiting);
+
+    // Bound-Invocation branch.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-d2"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config(), &work_id, &moved_target("h1", "r1"), &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let request_id = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the first Review request minted")
+        .request_id;
+    apply_effects(
+        &store,
+        &[
+            Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-860".into()),
+                    request_id: request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &request_id,
+        "review-860",
+        "h1",
+        "r2",
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "a Review Invocation bound to the current target suppresses a duplicate mint"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.review_rounds_used, 1);
+    assert_eq!(e.state, ExecutionState::Waiting);
 }
 
 /// Regression (acceptance): a `ChangeOpened` receipt for a different

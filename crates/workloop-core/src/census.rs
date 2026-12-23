@@ -717,45 +717,104 @@ pub fn anomaly_census(
         // unsatisfied on the current target and which has no live arm
         // to mint a fresh round is the target-move wedge. Reading is
         // bounded to waiting Executions; the census stays read-only.
+        // Every read failure is reported as `UnreadableRecord` and the
+        // Work/Execution wedge check is skipped — a corrupt row must
+        // never abort the whole census.
         if let (Some(executions), Some(rounds)) = (&scan.executions, &scan.rounds) {
             let waiting: Vec<&Execution> = executions
                 .iter()
                 .filter(|e| !e.state.is_terminal() && e.state == ExecutionState::Waiting)
                 .collect();
-            if !waiting.is_empty()
-                && tx
-                    .spec(&scan.work.id, Some(scan.work.approved_spec))?
-                    .is_some_and(|spec| spec.payload.lanes.code_review)
-                && let Some(target) = crate::work::current_target(tx, &scan.work.id)?
-                && !crate::work::review_lane_satisfied(tx, &scan.work.id, &target)?
-            {
-                for e in waiting {
-                    let unresolved = tx
-                        .invocations_for_execution(&e.id)?
-                        .iter()
-                        .any(|i| i.state.is_unresolved_writer());
-                    if unresolved {
+            if !waiting.is_empty() {
+                let spec = match tx.spec(&scan.work.id, Some(scan.work.approved_spec)) {
+                    Ok(spec) => spec,
+                    Err(e) => {
+                        judgment_items.push(JudgmentWaitItem::UnreadableRecord {
+                            work_id: Some(work_id.clone()),
+                            record: "specs".into(),
+                            detail: e.to_string(),
+                        });
                         continue;
                     }
-                    if live_arm_present(tx, &scan.work.id, &target.change)? {
+                };
+                if spec.is_some_and(|spec| spec.payload.lanes.code_review) {
+                    let target = match crate::work::current_target(tx, &scan.work.id) {
+                        Ok(target) => target,
+                        Err(e) => {
+                            judgment_items.push(JudgmentWaitItem::UnreadableRecord {
+                                work_id: Some(work_id.clone()),
+                                record: "observations".into(),
+                                detail: e.to_string(),
+                            });
+                            continue;
+                        }
+                    };
+                    let Some(target) = target else {
+                        continue;
+                    };
+                    let satisfied =
+                        match crate::work::review_lane_satisfied(tx, &scan.work.id, &target) {
+                            Ok(satisfied) => satisfied,
+                            Err(e) => {
+                                judgment_items.push(JudgmentWaitItem::UnreadableRecord {
+                                    work_id: Some(work_id.clone()),
+                                    record: "finding_occurrences".into(),
+                                    detail: e.to_string(),
+                                });
+                                continue;
+                            }
+                        };
+                    if satisfied {
                         continue;
                     }
-                    let sealed_round_id = rounds
-                        .iter()
-                        .rev()
-                        .find(|rs| {
-                            rs.round.target.change == target.change
-                                && rs.round.target.head == target.head
-                                && rs.round.completeness == "complete"
-                        })
-                        .map(|rs| rs.round.id.clone());
-                    judgment_items.push(JudgmentWaitItem::ReviewLaneWedge {
-                        work_id: work_id.clone(),
-                        execution_id: e.id.clone(),
-                        head: target.head.clone(),
-                        target_revision: target.target_revision.clone(),
-                        sealed_round_id,
-                    });
+                    for e in waiting {
+                        let unresolved = match tx.invocations_for_execution(&e.id) {
+                            Ok(invocations) => {
+                                invocations.iter().any(|i| i.state.is_unresolved_writer())
+                            }
+                            Err(err) => {
+                                judgment_items.push(JudgmentWaitItem::UnreadableRecord {
+                                    work_id: Some(work_id.clone()),
+                                    record: "invocations".into(),
+                                    detail: format!("execution {}: {err}", e.id.0),
+                                });
+                                continue;
+                            }
+                        };
+                        if unresolved {
+                            continue;
+                        }
+                        let live_arm = match live_arm_present(tx, &scan.work.id, &target.change) {
+                            Ok(live) => live,
+                            Err(e) => {
+                                judgment_items.push(JudgmentWaitItem::UnreadableRecord {
+                                    work_id: Some(work_id.clone()),
+                                    record: "review_arms".into(),
+                                    detail: e.to_string(),
+                                });
+                                continue;
+                            }
+                        };
+                        if live_arm {
+                            continue;
+                        }
+                        let sealed_round_id = rounds
+                            .iter()
+                            .rev()
+                            .find(|rs| {
+                                rs.round.target.change == target.change
+                                    && rs.round.target.head == target.head
+                                    && rs.round.completeness == "complete"
+                            })
+                            .map(|rs| rs.round.id.clone());
+                        judgment_items.push(JudgmentWaitItem::ReviewLaneWedge {
+                            work_id: work_id.clone(),
+                            execution_id: e.id.clone(),
+                            head: target.head.clone(),
+                            target_revision: target.target_revision.clone(),
+                            sealed_round_id,
+                        });
+                    }
                 }
             }
         }

@@ -13191,8 +13191,17 @@ fn assess_completion(
             .spec(&work.id, Some(work.approved_spec))?
             .is_some_and(|spec| spec.payload.lanes.code_review)
         && latest_round_for_target(tx, &work.id, &target)?.is_none()
-        && latest_complete_round_for_moved_target(tx, &work.id, &target)?.is_some()
+        && let Some(moved_round) = latest_complete_round_for_moved_target(tx, &work.id, &target)?
     {
+        // The caller above already ran the moved-target disposition gate;
+        // if any undispositioned occurrence is still owed (for example a
+        // future reordering of this pass), never mint past it — the
+        // disposition gate (or census) owns the state instead.
+        let disposition_owed = !tx.occurrences(&moved_round.id)?.is_empty()
+            && tx.judgment_for_round(&moved_round.id)?.is_none();
+        if disposition_owed {
+            return Ok(());
+        }
         let mut already_bound = tx
             .pending_requests()?
             .iter()
