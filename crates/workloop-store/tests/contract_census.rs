@@ -1009,6 +1009,61 @@ fn outbox_holds_reports_held_intents_with_kind_and_age() {
     assert_eq!(section.context.as_ref().unwrap()["holds_total"], 2);
 }
 
+/// #860: a waiting Execution whose enabled review lane has no round for
+/// the current target after a target-branch-only move, with no live
+/// arm, surfaces as a review-lane wedge in the read-only census.
+#[test]
+fn waiting_review_lane_wedge_surfaces_in_judgment_waits() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "w860");
+    open_change(&store, &work_id, "sha-a", NOW);
+    seal_review(&store, &work_id, "sha-a", &[], Some(&eid), NOW);
+    let round_id = store
+        .transact(|tx| Ok(tx.latest_round(&work_id)?.expect("round").id))
+        .unwrap();
+    // The target branch advances under an unchanged head: the sealed
+    // round now binds the stale target revision.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: "main".into(),
+                state: BranchState::At {
+                    revision: rev("main-2"),
+                },
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    record_done_invocation(&store, &eid);
+    set_waiting(&store, &eid, WaitingReason::Ci);
+
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge {
+                work_id: w,
+                execution_id,
+                head,
+                sealed_round_id,
+                ..
+            } if *w == work_id
+                && *execution_id == eid
+                && head.object == "sha-a"
+                && sealed_round_id.as_deref() == Some(round_id.as_str())
+        )),
+        "the waiting review-lane wedge must surface: {c:?}"
+    );
+}
+
 #[test]
 fn source_gate_holds_and_human_judgment_waits_surface() {
     let store = SqliteStore::in_memory(2).unwrap();

@@ -40,7 +40,9 @@ use crate::domain::{
     EventSequence, Execution, ExecutionId, ExecutionState, FindingOccurrence, ReviewRound,
     RoundJudgment, WaitingReason, Work, WorkId,
 };
-use crate::identity::{HostInstanceId, RepositoryRef, SourceGate};
+use crate::identity::{
+    ChangeRequestRef, CommitRevision, HostInstanceId, RepositoryRef, SourceGate,
+};
 use crate::store::{CommandRecord, OutboxHoldKind, ReadView, StoreError};
 
 /// Census bounds. Every detector is individually capped; `truncated`
@@ -158,6 +160,18 @@ pub enum JudgmentWaitItem {
         /// can no longer receive a judgment — permanently uncovered,
         /// not awaiting a decision.
         superseded: bool,
+    },
+    /// A `waiting` Execution whose enabled review lane is unsatisfied
+    /// for the current diff target while no live review arm can mint a
+    /// fresh round — the #860 target-move wedge. `sealed_round_id` names
+    /// the latest complete same-head round, when one exists (for a
+    /// target-branch-only move it binds an earlier target revision).
+    ReviewLaneWedge {
+        work_id: WorkId,
+        execution_id: ExecutionId,
+        head: CommitRevision,
+        target_revision: Option<CommitRevision>,
+        sealed_round_id: Option<String>,
     },
     /// A `paused` Execution whose `paused_judgment` Attention has no
     /// recorded acknowledgement — the wait is open and unseen.
@@ -440,6 +454,54 @@ fn classify_ownership(
     )
 }
 
+/// Whether any review arm for the Work or its bound change still holds
+/// a live dispatch vehicle: an open ledger row, or an `armed` row whose
+/// request/vehicle has not terminated. Terminal `armed` rows bound to
+/// older executions cover nothing and are the #860 wedge's signature.
+fn live_arm_present(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<bool, StoreError> {
+    let mut arms = tx.arms_for_work(work_id)?;
+    for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
+        if !arms.iter().any(|a| a.arm_id == arm.arm_id) {
+            arms.push(arm);
+        }
+    }
+    for arm in &arms {
+        if arm.state.is_open() {
+            return Ok(true);
+        }
+        if arm.state != crate::arm::ArmState::Armed {
+            continue;
+        }
+        if let Some(request_id) = &arm.armed_request_id {
+            if tx
+                .pending_requests()?
+                .iter()
+                .any(|r| &r.request_id == request_id)
+            {
+                return Ok(true);
+            }
+            if tx
+                .invocation_for_request(request_id)?
+                .is_some_and(|i| i.state.is_unresolved_writer())
+            {
+                return Ok(true);
+            }
+        }
+        if let Some(execution_id) = &arm.armed_execution_id
+            && tx
+                .execution(execution_id)?
+                .is_some_and(|e| !e.state.is_terminal())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Run the bounded read-only census inside the caller's transaction.
 /// `installation_host` is this installation's host identity — the
 /// ownership boundary for `proven`/`foreign` classification.
@@ -647,6 +709,52 @@ pub fn anomaly_census(
                         execution_id: e.id.clone(),
                         pause_reason: e.pause_reason.clone(),
                         paused_since_unix_seconds: e.paused_since_unix_seconds,
+                    });
+                }
+            }
+        }
+        // #860: a waiting Execution whose enabled review lane is
+        // unsatisfied on the current target and which has no live arm
+        // to mint a fresh round is the target-move wedge. Reading is
+        // bounded to waiting Executions; the census stays read-only.
+        if let (Some(executions), Some(rounds)) = (&scan.executions, &scan.rounds) {
+            let waiting: Vec<&Execution> = executions
+                .iter()
+                .filter(|e| !e.state.is_terminal() && e.state == ExecutionState::Waiting)
+                .collect();
+            if !waiting.is_empty()
+                && tx
+                    .spec(&scan.work.id, Some(scan.work.approved_spec))?
+                    .is_some_and(|spec| spec.payload.lanes.code_review)
+                && let Some(target) = crate::work::current_target(tx, &scan.work.id)?
+                && !crate::work::review_lane_satisfied(tx, &scan.work.id, &target)?
+            {
+                for e in waiting {
+                    let unresolved = tx
+                        .invocations_for_execution(&e.id)?
+                        .iter()
+                        .any(|i| i.state.is_unresolved_writer());
+                    if unresolved {
+                        continue;
+                    }
+                    if live_arm_present(tx, &scan.work.id, &target.change)? {
+                        continue;
+                    }
+                    let sealed_round_id = rounds
+                        .iter()
+                        .rev()
+                        .find(|rs| {
+                            rs.round.target.change == target.change
+                                && rs.round.target.head == target.head
+                                && rs.round.completeness == "complete"
+                        })
+                        .map(|rs| rs.round.id.clone());
+                    judgment_items.push(JudgmentWaitItem::ReviewLaneWedge {
+                        work_id: work_id.clone(),
+                        execution_id: e.id.clone(),
+                        head: target.head.clone(),
+                        target_revision: target.target_revision.clone(),
+                        sealed_round_id,
                     });
                 }
             }

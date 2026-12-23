@@ -1158,6 +1158,25 @@ pub fn latest_round_for_target(
         .rfind(|r| &r.target == target))
 }
 
+/// The latest complete sealed round for the same change and head under a
+/// different target revision — the target-branch-only move case (#860).
+/// A target move invalidates the prior review by design; the stalled
+/// round is still the same-head evidence whose undispositioned findings
+/// must reach the disposition gate and whose clean reseal owes a fresh
+/// review bound to the current target.
+pub(crate) fn latest_complete_round_for_moved_target(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    target: &DiffTarget,
+) -> Result<Option<ReviewRound>, StoreError> {
+    Ok(tx.rounds_for_work(work_id)?.into_iter().rev().find(|r| {
+        r.target.change == target.change
+            && r.target.head == target.head
+            && r.target != *target
+            && r.completeness == "complete"
+    }))
+}
+
 type Verdict = Result<(CommandDecision, Vec<Effect>), StoreError>;
 
 fn decide(
@@ -12114,7 +12133,7 @@ fn review_limit_exceeded(
 /// The review lane's completion rule for one target: the current
 /// sealed complete round has zero occurrences, or every occurrence
 /// is dispositioned accept/dismiss in a judgment on that round.
-fn review_lane_satisfied(
+pub(crate) fn review_lane_satisfied(
     tx: &dyn ReadView,
     work_id: &WorkId,
     target: &DiffTarget,
@@ -12929,9 +12948,17 @@ fn pause_for_undispositioned_findings(
     execution: &Execution,
     now_unix_seconds: i64,
 ) -> Result<bool, StoreError> {
-    if let Some(target) = current_target(tx, &execution.work_id)?
-        && let Some(round) = latest_round_for_target(tx, &execution.work_id, &target)?
-        && round.completeness == "complete"
+    let Some(target) = current_target(tx, &execution.work_id)? else {
+        return Ok(false);
+    };
+    let (round, moved_target) = match latest_round_for_target(tx, &execution.work_id, &target)? {
+        Some(round) => (round, false),
+        None => match latest_complete_round_for_moved_target(tx, &execution.work_id, &target)? {
+            Some(round) => (round, true),
+            None => return Ok(false),
+        },
+    };
+    if round.completeness == "complete"
         && !tx.occurrences(&round.id)?.is_empty()
         && tx.judgment_for_round(&round.id)?.is_none()
     {
@@ -12975,7 +13002,60 @@ fn pause_for_undispositioned_findings(
         // the consuming transaction — the window where a `judge`
         // submission can still merge or override the recorded rows.
         // Any occurrence left undecided keeps the human gate.
-        if occurrences.iter().all(|o| decided.contains(&o.id)) {
+        let all_decided = occurrences.iter().all(|o| decided.contains(&o.id));
+        if moved_target {
+            // #860: the old round is stale for the current target, so
+            // its finding decisions cannot materialize a judgment the
+            // moved target consumes. The pause still records the
+            // dispositions (or surfaces the undecided set) and sends
+            // the continuation into a fresh Review for the current
+            // target, never into a Fix over stale review evidence.
+            let old_revision = round
+                .target
+                .target_revision
+                .as_ref()
+                .map(|r| r.object.as_str())
+                .unwrap_or("unrecorded");
+            let current_revision = target
+                .target_revision
+                .as_ref()
+                .map(|r| r.object.as_str())
+                .unwrap_or("unrecorded");
+            let (detail, prerequisite) = if all_decided {
+                (
+                    format!(
+                        "review_target_moved: sealed round {} on target revision {} was stale \
+                         after the target moved to {}; every occurrence carries the producer's \
+                         decidability mark and was auto-dispositioned — a fresh review for the \
+                         current target follows",
+                        round.id, old_revision, current_revision
+                    ),
+                    RepairPrerequisite::AutomaticRequeue,
+                )
+            } else {
+                (
+                    format!(
+                        "review_target_moved: sealed round {} on target revision {} is stale \
+                         after the target moved to {} and still carries undispositioned findings; \
+                         findings require human disposition before a fresh review",
+                        round.id, old_revision, current_revision
+                    ),
+                    RepairPrerequisite::OperatorDecision,
+                )
+            };
+            pause_for_repair_continuation(
+                tx,
+                execution,
+                "review_target_moved",
+                &detail,
+                vec![prerequisite],
+                Some(RepairContinuation {
+                    role: Some(InvocationRole::Review),
+                    decision_signature: None,
+                }),
+                now_unix_seconds,
+            )?;
+        } else if all_decided {
             pause_for_repair(
                 tx,
                 execution,
@@ -13098,6 +13178,44 @@ fn assess_completion(
         .ok_or_else(|| StoreError::Internal {
             detail: "execution without work".into(),
         })?;
+    // #860: a target-branch-only move leaves the same head covered only
+    // by a sealed round bound to the old target revision. When the
+    // enabled review lane has no current-target round and no
+    // undispositioned findings held the gate above, re-enter the review
+    // lane for the current target through the ordinary admission seam
+    // instead of holding the waiting Execution forever. A Review already
+    // bound to the current target (or a pending Review request) owns the
+    // obligation — never mint a duplicate.
+    if let Some(target) = current_target(tx, &work.id)?
+        && tx
+            .spec(&work.id, Some(work.approved_spec))?
+            .is_some_and(|spec| spec.payload.lanes.code_review)
+        && latest_round_for_target(tx, &work.id, &target)?.is_none()
+        && latest_complete_round_for_moved_target(tx, &work.id, &target)?.is_some()
+    {
+        let mut already_bound = tx
+            .pending_requests()?
+            .iter()
+            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
+        if !already_bound {
+            for i in &invocations {
+                if i.role == InvocationRole::Review && review_binds_target(tx, i, &target)? {
+                    already_bound = true;
+                    break;
+                }
+            }
+        }
+        if !already_bound {
+            admit_queued_role(
+                tx,
+                config,
+                &execution.id,
+                InvocationRole::Review,
+                now_unix_seconds,
+            )?;
+            return Ok(());
+        }
+    }
     // An adopted Work has no producing writer of its own: one the
     // `adopt` Command admitted converges externally produced heads —
     // the convergence evidence below, not a producing Invocation,

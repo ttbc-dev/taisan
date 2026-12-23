@@ -12081,6 +12081,249 @@ fn target_branch_move_stales_the_sealed_round() {
     );
 }
 
+/// Emit a target-branch revision observation through the ordinary
+/// ingest path so `current_target` and the assessment pass observe the
+/// move together.
+fn emit_branch_state(store: &SqliteStore, work_id: &WorkId, revision: &str, at: i64) {
+    workloop_core::work::handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: "main".into(),
+                state: BranchState::At {
+                    revision: rev(revision),
+                },
+            },
+            observed_unix_seconds: at,
+        },
+        at,
+    )
+    .unwrap();
+}
+
+fn moved_target(head: &str, target_revision: &str) -> DiffTarget {
+    DiffTarget {
+        change: change(),
+        head: rev(head),
+        base: None,
+        target_revision: Some(rev(target_revision)),
+    }
+}
+
+/// Seal a complete round with producer decidability marks over an
+/// explicit diff target (the #860 moved-target fixtures need an
+/// explicit `target_revision`).
+fn seal_review_marked_for_target(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    target: &DiffTarget,
+    occurrences: &[(&str, Option<FindingDecidability>)],
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target.clone(),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: occurrences
+                    .iter()
+                    .map(|(key, disposition)| OccurrenceInput {
+                        source_key: (*key).into(),
+                        content_digest: None,
+                        severity: None,
+                        position: None,
+                        thread_id: None,
+                        summary: None,
+                        disposition: *disposition,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// #860: a target-branch-only move after a complete round with
+/// undispositioned findings does not leave the waiting Execution
+/// silently held — the old same-head round still reaches the human
+/// disposition gate with the move named, and its continuation is a
+/// fresh Review for the current target.
+#[test]
+fn waiting_execution_with_moved_target_gates_old_findings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-f"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    let old_target = moved_target("h1", "r1");
+    seal_review_for_target(&store, &config(), &work_id, &old_target, &["f1"]);
+    let old_round = latest_round_id(&store, &work_id);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "unmarked findings keep the human gate after the target moves"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "the moved-target continuation is a fresh review, not a stale-evidence writer"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("review_target_moved")),
+        "the operator gate names the target move: {:?}",
+        e.pause_reason
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains(&old_round)
+        }),
+        "the recorded decision names the stale round: {decisions:?}"
+    );
+    assert!(
+        round_decisions(&store, &old_round).is_empty(),
+        "undecidable findings record no machine disposition"
+    );
+}
+
+/// #860: producer-decidable findings on the stale same-head round are
+/// still auto-dispositioned after the target moves, the pause carries
+/// the automatic Review continuation, and firing it mints the fresh
+/// review for the current target.
+#[test]
+fn waiting_execution_auto_dispositions_moved_target_findings() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-a"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    let old_round = latest_round_id(&store, &work_id);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    let records = round_decisions(&store, &old_round);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].choice, FindingChoice::Fix);
+    assert_eq!(records[0].actor_id, "auto-disposition");
+
+    fire_due_recovery(&store, NOW + 3);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(queued.next_role, Some(InvocationRole::Review));
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 4)?.is_some(),
+                "the fresh review admits for the current target"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Review),
+        "the continuation mints a Review bound to the moved target"
+    );
+}
+
+/// #860: a clean complete round on the stale target revision (zero
+/// findings) re-enters the review lane for the current target without
+/// an operator command, instead of holding the waiting Execution.
+#[test]
+fn waiting_execution_with_clean_moved_target_round_mints_review_for_new_target() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-c"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config(), &work_id, &moved_target("h1", "r1"), &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(
+        e.review_rounds_used, 1,
+        "the fresh review charges exactly one round"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+}
+
+/// #860: the target does not move — a complete current-target round
+/// keeps existing behavior unchanged and mints no extra review.
+#[test]
+fn unchanged_target_does_not_mint_extra_review() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("tm860-u"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &[]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    sweep(&store, &config(), NOW + 1).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.review_rounds_used, 0);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "a complete current-target round mints no extra review"
+    );
+}
+
 /// Regression (acceptance): a `ChangeOpened` receipt for a different
 /// repository is never adopted as the Work's change — repository
 /// identity, not receipt shape, binds a change to the Work.
