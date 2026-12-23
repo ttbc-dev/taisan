@@ -145,6 +145,7 @@ pub(crate) fn intent_changes(intent: &HostActionIntent) -> Vec<ChangeRequestRef>
     match &intent.action {
         HostAction::UpdateChangeRequest { change: c, .. }
         | HostAction::PostComment { change: c, .. }
+        | HostAction::UpsertComment { change: c, .. }
         | HostAction::PublishReviewFeedback { change: c, .. }
         | HostAction::ReplyToThread { change: c, .. }
         | HostAction::ResolveThread { change: c, .. }

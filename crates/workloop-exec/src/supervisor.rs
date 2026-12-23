@@ -16,13 +16,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
+use workloop_core::identity::{ActorRole, HostCapability, RoleBinding};
 use workloop_core::observation::{
     ArtifactFact, DeliveryId, DeliveryScope, Observation, ObservationFact, ProcessStateFact,
 };
 use workloop_core::placement::PlacementTarget;
 use workloop_core::ports::{
-    ProbeOutcome, ProcessControlPort, ProcessEvidence, ProcessMatch, SignalOutcome, SpawnError,
-    StopReceipt, WorkerEnv,
+    CapabilityGrant, CapabilityRead, CapabilitySupport, ProbeOutcome, ProbePort,
+    ProcessControlPort, ProcessEvidence, ProcessMatch, SignalOutcome, SpawnError, StopReceipt,
+    WorkerEnv,
 };
 use workloop_core::store::{Effect, Store, StoreError, TxView};
 use workloop_core::worker::{
@@ -1461,6 +1463,25 @@ pub struct Supervisor<P: ProcessControlPort> {
     /// `request.placement_unavailable`, the bound verdict, rather than
     /// ever taking the local launch path.
     pub remote_dispatch: Option<std::sync::Arc<dyn crate::remote_dispatch::RemoteDispatch>>,
+    /// The reviewer-identity permission probe a Review-role request
+    /// runs before its Invocation exists (#321): the dedicated
+    /// reviewer credential must authenticate as the Work's bound
+    /// reviewer actor and hold every grant the review lane needs on
+    /// the bound repository, or the request refuses
+    /// `reviewer_permission_unavailable` and never launches. `None`
+    /// cannot prove the set — the gate fails closed.
+    pub reviewer_probe: Option<Mutex<Box<dyn ProbePort + Send>>>,
+    /// The deployment's configured `capabilities_required.review`
+    /// floor (#321): the launch gate checks this set on top of the
+    /// review lane's structural minimum — a deployment extends its
+    /// requirement, never weakens it.
+    pub review_capability_floor: std::collections::BTreeSet<HostCapability>,
+    /// The `capabilities_required.discussion` counterpart (#321): a
+    /// Work whose dedicated reviewer identity is bound under the
+    /// discussion role proves the same structural minimum composed
+    /// with this floor — the bound identity is what the review
+    /// lane's discussion effects publish under.
+    pub discussion_capability_floor: std::collections::BTreeSet<HostCapability>,
     /// Installation-owned roots a contained launch masks with a fresh
     /// tmpfs when a fixed system bind would otherwise expose them —
     /// the state root holding the store and the workspace root
@@ -1476,6 +1497,20 @@ pub struct Supervisor<P: ProcessControlPort> {
     /// Invocation resolves.
     incomplete_scans: Mutex<HashMap<String, u32>>,
 }
+
+// The structural permission floor a Review-role launch must prove
+// on the bound repository before its Invocation exists (#321) is
+// `workloop_core::identity::REVIEW_LANE_STRUCTURAL_FLOOR` — the
+// single source `check --probe` composes its question set from
+// (#837; the probe adds both configured floors, which equals this
+// launch gate's union for a review/discussion role the record keys).
+// `inline_comment` is deliberately absent from it: `post_inline_comment`
+// has no `HostAction` variant (host-conformance HC-OPT-04), so no
+// adapter can implement it and no lane effect can mint it — asking
+// for it would refuse every launch on every adapter, fixture
+// included. A deployment that needs it names it in
+// `capabilities_required` and gets the same honest refusal until
+// the operation exists.
 
 impl<P: ProcessControlPort> Supervisor<P> {
     pub fn new(
@@ -1496,6 +1531,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
             runtime_boundary: None,
             body_store: None,
             remote_dispatch: None,
+            reviewer_probe: None,
+            review_capability_floor: std::collections::BTreeSet::new(),
+            discussion_capability_floor: std::collections::BTreeSet::new(),
             sandbox_mask_roots,
             locks: Mutex::new(HashMap::new()),
             incomplete_scans: Mutex::new(HashMap::new()),
@@ -1572,6 +1610,38 @@ impl<P: ProcessControlPort> Supervisor<P> {
         port: std::sync::Arc<dyn crate::remote_dispatch::RemoteDispatch>,
     ) -> Self {
         self.remote_dispatch = Some(port);
+        self
+    }
+
+    /// Install the reviewer-identity permission probe a Review-role
+    /// launch runs before its Invocation exists (#321). With no probe
+    /// the gate fails closed: a Review request under a bound reviewer
+    /// identity cannot be proven permission-complete, so it refuses
+    /// `reviewer_permission_unavailable`.
+    pub fn with_reviewer_probe(mut self, probe: Box<dyn ProbePort + Send>) -> Self {
+        self.reviewer_probe = Some(Mutex::new(probe));
+        self
+    }
+
+    /// Install the deployment's configured review capability floor
+    /// (#321) — the `capabilities_required.review` list the launch
+    /// gate composes with the lane's structural minimum.
+    pub fn with_review_capability_floor(
+        mut self,
+        floor: std::collections::BTreeSet<HostCapability>,
+    ) -> Self {
+        self.review_capability_floor = floor;
+        self
+    }
+
+    /// Install the configured `capabilities_required.discussion`
+    /// floor (#321) — composed with the lane's structural minimum for
+    /// a Work whose bound reviewer identity is the discussion role.
+    pub fn with_discussion_capability_floor(
+        mut self,
+        floor: std::collections::BTreeSet<HostCapability>,
+    ) -> Self {
+        self.discussion_capability_floor = floor;
         self
     }
 
@@ -3088,6 +3158,142 @@ impl<P: ProcessControlPort> Supervisor<P> {
         Ok(())
     }
 
+    /// The pre-launch reviewer permission probe (#321): a Review
+    /// request launches only after every dedicated reviewer identity
+    /// its Work binds — the frozen `review` and `discussion` actors
+    /// and credential slots recorded at acceptance — proves every
+    /// required capability supported and granted on the bound
+    /// repository. Both roles are the review lane's dedicated
+    /// identities: a Work whose reviewer identity is bound under
+    /// `discussion` alone, or that carries both roles on separate
+    /// credential slots, launches nothing until that identity's own
+    /// binding is proven. Any shortfall refuses the request
+    /// `reviewer_permission_unavailable`, naming the first
+    /// unconfirmed permission; the Execution pauses for an operator
+    /// decision and no Invocation ever exists.
+    ///
+    /// A Work carrying no reviewer binding skips the gate: with no
+    /// dedicated identity recorded there is nothing to prove, and the
+    /// effects that binding would have authorized fail closed at
+    /// mint. Every other shortfall — no probe wired, an unresolvable
+    /// credential slot, a credential authenticating as a foreign
+    /// identity, a failed permission read, an unconfirmed or denied
+    /// grant — refuses closed. A request whose Execution is not
+    /// `Ready` skips the gate entirely — a non-launchable Execution
+    /// spends no probe and earns no refusal record.
+    fn reviewer_preflight(
+        &self,
+        store: &impl Store,
+        request: &InvocationRequest,
+    ) -> Result<Option<DispatchRefusal>, StoreError> {
+        // The Execution-state gate precedes every spend, exactly as
+        // the v1 probe gate and `start_v2`'s check below it: a
+        // request whose Execution is not `Ready` can never launch, so
+        // the preflight spends no live credential resolution or
+        // remote capability read on it — and a refusal committed here
+        // would land on `DispatchRefused` ingest that only acts on a
+        // `Ready` Execution.
+        let launchable = store
+            .transact(|tx| tx.execution(&request.execution_id))?
+            .is_some_and(|e| e.state == ExecutionState::Ready);
+        if !launchable {
+            return Ok(None);
+        }
+        let unavailable = |capability: &str| {
+            Some(DispatchRefusal::ReviewerPermissionUnavailable {
+                capability: capability.to_string(),
+            })
+        };
+        let work = store.transact(|tx| tx.work(&request.work_id))?;
+        let Some(work) = work else {
+            // A request whose Work is absent is an integrity fault the
+            // request-integrity refusals report — the probe has
+            // nothing to ask.
+            return Ok(None);
+        };
+        // The review lane binds dedicated identities under both the
+        // `review` and `discussion` roles — the publish path and the
+        // `reviewer_actor_mismatch` class treat them alike. Every
+        // bound one must prove itself; an unproven bound identity is
+        // never a skipped question.
+        let reviewers: Vec<&RoleBinding> = work
+            .binding
+            .actors
+            .iter()
+            .filter(|binding| matches!(binding.role, ActorRole::Review | ActorRole::Discussion))
+            .collect();
+        if reviewers.is_empty() {
+            return Ok(None);
+        }
+        // The question set is the lane's structural floor composed
+        // with the deployment's configured `capabilities_required
+        // .<role>` floor for the binding under test — a deployment
+        // extends its requirement, never weakens what the lane's
+        // effects need.
+        let question_set = |role: ActorRole| -> Vec<String> {
+            let mut required: Vec<String> = workloop_core::identity::REVIEW_LANE_STRUCTURAL_FLOOR
+                .iter()
+                .map(|capability| capability.name().to_string())
+                .collect();
+            let floor = match role {
+                ActorRole::Review => &self.review_capability_floor,
+                ActorRole::Discussion => &self.discussion_capability_floor,
+                ActorRole::Publication => {
+                    unreachable!("the review-lane filter admits no publication binding")
+                }
+            };
+            for capability in floor {
+                let name = capability.name().to_string();
+                if !required.contains(&name) {
+                    required.push(name);
+                }
+            }
+            required
+        };
+        let Some(probe) = &self.reviewer_probe else {
+            // No probe is wired — the reviewer identity's permissions
+            // cannot be proven, and unproven never launches.
+            return Ok(unavailable(&question_set(reviewers[0].role)[0]));
+        };
+        for reviewer in reviewers {
+            let required = question_set(reviewer.role);
+            // The read pins exactly what the publish path resolves:
+            // the bound role, its recorded actor, its own credential
+            // slot, and the Work's bound repository.
+            let observation = probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .read_capabilities(&CapabilityRead {
+                    role: reviewer.role.name().to_string(),
+                    actor: reviewer.actor.actor.as_str().to_string(),
+                    host_instance: work.binding.repository.host.as_str().to_string(),
+                    repository: work.binding.repository.repository.as_str().to_string(),
+                    credential_ref: Some(reviewer.credential_ref.as_str().to_string()),
+                    capabilities: required.clone(),
+                });
+            let statuses = match observation {
+                Ok(observation) => observation.statuses,
+                Err(_) => return Ok(unavailable(&required[0])),
+            };
+            for capability in &required {
+                // A capability the probe did not answer, or answered as
+                // unsupported/unknown/denied, is unconfirmed — never an
+                // empty pass.
+                let confirmed = statuses
+                    .iter()
+                    .find(|status| status.capability == *capability)
+                    .is_some_and(|status| {
+                        status.support == CapabilitySupport::Supported
+                            && status.grant == CapabilityGrant::Allowed
+                    });
+                if !confirmed {
+                    return Ok(unavailable(capability));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn reconcile_or_start(
         &self,
         store: &impl Store,
@@ -3154,6 +3360,28 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             }
             return Ok(());
+        }
+
+        // The reviewer permission preflight (#321): a Review launch
+        // starts only when the Work's dedicated reviewer identity
+        // provably holds every grant the review lane needs on the
+        // bound repository — proven before the Invocation exists, so
+        // a shortfall refuses the request rather than surfacing as a
+        // denied publish downstream. Remote-placed requests left
+        // through `dispatch_remote` above run the same gate inside
+        // that path — the credential that publishes review effects
+        // resolves coordinator-side no matter where the worker runs.
+        if request.role == InvocationRole::Review
+            && let Some(refusal) = self.reviewer_preflight(store, request)?
+        {
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                refusal,
+                now_unix_seconds,
+            );
         }
 
         // The v2 consume path materializes the immutable request body
@@ -3749,6 +3977,31 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 request,
                 &invocation_id.0,
                 DispatchRefusal::PlacementUnavailable { detail },
+                now_unix_seconds,
+            );
+        }
+
+        // The reviewer permission preflight applies to remote launches
+        // the same as local ones (#321): the reviewer credential that
+        // publishes review effects resolves coordinator-side, so the
+        // coordinator's probe proves the grant set before the remote
+        // dispatch records anything. A request whose `start` op is
+        // already recorded is past that boundary — the gate proved (or
+        // a pass predating the gate committed) on the dispatch that
+        // recorded it, and what remains is replay/reconcile work:
+        // re-probing spends nothing useful, and a probe failure must
+        // never consume the request or pause its Execution while a
+        // possibly-live remote writer holds the binding.
+        if request.role == InvocationRole::Review
+            && !has_recorded_start
+            && let Some(refusal) = self.reviewer_preflight(store, request)?
+        {
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                refusal,
                 now_unix_seconds,
             );
         }
@@ -6627,7 +6880,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             }
             // Recover from workspace + checkpoints + worker-runtime store.
             let workspace = self.workspace_of(&execution.work_id);
-            let mut recovered: Vec<(RequiredArtifact, String, PathBuf)> = Vec::new();
+            let mut recovered: Vec<(RequiredArtifact, String, Vec<PathBuf>)> = Vec::new();
             for invocation in store.transact(|tx| tx.invocations_for_execution(&execution.id))? {
                 for required in &invocation.required_artifacts {
                     // A declared path has an fs effect only as its
@@ -6638,17 +6891,33 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     else {
                         continue;
                     };
-                    if let Some(dir) = find_artifact(&workspace, &name) {
-                        recovered.push((required.clone(), name, dir));
+                    let dirs = find_artifact_dirs(&workspace, &name);
+                    if !dirs.is_empty() {
+                        recovered.push((required.clone(), name, dirs));
                     }
                 }
             }
             // Promote and evaluate every recovered artifact first: the
             // facts a pass can report decide whether the pass consumed
             // the bounded-recovery policy at all.
+            let invocations = store.transact(|tx| tx.invocations_for_execution(&execution.id))?;
+            // The supersede of root debris belongs to the producing
+            // writer — the latest Coding/Fix Invocation that resolved
+            // `Done`, the same record `assess_completion` reads. Every
+            // other Invocation sharing the required set still reports
+            // its own verdict on the bytes the pass leaves, but letting
+            // a superseded writer promote would flip the workspace out
+            // from under the producing verdict mid-pass (#826).
+            let producing_id = invocations
+                .iter()
+                .rposition(|i| {
+                    matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                        && i.state == InvocationState::Done
+                })
+                .map(|i| invocations[i].id.clone());
             let mut reports: Vec<(InvocationRequest, InvocationId, String, ArtifactFact)> =
                 Vec::new();
-            for invocation in store.transact(|tx| tx.invocations_for_execution(&execution.id))? {
+            for invocation in &invocations {
                 let request = match store.transact(|tx| tx.request(&invocation.request_id))? {
                     Some(r) => r,
                     None => continue,
@@ -6656,22 +6925,105 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 let v2_manifest = store
                     .transact(|tx| tx.worker_request_body(&invocation.request_id))?
                     .is_some();
-                for (required, name, dir) in &recovered {
+                for (required, name, dirs) in &recovered {
                     if !invocation.required_artifacts.contains(required) {
                         continue;
                     }
                     // Promote into the workspace root so downstream
                     // evidence paths are uniform. A hit already in
                     // the root needs no copy (copying a file onto
-                    // itself truncates it), and a symlinked slot is
-                    // never written through — the fact evaluation
-                    // below reports it on its own. The walk covers
-                    // every component of the workspace-relative path,
-                    // not only the leaf: under a nested declared name
-                    // a symlinked ancestor resolves `dest` outside the
-                    // workspace just as a leaf link does.
+                    // itself truncates it) — except while the root
+                    // bytes are not this invocation's evidence: a
+                    // recoverable verdict — `Missing`, `Corrupt`, or
+                    // `ManifestDebris` — means the slot is
+                    // thinner-than-evidence the run's own stored copy
+                    // may still replace rather than being shadowed by
+                    // the first hit forever — an untracked opaque
+                    // payload included, which `artifact_fact` reports
+                    // `Missing` but a `Foreign`-only gate would leave
+                    // shadowing the bound copy to exhaustion (#826).
+                    // `Unfulfillable` marks tracked repository content
+                    // the shim never rewrites and `Present` already
+                    // *is* the invocation's evidence — neither is
+                    // written over. Whether the pass supersedes a root
+                    // hit or fills an absent slot, only the producing
+                    // writer writes — every other Invocation reports
+                    // its verdict on the bytes the pass leaves — and
+                    // the pick never takes directory precedence over
+                    // the bound copy: an earlier `.checkpoints`
+                    // opaque payload promoted ahead of a bound
+                    // `.artifact-store` copy would turn a recoverable
+                    // absence into a tracked `Unfulfillable` fast-fail
+                    // (#826). A symlinked slot is never written
+                    // through — the fact evaluation below reports it
+                    // on its own. The walk covers every component of
+                    // the workspace-relative path, not only the leaf:
+                    // under a nested declared name a symlinked
+                    // ancestor resolves `dest` outside the workspace
+                    // just as a leaf link does.
                     let dest = workspace.join(name);
-                    if dir != &workspace
+                    let binding_of = |dir: &PathBuf| {
+                        std::fs::read(dir.join(name))
+                            .map(|bytes| manifest_binding(&bytes, invocation))
+                            .unwrap_or(ManifestBinding::Foreign { producer: None })
+                    };
+                    // The stored-copy pick is identical whichever slot
+                    // state the pass found: the copy bound to this
+                    // invocation is preferred; absent one, the first
+                    // stored copy that is not itself foreign debris
+                    // still earns its promoted verdict — an opaque
+                    // payload reads `Unfulfillable` on a tracked slot
+                    // exactly like the absent-slot promotion. A stored
+                    // copy that is also foreign debris supersedes
+                    // nothing and is never promoted.
+                    let stored_copy = || {
+                        dirs.iter()
+                            .filter(|dir| *dir != &workspace)
+                            .find(|dir| matches!(binding_of(dir), ManifestBinding::Bound))
+                            .or_else(|| {
+                                dirs.iter().filter(|dir| *dir != &workspace).find(|dir| {
+                                    !matches!(binding_of(dir), ManifestBinding::Foreign { .. })
+                                })
+                            })
+                    };
+                    // Promotion belongs to the producing writer when
+                    // it declares this artifact — a pass that let a
+                    // superseded Invocation's earlier-precedence copy
+                    // (foreign debris or an opaque payload) land first
+                    // could turn a recoverable absence into a tracked
+                    // `Unfulfillable` fast-fail ahead of the bound
+                    // store copy. An artifact no producing writer
+                    // declares keeps the every-invocation promotion.
+                    let producing_declares = producing_id
+                        .as_ref()
+                        .and_then(|pid| invocations.iter().find(|i| i.id == *pid))
+                        .is_some_and(|p| p.required_artifacts.contains(required));
+                    let promote_from = if dirs.first() == Some(&workspace) {
+                        // The root already holds the file — copy
+                        // nothing for ordinary invocations (copying a
+                        // file onto itself truncates it). Only the
+                        // producing writer may supersede here, and
+                        // only while the slot's verdict is
+                        // recoverable.
+                        if producing_id.as_ref() == Some(&invocation.id)
+                            && matches!(
+                                artifact_fact(&workspace, required, invocation, v2_manifest),
+                                ArtifactFact::Missing
+                                    | ArtifactFact::Corrupt { .. }
+                                    | ArtifactFact::ManifestDebris { .. }
+                            )
+                        {
+                            stored_copy()
+                        } else {
+                            None
+                        }
+                    } else if !producing_declares || producing_id.as_ref() == Some(&invocation.id) {
+                        stored_copy()
+                    } else {
+                        None
+                    };
+                    if let Some(dir) = promote_from
+                        && dir != &workspace
                         && !path_has_symlink_component(&workspace, Path::new(name))
                         && std::fs::copy(dir.join(name), &dest).is_err()
                     {
@@ -6682,11 +7034,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // `Unfulfillable` lets Core settle the collision
                     // instead of charging the bounded-recovery bound
                     // for a slot that can never hold the bound
-                    // manifest. Thinner states stay unreported —
-                    // recovery is still in flight for them.
-                    let state = match artifact_fact(&workspace, required, &invocation, v2_manifest)
-                    {
+                    // manifest, and a `ManifestDebris` verdict keeps
+                    // the promoted foreign copy's binding on the
+                    // record — the debris class the finish path may
+                    // never have observed (#826). Thinner states stay
+                    // unreported — recovery is still in flight for
+                    // them.
+                    let state = match artifact_fact(&workspace, required, invocation, v2_manifest) {
                         fact @ (ArtifactFact::Present { .. }
+                        | ArtifactFact::ManifestDebris { .. }
                         | ArtifactFact::Unfulfillable { .. }) => fact,
                         _ => continue,
                     };
@@ -6971,15 +7327,28 @@ pub(crate) fn required_artifacts(request: &InvocationRequest) -> Vec<RequiredArt
 
 /// Whether `name` exists in the workspace root, checkpoints, or the
 /// worker-runtime artifact store. Returns the directory holding it.
+#[cfg(test)]
 fn find_artifact(workspace: &Path, name: &str) -> Option<PathBuf> {
-    for dir in [
+    find_artifact_dirs(workspace, name).into_iter().next()
+}
+
+/// Every directory holding `name` — the workspace root, checkpoints,
+/// and the worker-runtime artifact store — in shadowing precedence.
+/// The recovery pass needs the full list: a workspace-root hit that
+/// classifies as supersede-able `ManifestDebris` is replaced by the
+/// run's own stored copy (#826), so the copies behind the root must
+/// stay visible rather than being shadowed by the first hit.
+fn find_artifact_dirs(workspace: &Path, name: &str) -> Vec<PathBuf> {
+    [
         workspace.to_path_buf(),
         workspace.join(".checkpoints"),
         workspace.join(".artifact-store"),
-    ] {
+    ]
+    .into_iter()
+    .filter(|dir| {
         let candidate = dir.join(name);
         let Ok(rel) = candidate.strip_prefix(workspace) else {
-            continue;
+            return false;
         };
         // symlink_metadata, never metadata: a link's target may live
         // outside the workspace, and a found artifact is promoted —
@@ -6990,16 +7359,13 @@ fn find_artifact(workspace: &Path, name: &str) -> Option<PathBuf> {
         // component — a link planted at either re-roots the candidate
         // onto host files. Only a non-empty regular file counts.
         if path_has_symlink_component(workspace, rel) {
-            continue;
+            return false;
         }
-        if std::fs::symlink_metadata(&candidate)
+        std::fs::symlink_metadata(&candidate)
             .map(|m| m.is_file() && m.len() > 0)
             .unwrap_or(false)
-        {
-            return Some(dir);
-        }
-    }
-    None
+    })
+    .collect()
 }
 
 /// Whether any component of the workspace-relative `rel_path` is a
@@ -7038,8 +7404,10 @@ fn path_has_symlink_component(root: &Path, rel_path: &Path) -> bool {
 pub(crate) enum ManifestBinding {
     /// `taisan.worker.artifact/1` naming this invocation and request.
     Bound,
-    /// The manifest format naming another producer.
-    Foreign,
+    /// The manifest format naming another producer — `producer` keeps
+    /// the manifest's declared `invocation_id` when it names one, so a
+    /// debris verdict retains whose evidence the slot carries (#826).
+    Foreign { producer: Option<String> },
     /// Not the manifest format — an opaque artifact payload.
     Opaque,
 }
@@ -7056,7 +7424,12 @@ pub(crate) fn manifest_binding(bytes: &[u8], invocation: &Invocation) -> Manifes
     {
         ManifestBinding::Bound
     } else {
-        ManifestBinding::Foreign
+        ManifestBinding::Foreign {
+            producer: value
+                .get("invocation_id")
+                .and_then(|v| v.as_str())
+                .map(workloop_core::mergeability::bound_reason_text),
+        }
     }
 }
 
@@ -7073,15 +7446,21 @@ pub(crate) fn manifest_binding(bytes: &[u8], invocation: &Invocation) -> Manifes
 /// require the manifest contract — a v1 artifact stays opaque.
 ///
 /// A tracked `artifact.json` is one exception to that degradation,
-/// but only while the slot holds provable bytes: a present tracked
-/// file that is not the bound manifest is repository content the
-/// shim never rewrites, so under a v2 dispatch it can never become
-/// `Present` and is reported `Unfulfillable` — Core fails the
-/// request at once instead of spending the artifact-recovery budget.
-/// An absent or empty worktree entry is different: nothing at the
-/// slot proves different bytes, and `.checkpoints/`/`.artifact-store`
-/// may still hold the bound manifest recovery promotes into the
-/// root, so it stays `missing` on the recovery path.
+/// but only while the slot holds provable bytes — and the verdict
+/// splits on what those bytes are (#826). Bytes that parse as
+/// `taisan.worker.artifact/1` bound to another producer are
+/// superseded shim debris, not repository content: the run's own
+/// bound manifest may still replace them, so the slot is reported
+/// `ManifestDebris` and stays on the bounded-recovery path exactly
+/// like `missing`. A present tracked file that is *not* the manifest
+/// format — opaque repository content the shim never rewrites — can
+/// never become `Present` under a v2 dispatch and is reported
+/// `Unfulfillable`: Core fails the request at once instead of
+/// spending the artifact-recovery budget. An absent or empty
+/// worktree entry is different: nothing at the slot proves
+/// different bytes, and `.checkpoints/`/`.artifact-store` may still
+/// hold the bound manifest recovery promotes into the root, so it
+/// stays `missing` on the recovery path.
 fn artifact_fact(
     workspace: &Path,
     required: &RequiredArtifact,
@@ -7145,16 +7524,39 @@ fn artifact_fact(
     }
     let binding = manifest_binding(&bytes, invocation);
     if artifact_slot {
-        if !matches!(binding, ManifestBinding::Bound) {
+        match binding {
+            ManifestBinding::Bound => {}
+            // A tracked manifest bound to another producer is
+            // superseded shim debris, never repository content — the
+            // run's own bound manifest may still replace it, so the
+            // slot reads as recoverable debris on the `missing` path
+            // while the verdict retains the foreign binding for
+            // diagnosis (#826 class D). An untracked stale manifest
+            // keeps the ordinary `missing` verdict instead.
+            ManifestBinding::Foreign { producer } if tracked => {
+                return ArtifactFact::ManifestDebris {
+                    reason: format!(
+                        "workspace-root {} is tracked and holds a \
+                         taisan.worker.artifact/1 manifest bound to {} \
+                         — superseded shim evidence the bound manifest \
+                         replaces, never repository content",
+                        required.path,
+                        producer.as_deref().unwrap_or("an unnamed producer")
+                    ),
+                };
+            }
             // An untracked stale or malformed file is output recovery
-            // may still replace; only the tracked collision is final.
-            return if tracked {
-                unfulfillable()
-            } else {
-                ArtifactFact::Missing
-            };
+            // may still replace; only the tracked *non-manifest*
+            // collision is final (#826 class E).
+            _ => {
+                return if tracked {
+                    unfulfillable()
+                } else {
+                    ArtifactFact::Missing
+                };
+            }
         }
-    } else if matches!(binding, ManifestBinding::Foreign) {
+    } else if matches!(binding, ManifestBinding::Foreign { .. }) {
         return ArtifactFact::Missing;
     }
     let digest = sha256_hex("artifact-v1", &bytes);
@@ -7175,8 +7577,10 @@ fn artifact_fact(
 
 /// Whether the workspace repository tracks `path` — staged or
 /// committed. Outside a git repository nothing is tracked. A tracked
-/// path is repository content the shim's manifest write path refuses
-/// to rewrite; it is not stale manifest debris. The probe runs
+/// path is content the shim's manifest write path refuses to rewrite:
+/// tracked *non-manifest* bytes are repository content, while tracked
+/// manifest-shaped bytes are superseded shim debris — the caller's
+/// binding check, not this probe, decides which (#826). The probe runs
 /// through `workspace::git`'s scrubbed environment — the same
 /// hardened settings workspace preparation uses — so an ambient
 /// `GIT_DIR`, planted config, or transport override can never
@@ -7601,15 +8005,16 @@ mod tests {
         ));
     }
 
-    /// A tracked `artifact.json` is repository content the shim never
-    /// rewrites: under a v2 dispatch an untracked stale or opaque file
-    /// stays `missing` for recovery, and a *present* tracked file that
-    /// is not the bound manifest is a structural `Unfulfillable`. An
-    /// absent or empty worktree entry is only recoverable absence —
-    /// `.artifact-store` may still hold the bound copy — so it stays
-    /// `missing` too. A bound manifest is `Present` whatever the
-    /// index says, and the untracked rule returns once the path
-    /// leaves the index.
+    /// A tracked `artifact.json` splits on what the bytes are (#826):
+    /// under a v2 dispatch an untracked stale or opaque file stays
+    /// `missing` for recovery, a *present* tracked manifest bound to
+    /// another producer is supersede-able `ManifestDebris`, and a
+    /// present tracked file that is not the manifest format is a
+    /// structural `Unfulfillable`. An absent or empty worktree entry
+    /// is only recoverable absence — `.artifact-store` may still hold
+    /// the bound copy — so it stays `missing` too. A bound manifest
+    /// is `Present` whatever the index says, and the untracked rule
+    /// returns once the path leaves the index.
     #[test]
     fn a_tracked_artifact_json_is_unfulfillable_under_a_v2_dispatch() {
         let dir = std::env::temp_dir().join(format!(
@@ -7701,8 +8106,10 @@ mod tests {
             ArtifactFact::Missing
         ));
 
-        // A tracked manifest naming another producer is the same
-        // collision, not the ordinary stale-manifest `missing`.
+        // A tracked manifest naming another producer is superseded
+        // shim debris — recoverable like `missing`, never the
+        // non-manifest collision, and the verdict retains the foreign
+        // binding for diagnosis (#826 class D).
         write(
             &serde_json::json!({
                 "format_version": "taisan.worker.artifact/1",
@@ -7711,10 +8118,15 @@ mod tests {
             })
             .to_string(),
         );
-        assert!(matches!(
-            artifact_fact(&dir, &required, &invocation, true),
-            ArtifactFact::Unfulfillable { .. }
-        ));
+        let ArtifactFact::ManifestDebris { reason } =
+            artifact_fact(&dir, &required, &invocation, true)
+        else {
+            panic!("tracked foreign manifest is manifest debris");
+        };
+        assert!(
+            reason.contains("inv-other"),
+            "the debris verdict names the foreign producer: {reason}"
+        );
 
         // A manifest bound to this invocation is evidence regardless of
         // the index.

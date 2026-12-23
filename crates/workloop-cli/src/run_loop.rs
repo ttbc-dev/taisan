@@ -1391,7 +1391,12 @@ pub fn run_pass<H: HostDriver>(
             // The deferred-arm bounded revisit rides this phase (D4):
             // `service_review_arms` is the no-event fallback that
             // releases or drops deferrals the assessment path did not
-            // already re-evaluate this pass.
+            // already re-evaluate this pass. The verdict-publication
+            // pass rides it too (#312): pending obligations re-mint
+            // their delivery vehicle under the next live Execution —
+            // and the head-signal pass follows it (#334): pending
+            // arm/launch/settle/status/resolution obligations re-mint
+            // by the same bound.
             let result = sweep_scoped(pass.store, pass.config, now, scope).and_then(|r| {
                 workloop_core::arm::service_review_arms(
                     pass.store,
@@ -1401,12 +1406,33 @@ pub fn run_pass<H: HostDriver>(
                     Some(deadline),
                     scope,
                 )
-                .map(|arms| (r, arms))
+                .and_then(|arms| {
+                    workloop_core::publication::service_review_publications(
+                        pass.store,
+                        pass.config,
+                        now,
+                        &mut *clock,
+                        Some(deadline),
+                        scope,
+                    )
+                    .and_then(|publications| {
+                        workloop_core::signal::service_review_signals(
+                            pass.store,
+                            pass.config,
+                            now,
+                            &mut *clock,
+                            Some(deadline),
+                            scope,
+                        )
+                        .map(|signals| (r, arms, publications, signals))
+                    })
+                })
             });
             push!(match result {
-                Ok((r, arms)) => {
+                Ok((r, arms, publications, signals)) => {
                     let mut p = PhaseReport::completed(name);
-                    p.processed = r.examined + arms.scanned as usize;
+                    p.processed =
+                        r.examined + arms.scanned as usize + publications.scanned + signals.scanned;
                     p.held = r
                         .conflicts
                         .iter()
@@ -1416,9 +1442,21 @@ pub fn run_pass<H: HostDriver>(
                                 .iter()
                                 .map(|id| format!("{id}:arm_eval_failed")),
                         )
+                        .chain(
+                            publications
+                                .failed_ids
+                                .iter()
+                                .map(|id| format!("{id}:publication_eval_failed")),
+                        )
+                        .chain(
+                            signals
+                                .failed_ids
+                                .iter()
+                                .map(|id| format!("{id}:signal_eval_failed")),
+                        )
                         .collect();
                     p.reason = Some(format!(
-                        "stops_recorded={} terminal_failures={} completed={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={} failed={}{})",
+                        "stops_recorded={} terminal_failures={} completed={} review_arms(scanned={} armed={} deferred={} dropped={} skipped={} failed={}{}) publications(scanned={} reissued={} delivered={} superseded={} exhausted={} failed={}{}) signals(scanned={} reissued={} delivered={} superseded={} exhausted={} failed={}{})",
                         r.stops_recorded,
                         r.terminal_failures,
                         r.completed,
@@ -1429,6 +1467,28 @@ pub fn run_pass<H: HostDriver>(
                         arms.skipped,
                         arms.failed_ids.len(),
                         if arms.deferred_scan {
+                            " cut=tick.deadline"
+                        } else {
+                            ""
+                        },
+                        publications.scanned,
+                        publications.reissued,
+                        publications.delivered,
+                        publications.superseded,
+                        publications.exhausted,
+                        publications.failed_ids.len(),
+                        if publications.deferred_scan {
+                            " cut=tick.deadline"
+                        } else {
+                            ""
+                        },
+                        signals.scanned,
+                        signals.reissued,
+                        signals.delivered,
+                        signals.superseded,
+                        signals.exhausted,
+                        signals.failed_ids.len(),
+                        if signals.deferred_scan {
                             " cut=tick.deadline"
                         } else {
                             ""
@@ -1812,8 +1872,9 @@ mod tests {
     use workloop_core::store::{Effect, HostAction, HostActionIntent};
     use workloop_core::work::handle_command;
     use workloop_github::api::{
-        ApiError, GitHubApi, PullState, RemoteCheckRun, RemoteComment, RemoteIssue, RemotePull,
-        RemoteReview, RemoteReviewFinding, RepositoryPermissions,
+        ApiError, GitHubApi, PermissionEvidence, PullState, RemoteCheckRun, RemoteComment,
+        RemoteIssue, RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread,
+        RemoteThreadComment, RepositoryPermissions,
     };
 
     const NOW: i64 = 1_700_000_000;
@@ -4621,6 +4682,12 @@ mod tests {
         deadlines: Vec<Option<std::time::Instant>>,
         /// `(repository, change id)` → posted comments, in order.
         comments: std::collections::HashMap<String, Vec<RemoteComment>>,
+        /// `thread id` → stored review thread.
+        threads: std::collections::HashMap<String, RemoteReviewThread>,
+        /// Reply identities for `reply_on_thread`.
+        reply_seq: u64,
+        /// Review identities for `publish_review`.
+        review_seq: u64,
         /// `child object` → `parent object` — the ancestry
         /// `contains_revision` walks.
         parents: std::collections::HashMap<String, String>,
@@ -4634,6 +4701,10 @@ mod tests {
         /// double models; `bot-pub` (the suite's bound publisher)
         /// by default.
         viewer: Option<String>,
+        /// The canonical host instance `configured_host_instance`
+        /// reports — github.com unless a test serves another
+        /// endpoint; `production_adapter` sets it to the bound host.
+        host_instance: Option<HostInstanceId>,
     }
 
     impl FakeGitHub {
@@ -4643,6 +4714,7 @@ mod tests {
                 permissions: RepositoryPermissions {
                     push: true,
                     pull: true,
+                    evidence: PermissionEvidence::Collaborator,
                 },
                 ..Default::default()
             }
@@ -4659,6 +4731,7 @@ mod tests {
                 body: String::new(),
                 state: PullState::Open,
                 merged: false,
+                draft: Some(true),
                 mergeable: None,
                 mergeable_state: String::new(),
                 base_sha: String::new(),
@@ -4694,6 +4767,12 @@ mod tests {
     }
 
     impl GitHubApi for FakeGitHub {
+        fn configured_host_instance(&self) -> HostInstanceId {
+            self.host_instance
+                .clone()
+                .unwrap_or_else(|| HostInstanceId::trusted("github.com"))
+        }
+
         fn read_repository(
             &mut self,
             _repository: &RepositoryRef,
@@ -4716,7 +4795,7 @@ mod tests {
                     ArmedFault::Refuse(e) | ArmedFault::Lose(e) => e,
                 });
             }
-            Ok(self.permissions)
+            Ok(self.permissions.clone())
         }
 
         fn read_branch(
@@ -4821,6 +4900,7 @@ mod tests {
                 body: body.to_string(),
                 state: PullState::Open,
                 merged: false,
+                draft: Some(true),
                 mergeable: None,
                 mergeable_state: String::new(),
                 base_sha: String::new(),
@@ -4888,6 +4968,7 @@ mod tests {
                 comment_id: format!("c-{}", self.comment_seq),
                 marker: marker.to_string(),
                 body: body.to_string(),
+                author: self.viewer.clone().unwrap_or_else(|| "bot-pub".into()),
             };
             self.comments
                 .entry(format!("{repository}:{}", change_id.as_str()))
@@ -4904,6 +4985,7 @@ mod tests {
             repository: &RepositoryRef,
             change_id: &ChangeRequestId,
             marker: &str,
+            author: Option<&str>,
         ) -> Result<Option<RemoteComment>, ApiError> {
             let fault = self.take_fault("find_comment");
             if let Some(ArmedFault::Refuse(e)) | Some(ArmedFault::Lose(e)) = &fault {
@@ -4912,8 +4994,45 @@ mod tests {
             let found = self
                 .comments
                 .get(&format!("{repository}:{}", change_id.as_str()))
-                .and_then(|comments| comments.iter().find(|c| c.marker == marker).cloned());
+                .and_then(|comments| {
+                    comments
+                        .iter()
+                        .find(|c| c.marker == marker && author.is_none_or(|a| c.author == a))
+                        .cloned()
+                });
             Ok(found)
+        }
+
+        fn update_comment(
+            &mut self,
+            _repository: &RepositoryRef,
+            comment_id: &str,
+            marker: &str,
+            body: &str,
+        ) -> Result<RemoteComment, ApiError> {
+            let fault = self.take_fault("update_comment");
+            let lost = match &fault {
+                Some(ArmedFault::Refuse(e)) => return Err(e.clone()),
+                Some(ArmedFault::Lose(e)) => Some(e.clone()),
+                None => None,
+            };
+            let Some(comment) = self
+                .comments
+                .values_mut()
+                .flat_map(|comments| comments.iter_mut())
+                .find(|c| c.comment_id == comment_id)
+            else {
+                return Err(ApiError::Refused {
+                    reason: "comment not found".into(),
+                });
+            };
+            comment.body = body.to_string();
+            comment.marker = marker.to_string();
+            let updated = comment.clone();
+            if let Some(e) = lost {
+                return Err(e);
+            }
+            Ok(updated)
         }
 
         fn list_pulls_on_branch(
@@ -4974,6 +5093,141 @@ mod tests {
                 .get(&format!("{repository}:{}", change_id.as_str()))
                 .cloned()
                 .unwrap_or(Ok(vec![]))
+        }
+
+        fn publish_review(
+            &mut self,
+            repository: &RepositoryRef,
+            change_id: &ChangeRequestId,
+            head: &str,
+            body: &str,
+        ) -> Result<RemoteReview, ApiError> {
+            let fault = self.take_fault("publish_review");
+            let lost = match &fault {
+                Some(ArmedFault::Refuse(e)) => return Err(e.clone()),
+                Some(ArmedFault::Lose(e)) => Some(e.clone()),
+                None => None,
+            };
+            let key = format!("{repository}:{}", change_id.as_str());
+            match self.pulls.get(&key) {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e.clone()),
+                None => {
+                    return Err(ApiError::Refused {
+                        reason: "pull not found".into(),
+                    });
+                }
+            }
+            self.review_seq += 1;
+            let review = RemoteReview {
+                review_id: format!("rv-{}", self.review_seq),
+                commit_sha: head.to_string(),
+                author: self.viewer.clone().unwrap_or_else(|| "bot-pub".into()),
+                body: body.to_string(),
+                changes_requested: false,
+            };
+            if let Ok(list) = self.reviews.entry(key).or_insert_with(|| Ok(vec![])) {
+                list.push(review.clone());
+            }
+            if let Some(e) = lost {
+                return Err(e);
+            }
+            Ok(review)
+        }
+
+        fn read_thread(
+            &mut self,
+            _repository: &RepositoryRef,
+            thread_id: &str,
+        ) -> Result<Option<RemoteReviewThread>, ApiError> {
+            let fault = self.take_fault("read_thread");
+            if let Some(ArmedFault::Refuse(e)) | Some(ArmedFault::Lose(e)) = &fault {
+                return Err(e.clone());
+            }
+            Ok(self.threads.get(thread_id).cloned())
+        }
+
+        fn reply_on_thread(
+            &mut self,
+            repository: &RepositoryRef,
+            thread_id: &str,
+            marker: &str,
+            body: &str,
+        ) -> Result<RemoteThreadComment, ApiError> {
+            let _ = repository;
+            let fault = self.take_fault("reply_on_thread");
+            let lost = match &fault {
+                Some(ArmedFault::Refuse(e)) => return Err(e.clone()),
+                Some(ArmedFault::Lose(e)) => Some(e.clone()),
+                None => None,
+            };
+            let Some(thread) = self.threads.get_mut(thread_id) else {
+                return Err(ApiError::Refused {
+                    reason: "unknown thread".into(),
+                });
+            };
+            self.reply_seq += 1;
+            let reply = RemoteThreadComment {
+                reply_id: format!("rp-{}", self.reply_seq),
+                body: format!("{body}\n\n<!-- {marker} -->"),
+                author: self.viewer.clone().unwrap_or_else(|| "bot-pub".into()),
+            };
+            thread.comments.push(reply.clone());
+            if let Some(e) = lost {
+                return Err(e);
+            }
+            Ok(reply)
+        }
+
+        fn resolve_thread(
+            &mut self,
+            repository: &RepositoryRef,
+            thread_id: &str,
+        ) -> Result<(), ApiError> {
+            let _ = repository;
+            let fault = self.take_fault("resolve_thread");
+            let lost = match &fault {
+                Some(ArmedFault::Refuse(e)) => return Err(e.clone()),
+                Some(ArmedFault::Lose(e)) => Some(e.clone()),
+                None => None,
+            };
+            let Some(thread) = self.threads.get_mut(thread_id) else {
+                return Err(ApiError::Refused {
+                    reason: "unknown thread".into(),
+                });
+            };
+            thread.resolved = true;
+            if let Some(e) = lost {
+                return Err(e);
+            }
+            Ok(())
+        }
+
+        fn mark_pull_ready(
+            &mut self,
+            repository: &RepositoryRef,
+            change_id: &ChangeRequestId,
+        ) -> Result<(), ApiError> {
+            let fault = self.take_fault("mark_pull_ready");
+            let lost = match &fault {
+                Some(ArmedFault::Refuse(e)) => return Err(e.clone()),
+                Some(ArmedFault::Lose(e)) => Some(e.clone()),
+                None => None,
+            };
+            let key = format!("{repository}:{}", change_id.as_str());
+            match self.pulls.get_mut(&key) {
+                Some(Ok(pull)) => pull.draft = Some(false),
+                Some(Err(e)) => return Err(e.clone()),
+                None => {
+                    return Err(ApiError::Refused {
+                        reason: "pull not found".into(),
+                    });
+                }
+            }
+            if let Some(e) = lost {
+                return Err(e);
+            }
+            Ok(())
         }
 
         fn contains_revision(
@@ -5037,8 +5291,13 @@ mod tests {
         }
     }
 
-    fn production_adapter(client: FakeGitHub) -> GitHubAdapter<FakeGitHub> {
-        GitHubAdapter::for_host(config().host.repository.host.clone(), client)
+    fn production_adapter(mut client: FakeGitHub) -> GitHubAdapter<FakeGitHub> {
+        // The transport serves the host the adapter is bound to —
+        // the same pairing `RunHost::from_config_with_transport`
+        // builds for the real `GhCliApi`.
+        let host = config().host.repository.host.clone();
+        client.host_instance = Some(host.clone());
+        GitHubAdapter::for_host(host, client)
     }
 
     fn run_production(

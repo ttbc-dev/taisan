@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `38` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `37`
+//! `PRAGMA user_version` is the format gate: `41` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `40`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -33,6 +33,10 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{DeliveryId, DeliveryScope, Observation};
 use workloop_core::ports::ProcessEvidence;
+use workloop_core::publication::{
+    PublicationDecision, PublicationState, PublicationVerdict, ReviewPublication,
+};
+use workloop_core::signal::{ReviewSignal, SignalDecision, SignalStatus};
 use workloop_core::store::{
     CommandRecord, Deferral, Effect, HostActionIntent, IntakeCandidate, IntakeCandidateStatus,
     IntakePinRelease, IntakeRun, IntakeRunState, IntakeSettingsRecord, IntakeSourceOwner,
@@ -145,8 +149,17 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `38` adds `executions.stop_cause`, the typed cause recorded with a
 /// `fail` stop intent so writer-stop settlement names the reason —
 /// not the mechanism — as the terminal code (#816).
+/// `39` adds the `review_publications` verdict-publication ledger and
+/// the `review_publication_decisions` append-only log
+/// (`docs/review-publication.md`, #312). `40` adds the
+/// `review_signals` head-signal ledger and the
+/// `review_signal_decisions` append-only log
+/// (`docs/review-signals.md`, #334). `41` adds
+/// `work_usage.change_poll_services` and `work_usage.poll_enqueues`,
+/// the bounded per-pair change-poll service cursor and never-serviced
+/// arrival positions the source-refresh scheduler reads (#852).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 38;
+pub(crate) const FORMAT_VERSION: i64 = 41;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -191,8 +204,12 @@ const EXPECTED_TABLES: &[&str] = &[
     "review_arm_decisions",
     "review_arms",
     "review_coverage",
+    "review_publication_decisions",
+    "review_publications",
     "review_repository_service",
     "review_rounds",
+    "review_signal_decisions",
+    "review_signals",
     "round_judgments",
     "run_lease",
     "specs",
@@ -336,6 +353,16 @@ const V35_ADDED_TABLES: &[&str] = &["intake_pin_releases"];
 /// batch on upgrade; `finding_occurrences.disposition` is a guarded
 /// ALTER.
 const V36_ADDED_TABLES: &[&str] = &["finding_decisions"];
+/// The tables the v38 → v39 migration adds — the review-verdict
+/// publication ledger and its append-only decision log (#312,
+/// `docs/review-publication.md`). Installed by the same `SCHEMA`
+/// batch on upgrade.
+const V39_ADDED_TABLES: &[&str] = &["review_publication_decisions", "review_publications"];
+/// The tables the v39 → v40 migration adds — the review head-signal
+/// ledger and its append-only decision log (#334,
+/// `docs/review-signals.md`). Installed by the same `SCHEMA` batch on
+/// upgrade.
+const V40_ADDED_TABLES: &[&str] = &["review_signal_decisions", "review_signals"];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -670,6 +697,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -696,6 +725,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -721,6 +752,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -745,6 +778,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -768,6 +803,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -790,6 +827,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -811,6 +850,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -836,6 +877,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -861,6 +904,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -884,6 +929,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -904,6 +951,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -925,6 +974,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -942,6 +993,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
@@ -958,6 +1011,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 25 {
@@ -973,6 +1028,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 26 {
@@ -986,6 +1043,8 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 27 {
@@ -1007,6 +1066,8 @@ impl SqliteStore {
                             && !V34_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 28 {
@@ -1029,6 +1090,8 @@ impl SqliteStore {
                             && !V34_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 35 {
@@ -1048,17 +1111,40 @@ impl SqliteStore {
                             && !V34_ADDED_TABLES.contains(t)
                             && !V35_ADDED_TABLES.contains(t)
                             && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
-            } else {
-                // A v35–v37 file lacks only v36's decision log — every
+            } else if version < 36 {
+                // A v35 file lacks v36's decision log, v39's
+                // publication ledger, and v40's signal ledger — every
                 // earlier addition, including v35's pin-release table,
-                // must already be present (v37 and v38 add columns, not
-                // tables).
+                // must already be present (v37 and v38 add columns,
+                // not tables).
                 EXPECTED_TABLES
                     .iter()
-                    .filter(|t| !V36_ADDED_TABLES.contains(t))
+                    .filter(|t| {
+                        !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
+                    })
                     .all(|t| present.contains(*t))
+            } else if version < 39 {
+                // A v36–v38 file lacks v39's publication ledger and
+                // v40's signal ledger.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V39_ADDED_TABLES.contains(t) && !V40_ADDED_TABLES.contains(t))
+                    .all(|t| present.contains(*t))
+            } else if version < 40 {
+                // A v39 file lacks only v40's signal ledger.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V40_ADDED_TABLES.contains(t))
+                    .all(|t| present.contains(*t))
+            } else {
+                // A v40 file holds every table — v41 adds columns only.
+                EXPECTED_TABLES.iter().all(|t| present.contains(*t))
             };
             if !required_complete {
                 return Err(StoreError::UnsupportedFormat {
@@ -1081,6 +1167,7 @@ impl SqliteStore {
             // work_usage.last_dispatch_unix_seconds,
             // finding_occurrences.disposition,
             // work_usage.source_refresh_services,
+            // work_usage.change_poll_services, work_usage.poll_enqueues,
             // executions.stop_cause, and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
@@ -1317,6 +1404,30 @@ impl SqliteStore {
                 .map_err(internal)?;
             if !has_source_refresh_services {
                 tx.execute_batch("ALTER TABLE work_usage ADD COLUMN source_refresh_services TEXT")
+                    .map_err(internal)?;
+            }
+            let has_change_poll_services: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='change_poll_services')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_change_poll_services {
+                tx.execute_batch("ALTER TABLE work_usage ADD COLUMN change_poll_services TEXT")
+                    .map_err(internal)?;
+            }
+            let has_poll_enqueues: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='poll_enqueues')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_poll_enqueues {
+                tx.execute_batch("ALTER TABLE work_usage ADD COLUMN poll_enqueues TEXT")
                     .map_err(internal)?;
             }
             // v37 → v38: the typed cause recorded with a `fail` stop
@@ -2831,6 +2942,267 @@ fn arm_decision_from_row(row: &rusqlite::Row<'_>) -> Result<ArmDecision, rusqlit
     })
 }
 
+const PUB_COLS: &str = "publication_id, work_id, repository, change_request, \
+    \"change\", head, verdict, findings_count, run_id, round_id, marker, body, \
+    action_id, state, attempts, last_failure, recorded_seq, delivered_seq";
+
+fn publication_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewPublication, rusqlite::Error> {
+    Ok(ReviewPublication {
+        publication_id: row.get(0)?,
+        work_id: WorkId(row.get::<_, String>(1)?),
+        repository: de_row(&row.get::<_, String>(2)?)?,
+        change_request: row.get(3)?,
+        change: de_row(&row.get::<_, String>(4)?)?,
+        head: de_row(&row.get::<_, String>(5)?)?,
+        verdict: match row.get::<_, String>(6)?.as_str() {
+            "findings" => PublicationVerdict::Findings,
+            "inconclusive" => PublicationVerdict::Inconclusive,
+            _ => PublicationVerdict::Pass,
+        },
+        findings_count: row.get::<_, i64>(7)? as u32,
+        run_id: row.get(8)?,
+        round_id: row.get(9)?,
+        marker: row.get(10)?,
+        body: row.get(11)?,
+        action_id: row.get(12)?,
+        state: match row.get::<_, String>(13)?.as_str() {
+            "delivered" => PublicationState::Delivered,
+            "superseded" => PublicationState::Superseded,
+            _ => PublicationState::Pending,
+        },
+        attempts: row.get::<_, i64>(14)? as u32,
+        last_failure: row.get(15)?,
+        recorded_seq: row.get(16)?,
+        delivered_seq: row.get(17)?,
+    })
+}
+
+fn publication_decision_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<PublicationDecision, rusqlite::Error> {
+    Ok(PublicationDecision {
+        publication_id: row.get(0)?,
+        seq: row.get(1)?,
+        decision: row.get(2)?,
+        reason: row.get(3)?,
+    })
+}
+
+/// Version-guarded upsert of one publication-obligation row — the
+/// same `recorded_seq`-as-optimistic-version contract
+/// `upsert_review_arm` follows: an update commits only against the
+/// `recorded_seq` the writer read.
+fn upsert_review_publication(
+    tx: &Tx<'_>,
+    publication: &ReviewPublication,
+    expected_seq: i64,
+) -> Result<(), StoreError> {
+    let repo = json(&publication.repository)?;
+    let exists: bool = tx
+        .tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_publications WHERE publication_id=?1)",
+            params![publication.publication_id],
+            |r| r.get(0),
+        )
+        .map_err(map_err)?;
+    if !exists {
+        tx.exec(
+            "INSERT INTO review_publications (publication_id, work_id, \
+             repository, change_request, \"change\", head, verdict, \
+             findings_count, run_id, round_id, marker, body, action_id, \
+             state, attempts, last_failure, recorded_seq, delivered_seq) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,\
+             ?16,?17,?18)",
+            params![
+                publication.publication_id,
+                publication.work_id.0,
+                repo,
+                publication.change_request,
+                json(&publication.change)?,
+                json(&publication.head)?,
+                publication.verdict.as_str(),
+                publication.findings_count as i64,
+                publication.run_id,
+                publication.round_id,
+                publication.marker,
+                publication.body,
+                publication.action_id,
+                publication.state.as_str(),
+                publication.attempts as i64,
+                publication.last_failure,
+                publication.recorded_seq,
+                publication.delivered_seq,
+            ],
+        )?;
+        return Ok(());
+    }
+    let n = tx.exec(
+        "UPDATE review_publications SET work_id=?2, repository=?3, \
+         change_request=?4, \"change\"=?5, head=?6, verdict=?7, \
+         findings_count=?8, run_id=?9, round_id=?10, marker=?11, body=?12, \
+         action_id=?13, state=?14, attempts=?15, last_failure=?16, \
+         recorded_seq=?17, delivered_seq=?18 \
+         WHERE publication_id=?1 AND recorded_seq=?19",
+        params![
+            publication.publication_id,
+            publication.work_id.0,
+            repo,
+            publication.change_request,
+            json(&publication.change)?,
+            json(&publication.head)?,
+            publication.verdict.as_str(),
+            publication.findings_count as i64,
+            publication.run_id,
+            publication.round_id,
+            publication.marker,
+            publication.body,
+            publication.action_id,
+            publication.state.as_str(),
+            publication.attempts as i64,
+            publication.last_failure,
+            publication.recorded_seq,
+            publication.delivered_seq,
+            expected_seq,
+        ],
+    )?;
+    if n == 0 {
+        return Err(StoreError::ConstraintConflict {
+            detail: format!(
+                "review_publication {} recorded_seq conflict (expected {expected_seq})",
+                publication.publication_id
+            ),
+        });
+    }
+    Ok(())
+}
+
+const SIG_COLS: &str = "signal_id, work_id, repository, change_request, \
+    \"change\", head, artifact, run_id, detail, marker, body, action_id, \
+    state, attempts, last_failure, recorded_seq, delivered_seq";
+
+fn signal_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewSignal, rusqlite::Error> {
+    Ok(ReviewSignal {
+        signal_id: row.get(0)?,
+        work_id: WorkId(row.get::<_, String>(1)?),
+        repository: de_row(&row.get::<_, String>(2)?)?,
+        change_request: row.get(3)?,
+        change: de_row(&row.get::<_, String>(4)?)?,
+        head: de_row(&row.get::<_, String>(5)?)?,
+        artifact: row.get(6)?,
+        run_id: row.get(7)?,
+        detail: row.get(8)?,
+        marker: row.get(9)?,
+        body: row.get(10)?,
+        action_id: row.get(11)?,
+        state: match row.get::<_, String>(12)?.as_str() {
+            "delivered" => SignalStatus::Delivered,
+            "superseded" => SignalStatus::Superseded,
+            _ => SignalStatus::Pending,
+        },
+        attempts: row.get::<_, i64>(13)? as u32,
+        last_failure: row.get(14)?,
+        recorded_seq: row.get(15)?,
+        delivered_seq: row.get(16)?,
+    })
+}
+
+fn signal_decision_from_row(row: &rusqlite::Row<'_>) -> Result<SignalDecision, rusqlite::Error> {
+    Ok(SignalDecision {
+        signal_id: row.get(0)?,
+        seq: row.get(1)?,
+        decision: row.get(2)?,
+        reason: row.get(3)?,
+    })
+}
+
+/// Version-guarded upsert of one signal-obligation row — the same
+/// `recorded_seq`-as-optimistic-version contract
+/// `upsert_review_publication` follows: an update commits only
+/// against the `recorded_seq` the writer read.
+fn upsert_review_signal(
+    tx: &Tx<'_>,
+    signal: &ReviewSignal,
+    expected_seq: i64,
+) -> Result<(), StoreError> {
+    let repo = json(&signal.repository)?;
+    let exists: bool = tx
+        .tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_signals WHERE signal_id=?1)",
+            params![signal.signal_id],
+            |r| r.get(0),
+        )
+        .map_err(map_err)?;
+    if !exists {
+        tx.exec(
+            "INSERT INTO review_signals (signal_id, work_id, \
+             repository, change_request, \"change\", head, artifact, \
+             run_id, detail, marker, body, action_id, state, attempts, \
+             last_failure, recorded_seq, delivered_seq) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,\
+             ?16,?17)",
+            params![
+                signal.signal_id,
+                signal.work_id.0,
+                repo,
+                signal.change_request,
+                json(&signal.change)?,
+                json(&signal.head)?,
+                signal.artifact,
+                signal.run_id,
+                signal.detail,
+                signal.marker,
+                signal.body,
+                signal.action_id,
+                signal.state.as_str(),
+                signal.attempts as i64,
+                signal.last_failure,
+                signal.recorded_seq,
+                signal.delivered_seq,
+            ],
+        )?;
+        return Ok(());
+    }
+    let n = tx.exec(
+        "UPDATE review_signals SET work_id=?2, repository=?3, \
+         change_request=?4, \"change\"=?5, head=?6, artifact=?7, \
+         run_id=?8, detail=?9, marker=?10, body=?11, action_id=?12, \
+         state=?13, attempts=?14, last_failure=?15, recorded_seq=?16, \
+         delivered_seq=?17 \
+         WHERE signal_id=?1 AND recorded_seq=?18",
+        params![
+            signal.signal_id,
+            signal.work_id.0,
+            repo,
+            signal.change_request,
+            json(&signal.change)?,
+            json(&signal.head)?,
+            signal.artifact,
+            signal.run_id,
+            signal.detail,
+            signal.marker,
+            signal.body,
+            signal.action_id,
+            signal.state.as_str(),
+            signal.attempts as i64,
+            signal.last_failure,
+            signal.recorded_seq,
+            signal.delivered_seq,
+            expected_seq,
+        ],
+    )?;
+    if n == 0 {
+        return Err(StoreError::ConstraintConflict {
+            detail: format!(
+                "review_signal {} recorded_seq conflict (expected {expected_seq})",
+                signal.signal_id
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Upgrade-guarded upsert of the change→Work binding: a write over an
 /// existing row must read its exact `recorded_seq` (`expected_seq`), and
 /// a lane write keeps the previously recorded base/target revisions
@@ -3117,6 +3489,18 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
+        // Same NULL decode: a pair on a migrated row sorts
+        // least-recently-serviced until its first poll lands (#852).
+        change_poll_services: row
+            .get::<_, Option<String>>(12)?
+            .map(|s| de_row(&s))
+            .transpose()?
+            .unwrap_or_default(),
+        poll_enqueues: row
+            .get::<_, Option<String>>(13)?
+            .map(|s| de_row(&s))
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 
@@ -3125,7 +3509,7 @@ const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used,
     first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
     last_progress_unix_seconds, \
     human_wait_seconds_total, last_progress_basis, merge_check_services, \
-    source_refresh_services";
+    source_refresh_services, change_poll_services, poll_enqueues";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
     tx.exec(
@@ -4563,6 +4947,123 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn publications_for_change(
+        &self,
+        repository: &RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<ReviewPublication>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {PUB_COLS} FROM review_publications \
+                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+            ),
+            params![json(repository)?, change_request],
+            publication_from_row,
+        )
+    }
+
+    fn pending_publications(&self) -> Result<Vec<ReviewPublication>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {PUB_COLS} FROM review_publications \
+                 WHERE state='pending' ORDER BY recorded_seq"
+            ),
+            [],
+            publication_from_row,
+        )
+    }
+
+    fn publications_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<ReviewPublication>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {PUB_COLS} FROM review_publications \
+                 WHERE work_id=?1 ORDER BY recorded_seq"
+            ),
+            params![work_id.0],
+            publication_from_row,
+        )
+    }
+
+    fn publication_for_action(
+        &self,
+        action_id: &str,
+    ) -> Result<Option<ReviewPublication>, StoreError> {
+        self.query_opt(
+            &format!("SELECT {PUB_COLS} FROM review_publications WHERE action_id=?1"),
+            params![action_id],
+            publication_from_row,
+        )
+    }
+
+    fn publication_decisions(
+        &self,
+        publication_id: &str,
+    ) -> Result<Vec<PublicationDecision>, StoreError> {
+        self.query_all(
+            "SELECT publication_id, seq, decision, reason \
+             FROM review_publication_decisions WHERE publication_id=?1 ORDER BY id",
+            params![publication_id],
+            publication_decision_from_row,
+        )
+    }
+
+    fn signals_for_change(
+        &self,
+        repository: &RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<ReviewSignal>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {SIG_COLS} FROM review_signals \
+                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+            ),
+            params![json(repository)?, change_request],
+            signal_from_row,
+        )
+    }
+
+    fn pending_signals(&self) -> Result<Vec<ReviewSignal>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {SIG_COLS} FROM review_signals \
+                 WHERE state='pending' ORDER BY recorded_seq"
+            ),
+            [],
+            signal_from_row,
+        )
+    }
+
+    fn signals_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewSignal>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {SIG_COLS} FROM review_signals \
+                 WHERE work_id=?1 ORDER BY recorded_seq"
+            ),
+            params![work_id.0],
+            signal_from_row,
+        )
+    }
+
+    fn signal_for_action(&self, action_id: &str) -> Result<Option<ReviewSignal>, StoreError> {
+        self.query_opt(
+            &format!("SELECT {SIG_COLS} FROM review_signals WHERE action_id=?1"),
+            params![action_id],
+            signal_from_row,
+        )
+    }
+
+    fn signal_decisions(&self, signal_id: &str) -> Result<Vec<SignalDecision>, StoreError> {
+        self.query_all(
+            "SELECT signal_id, seq, decision, reason \
+             FROM review_signal_decisions WHERE signal_id=?1 ORDER BY id",
+            params![signal_id],
+            signal_decision_from_row,
+        )
+    }
+
     fn latest_round(&self, work_id: &WorkId) -> Result<Option<ReviewRound>, StoreError> {
         self.query_opt(
             "SELECT id, work_id, target, source, source_revision, completeness, \
@@ -5106,6 +5607,30 @@ impl TxView for Tx<'_> {
         Ok(())
     }
 
+    fn write_change_poll_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[ChangePollService],
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "UPDATE work_usage SET change_poll_services=?2 WHERE work_id=?1",
+            params![work_id.0, json(&services.to_vec())?],
+        )?;
+        Ok(())
+    }
+
+    fn write_poll_enqueues(
+        &mut self,
+        work_id: &WorkId,
+        enqueues: &[PollEnqueue],
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "UPDATE work_usage SET poll_enqueues=?2 WHERE work_id=?1",
+            params![work_id.0, json(&enqueues.to_vec())?],
+        )?;
+        Ok(())
+    }
+
     fn write_review_repository_service(
         &mut self,
         repository: &RepositoryRef,
@@ -5234,8 +5759,9 @@ impl TxView for Tx<'_> {
                      first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
                      last_progress_unix_seconds, \
                      human_wait_seconds_total, last_progress_basis, \
-                     merge_check_services, source_refresh_services) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                     merge_check_services, source_refresh_services, \
+                     change_poll_services, poll_enqueues) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
@@ -5249,6 +5775,8 @@ impl TxView for Tx<'_> {
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
+                        json(&usage.change_poll_services)?,
+                        json(&usage.poll_enqueues)?,
                     ],
                 )?;
             }
@@ -6271,6 +6799,44 @@ impl TxView for Tx<'_> {
                     ],
                 )?;
             }
+            Effect::UpsertReviewPublication {
+                publication,
+                expected_seq,
+            } => {
+                upsert_review_publication(self, publication, *expected_seq)?;
+            }
+            Effect::InsertPublicationDecision { decision } => {
+                self.exec(
+                    "INSERT INTO review_publication_decisions \
+                     (publication_id, seq, decision, reason) \
+                     VALUES (?1,?2,?3,?4)",
+                    params![
+                        decision.publication_id,
+                        decision.seq,
+                        decision.decision,
+                        decision.reason,
+                    ],
+                )?;
+            }
+            Effect::UpsertReviewSignal {
+                signal,
+                expected_seq,
+            } => {
+                upsert_review_signal(self, signal, *expected_seq)?;
+            }
+            Effect::InsertSignalDecision { decision } => {
+                self.exec(
+                    "INSERT INTO review_signal_decisions \
+                     (signal_id, seq, decision, reason) \
+                     VALUES (?1,?2,?3,?4)",
+                    params![
+                        decision.signal_id,
+                        decision.seq,
+                        decision.decision,
+                        decision.reason,
+                    ],
+                )?;
+            }
             Effect::UpdateInvocation {
                 invocation,
                 expected_state,
@@ -6489,7 +7055,8 @@ impl TxView for Tx<'_> {
                      last_dispatch_unix_seconds=?7, \
                      last_progress_unix_seconds=?8, \
                      human_wait_seconds_total=?9, last_progress_basis=?10, \
-                     merge_check_services=?11, source_refresh_services=?12 \
+                     merge_check_services=?11, source_refresh_services=?12, \
+                     change_poll_services=?13, poll_enqueues=?14 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -6504,6 +7071,8 @@ impl TxView for Tx<'_> {
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
+                        json(&usage.change_poll_services)?,
+                        json(&usage.poll_enqueues)?,
                     ],
                 )?;
             }

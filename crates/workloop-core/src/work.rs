@@ -138,6 +138,7 @@ fn action_capability(action: &HostAction) -> HostCapability {
         HostAction::OpenChangeRequest { .. } => HostCapability::ChangeRequestCreate,
         HostAction::UpdateChangeRequest { .. } => HostCapability::ChangeRequestUpdate,
         HostAction::PostComment { .. } => HostCapability::CommentWrite,
+        HostAction::UpsertComment { .. } => HostCapability::CommentWrite,
         HostAction::PublishReviewFeedback { .. } => HostCapability::ReviewFeedback,
         HostAction::ReplyToThread { .. } => HostCapability::ThreadReply,
         HostAction::ResolveThread { .. } => HostCapability::ThreadResolve,
@@ -330,6 +331,15 @@ fn decide_attempts(
         match decide(tx, config, req, now_unix_seconds) {
             Ok((decision, effects)) => match apply_all(tx, &effects) {
                 Ok(()) => {
+                    // #334: an accepted halt/judgment resolution owes
+                    // its head-bound comment in the same commit — a
+                    // revert rolls the obligation back with the
+                    // decision, so a retried attempt emits under its
+                    // own command id.
+                    if let Err(e) = emit_resolution_signal(tx, req, &decision) {
+                        tx.revert_attempt()?;
+                        return Err(e);
+                    }
                     tx.commit_attempt()?;
                     return Ok(decision);
                 }
@@ -355,6 +365,210 @@ fn decide_attempts(
             }
         }
     }
+}
+
+/// #334 (`docs/review-signals.md` §2): an accepted halt/judgment
+/// resolution Command owes one head-bound resolution comment —
+/// `decision:` and `evidence:` lines plus the usual head/run/work
+/// identity — committed in the same transaction as the decision's own
+/// effects, inside the attempt's savepoint so a conflicted re-attempt
+/// emits under its own command id. Rejections and non-resolution
+/// Commands commit nothing; a resolution whose Work cannot name a
+/// change+head (no opened or bound change) records no obligation —
+/// there is no change request to publish on.
+fn emit_resolution_signal(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    decision: &CommandDecision,
+) -> Result<(), StoreError> {
+    let CommandDecision::Accepted { command_id, .. } = decision else {
+        return Ok(());
+    };
+    // (kind, work_id, target, run_id, decision, evidence) — one tuple
+    // per resolution kind; every other CommandBody mints nothing.
+    let resolved = match &req.body {
+        CommandBody::JudgeFindings {
+            work_id,
+            expected_head,
+            decisions,
+            ..
+        } => judgment_resolution(
+            tx,
+            work_id,
+            expected_head,
+            "judge_findings",
+            &format!("{} occurrence decisions", decisions.len()),
+        )?,
+        CommandBody::ReleaseJudgment {
+            work_id,
+            expected_head,
+            ..
+        } => judgment_resolution(
+            tx,
+            work_id,
+            expected_head,
+            "release_judgment",
+            "gate released",
+        )?,
+        CommandBody::Resume {
+            work_id,
+            execution_id,
+            ..
+        } => target_resolution(tx, work_id, "resume", &execution_id.0)?,
+        CommandBody::Retry {
+            work_id,
+            expected_execution_id,
+            ..
+        } => target_resolution(tx, work_id, "retry", &expected_execution_id.0)?,
+        CommandBody::ExtendBudget {
+            work_id,
+            additional_seconds,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "extend_budget",
+            &format!("+{additional_seconds} automatic seconds"),
+            &format!("work {}", work_id.0),
+        )?,
+        CommandBody::ExtendFixBudget {
+            work_id,
+            additional_invocations,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "extend_fix_budget",
+            &format!("+{additional_invocations} fix invocations"),
+            &format!("work {}", work_id.0),
+        )?,
+        CommandBody::Cancel {
+            work_id,
+            execution_id,
+            ..
+        } => {
+            let evidence = match execution_id {
+                Some(id) => format!("execution {}", id.0),
+                None => format!("work {}", work_id.0),
+            };
+            target_resolution_evidence(tx, work_id, "cancel", "cancelled", &evidence)?
+        }
+        CommandBody::Acknowledge {
+            work_id: Some(work_id),
+            attention_id,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "acknowledge",
+            "attention acknowledged",
+            &format!("attention {attention_id}"),
+        )?,
+        _ => None,
+    };
+    let Some((kind, work_id, target, run_id, decision_text, evidence_text)) = resolved else {
+        return Ok(());
+    };
+    let Some(work) = tx.work(&work_id)? else {
+        return Ok(());
+    };
+    crate::signal::commit_signal(
+        tx,
+        &work,
+        &target.change,
+        &target.head,
+        &format!("resolution:{kind}:{}", command_id.0),
+        &run_id,
+        Some(format!(
+            "decision: {decision_text}\nevidence: {evidence_text}\ncommand: {}",
+            command_id.0
+        )),
+        None,
+    )?;
+    Ok(())
+}
+
+/// What a resolution emit resolves to: the artifact kind, the Work
+/// the obligation lives under, the diff target the comment binds, the
+/// run identity, and the decision/evidence lines the body renders.
+type ResolutionEmit = (
+    &'static str,
+    WorkId,
+    crate::identity::DiffTarget,
+    String,
+    String,
+    String,
+);
+
+/// The judgment-resolutions' target and evidence: the sealed round
+/// the command judged or released (post-apply, the command's judgment
+/// is recorded on it), plus the round's own diff target — the head
+/// the resolution is bound to is the judged head, not whatever the
+/// current target moved to.
+fn judgment_resolution(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    expected_head: &crate::identity::CommitRevision,
+    kind: &'static str,
+    decision_text: &str,
+) -> Result<Option<ResolutionEmit>, StoreError> {
+    let Ok((round, _)) = current_round_for(tx, work_id, expected_head)? else {
+        return Ok(None);
+    };
+    let evidence = match tx.judgment_for_round(&round.id)? {
+        Some(judgment) => format!("round {} judgment {}", round.id, judgment.id),
+        None => format!("round {}", round.id),
+    };
+    Ok(Some((
+        kind,
+        work_id.clone(),
+        round.target,
+        work_id.0.clone(),
+        decision_text.to_string(),
+        evidence,
+    )))
+}
+
+/// The halt resolutions' target: the Work's current change+head —
+/// the head the operator resolved against — with `execution` as both
+/// the run identity and the evidence ref.
+fn target_resolution(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    kind: &'static str,
+    execution_id: &str,
+) -> Result<Option<ResolutionEmit>, StoreError> {
+    target_resolution_evidence(
+        tx,
+        work_id,
+        kind,
+        kind,
+        &format!("execution {execution_id}"),
+    )
+    .map(|resolved| resolved.map(|(k, w, t, _run, d, e)| (k, w, t, execution_id.to_string(), d, e)))
+}
+
+/// The shared halt-resolution shape: current target, caller-supplied
+/// decision text and evidence ref, the Work id as run identity when
+/// no execution names it.
+fn target_resolution_evidence(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    kind: &'static str,
+    decision_text: &str,
+    evidence: &str,
+) -> Result<Option<ResolutionEmit>, StoreError> {
+    let Some(target) = current_target(tx, work_id)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        kind,
+        work_id.clone(),
+        target,
+        work_id.0.clone(),
+        decision_text.to_string(),
+        evidence.to_string(),
+    )))
 }
 
 fn observed(tx: &dyn ReadView, req: &CommandRequest) -> Result<ActionPreview, StoreError> {
@@ -2618,6 +2832,52 @@ fn decide_resume(
             now_unix_seconds,
         );
     }
+    // A pause recorded by a conflict escalation is a recorded repair
+    // obligation, and resume is the formal re-evaluation of its
+    // admission (#830). The blockers that pushed the episode to a
+    // human — the Work-wide automatic-time and fix bounds, and a
+    // foreign source claim — are re-checked while the decision is
+    // still reversible: still blocked refuses the resume and leaves
+    // the hold for the next intervention, cleared lets
+    // `paused_requeue_effects` arm the bounded repair on the resumed
+    // lane. Refusing here is the escalation's own trade: queueing a
+    // blocked obligation would only reproduce the bare
+    // `automatic_time_exhausted`/`fix_budget_exhausted` outcome the
+    // escalation existed to avoid.
+    if conflict_repair_obligation(tx, &execution)?.is_some() {
+        let usage = tx
+            .work_usage(work_id)?
+            .unwrap_or_else(|| WorkUsage::new(work_id));
+        // The pause this resume would close is not yet folded into
+        // `human_wait_seconds_total`: charge the still-open span as
+        // human-decision waiting — the same basis `decide_extend_budget`
+        // sizes the extension against and `fire_requeue_intent` gates
+        // on — or the held span itself re-blocks the repair the
+        // operator's extension already cleared.
+        let charged = usage_charging_open_pause(&usage, &execution, now_unix_seconds);
+        let blocked = match conflict_repair_budget_blocked(&work, &charged, now_unix_seconds) {
+            Some(blocker) => Some(blocker),
+            None => conflict_repair_claim_blocked(tx, work_id)?,
+        };
+        if let Some(blocker) = blocked {
+            // Every blocker is a re-checkable marker — an extension or
+            // a claim release clears it — so the refusal is transient
+            // (#326): persisting it under the caller's key would replay
+            // the stale refusal after the marker clears instead of
+            // re-evaluating the obligation.
+            return Ok((
+                rejected_transient(
+                    tx,
+                    RejectionCode::Ineligible,
+                    Some(work_id.clone()),
+                    vec![format!(
+                        "the recorded conflict repair is still blocked: {blocker}"
+                    )],
+                ),
+                vec![],
+            ));
+        }
+    }
     let (effects, seq, next_version) =
         paused_requeue_effects(tx, &work, &execution, note, now_unix_seconds)?;
     let command_id = CommandId(tx.alloc_id("cmd")?);
@@ -3422,6 +3682,33 @@ fn paused_requeue_effects(
     // request; the non-Command callers pass the recorded note back so
     // a pending one is never silently dropped.
     next.resume_note = note.map(str::to_string);
+    let mut reacquired_claims: Vec<IssueRef> = Vec::new();
+    // A pause recorded by a conflict escalation discharges through the
+    // resumed lane itself: the recorded obligation rebuilds the bounded
+    // request — the same payload `trigger_conflict_repair` writes on a
+    // queued re-entry — so the mint binds the recorded pair without a
+    // fresh observation or a moved revision (#830). The blockers
+    // re-checked at the `decide_resume` gate; the armed payload also
+    // witnesses the episode for `conflict_episode_already_recorded`,
+    // so a steady conflicted pair still mints exactly one repair.
+    if let Some(request) = conflict_repair_obligation(tx, execution)? {
+        next.next_role = Some(request.role());
+        next.input.input = request.payload;
+        // The paused successor an escalation minted holds no source
+        // claims — a paused row owns none by rule — so the resumed
+        // lane re-acquires them here, the same take `retry` and the
+        // conflict successor mint perform: without them the repair
+        // would write while another Work owns the Issue. Rows the
+        // Work still holds (an active Execution paused in place
+        // keeps its claims) are skipped — claim inserts conflict on
+        // re-insert; a row a different Work owns fails closed.
+        for issue in tx.issue_refs(&work.id)? {
+            match tx.issue_claim(&issue)? {
+                Some(owner) if owner == work.id => {}
+                _ => reacquired_claims.push(issue),
+            }
+        }
+    }
     // #787: recorded finding decisions that cover the current round
     // resolve to their judgment here, inside the consuming transaction —
     // an auto-disposed pause materializes its exact set the moment its
@@ -3479,6 +3766,12 @@ fn paused_requeue_effects(
         work: next_work,
         expected: work.version,
     });
+    if !reacquired_claims.is_empty() {
+        effects.push(Effect::InsertIssueClaims {
+            work_id: work.id.clone(),
+            issues: reacquired_claims,
+        });
+    }
     effects.push(Effect::UpdateExecution {
         execution: next,
         expected_state: ExecutionState::Paused,
@@ -5282,7 +5575,10 @@ pub fn admit_queued_role(
                         target.head.object
                     ),
                     vec![RepairPrerequisite::AutomaticRequeue],
-                    Some(InvocationRole::Review),
+                    Some(RepairContinuation {
+                        role: Some(InvocationRole::Review),
+                        decision_signature: None,
+                    }),
                     now_unix_seconds,
                 );
             }
@@ -5936,16 +6232,28 @@ fn pause_for_repair(
     )
 }
 
-/// `pause_for_repair` plus an optional continuation: `Some(role)`
-/// records the role the pause's authorized requeue admits — the same
-/// `next_role` an arm or a judgment records on the paused row.
+/// The continuation a `pause_for_repair` authorizes beyond the hold
+/// itself: `role` records the role the pause's authorized requeue
+/// admits — the same `next_role` an arm or a judgment records on the
+/// paused row — and `decision_signature` is the structured evidence
+/// riding the recorded decision that a later re-evaluation binds (the
+/// conflict escalation's obligation marker, #830). A plain hold
+/// records neither.
+struct RepairContinuation {
+    role: Option<InvocationRole>,
+    decision_signature: Option<String>,
+}
+
+/// `pause_for_repair` plus an optional continuation (see
+/// `RepairContinuation`): the role the authorized requeue admits and
+/// the signature a later re-evaluation binds.
 fn pause_for_repair_continuation(
     tx: &mut dyn TxView,
     execution: &Execution,
     classification: &str,
     detail: &str,
     prerequisites: Vec<RepairPrerequisite>,
-    continuation: Option<InvocationRole>,
+    continuation: Option<RepairContinuation>,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
     match execution.state {
@@ -5955,7 +6263,7 @@ fn pause_for_repair_continuation(
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
             next.paused_since_unix_seconds = Some(now_unix_seconds);
-            if let Some(role) = &continuation {
+            if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
             tx.apply(&Effect::UpdateExecution {
@@ -5975,7 +6283,7 @@ fn pause_for_repair_continuation(
             next.desired_action = Some(DesiredAction::Pause);
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
-            if let Some(role) = &continuation {
+            if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
             tx.apply(&Effect::UpdateExecution {
@@ -5991,7 +6299,7 @@ fn pause_for_repair_continuation(
             next.stop_cause = None;
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
-            if let Some(role) = &continuation {
+            if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
             tx.apply(&Effect::UpdateExecution {
@@ -6013,7 +6321,7 @@ fn pause_for_repair_continuation(
             work_id: execution.work_id.clone(),
             execution_id: Some(execution.id.clone()),
             classification: classification.into(),
-            signature: None,
+            signature: continuation.and_then(|c| c.decision_signature),
             prerequisites,
             detail: detail.into(),
             usage_after: serde_json::to_value(&usage).unwrap_or_default(),
@@ -6053,7 +6361,7 @@ fn pause_for_repair_continuation(
 
 /// The latest capability state a report recorded for (host, capability);
 /// `None` means no report exists — the capability is unconfirmed.
-fn capability_held(
+pub(crate) fn capability_held(
     tx: &dyn ReadView,
     host: &crate::identity::HostInstanceId,
     capability: &HostCapability,
@@ -6146,9 +6454,11 @@ pub fn handle_observation(
                     change,
                     head,
                     obs.observed_unix_seconds,
-                    tx.next_counter("merge-check")?,
+                    tx.next_counter("poll-service")?,
                 );
+                usage.clear_poll_enqueue(&PollTarget::MergeCheck(change.clone()));
                 tx.write_merge_check_services(work_id, &usage.merge_check_services)?;
+                tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
             }
             Ok(IngestReceipt::Recorded)
         });
@@ -6172,9 +6482,38 @@ pub fn handle_observation(
                 usage.record_source_refresh_service(
                     issue,
                     obs.observed_unix_seconds,
-                    tx.next_counter("source-refresh")?,
+                    tx.next_counter("poll-service")?,
                 );
+                usage.clear_poll_enqueue(&PollTarget::Issue(issue.clone()));
                 tx.write_source_refresh_services(work_id, &usage.source_refresh_services)?;
+                tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
+            }
+            Ok(IngestReceipt::Recorded)
+        });
+    }
+    // The change-poll service record is the same kind of position: each
+    // consumed poll slot overwrites the `(Work, change)` pair's durable
+    // least-recently-serviced key on the Work's usage row so the fair
+    // scheduler rotates the deferred tail instead of re-reading the
+    // same leading pairs every pass (#852). The fact is a delivery
+    // envelope only: ingest writes the cursor and never enters the
+    // observation log or the event log.
+    if let ObservationFact::ChangePoll { change } = &obs.fact {
+        let Some(work_id) = &obs.subject_work_id else {
+            return Ok(IngestReceipt::Rejected(
+                "change-poll service record carries no work subject".into(),
+            ));
+        };
+        return store.transact(|tx| {
+            if let Some(mut usage) = tx.work_usage(work_id)? {
+                usage.record_change_poll_service(
+                    change,
+                    obs.observed_unix_seconds,
+                    tx.next_counter("poll-service")?,
+                );
+                usage.clear_poll_enqueue(&PollTarget::ChangePoll(change.clone()));
+                tx.write_change_poll_services(work_id, &usage.change_poll_services)?;
+                tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
             }
             Ok(IngestReceipt::Recorded)
         });
@@ -6995,6 +7334,86 @@ fn mergeability_target_key(target: &DiffTarget) -> Vec<u8> {
     }))
 }
 
+/// The conflict repair obligation this Execution's pause still holds
+/// open: `Some` when the escalation that recorded the hold left a
+/// bindable episode in its decision `signature` and that recorded
+/// detail is still the Execution's pause reason — the same hold-reason
+/// discrimination the `invariant_violation` requeue derivation applies.
+/// A pause taken over by a later hold (`detail != pause_reason`) leaves
+/// the ledger record behind for the hold that owns the reason, and an
+/// escalation recorded against a different Execution stays its own.
+/// The rebuilt request carries the exact recorded pair: re-evaluation
+/// through `resume` needs no fresh observation and no moved revision
+/// (#830).
+fn conflict_repair_obligation(
+    tx: &dyn ReadView,
+    execution: &Execution,
+) -> Result<Option<ConflictFixRequest>, StoreError> {
+    let Some(reason) = execution.pause_reason.as_deref() else {
+        return Ok(None);
+    };
+    Ok(tx
+        .recovery_decisions(&execution.work_id)?
+        .iter()
+        .filter(|decision| {
+            decision.execution_id.as_ref() == Some(&execution.id)
+                && decision.classification == "conflict_unresolvable"
+                && decision.detail == reason
+        })
+        .filter_map(|decision| {
+            decision
+                .signature
+                .as_deref()
+                .and_then(ConflictEscalation::obligation_request)
+        })
+        .next_back())
+}
+
+/// The Work-wide bounds a conflict repair admission must clear — the
+/// mint-time gate in `trigger_conflict_repair` and the resume-time
+/// re-evaluation of a recorded obligation (#830) share this predicate
+/// so the blocker that escalated the episode is the same one `resume`
+/// re-checks. `usage` is the caller's charging basis — a still-open
+/// pause is folded in by `usage_charging_open_pause` so held time is
+/// never billed as automatic. Returns the blocker description, `None`
+/// when both hold.
+fn conflict_repair_budget_blocked(
+    work: &Work,
+    usage: &WorkUsage,
+    now_unix_seconds: i64,
+) -> Option<String> {
+    if automatic_seconds_used(usage, now_unix_seconds)
+        .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds)
+    {
+        return Some("Work-wide automatic time limit reached".into());
+    }
+    if usage.fix_invocations_used >= work.policy.max_fix_invocations {
+        return Some("Work-wide fix invocation bound reached".into());
+    }
+    None
+}
+
+/// A foreign live claim on any of the Work's source Issues blocks
+/// conflict repair admission — same shared predicate as
+/// `conflict_repair_budget_blocked`, returning the blocker
+/// description. A residue claim owned by a dead Execution is released
+/// in-transaction by `live_issue_claim` rather than blocking — the
+/// first live claim returns early, so residue behind it is only swept
+/// on the next evaluation.
+fn conflict_repair_claim_blocked(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+) -> Result<Option<String>, StoreError> {
+    for issue in &tx.issue_refs(work_id)? {
+        if let Some((owner, _)) = live_issue_claim(tx, issue)?
+            && &owner != work_id
+        {
+            return Ok(Some(format!("source {issue} is now owned by {}", owner.0)));
+        }
+    }
+    Ok(None)
+}
+
 /// Produce the bounded Fix-class request for a conflict. A terminal Work
 /// gets a successor Execution dedicated to the repair; a queued Work can
 /// re-enter under the Fix role. A Work with a writer already in flight is
@@ -7022,39 +7441,33 @@ fn trigger_conflict_repair(
     // A conflict repair is a new automatic attempt charged against the
     // Work-wide automatic-time budget. When that budget is already
     // spent, admission would terminally fail the Execution with
-    // `automatic_time_exhausted` instead of dispatching the Fix.
-    // Escalate with the exact conflict paths so a human decides.
+    // `automatic_time_exhausted` instead of dispatching the Fix. The
+    // Work-wide Fix bound gates at this seam for the same reason:
+    // admission would hold the Execution with a bare
+    // `fix_budget_exhausted` that drops the conflict reason and paths,
+    // and the recorded episode never re-triggers. Escalate with the
+    // exact conflict paths so a human decides. The predicate is shared
+    // with the `resume` re-evaluation of the recorded obligation
+    // (#830) so the blocker named here is the same one resume checks.
     let usage = tx
         .work_usage(work_id)?
         .unwrap_or_else(|| WorkUsage::new(work_id));
-    if automatic_seconds_used(&usage, now_unix_seconds)
-        .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds)
-    {
+    // The Work's still-open pause — when the active Execution holds
+    // one — is human-decision waiting, never automatic usage: evaluate
+    // the bounds on the basis `close_pause_effects` will persist, like
+    // `decide_extend_budget`'s consumed figure and the resume gate.
+    let charged = match tx.active_execution(work_id)? {
+        Some(active) => usage_charging_open_pause(&usage, &active, now_unix_seconds),
+        None => usage,
+    };
+    if let Some(blocker) = conflict_repair_budget_blocked(&work, &charged, now_unix_seconds) {
         return escalate_conflict(
             tx,
             config,
             work_id,
             ConflictEscalation {
                 episode: Some(request.episode.clone()),
-                reason: "Work-wide automatic time limit reached; conflict repair requires an operator decision".into(),
-                paths: request.paths.clone(),
-            },
-            now_unix_seconds,
-        );
-    }
-    // The Work-wide Fix bound gates at this seam for the same reason:
-    // admission would hold the Execution with a bare
-    // `fix_budget_exhausted` that drops the conflict reason and paths,
-    // and the recorded episode never re-triggers. Escalate while the
-    // exact paths are still in hand.
-    if usage.fix_invocations_used >= work.policy.max_fix_invocations {
-        return escalate_conflict(
-            tx,
-            config,
-            work_id,
-            ConflictEscalation {
-                episode: Some(request.episode.clone()),
-                reason: "Work-wide fix invocation bound reached; conflict repair requires an operator decision".into(),
+                reason: format!("{blocker}; conflict repair requires an operator decision"),
                 paths: request.paths.clone(),
             },
             now_unix_seconds,
@@ -7144,22 +7557,18 @@ fn trigger_conflict_repair(
         );
     }
     let issue_refs = tx.issue_refs(work_id)?;
-    for issue in &issue_refs {
-        if let Some((owner, _)) = live_issue_claim(tx, issue)?
-            && &owner != work_id
-        {
-            return escalate_conflict(
-                tx,
-                config,
-                work_id,
-                ConflictEscalation {
-                    episode: Some(request.episode.clone()),
-                    reason: format!("source {issue} is now owned by {}", owner.0),
-                    paths: request.paths.clone(),
-                },
-                now_unix_seconds,
-            );
-        }
+    if let Some(blocker) = conflict_repair_claim_blocked(tx, work_id)? {
+        return escalate_conflict(
+            tx,
+            config,
+            work_id,
+            ConflictEscalation {
+                episode: Some(request.episode.clone()),
+                reason: blocker,
+                paths: request.paths.clone(),
+            },
+            now_unix_seconds,
+        );
     }
     let spec = tx
         .spec(work_id, Some(work.spec))?
@@ -7217,6 +7626,11 @@ fn escalate_conflict(
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let reason = conflict_reason(&escalation.reason, &escalation.paths);
+    // The episode rides the recorded decision's `signature`: the hold
+    // is "repair admission blocked", not "obligation dropped", and the
+    // signature is what a resume re-evaluates once the blocker clears —
+    // eligibility needs no fresh observation or moved revision (#830).
+    let signature = escalation.obligation_signature();
     let Some(work) = tx.work(work_id)? else {
         return Ok(());
     };
@@ -7227,6 +7641,11 @@ fn escalate_conflict(
         // re-observation dedupes at ingest, so nothing would ever mint
         // the hold the contract requires. The decision ledger carries
         // the same reason and paths the moved-state pause would write.
+        // Its `signature` still binds the episode for audit — but the
+        // hold belongs to the earlier pause reason
+        // (`detail != pause_reason`), so `conflict_repair_obligation`
+        // never arms a resume for it: the obligation stays inert until
+        // a pause owns the conflict reason (#830).
         if matches!(
             active.state,
             ExecutionState::Paused | ExecutionState::Stopping
@@ -7241,7 +7660,7 @@ fn escalate_conflict(
                     work_id: work_id.clone(),
                     execution_id: Some(active.id.clone()),
                     classification: "conflict_unresolvable".into(),
-                    signature: None,
+                    signature,
                     prerequisites: vec![RepairPrerequisite::OperatorDecision],
                     detail: reason,
                     usage_after: serde_json::to_value(&usage).unwrap_or_default(),
@@ -7250,12 +7669,16 @@ fn escalate_conflict(
             })?;
             return Ok(());
         }
-        pause_for_repair(
+        pause_for_repair_continuation(
             tx,
             &active,
             "conflict_unresolvable",
             &reason,
             vec![RepairPrerequisite::OperatorDecision],
+            signature.map(|decision_signature| RepairContinuation {
+                role: None,
+                decision_signature: Some(decision_signature),
+            }),
             now_unix_seconds,
         )?;
         return Ok(());
@@ -7282,14 +7705,38 @@ fn escalate_conflict(
         input,
     )?;
     paused.state = ExecutionState::Paused;
-    paused.pause_reason = Some(reason);
+    paused.pause_reason = Some(reason.clone());
     paused.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
     paused.paused_since_unix_seconds = Some(now_unix_seconds);
     // A successor inherits nothing from the dead lineage: a `pending`
     // intent that outlived its owning Execution is tombstoned with this
     // commit, never fired under the new Execution's identity (#576).
     retire_pending_intents(tx, work_id)?;
+    let paused_id = paused.id.clone();
     tx.apply(&Effect::InsertExecution { execution: paused })?;
+    // The blocked obligation lands on the decision ledger like every
+    // other escalation path — its `signature` is what `resume`
+    // re-evaluates — while `detail == pause_reason` keeps the row off
+    // Attention (the paused successor already surfaces `paused_judgment`).
+    if signature.is_some() {
+        let usage = tx
+            .work_usage(work_id)?
+            .unwrap_or_else(|| WorkUsage::new(work_id));
+        let seq = tx.alloc_seq()?;
+        tx.apply(&Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work_id.clone(),
+                execution_id: Some(paused_id),
+                classification: "conflict_unresolvable".into(),
+                signature,
+                prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                detail: reason,
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        })?;
+    }
     // A paused successor holds no issue claims — only an active
     // Execution does. Re-acquiring them here would both contradict
     // that rule and collide with a newer Work already owning a
@@ -7424,12 +7871,31 @@ fn reconcile_intent(
             | HostActionStatus::Unsupported { .. }
             | HostActionStatus::Retired { .. }
     ) {
+        // A receipt cannot resurrect a terminal intent — but the
+        // publication ledger still needs an authenticated `applied`
+        // fact it carries (#312): the artifact that posted before its
+        // vehicle retired resolves its obligation `delivered` while
+        // the intent record itself stays untouched.
+        if status == HostActionStatus::Applied
+            && authenticated_actor.as_ref() == Some(&intent.actor)
+            && effect_matches(&intent, &effects)
+        {
+            crate::publication::note_publication_receipt(
+                tx,
+                action_id,
+                &HostActionStatus::Applied,
+            )?;
+            crate::signal::note_signal_receipt(tx, action_id, &HostActionStatus::Applied)?;
+        }
         return Ok(());
     }
     // A receipt authenticated as a different actor than the binding
     // authorized is invalid evidence — whatever status it claims, it
     // settles nothing. The intent stays outstanding as
     // `unknown{actor_mismatch}`, never `applied` and never `failed`.
+    // The #321 review lane names the same violation
+    // `reviewer_actor_mismatch`: review effects publish only under the
+    // dedicated reviewer identity the binding records.
     if authenticated_actor
         .as_ref()
         .is_some_and(|a| a != &intent.actor)
@@ -7437,7 +7903,7 @@ fn reconcile_intent(
         return tx.apply(&Effect::UpdateHostActionIntent {
             action_id: action_id.to_string(),
             status: HostActionStatus::Unknown {
-                reason: "actor_mismatch".into(),
+                reason: reviewer_actor_mismatch_reason(&intent).into(),
             },
             authenticated_actor,
             effects,
@@ -7459,10 +7925,16 @@ fn reconcile_intent(
     let applied = recorded == HostActionStatus::Applied;
     tx.apply(&Effect::UpdateHostActionIntent {
         action_id: action_id.to_string(),
-        status: recorded,
+        status: recorded.clone(),
         authenticated_actor,
         effects: effects.clone(),
     })?;
+    // The publication ledger's receipt hook (#312): a settled vehicle
+    // marks its obligation `delivered`, or records the failure and
+    // frees the row for the service pass's re-issue. The signal
+    // ledger's hook (#334) advances by the same receipt.
+    crate::publication::note_publication_receipt(tx, action_id, &recorded)?;
+    crate::signal::note_signal_receipt(tx, action_id, &recorded)?;
     // The open receipt committing is the moment the lane's durable
     // change binding exists (review-arming.md §4 `change_binding`):
     // deferred arms gated on binding proof re-resolve on this write.
@@ -7583,6 +8055,12 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
                 expected_head,
                 marker,
                 body,
+            }
+            | HostAction::UpsertComment {
+                change,
+                expected_head,
+                marker,
+                body,
             },
             NormalizedEffectFact::CommentPosted {
                 change: commented,
@@ -7674,6 +8152,21 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
 /// transport retry account or re-issue the intent.
 fn is_authorization_verdict(reason: &str) -> bool {
     reason == "denied" || reason == "ineligible"
+}
+
+/// The unknown-reason an actor-mismatched receipt records (#321):
+/// review-lane intents (the dedicated `review`/`discussion` identity
+/// bindings) publish only under that actor, so a foreign-identity
+/// receipt names `reviewer_actor_mismatch`; every other lane keeps
+/// the generic `actor_mismatch` class. Callers that recognize an
+/// already-recorded mismatch must compare against this — a bare
+/// `actor_mismatch` literal misses every review-lane intent.
+pub fn reviewer_actor_mismatch_reason(intent: &HostActionIntent) -> &'static str {
+    if matches!(intent.role, ActorRole::Review | ActorRole::Discussion) {
+        "reviewer_actor_mismatch"
+    } else {
+        "actor_mismatch"
+    }
 }
 
 /// Whether the intent's effect is an advisory review side-effect —
@@ -8076,7 +8569,35 @@ fn seal_round(
             disposition: o.disposition,
         })
         .collect();
+    // The sealed round's verdict commits its publication obligation in
+    // the same transaction (#312, docs/review-publication.md): `pass`
+    // on an empty set, `findings` otherwise — an artifact the run can
+    // never complete without at least recording, and whose delivery
+    // retries survive this Execution.
+    let publication_verdict = if occurrences.is_empty() {
+        crate::publication::PublicationVerdict::Pass
+    } else {
+        crate::publication::PublicationVerdict::Findings
+    };
+    let finding_count = occurrences.len() as u32;
+    let round_id = round.id.clone();
     tx.apply(&Effect::InsertReviewRound { round, occurrences })?;
+    if let Some(work) = tx.work(work_id)? {
+        crate::publication::commit_publication(
+            tx,
+            &work,
+            target,
+            publication_verdict,
+            finding_count,
+            obs.subject_execution_id
+                .as_ref()
+                .map(|id| id.0.clone())
+                .unwrap_or_default()
+                .as_str(),
+            Some(&round_id),
+            None,
+        )?;
+    }
     // Evidence for the CURRENT diff target changed: bump the Work
     // version so every precondition on the old evidence surface is
     // stale. A round sealed for a superseded or not-yet-current target
@@ -8266,9 +8787,15 @@ fn assess_process(
                 let mut next = execution.clone();
                 next.state = ExecutionState::Running;
                 tx.apply(&Effect::UpdateExecution {
-                    execution: next,
+                    execution: next.clone(),
                     expected_state: execution.state.clone(),
-                })
+                })?;
+                // #334: the review Invocation's launch is a head-bound
+                // signal — the obligation commits in the same
+                // transaction as the transition. A re-reported
+                // `Running` (uncertain recovery) finds the row
+                // already committed and mints nothing.
+                emit_launch_signal(tx, &next, invocation_id)
             }
             // A writer re-confirmed alive resolves `uncertain(continue)`.
             ExecutionState::Uncertain
@@ -8280,9 +8807,10 @@ fn assess_process(
                 next.stop_cause = None;
                 next.uncertain_since_unix_seconds = None;
                 tx.apply(&Effect::UpdateExecution {
-                    execution: next,
+                    execution: next.clone(),
                     expected_state: execution.state.clone(),
-                })
+                })?;
+                emit_launch_signal(tx, &next, invocation_id)
             }
             _ => Ok(()),
         },
@@ -8353,6 +8881,57 @@ fn assess_process(
     }
 }
 
+/// #334 (`docs/review-signals.md` §2): a `Running` report on the
+/// review-role Invocation commits the `running` + `status:running`
+/// obligations bound to the arm's resolved head — the same
+/// transaction as the vehicle's `ready`→`running` transition. A
+/// non-review Invocation, or one no armed arm names, mints nothing.
+fn emit_launch_signal(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    invocation_id: &InvocationId,
+) -> Result<(), StoreError> {
+    let Some(invocation) = tx
+        .invocations_for_execution(&execution.id)?
+        .into_iter()
+        .find(|i| i.id == *invocation_id)
+    else {
+        return Ok(());
+    };
+    if invocation.role != InvocationRole::Review {
+        return Ok(());
+    }
+    // The arm that bound this review names the change and the resolved
+    // head the signal publishes — the request id is the run identity
+    // all three lifecycle signals carry. A paused dispatch records
+    // `Eval::Armed` with `request_id: None` and the resume's
+    // `next_role = Review` continuation mints the Invocation without
+    // rewriting the arm — correlate that arm by its bound Execution,
+    // but only while it is still armed: a deferred/dropped arm keeps
+    // `armed_execution_id` set and must not adopt a later mint.
+    let Some(arm) = tx.arms_for_work(&execution.work_id)?.into_iter().find(|a| {
+        a.armed_request_id.as_deref() == Some(invocation.request_id.as_str())
+            || (a.state == crate::arm::ArmState::Armed
+                && a.armed_request_id.is_none()
+                && a.armed_execution_id.as_ref() == Some(&execution.id))
+    }) else {
+        return Ok(());
+    };
+    let (Some(head), Some(work)) = (arm.resolved_head, tx.work(&execution.work_id)?) else {
+        return Ok(());
+    };
+    crate::signal::commit_lifecycle(
+        tx,
+        &work,
+        &arm.change,
+        &head,
+        crate::signal::SignalState::Running,
+        &invocation.request_id,
+        None,
+        Some(execution),
+    )
+}
+
 /// The writer is gone: resolve `stopping`/`uncertain` to the recorded
 /// desired action — terminal states release slot and reservation, a
 /// recoverable pause releases only the slot.
@@ -8375,8 +8954,16 @@ fn settle_after_writer_gone(
     // so deferring on it stalls the outcome forever. The
     // `host_action_result` observation re-drives this settle once the
     // intent is resolved.
+    let obligations_blocking = match tx.work(&execution.work_id)? {
+        Some(work) => {
+            !crate::publication::settle_blocking_publications(tx, &work)?.is_empty()
+                || !crate::signal::settle_blocking_signals(tx, &work)?.is_empty()
+        }
+        None => false,
+    };
     if matches!(desired, DesiredAction::Cancel | DesiredAction::Fail)
-        && !crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty()
+        && (!crate::projection::settlement_blocking_actions(tx, &execution.work_id)?.is_empty()
+            || obligations_blocking)
     {
         return Ok(());
     }
@@ -8480,10 +9067,27 @@ fn assess_artifact(
     match state {
         // Required evidence missing after a confirmed exit → bounded
         // recovery. The deadline is durable from the first transition in.
-        ArtifactFact::Missing | ArtifactFact::Corrupt { .. }
+        // `ManifestDebris` shares the recoverable verdict (#826): a
+        // tracked manifest bound to another producer is supersede-able
+        // shim debris, so recovery may still promote the bound copy.
+        ArtifactFact::Missing
+        | ArtifactFact::Corrupt { .. }
+        | ArtifactFact::ManifestDebris { .. }
             if execution.state == ExecutionState::Waiting
                 || execution.state == ExecutionState::Running =>
         {
+            // A settle already deferred on the outbox is decided,
+            // not recovering: re-parking it on `artifact_recovery`
+            // would hand the sweep's exhaustion bound a settle that
+            // must wait on the deferred terminal outcome to drain
+            // (#826).
+            if tx
+                .deferrals()?
+                .iter()
+                .any(|d| d.execution_id == execution.id && d.reason == "outbox_reconciliation")
+            {
+                return Ok(());
+            }
             let mut next = execution.clone();
             next.state = ExecutionState::Waiting;
             next.waiting_reason = Some(WaitingReason::ArtifactRecovery);
@@ -8497,13 +9101,13 @@ fn assess_artifact(
             })
         }
         // A structurally impossible artifact never improves on retry:
-        // a tracked workspace-root `artifact.json` is repository
-        // content the worker shim never rewrites, so it can never
-        // become this Invocation's bound manifest. The finish path
-        // reports artifact facts before the terminal process fact, so
-        // the failure is settled by `assess_completion` once the
-        // writer is proven done — never by charging the bounded
-        // recovery budget for the collision.
+        // a tracked workspace-root `artifact.json` holding non-manifest
+        // bytes is repository content the worker shim never rewrites,
+        // so it can never become this Invocation's bound manifest. The
+        // finish path reports artifact facts before the terminal
+        // process fact, so the failure is settled by `assess_completion`
+        // once the writer is proven done — never by charging the
+        // bounded recovery budget for the collision.
         ArtifactFact::Unfulfillable { .. } => Ok(()),
         ArtifactFact::Present { .. }
             if execution.state == ExecutionState::Waiting
@@ -8581,6 +9185,24 @@ fn check_report_classification(
         }
     }
     Ok(None)
+}
+
+/// Whether the producing writer is a v2 dispatch whose collected
+/// `WorkerReport` fact has not yet landed — the only window in which
+/// secondary artifact evidence must not settle the request, because
+/// only the report proves whether the run refused the request or
+/// never reached custody finalize (#826 class A). A v2 dispatch
+/// always owes the fact — a stranded collection is retried by the
+/// deferred-report sweep and eventually records `absent` — so a
+/// pending report is a wait, never a wedge. A legacy v1 dispatch owes
+/// no report and answers `false` immediately.
+fn producer_report_pending(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    writer: &Invocation,
+) -> Result<bool, StoreError> {
+    Ok(tx.worker_request_body(&writer.request_id)?.is_some()
+        && check_report_classification(tx, execution_id, writer)?.is_none())
 }
 
 /// The subject the check's bound request judged, classified against
@@ -10089,7 +10711,10 @@ fn mechanical_lane_settle(
                     artifact.artifact_id,
                 ),
                 vec![RepairPrerequisite::AutomaticRequeue],
-                Some(InvocationRole::Fix),
+                Some(RepairContinuation {
+                    role: Some(InvocationRole::Fix),
+                    decision_signature: None,
+                }),
                 now_unix_seconds,
             )?;
         } else {
@@ -11085,7 +11710,7 @@ fn maybe_publish(
 /// the required capability; missing, denied, or unknown reports record
 /// nothing and the Execution keeps waiting. Returns the recorded
 /// intent's action id, or `None` when the capability gate refused.
-fn record_intent(
+pub(crate) fn record_intent(
     tx: &mut dyn TxView,
     work: &Work,
     role: ActorRole,
@@ -11489,18 +12114,20 @@ fn terminal_report_outcome(
 }
 
 /// Apply the producing writer's accepted terminal report disposition
-/// over the `waiting|reconciliation` park: `failure` settles `failed`
-/// (any delivery-bound intent drains first, never landing under an
-/// already-recorded failure), and `unavailable` pauses for
-/// environment repair with an operator prerequisite over the already
-/// resolved writer's stop proof. `assess_completion` and
-/// `maybe_publish` both consult this helper so the same world state
-/// earns the same disposition whichever level-triggered pass observes
-/// the wedge first (#641) — the sweep runs `maybe_publish` ahead of
-/// `assess_completion`, so the empty-produce requeue must never
-/// outrun the report's own verdict. Returns `true` when the
-/// Execution's outcome was decided — a deferral included, since the
-/// outstanding intent still owns the wait.
+/// over the produce-pending parks — `waiting|reconciliation` and the
+/// bounded artifact-recovery wait a `missing`/debris verdict enters:
+/// `failure` settles `failed` (any delivery-bound intent drains
+/// first, never landing under an already-recorded failure), and
+/// `unavailable` pauses for environment repair with an operator
+/// prerequisite over the already resolved writer's stop proof.
+/// `assess_completion` and `maybe_publish` both consult this helper
+/// so the same world state earns the same disposition whichever
+/// level-triggered pass observes the wedge first (#641) — the sweep
+/// runs `maybe_publish` ahead of `assess_completion`, so the
+/// empty-produce requeue must never outrun the report's own verdict.
+/// Returns `true` when the Execution's outcome was decided — a
+/// deferral included, since the outstanding intent still owns the
+/// wait.
 /// A `Done` review Invocation whose accepted `WorkerReport`
 /// classified `Invalid` solely for `limit_exceeded` — the durable
 /// permanent collection refusal every lane settles `failed` under
@@ -11795,14 +12422,30 @@ fn review_transient_results(tx: &dyn TxView, work_id: &WorkId) -> Result<u32, St
 /// sends the resumed queue slot straight back into the review rather
 /// than re-producing — the same continuation the arm dispatch's
 /// `Paused` branch records.
+#[allow(clippy::too_many_arguments)]
 fn park_review_failure(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
+    work: &Work,
     execution: &Execution,
+    target: &DiffTarget,
     class: ReviewFailureClass,
     detail: &str,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    // #312: a review that can never produce a verdict is still a
+    // terminal review verdict — the `inconclusive` artifact's
+    // obligation commits in the same transaction as the park.
+    crate::publication::commit_publication(
+        tx,
+        work,
+        target,
+        crate::publication::PublicationVerdict::Inconclusive,
+        0,
+        &execution.id.0,
+        None,
+        Some(execution),
+    )?;
     let classification = match class {
         ReviewFailureClass::Transient => "review_transient_exhausted",
         ReviewFailureClass::Credential => "review_credential_denied",
@@ -11918,7 +12561,9 @@ fn settle_review_failure(
         park_review_failure(
             tx,
             config,
+            work,
             execution,
+            target,
             class,
             &format!(
                 "transient review failures exhausted recovery.unavailable_retries \
@@ -11927,7 +12572,16 @@ fn settle_review_failure(
             now_unix_seconds,
         )?;
     } else {
-        park_review_failure(tx, config, execution, class, &detail, now_unix_seconds)?;
+        park_review_failure(
+            tx,
+            config,
+            work,
+            execution,
+            target,
+            class,
+            &detail,
+            now_unix_seconds,
+        )?;
     }
     Ok(true)
 }
@@ -11939,7 +12593,16 @@ fn settle_terminal_report(
     writer: &Invocation,
     now_unix_seconds: i64,
 ) -> Result<bool, StoreError> {
-    if execution.waiting_reason != Some(WaitingReason::Reconciliation) {
+    // Both produce-pending parks are the same unproduced world: the
+    // `waiting|reconciliation` wedge #641 names and the bounded
+    // artifact-recovery park a `missing`/debris verdict enters. The
+    // report's own disposition is the request-level outcome (#826) —
+    // a secondary artifact verdict never masks it whichever wait the
+    // evidence left the Execution on.
+    if !matches!(
+        execution.waiting_reason,
+        Some(WaitingReason::Reconciliation | WaitingReason::ArtifactRecovery)
+    ) {
         return Ok(false);
     }
     match terminal_report_outcome(tx, &execution.id, writer)? {
@@ -12419,48 +13082,59 @@ fn assess_completion(
         matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
             && i.state == InvocationState::Done
     });
-    // A recorded artifact collision is structural for the Invocation
-    // that produced it: the declared artifact can never become
-    // `Present` under that Invocation, so bounded recovery would only
-    // burn its budget. The refusal reads the latest producing writer's
-    // own current evidence — a collision recorded under a superseded
-    // Invocation is stale fact, never this writer's outcome. The
-    // writer is resolved above, so settle the request now with the
-    // collision spelled out instead of retrying it.
-    if let Some(writer) = producing_done.map(|i| &invocations[i])
-        && let Some(reason) = unfulfillable_artifact(tx, &execution.id, writer)?
-    {
-        // The terminal-settle rule every other failure path applies:
-        // a pending or unknown delivery-bound intent may still be
-        // drained, and it must not land under an already-recorded
-        // failure. The reconciling `host_action_result` — or the
-        // sweep's level-triggered re-assessment — re-runs this check
-        // once the outbox settles.
-        if defer_terminal_while_outstanding(
-            tx,
-            &execution.work_id,
-            &execution.id,
-            "artifact_unfulfillable",
-        )? {
-            // The deferred settle is decided, not recovering: an
-            // Execution still parked on `artifact_recovery` would keep
-            // being selected by the recovery pass — charging attempts —
-            // and could be settled by the sweep as
-            // `artifact_recovery_exhausted` ahead of the outbox. The
-            // refused slot never consumes the bounded-recovery policy,
-            // so the wait re-reasons to the outbox like every other
-            // deferred terminal outcome.
-            if execution.waiting_reason == Some(WaitingReason::ArtifactRecovery) {
-                let mut next = execution.clone();
-                next.waiting_reason = Some(WaitingReason::Reconciliation);
-                tx.apply(&Effect::UpdateExecution {
-                    execution: next,
-                    expected_state: execution.state.clone(),
-                })?;
-            }
+    if let Some(writer) = producing_done.map(|i| &invocations[i]) {
+        // The producing writer's accepted terminal report is the
+        // request-level outcome — primary over secondary artifact
+        // state (#826): an Invocation refused at request parse
+        // (`invalid_request`) or stopped before custody finalize
+        // settles its own report classification, never
+        // `artifact_unfulfillable` or `artifact_recovery_exhausted`.
+        // The consult applies while the produce evidence has not
+        // landed — the `waiting|reconciliation` wedge and the bounded
+        // recovery park are the same pending-produce world; a
+        // complete `Present` set keeps the publish lane's own reading.
+        if artifact_digests(tx, &execution.id, writer)?.is_empty()
+            && settle_terminal_report(tx, config, execution, writer, now_unix_seconds)?
+        {
             return Ok(());
         }
-        return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
+        // A recorded artifact collision is structural for the
+        // Invocation that produced it: the declared artifact can
+        // never become `Present` under that Invocation, so bounded
+        // recovery would only burn its budget. The refusal reads the
+        // latest producing writer's own current evidence — a
+        // collision recorded under a superseded Invocation is stale
+        // fact, never this writer's outcome. The writer is resolved
+        // above, so settle the request now with the collision spelled
+        // out instead of retrying it.
+        if let Some(reason) = unfulfillable_artifact(tx, &execution.id, writer)? {
+            // Artifact facts record before the report collection in
+            // the same finish pass, so the collision can be current
+            // while the writer's report fact is still owed. Settling
+            // here would let the secondary collision mask the
+            // request-level outcome the report records one commit
+            // later (#826) — the settle waits on the fact a v2
+            // dispatch always produces; a legacy v1 dispatch owes no
+            // report and settles the collision directly.
+            if producer_report_pending(tx, &execution.id, writer)? {
+                return Ok(());
+            }
+            // The terminal-settle rule every other failure path applies:
+            // a pending or unknown delivery-bound intent may still be
+            // drained, and it must not land under an already-recorded
+            // failure. The reconciling `host_action_result` — or the
+            // sweep's level-triggered re-assessment — re-runs this check
+            // once the outbox settles.
+            if defer_terminal_while_outstanding(
+                tx,
+                &execution.work_id,
+                &execution.id,
+                "artifact_unfulfillable",
+            )? {
+                return Ok(());
+            }
+            return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
+        }
     }
     if pause_for_undispositioned_findings(tx, config, execution, now_unix_seconds)? {
         return Ok(());
@@ -12492,34 +13166,28 @@ fn assess_completion(
     // The producing writer's collected terminal report is the produce
     // lane's own verdict that this Invocation's declared set can never
     // be satisfied: `failure`/`unavailable` are the report contract's
-    // no-retry classes (v0.3 §6.1), so parked at
-    // `waiting|reconciliation` the Execution would hold until the
-    // runtime bound with no lane in flight (#641). The protocol's
-    // failure mapping splits the two: `failure` is permanent — settle
-    // `failed` so the confirmed-failure attention carries the
-    // retry/repair decision — while `unavailable` is environment
-    // repair, so the Execution pauses with an operator prerequisite
-    // over the writer's already-recorded stop proof. A writer whose
-    // produce evidence already landed is left to the publish lane;
-    // any other waiting reason keeps its own bound;
-    // `success`/`negative`/`invalid`/`absent` reports stay the lane's
-    // own evidence question — an absent report's deliberate park
-    // included — except that a terminally-empty produce is the #577
-    // requeue wedge whatever a non-terminal report carries.
+    // no-retry classes (v0.3 §6.1), so parked on a produce-pending
+    // wait the Execution would hold until the runtime bound with no
+    // lane in flight (#641). The protocol's failure mapping splits
+    // the two: `failure` is permanent — settle `failed` so the
+    // confirmed-failure attention carries the retry/repair decision —
+    // while `unavailable` is environment repair, so the Execution
+    // pauses with an operator prerequisite over the writer's
+    // already-recorded stop proof. The consult above already applied
+    // that disposition ahead of the artifact gates — it is the
+    // request-level outcome, never masked by secondary artifact state
+    // (#826), and `maybe_publish` consults the same helper so the
+    // outcome is identical whichever level-triggered pass observes
+    // the wedge first. A writer whose produce evidence already landed
+    // is left to the publish lane; `success`/`negative`/`invalid`/
+    // `absent` reports stay the lane's own evidence question — an
+    // absent report's deliberate park included — except that a
+    // terminally-empty produce is the #577 requeue wedge whatever a
+    // non-terminal report carries.
     if execution.waiting_reason == Some(WaitingReason::Reconciliation)
         && let Some(writer) = producing_done.map(|i| &invocations[i])
         && artifact_digests(tx, &execution.id, writer)?.is_empty()
     {
-        // The report's own disposition applies first (v0.3 §6: a
-        // `failure` authorizes no automatic outer retry, and the
-        // failure mapping's `unavailable` is environment repair
-        // paused after stop proof) — a terminal class settles or
-        // pauses whatever the produce evidence says. `maybe_publish`
-        // consults the same helper, so the outcome is identical
-        // whichever level-triggered pass observes the wedge first.
-        if settle_terminal_report(tx, config, execution, writer, now_unix_seconds)? {
-            return Ok(());
-        }
         // No terminal disposition in the accepted report: a clean
         // empty produce — every durable produce record settled
         // `nothing_produced` — is the bounded-requeue wedge #577
@@ -12556,6 +13224,20 @@ fn assess_completion(
         && review_limit_exceeded(tx, &execution.id, &invocations, &target)?
         && !review_lane_satisfied(tx, &work.id, &target)?
     {
+        // #312: the terminal collection refusal is an `inconclusive`
+        // verdict — its obligation commits before the defer check so
+        // the fresh vehicle itself holds the terminal settle until
+        // delivery resolves.
+        crate::publication::commit_publication(
+            tx,
+            &work,
+            &target,
+            crate::publication::PublicationVerdict::Inconclusive,
+            0,
+            &execution.id.0,
+            None,
+            Some(execution),
+        )?;
         if defer_terminal_while_outstanding(
             tx,
             &work.id,
@@ -12973,6 +13655,20 @@ fn assess_review_arm_discharge(
             &target,
         )?
     {
+        // #312: the arm vehicle's terminal collection refusal is an
+        // `inconclusive` verdict — its obligation commits before the
+        // defer check so the fresh vehicle itself holds the terminal
+        // settle until delivery resolves.
+        crate::publication::commit_publication(
+            tx,
+            work,
+            &target,
+            crate::publication::PublicationVerdict::Inconclusive,
+            0,
+            &execution.id.0,
+            None,
+            Some(execution),
+        )?;
         if defer_terminal_while_outstanding(
             tx,
             &work.id,
@@ -13507,7 +14203,16 @@ fn defer_while_outstanding(
     execution_id: &ExecutionId,
     deferring: &str,
 ) -> Result<bool, StoreError> {
-    if crate::projection::settlement_blocking_actions(tx, work_id)?.is_empty() {
+    let obligations_blocking = match tx.work(work_id)? {
+        Some(work) => {
+            !crate::publication::settle_blocking_publications(tx, &work)?.is_empty()
+                || !crate::signal::settle_blocking_signals(tx, &work)?.is_empty()
+        }
+        None => false,
+    };
+    if crate::projection::settlement_blocking_actions(tx, work_id)?.is_empty()
+        && !obligations_blocking
+    {
         return Ok(false);
     }
     tx.apply(&Effect::RecordDeferral {
@@ -13515,6 +14220,22 @@ fn defer_while_outstanding(
         reason: "outbox_reconciliation".into(),
         diagnostic: format!("{deferring} defers until outstanding host writes reconcile"),
     })?;
+    // A deferred settle is decided, not recovering: left parked on
+    // `artifact_recovery` the Execution would keep being selected by
+    // the recovery pass — charging attempts — and could be settled by
+    // the sweep as `artifact_recovery_exhausted` ahead of the outbox
+    // (#826). The wait re-reasons to the outbox like every other
+    // deferred terminal outcome.
+    if let Some(execution) = tx.execution(execution_id)?
+        && execution.waiting_reason == Some(WaitingReason::ArtifactRecovery)
+    {
+        let mut next = execution.clone();
+        next.waiting_reason = Some(WaitingReason::Reconciliation);
+        tx.apply(&Effect::UpdateExecution {
+            execution: next,
+            expected_state: execution.state.clone(),
+        })?;
+    }
     Ok(true)
 }
 
@@ -13543,7 +14264,43 @@ fn sweep_one(
                     || execution
                         .recovery_deadline_unix_seconds
                         .is_some_and(|d| now_unix_seconds > d);
+                // An outbox-deferred settle is decided, not
+                // recovering — even if some later fact re-parked the
+                // wait on this lane, the deferred terminal outcome
+                // still owns the settle and the recovery bound must
+                // never outrun the outbox (#826).
+                if exhausted
+                    && tx.deferrals()?.iter().any(|d| {
+                        d.execution_id == execution.id && d.reason == "outbox_reconciliation"
+                    })
+                {
+                    return Ok(SweepOutcome::Unchanged);
+                }
                 if exhausted {
+                    // The same report-pending rule the collision
+                    // settle applies (#826): while a v2 producing
+                    // writer's report fact is still owed, exhaustion
+                    // would mask the request-level outcome the report
+                    // carries — a stranded collection is retried by
+                    // the deferred-report sweep, so the wait outlives
+                    // the deadline rather than settling a masked
+                    // failure. A legacy v1 writer owes no report and
+                    // exhausts directly. Unlike `assess_completion`'s
+                    // consult this hold does not gate on empty
+                    // produce digests: it can only defer
+                    // `artifact_recovery_exhausted`, never settle
+                    // anything else, so a landed `Present` set loses
+                    // nothing by one extra assessment tick.
+                    let invocations = tx.invocations_for_execution(&execution.id)?;
+                    let producing_done = invocations.iter().rev().find(|i| {
+                        matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                            && i.state == InvocationState::Done
+                    });
+                    if let Some(writer) = producing_done
+                        && producer_report_pending(tx, &execution.id, writer)?
+                    {
+                        return Ok(SweepOutcome::Unchanged);
+                    }
                     fail_terminal(
                         tx,
                         &execution,

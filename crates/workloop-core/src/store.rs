@@ -462,6 +462,36 @@ pub enum Effect {
     InsertArmDecision {
         decision: crate::arm::ArmDecision,
     },
+    /// Full-row upsert of one review-verdict publication obligation
+    /// (`docs/review-publication.md`, #312). One row per
+    /// `(repository, change_request, head, verdict)` — enforced by the
+    /// `one_publication_per_verdict` unique index; `recorded_seq`
+    /// doubles as the row's optimistic version and `expected_seq` is
+    /// the `recorded_seq` the writer read (0 for a row believed
+    /// absent).
+    UpsertReviewPublication {
+        publication: crate::publication::ReviewPublication,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable publication-ledger decision row.
+    InsertPublicationDecision {
+        decision: crate::publication::PublicationDecision,
+    },
+    /// Full-row upsert of one review head-signal obligation
+    /// (`docs/review-signals.md`, #334). One row per
+    /// `(repository, change_request, head, artifact)` — enforced by
+    /// the `one_signal_per_artifact` unique index; `recorded_seq`
+    /// doubles as the row's optimistic version and `expected_seq` is
+    /// the `recorded_seq` the writer read (0 for a row believed
+    /// absent).
+    UpsertReviewSignal {
+        signal: crate::signal::ReviewSignal,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable signal-ledger decision row.
+    InsertSignalDecision {
+        decision: crate::signal::SignalDecision,
+    },
 }
 
 /// The active installation intake-settings record: the content
@@ -564,6 +594,18 @@ pub enum HostAction {
         marker: String,
         body: String,
     },
+    /// Upsert the one marked comment on the change request (#334):
+    /// find the comment carrying `marker` — absent, create it; present
+    /// with a different body, patch it in place; present and already
+    /// current, apply without a write. Bound to an exact head like
+    /// `PostComment` — the head read immediately before writing must
+    /// still equal `expected_head`.
+    UpsertComment {
+        change: ChangeRequestRef,
+        expected_head: CommitRevision,
+        marker: String,
+        body: String,
+    },
     /// Publish review feedback bound to the head it examined.
     PublishReviewFeedback {
         change: ChangeRequestRef,
@@ -605,6 +647,7 @@ impl HostAction {
             Self::OpenChangeRequest { .. } => "open_change_request",
             Self::UpdateChangeRequest { .. } => "update_change_request",
             Self::PostComment { .. } => "post_comment",
+            Self::UpsertComment { .. } => "upsert_comment",
             Self::PublishReviewFeedback { .. } => "publish_review_feedback",
             Self::ReplyToThread { .. } => "thread_reply",
             Self::ResolveThread { .. } => "resolve_thread",
@@ -1456,6 +1499,86 @@ pub trait ReadView {
         Ok(None)
     }
 
+    /// Every publication obligation for the pair, oldest first —
+    /// verdict-commit dedup and supersede history. Stores without the
+    /// ledger return none.
+    fn publications_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every `pending` obligation — the service pass's work list.
+    fn pending_publications(
+        &self,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every obligation the Work's verdicts committed — the
+    /// queryable per-(head, verdict) publication state.
+    fn publications_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The obligation naming `action_id` as its current vehicle —
+    /// the receipt hook's reverse lookup.
+    fn publication_for_action(
+        &self,
+        _action_id: &str,
+    ) -> Result<Option<crate::publication::ReviewPublication>, StoreError> {
+        Ok(None)
+    }
+    /// The append-only decision rows for one obligation, oldest first.
+    fn publication_decisions(
+        &self,
+        _publication_id: &str,
+    ) -> Result<Vec<crate::publication::PublicationDecision>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Every signal obligation for the pair, oldest first — signal
+    /// commit dedup and supersede history (#334). Stores without the
+    /// ledger return none.
+    fn signals_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every `pending` signal obligation — the service pass's work
+    /// list.
+    fn pending_signals(&self) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every signal obligation the Work's lifecycle commits — the
+    /// queryable per-(head, state) signal state.
+    fn signals_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The obligation naming `action_id` as its current vehicle —
+    /// the receipt hook's reverse lookup.
+    fn signal_for_action(
+        &self,
+        _action_id: &str,
+    ) -> Result<Option<crate::signal::ReviewSignal>, StoreError> {
+        Ok(None)
+    }
+    /// The append-only signal decision rows for one obligation,
+    /// oldest first.
+    fn signal_decisions(
+        &self,
+        _signal_id: &str,
+    ) -> Result<Vec<crate::signal::SignalDecision>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// The occurrence set of one sealed round.
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError>;
     /// The append-only per-occurrence decision records of one sealed
@@ -1560,6 +1683,25 @@ pub trait TxView: ReadView {
         &mut self,
         work_id: &WorkId,
         services: &[SourceRefreshService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the change-poll service cursors on the Work's
+    /// usage row — an in-place position update, deliberately not an
+    /// audited [`Effect`], for the same reason as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// Work instead of one event row per change per pass (#852).
+    fn write_change_poll_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[ChangePollService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the poll-enqueue arrival positions on the Work's
+    /// usage row — the same in-place position update as the service
+    /// cursors, kept separate so a deferred target never fabricates a
+    /// consumed service slot (#852).
+    fn write_poll_enqueues(
+        &mut self,
+        work_id: &WorkId,
+        enqueues: &[PollEnqueue],
     ) -> Result<(), StoreError>;
     /// Overwrites one per-head coverage-evidence row in place — the
     /// same deliberately-not-an-audited-[`Effect`] choice as

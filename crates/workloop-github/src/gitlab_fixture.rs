@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use workloop_core::identity::{
-    ChangeRequestId, ChangeRequestRef, CommitRevision, HostInstanceId, RepositoryRef,
+    ChangeRequestId, ChangeRequestRef, CommitRevision, HostActorRef, HostInstanceId, RepositoryRef,
 };
 use workloop_core::observation::{
     BranchState, HostActionStatus, NormalizedEffectFact, Observation, ObservationFact, RefRelation,
@@ -38,6 +38,8 @@ use workloop_core::store::{HostAction, HostActionIntent, Store, StoreError};
 use workloop_core::work::{
     IngestReceipt, IntentWriteGate, WorkloopConfig, gate_intent_write, handle_observation,
 };
+
+use crate::api::RemoteIssueComment;
 
 /// One project (repository) on this host instance: an independent
 /// numbering, branch, and merge-request namespace.
@@ -53,6 +55,17 @@ struct Project {
     merge_requests: BTreeMap<String, MergeRequest>,
 }
 
+/// A posted note — the remote comment whose body an upsert rewrites in
+/// place when its marker matches and the posting actor is the intent's
+/// own (#334).
+#[derive(Debug)]
+struct Note {
+    comment_id: String,
+    actor: HostActorRef,
+    marker: String,
+    body: String,
+}
+
 /// A merge request tracks its source branch; the reported head follows
 /// the branch rather than a snapshot taken at open time.
 #[derive(Debug)]
@@ -62,6 +75,9 @@ struct MergeRequest {
     source_branch: String,
     /// Per-MR note counter, a different comment-ID scheme again.
     next_note: u64,
+    /// The posted notes — an upsert's find-by-marker scans here and
+    /// rewrites the matching note's body in place.
+    notes: Vec<Note>,
 }
 
 /// A GitLab-shaped in-memory host bound to one host instance.
@@ -72,6 +88,10 @@ pub struct GitlabFixture {
     bound_host: HostInstanceId,
     /// `repository` (host-scoped identity string) → project state.
     projects: BTreeMap<String, Project>,
+    /// Seeded issue comments keyed by `(repository, change_request)` —
+    /// the typed `comment_read` surface, scoped like the host's own
+    /// repository/IID namespace.
+    seeded_comments: BTreeMap<(String, String), Vec<RemoteIssueComment>>,
     /// The write history, for test assertions.
     applied: Vec<String>,
 }
@@ -94,8 +114,57 @@ impl GitlabFixture {
         Self {
             bound_host,
             projects: BTreeMap::new(),
+            seeded_comments: BTreeMap::new(),
             applied: Vec::new(),
         }
+    }
+
+    /// Test control: seed one issue comment for the typed
+    /// `comment_read` surface, keyed by scoped `(repository,
+    /// change_request)` identity.
+    pub fn seed_comment(
+        &mut self,
+        change: &ChangeRequestRef,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        self.seeded_comments
+            .entry((
+                change.repository.to_string(),
+                change.change_request.as_str().to_string(),
+            ))
+            .or_default()
+            .push(RemoteIssueComment {
+                comment_id: comment_id.to_string(),
+                body: body.to_string(),
+                author: author.to_string(),
+            });
+    }
+
+    /// The typed issue-comment read for `change` — notes already posted
+    /// to the merge request plus any seeded comments, scoped by
+    /// repository and change-request identity.
+    pub fn comment_read(&self, change: &ChangeRequestRef) -> Vec<RemoteIssueComment> {
+        let repository = change.repository.to_string();
+        let change_id = change.change_request.as_str().to_string();
+        let mut out = self
+            .seeded_comments
+            .get(&(repository.clone(), change_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(mr) = self
+            .projects
+            .get(&repository)
+            .and_then(|project| project.merge_requests.get(&change_id))
+        {
+            out.extend(mr.notes.iter().map(|note| RemoteIssueComment {
+                comment_id: note.comment_id.clone(),
+                body: note.body.clone(),
+                author: note.actor.actor.as_str().to_string(),
+            }));
+        }
+        out
     }
 
     /// The capability set this fixture declares: the full baseline
@@ -111,6 +180,7 @@ impl GitlabFixture {
             "change_request_read",
             "change_request_update",
             "comment_create",
+            "comment_read",
             "checks_read",
             "review_findings_read",
         ]
@@ -390,6 +460,7 @@ impl GitlabFixture {
                         iid,
                         source_branch: source_branch.clone(),
                         next_note: 0,
+                        notes: Vec::new(),
                     },
                 );
                 self.applied.push(format!(
@@ -486,10 +557,98 @@ impl GitlabFixture {
                                 detail: "comment on unknown merge request".into(),
                             })?;
                         mr.next_note += 1;
-                        format!("note-{}-{}", change.change_request.as_str(), mr.next_note)
+                        let note_id =
+                            format!("note-{}-{}", change.change_request.as_str(), mr.next_note);
+                        mr.notes.push(Note {
+                            comment_id: note_id.clone(),
+                            actor: intent.actor.clone(),
+                            marker: marker.clone(),
+                            body: body.clone(),
+                        });
+                        note_id
                     };
                     self.applied.push(format!(
                         "post_comment:{}:{}",
+                        intent.repository, change.change_request
+                    ));
+                    self.emit(
+                        store,
+                        config,
+                        obs(result(
+                            intent.action_id.clone(),
+                            HostActionStatus::Applied,
+                            vec![NormalizedEffectFact::CommentPosted {
+                                change: change.clone(),
+                                comment_id: note_id,
+                                actor: intent.actor.clone(),
+                                marker: marker.clone(),
+                                body_digest: workloop_core::domain::sha256_hex(
+                                    "comment-v1",
+                                    &workloop_core::domain::canonical_json(
+                                        &serde_json::json!({ "body": body }),
+                                    ),
+                                ),
+                                target: None,
+                            }],
+                        )),
+                        now,
+                    )?;
+                } else {
+                    failed(self, intent.action_id.clone(), "expected head moved")?;
+                }
+            }
+            HostAction::UpsertComment {
+                change,
+                expected_head,
+                marker,
+                body,
+            } => {
+                let actual = self.mr_head(&intent.repository, change.change_request.as_str());
+                if actual.as_deref() == Some(expected_head.object.as_str()) {
+                    // The upsert key (#334): the marker names the one
+                    // status note — absent → create; stale body →
+                    // rewrite in place under the same note id.
+                    let note_id = {
+                        let project = self
+                            .projects
+                            .get_mut(&intent.repository.to_string())
+                            .ok_or_else(|| StoreError::Internal {
+                                detail: "comment on unknown project".into(),
+                            })?;
+                        let mr = project
+                            .merge_requests
+                            .get_mut(change.change_request.as_str())
+                            .ok_or_else(|| StoreError::Internal {
+                                detail: "comment on unknown merge request".into(),
+                            })?;
+                        match mr
+                            .notes
+                            .iter_mut()
+                            .find(|n| n.marker == *marker && n.actor == intent.actor)
+                        {
+                            Some(existing) => {
+                                existing.body = body.clone();
+                                existing.comment_id.clone()
+                            }
+                            None => {
+                                mr.next_note += 1;
+                                let note_id = format!(
+                                    "note-{}-{}",
+                                    change.change_request.as_str(),
+                                    mr.next_note
+                                );
+                                mr.notes.push(Note {
+                                    comment_id: note_id.clone(),
+                                    actor: intent.actor.clone(),
+                                    marker: marker.clone(),
+                                    body: body.clone(),
+                                });
+                                note_id
+                            }
+                        }
+                    };
+                    self.applied.push(format!(
+                        "upsert_comment:{}:{}",
                         intent.repository, change.change_request
                     ));
                     self.emit(

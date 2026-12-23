@@ -24,7 +24,7 @@ use workloop_config::{Installation, load_existing, load_or_create};
 use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::{
-    ChangeRequestId, ChangeRequestRef, CommitRevision, IssueId, IssueRef, RepositoryId,
+    ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, IssueId, IssueRef, RepositoryId,
     RepositoryRef, SourceSnapshot, canonical_host_instance,
 };
 use workloop_core::projection::{self, Availability, CommandResultLookup, SourceStatus};
@@ -2744,6 +2744,47 @@ fn run_init(cli: &Cli, args: InitArgs) -> i32 {
     }
 }
 
+/// The `check --probe` backend (#321): one `GithubProbe` per declared
+/// github host, routed by each read's canonical host instance — a role
+/// pinned to a host with no probe backend answers `unknown`, never a
+/// wrong-host result. `None` when the profile does not load (stage 1
+/// reports the parse failure) or no github host is bound.
+fn check_probe_backend(
+    config_path: &Path,
+) -> Option<Box<dyn workloop_core::ports::ProbePort + Send>> {
+    let profile = workloop_config::profile::load_profile(config_path).ok()?;
+    // The support axis is the adapter's implemented surface — the
+    // same declared set `GitHubAdapter::supports`/`implements` gate
+    // on — not the host's operation vocabulary: a capability the host
+    // could perform but the adapter does not implement reports
+    // `unsupported`, the same answer the reviewer launch gate reads.
+    let declared =
+        workloop_github::adapter::GitHubAdapter::<workloop_github::gh_cli::GhCliApi>::declared_capabilities();
+    let mut probes: std::collections::BTreeMap<
+        String,
+        Box<dyn workloop_core::ports::ProbePort + Send>,
+    > = std::collections::BTreeMap::new();
+    for host in profile.hosts.values() {
+        if host.adapter.as_deref() != Some("github") {
+            continue;
+        }
+        let canonical = canonical_host_instance(host.endpoint.as_deref().unwrap_or("github.com"));
+        probes.entry(canonical.clone()).or_insert_with(|| {
+            Box::new(workloop_github::probe::GithubProbe::new(
+                workloop_github::gh_cli::GhCliApi::new().with_hostname(canonical.clone()),
+                Box::new(workloop_github::credential::OsProviders),
+                declared,
+            ))
+        });
+    }
+    if probes.is_empty() {
+        return None;
+    }
+    Some(Box::new(workloop_github::probe::HostRoutingProbe::new(
+        probes,
+    )))
+}
+
 fn run_check(cli: &Cli, probe: bool) -> i32 {
     let paths = match resolve_paths_from_env(cli.config.as_deref(), cli.state_dir.as_deref()) {
         Ok(paths) => paths,
@@ -2756,12 +2797,18 @@ fn run_check(cli: &Cli, probe: bool) -> i32 {
         }
     };
     let mut options = CheckOptions::new(paths.state_root.clone());
-    if probe {
-        // No adapter probe backend is wired into this runtime yet, so
-        // the requested probe stage fails closed (`capability.unknown`)
-        // rather than fabricating a result or silently skipping the
-        // request. The stage runs after (1)–(7), performs no reads and
-        // no writes, and the report carries an empty operation log.
+    // The probe backend answers per bound github host: each declared
+    // host gets a `GithubProbe` over the `gh` transport for its
+    // endpoint, and reads route by their canonical host instance. An
+    // installation binding no github host — or one whose profile does
+    // not parse — keeps the fail-closed `Unavailable`: no probe
+    // fabricates an answer.
+    let mut check_probe = probe
+        .then(|| check_probe_backend(&paths.config_path))
+        .flatten();
+    if let Some(port) = check_probe.as_mut() {
+        options.probe = ProbeMode::Enabled(&mut **port);
+    } else if probe {
         options.probe = ProbeMode::Unavailable;
     }
     // The verification boundary paths live on the JSON installation
@@ -2794,6 +2841,13 @@ fn run_check(cli: &Cli, probe: bool) -> i32 {
             };
             options.verification_toolchain = boundary.toolchain;
             options.verification_cache_paths = boundary.cache_paths;
+            // The record's capability floor is check's runtime
+            // counterpart (#837): stage 1 reconciles it against the
+            // profile's [capabilities.required] and stage 8 asks the
+            // structural floor ∪ both configured floors (equal to the
+            // launch gate's union for a review/discussion role the
+            // record keys, stricter when it does not key the role).
+            options.capabilities_required = Some(installation.capabilities_required.clone());
         }
         Ok(None) => {}
         Err(e) => {
@@ -3015,6 +3069,55 @@ fn build_supervisor(
             scratch_root: workloop_exec::request_v2::invocation_io_root(&workspace_root),
             profile_id: isolation_profile.id.to_string(),
         });
+    // The reviewer permission preflight (#321): a GitHub-bound Work's
+    // Review-role launches prove the dedicated reviewer identity's
+    // permission set on the bound repository before an Invocation
+    // exists. Only the live GitHub transport answers the probe —
+    // fixture and other adapters leave it unwired, and the gate then
+    // fails closed for any Work that binds a reviewer identity.
+    // The configured review capability floor composes with the lane's
+    // structural minimum in the launch gate (#321): the runtime record
+    // carries the deployment's requirement — a misspelled name fails
+    // supervisor construction, never silently drops from the question
+    // set.
+    let supervisor =
+        supervisor.with_review_capability_floor(installation.capability_floor(ActorRole::Review)?);
+    let supervisor = supervisor
+        .with_discussion_capability_floor(installation.capability_floor(ActorRole::Discussion)?);
+    let supervisor = if config.host.adapter.as_str() == "github" {
+        // Routed exactly like `check --probe`: one `GithubProbe`
+        // serving the bound host's canonical instance — github.com or
+        // a GitHub Enterprise endpoint alike — so a read pinned to a
+        // host the probe does not serve answers all-unknown and the
+        // gate refuses rather than borrowing another host's answer.
+        let canonical =
+            workloop_core::identity::canonical_host_instance(config.host.repository.host.as_str());
+        supervisor.with_reviewer_probe(Box::new(workloop_github::probe::HostRoutingProbe::new(
+            [
+                (
+                    canonical.clone(),
+                    Box::new(
+                        workloop_github::probe::GithubProbe::new(
+                            workloop_github::gh_cli::GhCliApi::new().with_hostname(canonical),
+                            Box::new(workloop_github::credential::OsProviders),
+                            // The preflight's support axis is the same
+                            // implemented surface `check --probe` reports —
+                            // an operation the adapter does not implement
+                            // is `unsupported`; the grant axis is what the
+                            // credential's permission bits must prove.
+                            workloop_github::adapter::GitHubAdapter::<
+                                workloop_github::gh_cli::GhCliApi,
+                            >::declared_capabilities(),
+                        ),
+                    ) as Box<dyn workloop_core::ports::ProbePort + Send>,
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        )))
+    } else {
+        supervisor
+    };
     Ok(Some(
         supervisor
             .with_sandbox_mask_roots(vec![state_root.to_path_buf(), workspace_root.clone()])

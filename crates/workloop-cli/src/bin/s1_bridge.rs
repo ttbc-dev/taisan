@@ -758,6 +758,7 @@ fn reconcile_one(ctx: &Ctx, intent: &HostActionIntent, bound: usize) -> Result<(
         // verdict.
         HostAction::UpdateChangeRequest { .. }
         | HostAction::PostComment { .. }
+        | HostAction::UpsertComment { .. }
         | HostAction::PublishReviewFeedback { .. }
         | HostAction::ReplyToThread { .. }
         | HostAction::ResolveThread { .. }
@@ -1602,6 +1603,7 @@ fn attempt(ctx: &Ctx, intent: &HostActionIntent, key: &str) -> Result<(), String
         // receipt or a permission verdict.
         HostAction::UpdateChangeRequest { .. }
         | HostAction::PostComment { .. }
+        | HostAction::UpsertComment { .. }
         | HostAction::PublishReviewFeedback { .. }
         | HostAction::ReplyToThread { .. }
         | HostAction::ResolveThread { .. }

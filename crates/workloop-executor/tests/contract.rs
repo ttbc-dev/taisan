@@ -1302,6 +1302,154 @@ fn a_dead_leader_still_enforces_the_deadline_on_surviving_descendants() {
     assert!(fx.port.signals().iter().any(|s| s.pgid == Some(leader)));
 }
 
+/// A recorded group id is ours only while its owner slot carries the
+/// recorded leader's start: once the tree is gone the number can be
+/// recycled by an unrelated process, and a record persisted across a
+/// restart is exactly the arbitrarily stale shape the deadline sweep
+/// escalates — an unverified `kill(-pgid)` would reach the foreign
+/// family. The owner slot attributes the group instead: no signal is
+/// delivered, yet the stale record still earns its stop proof and
+/// frees the execution slot.
+#[test]
+fn the_sweep_never_signals_a_recycled_process_group() {
+    let fx = fixture("recycled-group");
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    // The recorded tree is gone and the leader's number was recycled
+    // by an unrelated process — now the group leader of a family the
+    // launch never spawned (`recycle_as` makes it its own pgid).
+    fx.port.exit_all(0);
+    let foreign_dir = fx._dir.join("foreign");
+    std::fs::create_dir_all(&foreign_dir).expect("foreign dir");
+    fx.port.recycle_as(leader, "foreign-daemon", &foreign_dir);
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // The sweep escalates the stale record: the recycled group is
+    // attributed foreign, no signal reaches it, and the record still
+    // proves stopped and releases the execution slot.
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+    let record = fx.state.request(REQUEST_ID).expect("read").expect("record");
+    assert_eq!(record.state, "stopped");
+    assert!(
+        fx.port
+            .signals()
+            .iter()
+            .all(|s| s.pid != Some(leader) && s.pgid != Some(leader)),
+        "a recycled process group is foreign — no signal may reach it: {:?}",
+        fx.port.signals()
+    );
+}
+
+/// A group enumeration that cannot be read cannot authorize the
+/// group signal: with the process table unreadable the sweep must
+/// not `kill(-pgid)` — the recorded leader is still covered by
+/// `signal_verified`, and the stop proof waits for a readable table
+/// (fail-closed on both counts). Once the table reads again the
+/// sweep converges and the record proves stopped.
+#[test]
+fn the_sweep_does_not_signal_a_group_it_cannot_enumerate() {
+    let fx = fixture("group-enumeration-fails");
+    let deadline = now_seconds() + 2;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    fx.port
+        .set_group_members_error(Some("process table unreadable".into()));
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let receipt =
+        issue(&fx.service, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert!(
+        fx.port.signals().iter().all(|s| s.pgid != Some(leader)),
+        "an unreadable group enumeration must never authorize kill(-pgid): {:?}",
+        fx.port.signals()
+    );
+    assert_eq!(
+        fx.state
+            .request(REQUEST_ID)
+            .expect("request")
+            .expect("record")
+            .state,
+        "started",
+        "no stop proof on an unreadable table — the sweep retries"
+    );
+
+    // Verified per-identity signals already killed the leader; once
+    // the enumeration reads again the sweep converges and the record
+    // proves stopped.
+    fx.port.set_group_members_error(None);
+    let receipt = issue(
+        &fx.service,
+        "op-observe-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(receipt.result["status"], "stopped");
+}
+
+/// The KILL phase gates the group signal on the same attribution as
+/// TERM: with the group recycled and a recorded descendant still
+/// running past the grace, escalation reaches only re-verified
+/// identities — the foreign family is never signalled, and the
+/// survivor keeps the record unproven.
+#[test]
+fn the_kill_phase_never_signals_a_recycled_process_group() {
+    let fx = fixture("recycled-group-kill");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start(&fx.service, "op-start", deadline);
+    assert_eq!(receipt.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+
+    // A post-snapshot descendant still runs (the stop-time snapshot
+    // merge records it) while the group id was recycled by a foreign
+    // leader: TERM and KILL may reach only the recorded identities.
+    let child = fx.port.adopt_child(leader);
+    fx.port.set_survives_signal(child, true);
+    fx.port.exit(leader, 0);
+    let foreign_dir = fx._dir.join("foreign");
+    std::fs::create_dir_all(&foreign_dir).expect("foreign dir");
+    fx.port.recycle_as(leader, "foreign-daemon", &foreign_dir);
+
+    let receipt = issue(
+        &fx.service,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop");
+    assert_eq!(receipt.result["status"], "stop_requested");
+    assert!(
+        fx.port.signals().iter().all(|s| s.pgid != Some(leader)),
+        "the KILL phase must not signal a recycled group: {:?}",
+        fx.port.signals()
+    );
+    assert!(
+        fx.port.signals().iter().any(|s| s.pid == Some(child)),
+        "a recorded survivor is still covered per-identity"
+    );
+    assert!(
+        fx.state.stop_proof(REQUEST_ID).expect("proof").is_none(),
+        "a live recorded member defeats the stop proof"
+    );
+}
+
 #[test]
 fn expired_deadline_refuses_the_start() {
     let fx = fixture("deadline-past");
@@ -2901,6 +3049,134 @@ fn a_proven_stop_advances_the_record_and_frees_the_slot() {
     let receipt = issue_command(&fx.service, &start2).expect("receipt");
     assert_eq!(receipt.result["status"], "started");
     assert_eq!(fx.port.spawn_calls(), 2);
+}
+
+/// A `started` record bound to a dead incarnation must not hold the
+/// single execution slot past its sealed deadline: the sweep is the
+/// only removal path — every command to the orphaned record is refused
+/// `incarnation_mismatch`, so without enforcement the slot stays wedged
+/// until operator intervention (#758, production wedge behind #818).
+/// Before the deadline the conservative hold stands — the dead
+/// incarnation's writer may still be running inside its authorized
+/// interval.
+#[test]
+fn a_live_record_bound_to_a_dead_incarnation_releases_the_slot_at_expiry() {
+    let dir = test_dir("dead-incarnation-slot");
+    write_credentials(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service_a = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service boots");
+    let incarnation_a = service_a.incarnation().to_string();
+
+    // The first request starts under the first incarnation with a
+    // deadline that expires while the record is orphaned.
+    let deadline = now_seconds() + 3;
+    let config = launch_config(deadline);
+    let receipt = issue(
+        &service_a,
+        "op-prepare",
+        OperationKind::Prepare,
+        prepare_payload(&config),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    port.push_plan(SpawnPlan::Resident);
+    let receipt = issue(
+        &service_a,
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&config),
+        }),
+    )
+    .expect("receipt");
+    assert_eq!(receipt.result["status"], "started");
+    drop(service_a);
+
+    // The reboot mints a fresh incarnation; the live record stays
+    // bound to the dead one. No command can inspect it — observe and
+    // request_stop never reach the runner's incarnation gate; the
+    // request-identity check refuses them first.
+    let service_b = ExecutorService::boot_with_port(endpoint_config(&dir), Arc::new(port.clone()))
+        .expect("service reboots");
+    assert_ne!(service_b.incarnation(), incarnation_a);
+    let receipt =
+        issue(&service_b, "op-observe", OperationKind::Observe, json!({})).expect("observe");
+    assert_eq!(receipt.result["status"], "unknown");
+    assert_eq!(receipt.result["reason"], "request_identity_mismatch");
+
+    // A second request prepares under the live incarnation; its start
+    // is refused while the orphaned record sits inside its authorized
+    // deadline — the dead incarnation's writer may still be running.
+    let other_identity = ExecutorIdentity {
+        request_id: "e-9:inv:9".into(),
+        invocation_id: "inv-42".into(),
+        request_digest: sha256_hex("taisan.test.request", b"other"),
+        ..identity(&service_b)
+    };
+    let long_deadline = now_seconds() + 3600;
+    let config2 = launch_config(long_deadline);
+    let prepare2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-prepare-2",
+        OperationKind::Prepare,
+        prepare_payload(&config2),
+    )
+    .expect("command");
+    let receipt = issue_command(&service_b, &prepare2).expect("receipt");
+    assert_eq!(receipt.result["status"], "prepared");
+    let start2 = ExecutorCommandV1::new(
+        other_identity.clone(),
+        "op-start-2",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service_b, &start2).expect("receipt");
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+
+    // Past the bound deadline the sweep enforces the orphaned record
+    // itself — the recorded identities are unauthorized runtime under
+    // any incarnation. The next handled command proves the stop,
+    // advances the record, and frees the slot.
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    port.push_plan(SpawnPlan::Resident);
+    let start2_retry = ExecutorCommandV1::new(
+        other_identity,
+        "op-start-2-retry",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &sha256_hex("taisan.test.request", b"other")[..16]),
+            "launch_config_digest": launch_config_digest_of(&config2),
+        }),
+    )
+    .expect("command");
+    let receipt = issue_command(&service_b, &start2_retry).expect("receipt");
+    assert_eq!(
+        receipt.result["status"], "started",
+        "the expired dead-incarnation record must not hold the slot"
+    );
+    let state = service_fixture_state(&dir);
+    let record = state.request(REQUEST_ID).expect("request").expect("record");
+    assert_eq!(record.state, "stopped");
+    assert!(
+        state.stop_proof(REQUEST_ID).expect("stop proof").is_some(),
+        "the sweep leaves a durable stop proof for the orphaned record"
+    );
 }
 
 #[cfg(unix)]
