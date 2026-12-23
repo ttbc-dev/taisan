@@ -949,6 +949,41 @@ fn a_foreign_installation_publish_branch_is_adopted_not_deferred() {
     );
 }
 
+/// #470 (shadow review, arm.rs `lane_publish_plausible`): a branch that
+/// copies THIS installation's namespace but names no Work id the store
+/// mints — the suffix is not the `w-<digits>` mint shape — is not a
+/// publish ref. An external head like `work/<install-id>/feature` is
+/// positively unowned and takes the adoption path, never a
+/// `binding_unresolvable` proof-pending deferral.
+#[test]
+fn a_namespaced_branch_with_a_foreign_suffix_adopts_instead_of_proof_pending() {
+    for suffix in ["feature", ".hidden", "foo.lock", "w-feature", "w-"] {
+        let store = store();
+        let mut req = request(Some(&own_work_branch(&store, suffix)), "aaa");
+        req.base = Some(rev("base-0"));
+        req.target_revision = Some(rev("main-tip"));
+
+        let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+        assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+        service(&store, NOW + DEBOUNCE as i64);
+
+        let arm = arms_for_change(&store).into_iter().last().unwrap();
+        assert_eq!(
+            arm.state,
+            ArmState::Armed,
+            "a namespace-copied branch with foreign suffix {suffix:?} is \
+             adopted, not deferred: {arm:?}"
+        );
+        assert!(
+            decisions(&store, &arm.arm_id)
+                .iter()
+                .all(|d| d.reason.as_deref() != Some("binding_unresolvable")),
+            "a foreign suffix {suffix:?} must never record a lane proof-pending \
+             deferral"
+        );
+    }
+}
+
 // --- #599: adopt re-binds change_bindings to the live Work ----------------
 
 /// A 40-hex object spelling — `adopt` pins exact commit objects, so

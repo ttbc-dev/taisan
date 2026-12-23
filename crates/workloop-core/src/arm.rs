@@ -1418,8 +1418,7 @@ fn lane_publish_plausible(tx: &mut dyn TxView, arm: &ReviewArm) -> Result<bool, 
     if let Some(rest) = branch.strip_prefix("work/")
         && let Some((namespace, work_id)) = rest.split_once('/')
         && namespace == install.as_str()
-        && !work_id.is_empty()
-        && !work_id.contains('/')
+        && work_id_shape(work_id)
     {
         return Ok(true);
     }
@@ -1435,6 +1434,19 @@ fn lane_publish_plausible(tx: &mut dyn TxView, arm: &ReviewArm) -> Result<bool, 
         }
     }
     Ok(false)
+}
+
+/// Whether `s` is a Work id the store mints — `alloc_id("w")`, `w-`
+/// followed by a decimal counter. The namespaced convention proves
+/// lane ownership only for a publish ref this installation could have
+/// minted: a `work/<install-id>/feature` branch that copies the
+/// namespace but names no Work is foreign and takes the adoption
+/// path (#470). Mirrors the sanitizer's `workIDShape`.
+fn work_id_shape(s: &str) -> bool {
+    let Some(digits) = s.strip_prefix("w-") else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Adopt a positively-unowned change (D2): mint the review-only Work,
