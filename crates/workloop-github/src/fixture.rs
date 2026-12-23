@@ -33,6 +33,7 @@ use workloop_core::work::{
 };
 use workloop_selector::collect::{CollectedIssue, IssuePage, SourceReadError, SourceReader};
 
+use crate::api::RemoteIssueComment;
 use crate::credential::{
     CredentialError, CredentialProviders, ResolvedCredential, bind_credential,
     read_credential_file, run_credential_command,
@@ -390,6 +391,8 @@ pub struct ReviewRecord {
 /// One comment the remote stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostedComment {
+    /// The repository the change (and its comment) is scoped to.
+    pub repository: String,
     /// The change the comment hangs on.
     pub change_id: String,
     /// The remote-issued comment identity — the read-back object id.
@@ -641,6 +644,7 @@ impl FixtureGithub {
             "change_request_read",
             "change_request_update",
             "comment_create",
+            "comment_read",
             "review_feedback",
             "thread_reply",
             "thread_resolve",
@@ -1176,12 +1180,31 @@ impl FixtureGithub {
         body: &str,
     ) {
         self.comments.push(PostedComment {
+            repository: change.repository.to_string(),
             change_id: change.change_request.as_str().to_string(),
             comment_id: comment_id.to_string(),
             actor: actor.clone(),
             marker: marker.to_string(),
             body: body.to_string(),
         });
+    }
+
+    /// The typed issue-comment read for `change` — the `comment_read`
+    /// read-model row. Scoped by repository and stable change-request
+    /// identity: a shared change-request id on another repository is a
+    /// different change request and never borrows these comments.
+    pub fn comment_read(&self, change: &ChangeRequestRef) -> Vec<RemoteIssueComment> {
+        let repository = change.repository.to_string();
+        let change_id = change.change_request.as_str();
+        self.comments
+            .iter()
+            .filter(|comment| comment.repository == repository && comment.change_id == change_id)
+            .map(|comment| RemoteIssueComment {
+                comment_id: comment.comment_id.clone(),
+                body: comment.body.clone(),
+                author: comment.actor.actor.as_str().to_string(),
+            })
+            .collect()
     }
 
     /// Test control: the stored body of the identified comment — what
@@ -3829,6 +3852,7 @@ impl FixtureGithub {
                 if actual.as_deref() == Some(expected_head.object.as_str()) {
                     let comment_id = format!("c-{}", intent.action_id);
                     self.comments.push(PostedComment {
+                        repository: change.repository.to_string(),
                         change_id: change.change_request.as_str().to_string(),
                         comment_id: comment_id.clone(),
                         actor: authenticated.clone(),
@@ -3915,6 +3939,7 @@ impl FixtureGithub {
                         None => {
                             let comment_id = format!("c-{}", intent.action_id);
                             self.comments.push(PostedComment {
+                                repository: change.repository.to_string(),
                                 change_id: change.change_request.as_str().to_string(),
                                 comment_id: comment_id.clone(),
                                 actor: authenticated.clone(),

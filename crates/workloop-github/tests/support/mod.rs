@@ -11,8 +11,8 @@ use workloop_core::identity::{
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
     ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteCheckRun,
-    RemoteComment, RemoteIssue, RemotePull, RemoteReview, RemoteReviewFinding, RemoteReviewThread,
-    RemoteThreadComment, RepositoryPermissions,
+    RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview, RemoteReviewFinding,
+    RemoteReviewThread, RemoteThreadComment, RepositoryPermissions,
 };
 use workloop_github::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
@@ -331,6 +331,28 @@ impl InMemoryGitHub {
                 body: body.to_string(),
                 author: author.to_string(),
                 marker: marker.to_string(),
+            },
+        ));
+    }
+
+    /// Test control: seed one issue comment with an explicit stable id
+    /// and author — the stored row the typed `comment_read` returns.
+    pub fn seed_issue_comment(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &str,
+        comment_id: &str,
+        body: &str,
+        author: &str,
+    ) {
+        self.comments.push((
+            repository.to_string(),
+            change_id.to_string(),
+            RemoteComment {
+                comment_id: comment_id.to_string(),
+                body: body.to_string(),
+                author: author.to_string(),
+                marker: String::new(),
             },
         ));
     }
@@ -1001,6 +1023,31 @@ impl GitHubApi for InMemoryGitHub {
             return Err(err);
         }
         Ok(comment)
+    }
+
+    fn issue_comments(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &ChangeRequestId,
+    ) -> Result<Vec<RemoteIssueComment>, ApiError> {
+        if let Some(err) = self.take_refusal("issue_comments") {
+            return Err(err);
+        }
+        if let Some(err) = self.take_lost("issue_comments") {
+            return Err(err);
+        }
+        Ok(self
+            .comments
+            .iter()
+            .filter(|(repo, change, _)| {
+                repo == &repository.to_string() && change == change_id.as_str()
+            })
+            .map(|(_, _, comment)| RemoteIssueComment {
+                comment_id: comment.comment_id.clone(),
+                body: comment.body.clone(),
+                author: comment.author.clone(),
+            })
+            .collect())
     }
 
     fn find_comment(
