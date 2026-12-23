@@ -1522,3 +1522,54 @@ fn continuously_added_targets_do_not_block_existing_targets() {
         "continuous additions did not block w2's rotation: {w2_first} -> {w2_now}"
     );
 }
+
+/// #852: issue sources, change pairs and merge-check targets share one
+/// fair queue: a one-slot deadline window reaches all three kinds in
+/// rotation instead of letting any kind occupy the window forever.
+#[test]
+fn fair_refresh_rotates_mixed_issue_change_and_merge_targets() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let mut gh = FixtureGithub::new();
+    let (work, execution) = submit_with_sources(&store, "k-mixed", vec![source(7, "rev-1", "d-1")]);
+    admit(&store, &execution);
+    queue_open_change(&store, &work);
+    gh.set_issue(&issue(7), "rev-1", "d-1", IssueState::Open);
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    gh.set_head("cr-1", "mixed-moved-head");
+
+    for _ in 0..3 {
+        let mut calls = 0i64;
+        gh.refresh_sources(
+            &store,
+            &config(),
+            &mut || {
+                calls += 1;
+                NOW + calls
+            },
+            Some(NOW + 3),
+            None,
+        )
+        .unwrap();
+    }
+    let usage = store.transact(|tx| tx.work_usage(&work)).unwrap().unwrap();
+    assert!(
+        !usage.source_refresh_services.is_empty(),
+        "the issue source was serviced in the rotation"
+    );
+    assert_eq!(
+        usage.change_poll_services.len(),
+        1,
+        "the change pair was serviced in the rotation"
+    );
+    assert!(
+        !usage.merge_check_services.is_empty(),
+        "the merge-check target was serviced in the rotation"
+    );
+    assert_eq!(
+        change_head_observations(&store, &work)
+            .last()
+            .map(String::as_str),
+        Some("mixed-moved-head"),
+        "the change poll ingested the moved head"
+    );
+}
