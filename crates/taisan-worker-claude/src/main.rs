@@ -61,6 +61,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use workloop_core::describe_budget::DESCRIBE_INNER_BUDGET;
 use workloop_core::{
     domain::{VerificationExitContract, canonical_json, sha256_hex, verification_outcome_contract},
     executor::{HandoffArtifact, HandoffRepository, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
@@ -93,8 +94,6 @@ const MAX_PROVIDER_FIELD_CHARS: usize = 1024;
 /// Bytes the request body itself may occupy — requests are small;
 /// a corrupt giant file fails fast instead of being parsed.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
-/// Runtime `--version` probe deadline for `describe`/preflight.
-const VERSION_PROBE_SECONDS: u64 = 10;
 /// Cap on the captured `--version` output before it is read.
 const VERSION_OUTPUT_CAP: usize = 8 * 1024;
 /// A single stdout line larger than this is logged (truncated)
@@ -329,7 +328,7 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
     } else {
         drop(tx);
     }
-    let deadline = Instant::now() + Duration::from_secs(VERSION_PROBE_SECONDS);
+    let deadline = Instant::now() + DESCRIBE_INNER_BUDGET;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
             if !status.success() {

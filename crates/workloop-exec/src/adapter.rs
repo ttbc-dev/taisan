@@ -19,6 +19,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use workloop_core::describe_budget::{
+    DESCRIBE_PROBE_ATTEMPTS, DESCRIBE_PROBE_RETRY_DELAY, DESCRIBE_PROBE_TIMEOUT,
+};
 use workloop_core::domain::{WorkerAdapterBinding, canonical_json, sha256_hex};
 use workloop_core::identity::AdapterId;
 use workloop_core::ports::{ProbeOutcome, ProcessControlPort, SpawnError, WorkerEnv};
@@ -160,7 +163,7 @@ pub fn observe_worker_declaration(
     cwd: &Path,
     env: &WorkerEnv,
 ) -> Result<WorkerDeclaration, String> {
-    observe_worker_declaration_within(port, argv, cwd, env, Duration::from_secs(5))
+    observe_worker_declaration_within(port, argv, cwd, env, DESCRIBE_PROBE_TIMEOUT)
 }
 
 /// The argv a `describe` probe runs for a worker argv: the argv plus
@@ -173,22 +176,11 @@ pub fn describe_argv(argv: &[String]) -> Vec<String> {
     probe_argv
 }
 
-/// Total describe-probe attempts before a launch may refuse on an
-/// unanswered probe (#580). `describe` is effect-free, so a bounded
-/// retry rides out transient failures — a loaded host crossing the
-/// per-attempt bound, a systemd-context cold start — and a single
-/// timed-out or non-zero probe must not pause a work. The bound
-/// counts attempts, not retries: `3` is the first probe plus two
-/// retries, keeping the convention that a flake clears in place while
-/// a genuinely broken adapter still surfaces once the budget is
-/// spent.
-const DESCRIBE_PROBE_ATTEMPTS: usize = 3;
-
-/// The fixed pause between describe-probe attempts — the crate's
-/// bounded-retry shape (named count, named delay): a scheduling or
-/// mount-namespace stall clears in well under a second, so a short
-/// fixed delay is all the budget a transient needs.
-const DESCRIBE_PROBE_RETRY_DELAY: Duration = Duration::from_millis(200);
+// The describe-probe attempt count, retry delay, and outer bound are
+// single-sourced in `workloop_core::describe_budget` (#862): the outer
+// bound covers the shims' declared inner sub-probe budget plus the
+// retry budget, so a slow sub-probe is reported by the shim instead of
+// killing the whole `describe` as an opaque timeout.
 
 /// The byte bound on the stderr excerpt a refusal reason carries —
 /// the 200-byte probe-detail convention `run_named_probe` already
@@ -405,7 +397,7 @@ pub fn observe_worker_declaration_v2(
     ),
     String,
 > {
-    observe_worker_declaration_v2_within(port, argv, cwd, env, Duration::from_secs(5))
+    observe_worker_declaration_v2_within(port, argv, cwd, env, DESCRIBE_PROBE_TIMEOUT)
 }
 
 /// `describe` over a *complete* probe argv — the containment path's
@@ -424,7 +416,7 @@ pub fn observe_worker_declaration_v2_with_argv(
     ),
     String,
 > {
-    observe_worker_declaration_v2_with_argv_within(port, argv, cwd, env, Duration::from_secs(5))
+    observe_worker_declaration_v2_with_argv_within(port, argv, cwd, env, DESCRIBE_PROBE_TIMEOUT)
 }
 
 fn observe_worker_declaration_v2_within(
@@ -515,7 +507,7 @@ pub fn observe_worker_declaration_with_argv(
     cwd: &Path,
     env: &WorkerEnv,
 ) -> Result<WorkerDeclaration, String> {
-    observe_worker_declaration_with_argv_within(port, argv, cwd, env, Duration::from_secs(5))
+    observe_worker_declaration_with_argv_within(port, argv, cwd, env, DESCRIBE_PROBE_TIMEOUT)
 }
 
 fn observe_worker_declaration_within(
@@ -968,6 +960,79 @@ mod tests {
             stderr: stderr.as_bytes().to_vec(),
             stderr_truncated: false,
         })
+    }
+
+    /// #862: every public describe observer bounds the probe with the
+    /// single-source outer bound — no stale local default remains.
+    #[test]
+    fn public_describe_observers_use_the_shared_outer_bound() {
+        fn first_attempt_bound(run: impl FnOnce(&Sequenced)) -> Duration {
+            let port = Sequenced::new(vec![
+                exited_failure(1, "cold start"),
+                exited_failure(1, "cold start"),
+                exited_failure(1, "cold start"),
+            ]);
+            run(&port);
+            let timeouts = port.timeouts.borrow();
+            assert_eq!(timeouts.len(), DESCRIBE_PROBE_ATTEMPTS);
+            timeouts[0]
+        }
+
+        let argv = vec!["worker".to_string()];
+        let env = WorkerEnv::default();
+        for bound in [
+            first_attempt_bound(|port| {
+                let _ = observe_worker_declaration(port, &argv, Path::new("/tmp"), &env);
+            }),
+            first_attempt_bound(|port| {
+                let _ = observe_worker_declaration_with_argv(port, &argv, Path::new("/tmp"), &env);
+            }),
+            first_attempt_bound(|port| {
+                let _ = observe_worker_declaration_v2(port, &argv, Path::new("/tmp"), &env);
+            }),
+            first_attempt_bound(|port| {
+                let _ =
+                    observe_worker_declaration_v2_with_argv(port, &argv, Path::new("/tmp"), &env);
+            }),
+        ] {
+            assert!(
+                bound <= DESCRIBE_PROBE_TIMEOUT
+                    && bound > DESCRIBE_PROBE_TIMEOUT - Duration::from_millis(100),
+                "observer bound {bound:?} is not the shared outer bound {DESCRIBE_PROBE_TIMEOUT:?}"
+            );
+        }
+    }
+
+    /// #862: a describe fixture whose cold start takes just over the
+    /// old 5 s outer bound still answers inside the single-source outer
+    /// bound — dispatch is not refused by a bound mismatch.
+    #[cfg(unix)]
+    #[test]
+    fn issue_862_slow_describe_over_five_seconds_is_not_refused() {
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("sleep 5.2; printf '%s' '{DECL_BODY}'"),
+        ];
+        let started = Instant::now();
+        let observed = observe_worker_declaration(
+            &crate::supervisor::PosixProcessControl,
+            &argv,
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+        )
+        .expect("a >5 s cold start inside the shared outer bound must declare");
+        assert_eq!(observed.adapter.as_str(), "adapter-a");
+        assert!(
+            started.elapsed() > Duration::from_secs(5),
+            "the fixture must exceed the old 5 s outer bound: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < DESCRIBE_PROBE_TIMEOUT,
+            "the declaration must land inside the shared outer bound: {:?}",
+            started.elapsed()
+        );
     }
 
     /// #580: a probe that does not answer on the first attempt is
