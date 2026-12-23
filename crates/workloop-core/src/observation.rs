@@ -116,9 +116,11 @@ pub enum ObservationFact {
     },
     /// The supervisor refused dispatch before any Invocation existed:
     /// a required input body was missing, stale, corrupt, oversized,
-    /// or otherwise undeliverable. `code` is one of the closed
-    /// `request.*` dispatch-refusal codes; no process ever ran for
-    /// the request.
+    /// or otherwise undeliverable. `code` is a `request.*`
+    /// dispatch-refusal code for request-integrity refusals, or the
+    /// named lane class for identity/permission refusals — e.g.
+    /// `reviewer_permission_unavailable` (#321); no process ever ran
+    /// for the request.
     DispatchRefused {
         request_id: String,
         code: String,
@@ -193,6 +195,27 @@ pub enum ObservationFact {
         /// or the path was unsafe or unreadable — the worker's own
         /// `log` descriptor stays a claim inside the report body.
         log: Option<WorkerReportEvidence>,
+        /// The approved-set invariant ids this report's
+        /// `invariant_items` claimed `violates` (#772): the durable,
+        /// enumerable identity of a judged violation — the scope an
+        /// `invariant_override` decision discharges, item by item.
+        /// Claims only, parsed under the closed member grammar and
+        /// never resolving authority by themselves. Facts recorded
+        /// before the member existed carry `[]` — an unenumerable
+        /// violation is fail-closed: it can never be discharged.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        violated_ids: Vec<String>,
+        /// The approved-set invariant ids this report settles as
+        /// unproven evidence (#772, #793): every `inconclusive` claim,
+        /// plus every `violates` claim citing no `refs` — an
+        /// unsubstantiated violation is adjudicated inconclusive, so
+        /// it enumerates under both sets and the substantiated
+        /// violation set is `violated_ids − inconclusive_ids`. A
+        /// discharged violation must consult them before releasing
+        /// the pending publish — an inconclusive item is settled
+        /// unproven evidence, never a pass.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inconclusive_ids: Vec<String>,
     },
     /// A different report-byte identity observed for an Invocation
     /// that already carries accepted `WorkerReport` evidence. The
@@ -310,6 +333,31 @@ pub enum ObservationFact {
         change: ChangeRequestRef,
         head: CommitRevision,
     },
+    /// A source-refresh read slot ran for the declared source — the
+    /// "last serviced" signal the pass's source queue orders by, so a
+    /// source deferred by the pass deadline is reached on a later
+    /// pass instead of the same leading set re-reading every pass
+    /// (#809). A consumed slot stamps the record even when the read
+    /// lands unchanged or unavailable — cases that append no `Issue`
+    /// fact — so a stable source cannot pin the queue's head. The
+    /// fact is a delivery envelope for the service record, not
+    /// history: ingest overwrites the source's durable cursor on the
+    /// Work's usage row and never appends an observation row. It is
+    /// evidence of the service itself, never of source content: it
+    /// does not drive the source gate.
+    SourceRefresh { issue: IssueRef },
+    /// A change-pair poll slot ran for the `(Work, change)` pair — the
+    /// "last serviced" signal the source-refresh pass orders its
+    /// change-pair queue by, so a pair deferred by the pass deadline
+    /// is reached on a later pass instead of the same leading set
+    /// re-reading every pass (#852). A consumed slot stamps the record
+    /// even when the poll lands unchanged, closed or unavailable —
+    /// cases that append no `ChangeHead` fact — so a stable or failing
+    /// pair cannot pin the queue's head. The fact is a delivery
+    /// envelope for the service record, not history: ingest overwrites
+    /// the pair's durable cursor on the Work's usage row and never
+    /// appends an observation row.
+    ChangePoll { change: ChangeRequestRef },
     /// The host's mergeability verdict for one exact `(head, base)`
     /// pair. A `Conflicting` verdict carries the paths the host could
     /// report; a verdict the host could not establish is `Unknown` with
@@ -427,6 +475,8 @@ impl ObservationFact {
             Self::ChangeMerged { .. } => "change_merged",
             Self::ChangeClosed { .. } => "change_closed",
             Self::MergeCheck { .. } => "merge_check",
+            Self::SourceRefresh { .. } => "source_refresh",
+            Self::ChangePoll { .. } => "change_poll",
             Self::Mergeability { .. } => "mergeability",
             Self::Check { .. } => "check",
             Self::Review { .. } => "review",
@@ -439,8 +489,8 @@ impl ObservationFact {
 
     /// The change-request identity the fact carries at whichever
     /// recorded slot the serialized form exposes: `$.change`
-    /// (`change_head`, `check`, `merge_check`, `change_merged`,
-    /// `change_closed`), `$.target.change` (`mergeability`, `review`,
+    /// (`change_head`, `check`, `merge_check`, `change_poll`,
+    /// `change_merged`, `change_closed`), `$.target.change` (`mergeability`, `review`,
     /// `assessment`), or `$.subject.change` (a `host_read` of a
     /// change-scoped subject). Facts with no change slot return `None`.
     /// The store's change-scoped read keys on this identity's
@@ -453,6 +503,7 @@ impl ObservationFact {
             Self::ChangeHead { change, .. }
             | Self::Check { change, .. }
             | Self::MergeCheck { change, .. }
+            | Self::ChangePoll { change }
             | Self::ChangeMerged { change, .. }
             | Self::ChangeClosed { change } => Some(change),
             Self::Mergeability { target, .. }
@@ -622,6 +673,11 @@ pub struct OccurrenceInput {
     /// that carry no prose.
     #[serde(default)]
     pub summary: Option<String>,
+    /// The producer's own decidability claim (#787). Absent on facts
+    /// recorded before the field existed and on sources that never
+    /// mark it — an unmarked finding always keeps the human gate.
+    #[serde(default)]
+    pub disposition: Option<crate::domain::FindingDecidability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,7 +844,13 @@ pub fn report_collection_gate(
 /// A `Corrupt` artifact is never `missing` — it is retained with its
 /// reason and invalid. `Unfulfillable` is a structural refusal: the
 /// declared artifact can never become present in this workspace, so
-/// retrying would only burn the recovery budget.
+/// retrying would only burn the recovery budget. `ManifestDebris` is
+/// distinct from both: tracked `artifact.json` bytes that parse as
+/// `taisan.worker.artifact/1` bound to another producer are superseded
+/// shim evidence, never repository content — the run's own manifest
+/// may still supersede them, so the slot stays on the bounded
+/// recovery path exactly like `missing` while the fact keeps the
+/// debris class and its binding for diagnosis (#826).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactFact {
@@ -796,6 +858,7 @@ pub enum ArtifactFact {
     Missing,
     Corrupt { reason: Option<String> },
     Unfulfillable { reason: String },
+    ManifestDebris { reason: String },
 }
 
 /// One retained worker-output body referenced by a `WorkerReport`
@@ -1167,5 +1230,35 @@ mod tests {
         assert_eq!(classification, ReportClassification::Unavailable);
         assert_eq!(reason_code, None);
         assert_eq!(detail, None);
+    }
+
+    #[test]
+    fn a_pre_violated_ids_worker_report_fact_replays_identically() {
+        // #772: facts recorded before `violated_ids` existed must
+        // still decode — the member is serde-defaulted — and an empty
+        // list must never write the member back: it adds nothing to a
+        // replayed row and an unenumerable violation is fail-closed,
+        // never dischargeable.
+        let prior = serde_json::json!({
+            "kind": "worker_report",
+            "invocation_id": "inv-1",
+            "request_id": "req-1",
+            "classification": "unavailable",
+            "report": null,
+            "log": null,
+        });
+        let fact: ObservationFact = serde_json::from_value(prior).expect("prior row decodes");
+        let ObservationFact::WorkerReport { violated_ids, .. } = &fact else {
+            panic!("expected a worker_report fact");
+        };
+        assert!(violated_ids.is_empty());
+        let encoded = serde_json::to_value(&fact).expect("reserializes");
+        assert!(
+            !encoded
+                .as_object()
+                .expect("a fact is an object")
+                .contains_key("violated_ids"),
+            "an empty violated_ids must not enter the durable shape: {encoded}"
+        );
     }
 }

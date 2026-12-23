@@ -39,15 +39,21 @@ pub enum Effect {
         execution: Execution,
     },
     /// Full-row write guarded by the state `work` read. The store enforces
-    /// the guard, not the transition's legality. A committed terminal state
-    /// also frees the execution's held capacity-slot row — a logged,
-    /// clamped release bound to the durable transition, not a silent write
-    /// (#593).
+    /// the guard, not the transition's legality. A committed non-holding
+    /// state (`queued`/`paused`/terminal) also frees the execution's held
+    /// capacity-slot row — a logged, clamped release bound to the durable
+    /// transition, not a silent write (#593, generalized by #324) — and an
+    /// update landing the execution in a holding state with no held row
+    /// claims a free one in the same commit, when a row below the
+    /// configured limit exists; both bound mutations are logged (#324
+    /// review).
     UpdateExecution {
         execution: Execution,
         expected_state: ExecutionState,
     },
-    /// Reserve one of the fixed capacity slot rows.
+    /// Reserve one of the fixed capacity slot rows. The transition-bound
+    /// claim also records this effect on `event_log` when it actually
+    /// takes a row, so the audit log accounts for every mutation.
     ClaimSlot {
         execution_id: ExecutionId,
     },
@@ -117,6 +123,14 @@ pub enum Effect {
     /// Records an immutable exact-set judgment over a sealed round.
     InsertRoundJudgment {
         judgment: RoundJudgment,
+    },
+    /// Appends one per-occurrence decision record to the sealed round's
+    /// append-only decision log (#787): the machine's auto-disposition
+    /// for a producer-decidable occurrence, or a human decision a
+    /// `JudgeFindings` submission recorded. A re-decision appends a
+    /// newer row; the latest row per occurrence wins.
+    InsertFindingDecision {
+        decision: FindingDecisionRecord,
     },
     /// Takes active issue claims for a Work (submit/retry). Conflicts
     /// surface as `ConstraintConflict`.
@@ -194,6 +208,21 @@ pub enum Effect {
     UpdateIntakeCandidate {
         candidate: IntakeCandidate,
         expected_status: IntakeCandidateStatus,
+    },
+    /// Appends an immutable proposal-pin release record (#789,
+    /// `docs/intake-identity-storage.md`). The store enforces the
+    /// release's structural truth inside the applying transaction:
+    /// `released_key` must be the family's current effective replay
+    /// key (`base_key` with no prior release, `base_key#r<N>` after
+    /// N), `generation` must equal the family's prior release count +
+    /// 1, and `released_command_id` must name the decision stored
+    /// under `released_key` for `(origin, actor)` — a release never
+    /// supersedes a pin that is not the live one, never skips or
+    /// shares a generation, and never points at a decision from
+    /// another identity. The released pin's saved decision is never
+    /// deleted: replay under it stays verbatim forever.
+    ReleaseProposalPin {
+        release: IntakePinRelease,
     },
     /// Why a queued Execution was deferred at dispatch; surfaced by the
     /// `capacity` Query.
@@ -350,6 +379,21 @@ pub enum Effect {
         operation_id: String,
         receipt_body: Vec<u8>,
     },
+    /// Strip the stored receipt from a recorded operation, returning
+    /// it to recorded-but-unanswered. The only strippable answer is
+    /// the resendable `refused`/`limit_exceeded` `start` receipt a
+    /// pre-upgrade build could seal (contract §4): it was never the
+    /// operation's verdict, and a resend strips it before the wire
+    /// send so the row reads unanswered through the re-admission
+    /// window (#756). An unrecorded operation refuses with
+    /// `ConstraintConflict`; an already-unanswered row replays
+    /// idempotently; a stored receipt that is any other answer is a
+    /// `ConstraintConflict` — a recorded verdict can never be
+    /// un-answered.
+    ClearExecutorReceipt {
+        request_id: String,
+        operation_id: String,
+    },
     /// Full-row upsert of the durable remote-collection record
     /// (`docs/executor-transport-contract.md` §6, #376). One request
     /// admits one collection identity: a row naming a different
@@ -417,6 +461,36 @@ pub enum Effect {
     /// Appends one immutable arm-gate decision row (§8 telemetry).
     InsertArmDecision {
         decision: crate::arm::ArmDecision,
+    },
+    /// Full-row upsert of one review-verdict publication obligation
+    /// (`docs/review-publication.md`, #312). One row per
+    /// `(repository, change_request, head, verdict)` — enforced by the
+    /// `one_publication_per_verdict` unique index; `recorded_seq`
+    /// doubles as the row's optimistic version and `expected_seq` is
+    /// the `recorded_seq` the writer read (0 for a row believed
+    /// absent).
+    UpsertReviewPublication {
+        publication: crate::publication::ReviewPublication,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable publication-ledger decision row.
+    InsertPublicationDecision {
+        decision: crate::publication::PublicationDecision,
+    },
+    /// Full-row upsert of one review head-signal obligation
+    /// (`docs/review-signals.md`, #334). One row per
+    /// `(repository, change_request, head, artifact)` — enforced by
+    /// the `one_signal_per_artifact` unique index; `recorded_seq`
+    /// doubles as the row's optimistic version and `expected_seq` is
+    /// the `recorded_seq` the writer read (0 for a row believed
+    /// absent).
+    UpsertReviewSignal {
+        signal: crate::signal::ReviewSignal,
+        expected_seq: EventSequence,
+    },
+    /// Appends one immutable signal-ledger decision row.
+    InsertSignalDecision {
+        decision: crate::signal::SignalDecision,
     },
 }
 
@@ -520,6 +594,18 @@ pub enum HostAction {
         marker: String,
         body: String,
     },
+    /// Upsert the one marked comment on the change request (#334):
+    /// find the comment carrying `marker` — absent, create it; present
+    /// with a different body, patch it in place; present and already
+    /// current, apply without a write. Bound to an exact head like
+    /// `PostComment` — the head read immediately before writing must
+    /// still equal `expected_head`.
+    UpsertComment {
+        change: ChangeRequestRef,
+        expected_head: CommitRevision,
+        marker: String,
+        body: String,
+    },
     /// Publish review feedback bound to the head it examined.
     PublishReviewFeedback {
         change: ChangeRequestRef,
@@ -561,6 +647,7 @@ impl HostAction {
             Self::OpenChangeRequest { .. } => "open_change_request",
             Self::UpdateChangeRequest { .. } => "update_change_request",
             Self::PostComment { .. } => "post_comment",
+            Self::UpsertComment { .. } => "upsert_comment",
             Self::PublishReviewFeedback { .. } => "publish_review_feedback",
             Self::ReplyToThread { .. } => "thread_reply",
             Self::ResolveThread { .. } => "resolve_thread",
@@ -625,8 +712,10 @@ pub enum IntakeCandidateStatus {
     Replayed,
     /// Ordinary final rejection; `status_reason` carries the code.
     Rejected,
-    /// Refused for capacity before any decision was recorded;
-    /// deferrable, never a saved rejection.
+    /// Refused transiently — capacity exhaustion or another
+    /// condition-derived refusal such as a live issue-claim
+    /// `ineligible` — before any decision was recorded; deferrable,
+    /// never a saved rejection.
     CapacityDeferred,
     /// A submit's outcome is undetermined; reconcile via the command
     /// ledger under `replay_key`.
@@ -692,6 +781,66 @@ pub struct IntakeCandidate {
     /// The deciding command's `committed_at` sequence.
     pub committed_seq: Option<EventSequence>,
     pub recorded_seq: EventSequence,
+}
+
+/// One operator release of a proposal replay pin (#789,
+/// `docs/intake-identity-storage.md`). A proposal family's replay
+/// identity starts at `proposal/<selector_id>:<proposal_key>`; the
+/// ledger row the pin replays is append-only, so the release instead
+/// advances the family's *effective* replay key to
+/// `base_key#r<generation>` — the key the next identical proposal
+/// submits under, which holds no saved decision and is decided
+/// fresh. Rows are append-only and immutable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntakePinRelease {
+    /// Unique release record id.
+    pub release_id: String,
+    /// The ledger origin the pinned decisions live under (`selector`
+    /// for intake).
+    pub origin: Origin,
+    /// The actor the pinned decisions were recorded under.
+    pub actor: Actor,
+    /// The family's base replay identity
+    /// `proposal/<selector_id>:<proposal_key>` — never carries `#`.
+    pub base_key: String,
+    /// The pin this release supersedes: `base_key` for generation 1,
+    /// `base_key#r<generation-1>` after.
+    pub released_key: String,
+    /// 1 + the number of releases already recorded for `base_key`.
+    pub generation: u64,
+    /// The durable command whose saved decision the released pin
+    /// replays.
+    pub released_command_id: CommandId,
+    /// The Work the pinned decision minted, when it accepted.
+    pub released_work_id: Option<WorkId>,
+    pub recorded_seq: EventSequence,
+    pub recorded_unix_seconds: i64,
+}
+
+/// The replay identity a proposal family submits under after
+/// `releases` recorded pin releases: `base` itself before any
+/// release, `base#r<N>` after N (#789). The released pin's saved
+/// decision is never deleted — replay under it stays verbatim — but
+/// no new submission uses a superseded key.
+pub fn released_replay_key(base: &str, releases: u64) -> String {
+    if releases == 0 {
+        base.to_string()
+    } else {
+        format!("{base}#r{releases}")
+    }
+}
+
+/// The base replay identity `key` belongs to — `key` itself unless it
+/// carries the release suffix `#r<digits>`. A `#<digest>`
+/// idempotency-conflict key returns itself: its suffix is the command
+/// payload's hex digest, never `r<digits>` alone.
+pub fn release_base_key(key: &str) -> &str {
+    match key.rfind("#r") {
+        Some(i) if !key[i + 2..].is_empty() && key[i + 2..].chars().all(|c| c.is_ascii_digit()) => {
+            &key[..i]
+        }
+        _ => key,
+    }
 }
 
 /// A dispatch deferral: why a queued Execution was not admitted.
@@ -894,6 +1043,34 @@ pub trait ReadView {
         _limit: u32,
     ) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())
+    }
+
+    /// The pin releases recorded for one replay-identity family,
+    /// oldest first — generation order. The family's current effective
+    /// replay key is `base_key` when the list is empty,
+    /// `base_key#r<len>` otherwise (#789). The default has no release
+    /// ledger to report; the SQLite store overrides it.
+    fn pin_releases(
+        &self,
+        _origin: &Origin,
+        _actor: &Actor,
+        _base_key: &str,
+    ) -> Result<Vec<IntakePinRelease>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The `proposal/` replay identity whose saved decision minted
+    /// `work_id` for `(origin, actor)`, if one exists — the `--work`
+    /// resolution a pin release performs. Selector pins only: a Work
+    /// a manual submit minted resolves to none. The default reports
+    /// none.
+    fn decision_key_for_work(
+        &self,
+        _origin: &Origin,
+        _actor: &Actor,
+        _work_id: &WorkId,
+    ) -> Result<Option<(String, CommandDecision)>, StoreError> {
+        Ok(None)
     }
 
     fn command_decision(
@@ -1322,8 +1499,91 @@ pub trait ReadView {
         Ok(None)
     }
 
+    /// Every publication obligation for the pair, oldest first —
+    /// verdict-commit dedup and supersede history. Stores without the
+    /// ledger return none.
+    fn publications_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every `pending` obligation — the service pass's work list.
+    fn pending_publications(
+        &self,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every obligation the Work's verdicts committed — the
+    /// queryable per-(head, verdict) publication state.
+    fn publications_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<crate::publication::ReviewPublication>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The obligation naming `action_id` as its current vehicle —
+    /// the receipt hook's reverse lookup.
+    fn publication_for_action(
+        &self,
+        _action_id: &str,
+    ) -> Result<Option<crate::publication::ReviewPublication>, StoreError> {
+        Ok(None)
+    }
+    /// The append-only decision rows for one obligation, oldest first.
+    fn publication_decisions(
+        &self,
+        _publication_id: &str,
+    ) -> Result<Vec<crate::publication::PublicationDecision>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Every signal obligation for the pair, oldest first — signal
+    /// commit dedup and supersede history (#334). Stores without the
+    /// ledger return none.
+    fn signals_for_change(
+        &self,
+        _repository: &RepositoryRef,
+        _change_request: &str,
+    ) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every `pending` signal obligation — the service pass's work
+    /// list.
+    fn pending_signals(&self) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// Every signal obligation the Work's lifecycle commits — the
+    /// queryable per-(head, state) signal state.
+    fn signals_for_work(
+        &self,
+        _work_id: &WorkId,
+    ) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// The obligation naming `action_id` as its current vehicle —
+    /// the receipt hook's reverse lookup.
+    fn signal_for_action(
+        &self,
+        _action_id: &str,
+    ) -> Result<Option<crate::signal::ReviewSignal>, StoreError> {
+        Ok(None)
+    }
+    /// The append-only signal decision rows for one obligation,
+    /// oldest first.
+    fn signal_decisions(
+        &self,
+        _signal_id: &str,
+    ) -> Result<Vec<crate::signal::SignalDecision>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// The occurrence set of one sealed round.
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError>;
+    /// The append-only per-occurrence decision records of one sealed
+    /// round, oldest first (#787).
+    fn finding_decisions(&self, round_id: &str) -> Result<Vec<FindingDecisionRecord>, StoreError>;
     /// The judgment recorded for one sealed round, if any.
     fn judgment_for_round(&self, round_id: &str) -> Result<Option<RoundJudgment>, StoreError>;
     /// The Work's most recent recorded round judgment.
@@ -1413,6 +1673,35 @@ pub trait TxView: ReadView {
         &mut self,
         work_id: &WorkId,
         services: &[MergeCheckService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the source-refresh service cursors on the
+    /// Work's usage row — an in-place position update, deliberately
+    /// not an audited [`Effect`], for the same reason as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// Work instead of one event row per source per pass (#809).
+    fn write_source_refresh_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[SourceRefreshService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the change-poll service cursors on the Work's
+    /// usage row — an in-place position update, deliberately not an
+    /// audited [`Effect`], for the same reason as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// Work instead of one event row per change per pass (#852).
+    fn write_change_poll_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[ChangePollService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the poll-enqueue arrival positions on the Work's
+    /// usage row — the same in-place position update as the service
+    /// cursors, kept separate so a deferred target never fabricates a
+    /// consumed service slot (#852).
+    fn write_poll_enqueues(
+        &mut self,
+        work_id: &WorkId,
+        enqueues: &[PollEnqueue],
     ) -> Result<(), StoreError>;
     /// Overwrites one per-head coverage-evidence row in place — the
     /// same deliberately-not-an-audited-[`Effect`] choice as

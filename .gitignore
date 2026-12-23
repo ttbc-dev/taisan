@@ -18,6 +18,7 @@ secrets/
 .mcp.json
 opencode.json
 .worktrees/
+.agent-brief-*.md
 
 # Runtime state resolved in the working directory — CLI/TUI default
 # `--db workloop.db` (with SQLite -wal/-shm/-journal sidecars) and the
@@ -44,3 +45,4 @@ scripts/smoke-replay/out-*/
 # Generated review-packet artifact — regenerated locally by the review
 # tooling; tracking it makes the next --uncommitted packet self-referential.
 /.review-target.md
+.agent-brief-*.md

@@ -33,12 +33,17 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use workloop_core::credential::CredentialProvider;
-use workloop_core::identity::{ActorRole, canonical_host_instance};
-use workloop_core::ports::{CapabilityRead, IdentityRead, ObservedIdentity, ProbePort};
+use workloop_core::identity::{
+    ActorRole, HostCapability, REVIEW_LANE_STRUCTURAL_FLOOR, canonical_host_instance,
+};
+use workloop_core::ports::{
+    CapabilityGrant, CapabilityRead, CapabilitySupport, IdentityRead, ObservedIdentity, ProbePort,
+};
 use workloop_core::worker::{DEFAULT_ISOLATION_PROFILE_ID, isolation_profile};
 
 use crate::profile::{
-    Profile, SCHEMA_VERSION, default_workspace_root, parse_profile, validate_root_separation,
+    Profile, RequiredCapabilities, SCHEMA_VERSION, default_workspace_root, parse_profile,
+    validate_root_separation,
 };
 
 /// Mirrors `workloop_store::sqlite::FORMAT_VERSION`: the highest store
@@ -46,7 +51,7 @@ use crate::profile::{
 /// store itself stays authoritative at open; this constant only lets
 /// `check` name a newer header without linking the store — `check`
 /// never opens, migrates, or writes the store.
-const KNOWN_STORE_FORMAT_MAX: i64 = 31;
+const KNOWN_STORE_FORMAT_MAX: i64 = 41;
 
 /// The SQLite header magic ("SQLite format 3\0") — a file without it
 /// is not a store at all.
@@ -255,6 +260,17 @@ pub struct CheckOptions<'a> {
     /// declares them.
     pub verification_toolchain: Option<PathBuf>,
     pub verification_cache_paths: Vec<PathBuf>,
+    /// The installation record's `capabilities_required` map —
+    /// the runtime counterpart of the profile's `[capabilities.required]`
+    /// (#321), supplied already deserialized because `check` reads only
+    /// the profile and the caller owns the record read (#837). Stage 1
+    /// reconciles the two floors (`capability.floor_mismatch`) and stage
+    /// 8 asks the structural floor ∪ both configured floors (equal to
+    /// the launch gate's composition for a review/discussion role the
+    /// record keys; stricter when it does not key the role). `None`
+    /// when no record exists — `run` creates a floorless record on
+    /// first use, so an absent record is not a divergence.
+    pub capabilities_required: Option<BTreeMap<String, Vec<String>>>,
 }
 
 /// The current unix time in seconds.
@@ -285,6 +301,7 @@ impl<'a> CheckOptions<'a> {
             now_unix_seconds: now_unix_seconds(),
             verification_toolchain: None,
             verification_cache_paths: Vec::new(),
+            capabilities_required: None,
         }
     }
 }
@@ -472,6 +489,156 @@ fn parse_failure_code(message: &str) -> &'static str {
     }
 }
 
+/// The profile's `[capabilities.required]` list for a role — the
+/// closed role vocabulary makes the fallback unreachable for a loaded
+/// profile, but the mapping stays total for hand-built ones.
+fn profile_required<'a>(required: &'a RequiredCapabilities, role: &str) -> &'a [String] {
+    match role {
+        "publication" => &required.publication,
+        "review" => &required.review,
+        _ => &required.discussion,
+    }
+}
+
+/// Stage (1) semantic follow-on after a successful parse (#837): the
+/// declared capability requirements are checked for defects a
+/// vocabulary-only load validation cannot see.
+///
+/// - `capability.unsatisfiable`: a required capability names a
+///   contract operation with no `HostAction` variant (HC-CAP-03,
+///   HC-OPT-01/03/04) — no transport can satisfy it, so the
+///   requirement is a configuration defect, not a deployment option.
+///   Both configured floors are checked: the profile's
+///   `[capabilities.required]` and the record's
+///   `capabilities_required`.
+/// - `config.invalid`: a record floor keying an unknown role or
+///   naming a capability outside the closed vocabulary — the same
+///   refusal the record's own read applies at `workloop_config`.
+/// - `capability.floor_mismatch`: a role's record floor entry
+///   diverges from the profile floor — `check --probe` validates the
+///   profile's list while the launch gate composes the record's, so a
+///   divergent pair means at least one side verifies a different
+///   contract than dispatch demands. Only roles the record actually
+///   keys compare: an absent record — or a role without a record
+///   floor entry — composes no configured floor, so there is nothing
+///   to diverge from. A role keyed with an explicitly empty list
+///   (`review = []`) *is* keyed — it declares a floor of nothing, and
+///   that diverges from any non-empty profile floor.
+fn stage_capability_requirements(
+    profile: &Profile,
+    record_required: Option<&BTreeMap<String, Vec<String>>>,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for role_name in ["publication", "review", "discussion"] {
+        for name in profile_required(&profile.capabilities.required, role_name) {
+            let Some(capability) = HostCapability::from_name(name) else {
+                continue; // load refused unknown names already
+            };
+            if let Some(operation) = capability.unimplemented_operation() {
+                diagnostics.push(Diagnostic::new(
+                    "capability.unsatisfiable",
+                    format!("capabilities.required.{role_name}"),
+                    format!(
+                        "required capability '{name}' for role '{role_name}' names contract \
+                         operation '{operation}', which has no HostAction variant — no transport \
+                         can satisfy the requirement"
+                    ),
+                ));
+            }
+        }
+        if let Some(record_floor) = record_required
+            && let Some(names) = record_floor.get(role_name)
+        {
+            for name in names {
+                match HostCapability::from_name(name) {
+                    None => diagnostics.push(Diagnostic::new(
+                        "config.invalid",
+                        format!("capabilities_required.{role_name}"),
+                        format!("capabilities_required.{role_name}: unknown '{name}'"),
+                    )),
+                    Some(capability) => {
+                        if let Some(operation) = capability.unimplemented_operation() {
+                            diagnostics.push(Diagnostic::new(
+                                "capability.unsatisfiable",
+                                format!("capabilities_required.{role_name}"),
+                                format!(
+                                    "required capability '{name}' for role '{role_name}' names \
+                                     contract operation '{operation}', which has no HostAction \
+                                     variant — no transport can satisfy the requirement"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // A record entry the profile floor does not mirror (or vice
+        // versa) is a divergence; a role with no record floor entry
+        // composes nothing beyond the structural floor — "absent
+        // entries mean no configured floor" — so there is nothing to
+        // diverge from. Presence of the role key is what decides the
+        // comparison, not emptiness: a keyed `review = []` is a
+        // configured floor of nothing, so it diverges from a non-empty
+        // profile floor rather than passing as an absent entry. The
+        // comparison resolves names to capabilities: vocabulary
+        // aliases (`mark_ready`/`ready`) name the same capability, so
+        // equivalent spellings are not a divergence.
+        if let Some(record_names) = record_required.and_then(|floor| floor.get(role_name)) {
+            let profile_set: BTreeSet<HostCapability> =
+                profile_required(&profile.capabilities.required, role_name)
+                    .iter()
+                    .filter_map(|name| HostCapability::from_name(name))
+                    .collect();
+            let record_set: BTreeSet<HostCapability> = record_names
+                .iter()
+                .filter_map(|name| HostCapability::from_name(name))
+                .collect();
+            if profile_set != record_set {
+                let names = |set: BTreeSet<HostCapability>| {
+                    set.iter()
+                        .map(HostCapability::name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let mut detail = Vec::new();
+                let only_profile: BTreeSet<HostCapability> =
+                    profile_set.difference(&record_set).copied().collect();
+                let only_record: BTreeSet<HostCapability> =
+                    record_set.difference(&profile_set).copied().collect();
+                if !only_profile.is_empty() {
+                    detail.push(format!("profile-only: {}", names(only_profile)));
+                }
+                if !only_record.is_empty() {
+                    detail.push(format!("record-only: {}", names(only_record)));
+                }
+                diagnostics.push(Diagnostic::new(
+                    "capability.floor_mismatch",
+                    format!("capabilities.required.{role_name}"),
+                    format!(
+                        "the profile's [capabilities.required].{role_name} floor and the \
+                         installation record's capabilities_required.{role_name} floor diverge \
+                         ({}) — check --probe validates the profile while the launch gate \
+                         composes the record; the two must agree",
+                        detail.join("; ")
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(record_floor) = record_required {
+        for role_name in record_floor.keys() {
+            if ActorRole::from_name(role_name).is_none() {
+                diagnostics.push(Diagnostic::new(
+                    "config.invalid",
+                    "capabilities_required",
+                    format!("capabilities_required: unknown role '{role_name}'"),
+                ));
+            }
+        }
+    }
+    diagnostics
+}
+
 /// Stage (1): read and validate `config.toml`. Read-only — a refused
 /// load leaves the file byte-identical; an absent file is
 /// `config.absent`, never an empty pass.
@@ -548,7 +715,29 @@ fn bound_tuple<'a>(
 /// actor (present, matching the bound actor, the host endpoint, and a
 /// declared repository). Success here is what proves an *observed*
 /// identity read happened — config declarations alone never satisfy it.
-fn stage_identity_tuples(profile: &Profile) -> Vec<Diagnostic> {
+///
+/// `probe_requested` distinguishes the run that produces probe
+/// evidence from the run that audits it: a plain `check` requires a
+/// recorded `probe_unix_seconds` per bound role (`identity
+/// .probe_evidence_absent`) — deploy readiness rests on a recorded
+/// passing `--probe` (#837), never on init-time observation alone —
+/// while `check --probe` exempts the marker so the run that writes it
+/// can pass. A recorded marker is trusted only when it is bound to the
+/// configuration the probe verified (`probe_binding_digest`: the
+/// actor, credential reference, host instance and capability question
+/// set) — a marker recorded for a different configuration, or one
+/// carrying no binding, is `identity.probe_evidence_stale` — and when
+/// no durable invalidation stands for the config (`invalidation`,
+/// precomputed from the state root): a probe run that could not
+/// maintain the evidence marked the contradiction there, so the plain
+/// check refuses readiness on the stale marker (`identity
+/// .probe_evidence_invalidated`).
+fn stage_identity_tuples(
+    profile: &Profile,
+    invalidation: Result<(), String>,
+    probe_requested: bool,
+    record_required: Option<&BTreeMap<String, Vec<String>>>,
+) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     if profile.roles.is_empty() {
         diagnostics.push(Diagnostic::new(
@@ -616,6 +805,64 @@ fn stage_identity_tuples(profile: &Profile) -> Vec<Diagnostic> {
                 format!(
                     "observed identity '{}' does not match the bound actor '{actor}'",
                     evidence.login
+                ),
+            ));
+        }
+        // Readiness evidence (#837): a passing `check --probe` is what
+        // records `probe_unix_seconds`; its absence means the
+        // observed-identity evidence was never verified against the
+        // live adapter. `check --probe` exempts the marker — this run
+        // is the one that produces it — and a failed probe clears any
+        // recorded marker (`clear_probe_readiness`), so the next plain
+        // `check` still refuses. When that clear (or a passing run's
+        // refresh) cannot be written, the probe run records a durable
+        // invalidation marker in the state root; a plain check refuses
+        // readiness while it stands — a recorded marker the latest
+        // probe run contradicted is never trusted again.
+        if !probe_requested && evidence.probe_unix_seconds.is_none() {
+            diagnostics.push(Diagnostic::new(
+                "identity.probe_evidence_absent",
+                &key,
+                format!(
+                    "no recorded --probe evidence for bound role actor '{actor}' — a passing \
+                     check --probe records it; readiness never rests on init-time observation \
+                     alone"
+                ),
+            ));
+        }
+        if !probe_requested && evidence.probe_unix_seconds.is_some() {
+            // Readiness is bound to the configuration the probe
+            // verified: a pass recorded for a different credential
+            // reference, actor, host instance or capability floor (or
+            // a marker carrying no binding at all) is stale, never
+            // readiness — editing those after a passing probe can
+            // never leave check green on an unprobed configuration.
+            let expected = probe_binding_digest(profile, role_name, record_required);
+            if expected.is_none() || evidence.probe_binding.as_deref() != expected.as_deref() {
+                diagnostics.push(Diagnostic::new(
+                    "identity.probe_evidence_stale",
+                    format!("{key}.probe_binding"),
+                    format!(
+                        "the recorded --probe evidence for bound role actor '{actor}' is stale — \
+                         the host adapter, pinned repository, credential reference or \
+                         required-capability floor changed since the probe passed (or the marker \
+                         carries no configuration binding); re-run check --probe"
+                    ),
+                ));
+            }
+        }
+        if !probe_requested
+            && evidence.probe_unix_seconds.is_some()
+            && let Err(detail) = &invalidation
+        {
+            diagnostics.push(Diagnostic::new(
+                "identity.probe_evidence_invalidated",
+                &key,
+                format!(
+                    "recorded --probe evidence for bound role actor '{actor}' is invalidated \
+                     ({detail}) — a check --probe run contradicted the recorded readiness \
+                     evidence and could not maintain it; re-run check --probe until it passes \
+                     before claiming readiness"
                 ),
             ));
         }
@@ -1535,6 +1782,110 @@ fn wal_store_facts(store_path: &Path, header: &[u8; 100]) -> Result<WalScan, Str
     }))
 }
 
+/// The capability question set one bound role's probe read covers
+/// (#837): the review lane's structural floor for `review`/`discussion`
+/// bindings (`REVIEW_LANE_STRUCTURAL_FLOOR`, the single source the
+/// supervisor reads) plus every capability either configured floor
+/// declares (the profile's `[capabilities.required]` and the record's
+/// `capabilities_required`). `publication` composes no structural
+/// floor; its configured floors alone are asked. For a `review`/
+/// `discussion` role the record keys, stage 1 requires the profile and
+/// record floors to agree, so this set equals the launch gate's
+/// composition (structural floor ∪ the record's
+/// `capabilities_required.<role>`); when the record omits a role's
+/// floor entry the launch gate composes the structural floor only and
+/// the probe's profile floor is stricter than dispatch. `publication`
+/// has no launch-side floor consumer (F-7), so no parity applies there.
+fn probe_question_set(
+    role_name: &str,
+    required: &RequiredCapabilities,
+    record_required: Option<&BTreeMap<String, Vec<String>>>,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<HostCapability> = BTreeSet::new();
+    let mut push = |name: &str| {
+        // Dedupe on the resolved capability, not the spelling:
+        // vocabulary aliases (`mark_ready`/`ready`) name the same
+        // capability, and the probe reports one status per question —
+        // a duplicated logical capability would double-count in the
+        // report. Canonical names keep diagnostics unambiguous;
+        // unresolvable names keep theirs so the probe's `unknown`
+        // answer stays attributable.
+        match HostCapability::from_name(name) {
+            Some(capability) => {
+                if seen.insert(capability) {
+                    names.push(capability.name().to_string());
+                }
+            }
+            None => {
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    };
+    if matches!(role_name, "review" | "discussion") {
+        for capability in REVIEW_LANE_STRUCTURAL_FLOOR {
+            push(capability.name());
+        }
+    }
+    for name in profile_required(required, role_name) {
+        push(name);
+    }
+    if let Some(names) = record_required.and_then(|floor| floor.get(role_name)) {
+        for name in names {
+            push(name);
+        }
+    }
+    names
+}
+
+/// The configuration binding a passing `check --probe` verified for
+/// one bound role (#837 shadow verdicts 76aec25c / 0d673547): a tagged
+/// SHA-256 over every input the probe read for that role — the role
+/// name, the bound actor, the host's adapter id (which routes the
+/// probe backend), the canonical host instance, the pinned probed
+/// repository (`identity_evidence.<role>.repository`), the credential
+/// reference (the reference string, never the value behind it) and
+/// the resolved capability question set (canonical names, sorted —
+/// alias spellings share one digest). Recorded as
+/// `identity_evidence.<role>.probe_binding` by the passing-run refresh;
+/// a plain `check` recomputes it from the current configuration and
+/// refuses readiness on a mismatch, so editing the credential
+/// reference, the host adapter, the pinned repository or a
+/// required-capability floor after a probe can never leave `check`
+/// green on an unprobed configuration. `None` when the role's tuple
+/// is unresolved (stage 2 diagnoses that separately).
+pub fn probe_binding_digest(
+    profile: &Profile,
+    role_name: &str,
+    record_required: Option<&BTreeMap<String, Vec<String>>>,
+) -> Option<String> {
+    let role = profile.roles.get(role_name)?;
+    let (host_name, actor) = bound_tuple(role_name, role).ok()?;
+    let host = profile.hosts.get(host_name)?;
+    let adapter = host.adapter.as_deref().unwrap_or_default();
+    let repository = profile
+        .identity_evidence
+        .get(role_name)
+        .map(|evidence| evidence.repository.as_str())
+        .unwrap_or_default();
+    let credential_ref = role.credential_ref.clone().unwrap_or_default();
+    let mut capabilities =
+        probe_question_set(role_name, &profile.capabilities.required, record_required);
+    capabilities.sort();
+    capabilities.dedup();
+    let canonical = format!(
+        "role={role_name}\nadapter={adapter}\nactor={actor}\nhost_instance={}\nrepository={repository}\ncredential_ref={credential_ref}\ncapabilities={}",
+        canonical_host_instance(host.endpoint.as_deref().unwrap_or_default()),
+        capabilities.join(","),
+    );
+    Some(workloop_core::domain::sha256_hex(
+        "taisan-probe-binding-v1",
+        canonical.as_bytes(),
+    ))
+}
+
 /// Stage (8), `--probe` only: read-only identity and capability reads
 /// for every bound actor on the pinned repository context. Order:
 /// identity reads for all bound roles (an unreadable probe is
@@ -1542,27 +1893,42 @@ fn wal_store_facts(store_path: &Path, header: &[u8; 100]) -> Result<WalScan, Str
 /// — never a rebinding), then capability reads evaluated per required
 /// capability (`unsupported` / `denied` / `unknown` never pass), then,
 /// only after every read passed, the observed-identity evidence is
-/// refreshed in the config. The first failure stops the stage; nothing
-/// remote runs after it.
+/// refreshed in the config. A failed run never refreshes evidence; the
+/// caller clears any stale readiness marker so a later plain `check`
+/// still refuses.
+///
+/// Coverage is the contract (#837): every bound role is probed and
+/// every required capability evaluated — a failure collects rather
+/// than stopping the stage, so the report accounts for every
+/// production role binding, not just the ones that answer. Support and
+/// grant report independently: a capability can be `unsupported` AND
+/// `denied` in one answer, and each failing axis surfaces its own
+/// diagnostic.
 fn stage_probe(
     profile: &Profile,
     config_path: &Path,
     port: &mut dyn ProbePort,
     operations: &mut Vec<ProbeOperation>,
     now: i64,
+    record_required: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
     let mut observed_by_role: BTreeMap<String, ObservedIdentity> = BTreeMap::new();
     for (role_name, role) in &profile.roles {
         let (host_name, actor) = match bound_tuple(role_name, role) {
             Ok(tuple) => tuple,
-            Err(diagnostic) => return vec![diagnostic],
+            Err(diagnostic) => {
+                diagnostics.push(diagnostic);
+                continue;
+            }
         };
         let Some(host) = profile.hosts.get(host_name) else {
-            return vec![Diagnostic::new(
+            diagnostics.push(Diagnostic::new(
                 "identity.tuple_unresolved",
                 format!("roles.{role_name}.host"),
                 format!("role '{role_name}' references an undeclared host"),
-            )];
+            ));
+            continue;
         };
         let endpoint = host.endpoint.clone().unwrap_or_default();
         let repository = profile
@@ -1581,57 +1947,56 @@ fn stage_probe(
             actor: actor.into(),
             host_instance: endpoint.clone(),
             repository: repository.clone(),
+            credential_ref: role.credential_ref.clone(),
         });
         let observed = match observed {
             Ok(observed) => observed,
             Err(detail) => {
-                return vec![Diagnostic::new(
+                diagnostics.push(Diagnostic::new(
                     "capability.unknown",
                     format!("identity_evidence.{role_name}"),
                     format!(
                         "probe identity read for role '{role_name}' is unknown (not denied): {detail}"
                     ),
-                )];
+                ));
+                continue;
             }
         };
         if observed.login != actor {
-            return vec![Diagnostic::new(
+            diagnostics.push(Diagnostic::new(
                 "credential.actor_mismatch",
                 format!("identity_evidence.{role_name}.login"),
                 format!(
                     "probe observed identity '{}' but the bound actor is '{actor}' — the binding is never retargeted here",
                     observed.login
                 ),
-            )];
+            ));
+            continue;
         }
         if canonical_host_instance(&observed.host_instance) != canonical_host_instance(&endpoint)
             || observed.repository != repository
         {
-            return vec![Diagnostic::new(
+            diagnostics.push(Diagnostic::new(
                 "identity.context_mismatch",
                 format!("identity_evidence.{role_name}"),
                 format!(
                     "probe answered outside the pinned context (host '{}', repository '{}')",
                     observed.host_instance, observed.repository
                 ),
-            )];
+            ));
+            continue;
         }
         observed_by_role.insert(role_name.clone(), observed);
     }
     for (role_name, role) in &profile.roles {
-        let (host_name, actor) = match bound_tuple(role_name, role) {
-            Ok(tuple) => tuple,
-            Err(diagnostic) => return vec![diagnostic],
+        let Ok((host_name, actor)) = bound_tuple(role_name, role) else {
+            continue; // already diagnosed above
         };
         let Some(host) = profile.hosts.get(host_name) else {
-            continue; // already refused above
+            continue; // already diagnosed above
         };
-        let required = &profile.capabilities.required;
-        let capability_names: Vec<String> = match role_name.as_str() {
-            "publication" => required.publication.clone(),
-            "review" => required.review.clone(),
-            _ => required.discussion.clone(),
-        };
+        let capability_names =
+            probe_question_set(role_name, &profile.capabilities.required, record_required);
         operations.push(ProbeOperation {
             kind: ProbeOperationKind::Read,
             call: "capabilities".into(),
@@ -1647,17 +2012,19 @@ fn stage_probe(
                 .get(role_name)
                 .map(|evidence| evidence.repository.clone())
                 .unwrap_or_default(),
+            credential_ref: role.credential_ref.clone(),
             capabilities: capability_names.clone(),
         }) {
             Ok(observation) => observation,
             Err(detail) => {
-                return vec![Diagnostic::new(
+                diagnostics.push(Diagnostic::new(
                     "capability.unknown",
                     format!("capabilities.required.{role_name}"),
                     format!(
                         "probe capability read for role '{role_name}' is unknown (not denied): {detail}"
                     ),
-                )];
+                ));
+                continue;
             }
         };
         for wanted in &capability_names {
@@ -1668,53 +2035,212 @@ fn stage_probe(
                 .iter()
                 .find(|status| status.capability == *wanted)
             else {
-                return vec![Diagnostic::new(
+                diagnostics.push(Diagnostic::new(
                     "capability.unknown",
                     format!("capabilities.required.{role_name}"),
                     format!("probe did not report capability '{wanted}' for role '{role_name}'"),
-                )];
+                ));
+                continue;
             };
-            let failure = match (status.support, status.grant) {
-                (workloop_core::ports::CapabilitySupport::Unsupported, _) => Some((
+            // Support and grant evaluate independently: an answer can
+            // fail both axes, and each earns its own diagnostic —
+            // `unsupported` never masquerades as `denied`, and an
+            // unreadable axis stays `unknown`.
+            match status.support {
+                CapabilitySupport::Unsupported => diagnostics.push(Diagnostic::new(
                     "capability.unsupported",
+                    format!("capabilities.required.{role_name}"),
                     format!(
-                        "required capability '{wanted}' for role '{role_name}' is unsupported by the host"
+                        "required capability '{wanted}' for role '{role_name}' is unsupported by the bound adapter"
                     ),
                 )),
-                (_, workloop_core::ports::CapabilityGrant::Denied) => Some((
+                CapabilitySupport::Unknown => diagnostics.push(Diagnostic::new(
+                    "capability.unknown",
+                    format!("capabilities.required.{role_name}"),
+                    format!(
+                        "required capability '{wanted}' for role '{role_name}' support is unknown — hold, never read as denied or supported"
+                    ),
+                )),
+                CapabilitySupport::Supported => {}
+            }
+            match status.grant {
+                CapabilityGrant::Denied => diagnostics.push(Diagnostic::new(
                     "capability.denied",
+                    format!("capabilities.required.{role_name}"),
                     format!(
                         "required capability '{wanted}' is denied for actor '{actor}' — re-grant or bind an authorized actor"
                     ),
                 )),
-                (workloop_core::ports::CapabilitySupport::Unknown, _)
-                | (_, workloop_core::ports::CapabilityGrant::Unknown) => Some((
+                CapabilityGrant::Unknown => diagnostics.push(Diagnostic::new(
                     "capability.unknown",
+                    format!("capabilities.required.{role_name}"),
                     format!(
-                        "required capability '{wanted}' for role '{role_name}' is unknown — hold, never read as denied or supported"
+                        "required capability '{wanted}' for role '{role_name}' grant is unknown — hold, never read as denied or allowed"
                     ),
                 )),
-                _ => None,
-            };
-            if let Some((code, message)) = failure {
-                return vec![Diagnostic::new(
-                    code,
-                    format!("capabilities.required.{role_name}"),
-                    message,
-                )];
+                CapabilityGrant::Allowed => {}
             }
         }
     }
     // Every remote read passed: persist the refreshed observed-identity
-    // evidence (observations only — never a permission grant).
-    if let Err(message) = refresh_identity_evidence(config_path, &observed_by_role, now) {
-        return vec![Diagnostic::new(
-            "identity.evidence_refresh",
-            config_path.display().to_string(),
-            message,
-        )];
+    // evidence (observations only — never a permission grant), including
+    // the `probe_unix_seconds` readiness marker stage 2 requires and the
+    // configuration binding it is trusted against.
+    if diagnostics.is_empty() {
+        let mut bindings: BTreeMap<String, String> = BTreeMap::new();
+        for role_name in observed_by_role.keys() {
+            if let Some(binding) = probe_binding_digest(profile, role_name, record_required) {
+                bindings.insert(role_name.clone(), binding);
+            }
+        }
+        if let Err(message) =
+            refresh_identity_evidence(config_path, &observed_by_role, &bindings, now)
+        {
+            return vec![Diagnostic::new(
+                "identity.evidence_refresh",
+                config_path.display().to_string(),
+                message,
+            )];
+        }
     }
-    Vec::new()
+    diagnostics
+}
+
+/// Clear the recorded readiness marker after a failed `check --probe`
+/// (#837): `probe_unix_seconds` is the recorded fact that a probe run
+/// passed, so the moment a probe run fails that record is stale — a
+/// later plain `check` must not pass readiness on evidence the failed
+/// run has just contradicted. Only the marker is removed; the observed
+/// identity fields stay as recorded, a config carrying no marker is
+/// left byte-identical, and the rendered document is validated by the
+/// same loader the refresh uses before it is published atomically.
+fn clear_probe_readiness(config_path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(config_path).map_err(|e| format!("config read: {e}"))?;
+    let mut document: toml::Value =
+        toml::from_str(&text).map_err(|e| format!("config: {}", e.message().trim_end()))?;
+    let table = document
+        .as_table_mut()
+        .ok_or_else(|| "config: top level is not a table".to_string())?;
+    let mut changed = false;
+    if let Some(evidence) = table
+        .get_mut("identity_evidence")
+        .and_then(toml::Value::as_table_mut)
+    {
+        for entry in evidence.iter_mut().map(|(_, entry)| entry) {
+            if let Some(entry_table) = entry.as_table_mut() {
+                if entry_table.remove("probe_unix_seconds").is_some() {
+                    changed = true;
+                }
+                // The binding travels with the marker it qualifies: a
+                // cleared marker leaves no stale binding behind.
+                if entry_table.remove("probe_binding").is_some() {
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let rendered = toml::to_string(&document).map_err(|e| format!("config clear render: {e}"))?;
+    // Never publish a clear the loader would refuse.
+    parse_profile(&rendered).map_err(|e| format!("config clear validation: {e}"))?;
+    replace_atomically(config_path, &rendered)
+}
+
+/// The durable readiness-invalidation marker a probe run leaves in
+/// the state root when it cannot leave the config's probe evidence in
+/// its intended written state (#837 shadow verdict): the config's
+/// `probe_unix_seconds` is stale the moment the run contradicted it,
+/// and a config the run cannot rewrite must not keep carrying it as
+/// trusted. The state root is the surface stage (4) of that very run
+/// validated usable, so the contradiction outlives the run — a later
+/// plain `check` reads the marker and refuses readiness. The name is
+/// bound to the config's canonical path (a tagged SHA-256; the path is
+/// operator configuration, never secret material) so installations
+/// sharing a state root never cross-invalidate and a symlink or
+/// another absolute spelling of the same config finds the same marker.
+fn canonical_config_path(config_path: &Path) -> PathBuf {
+    std::fs::canonicalize(config_path)
+        .or_else(|_| std::path::absolute(config_path))
+        .unwrap_or_else(|_| config_path.to_path_buf())
+}
+
+fn probe_invalidation_path(state_root: &Path, config_path: &Path) -> PathBuf {
+    let canonical = canonical_config_path(config_path);
+    let digest = workloop_core::domain::sha256_hex(
+        "taisan-probe-invalidated-v1",
+        canonical.display().to_string().as_bytes(),
+    );
+    state_root.join(format!("probe-evidence-invalidated.{digest}.json"))
+}
+
+/// Whether a durable invalidation stands for this config. `Ok(())`
+/// means no marker; `Err(detail)` names the standing marker or the
+/// read failure. A read that fails because the state root itself is
+/// unusable (unsearchable, or not a directory) defers to the paths
+/// stage — that stage refuses the run before readiness could be
+/// claimed, so the marker question is moot there. Over a usable root,
+/// an unreadable marker reads as standing — the readiness gate fails
+/// closed on anything but a clean absence.
+fn probe_evidence_invalidated(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            // The state root is stage (4)'s refusal, not a readiness
+            // claim: the run never gets past the paths stage.
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "invalidation marker {} is unreadable: {e}",
+            path.display()
+        )),
+        Ok(_) => Err(format!("invalidation marker {} stands", path.display())),
+    }
+}
+
+/// Record the contradiction durably: bounded fixed-shape content (the
+/// config path and the time — no secret material, nothing the config
+/// schema could refuse), written through a same-directory rename so a
+/// reader sees either no marker or a complete one.
+fn write_probe_invalidation(path: &Path, config_path: &Path, now: i64) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let body = serde_json::json!({
+        "config": canonical_config_path(config_path).display().to_string(),
+        "invalidated_unix_seconds": now,
+    })
+    .to_string()
+        + "\n";
+    let scratch = path.with_extension(format!("tmp.{}.{}", std::process::id(), now));
+    let result = std::fs::write(&scratch, body)
+        .map_err(|e| format!("invalidation marker scratch: {e}"))
+        .and_then(|()| {
+            std::fs::rename(&scratch, path).map_err(|e| format!("invalidation marker publish: {e}"))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&scratch);
+    }
+    result
+}
+
+/// Lift the invalidation once a probe run left the readiness evidence
+/// in its intended written state. An absent marker is already lifted.
+fn remove_probe_invalidation(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "invalidation marker {} removal: {e}",
+            path.display()
+        )),
+    }
 }
 
 /// Rewrite the observed-identity evidence for every bound role from a
@@ -1722,9 +2248,12 @@ fn stage_probe(
 /// validator the loader uses; publication is an atomic replace under
 /// the config publish lock. Nothing changes when every entry already
 /// carries this observation — a no-op run leaves the file untouched.
+/// A failing run never reaches this function; its counterpart
+/// `clear_probe_readiness` removes a stale marker instead.
 fn refresh_identity_evidence(
     config_path: &Path,
     observed_by_role: &BTreeMap<String, ObservedIdentity>,
+    bindings: &BTreeMap<String, String>,
     now: i64,
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(config_path).map_err(|e| format!("config read: {e}"))?;
@@ -1772,6 +2301,30 @@ fn refresh_identity_evidence(
         if current_time != now {
             entry_table.insert("observed_unix_seconds".into(), toml::Value::Integer(now));
             changed = true;
+        }
+        // The readiness marker (#837): a passing probe records that
+        // this evidence was verified against the live adapter; a
+        // plain `check` refuses bound-role evidence without it.
+        let current_probe = entry_table
+            .get("probe_unix_seconds")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(-1);
+        if current_probe != now {
+            entry_table.insert("probe_unix_seconds".into(), toml::Value::Integer(now));
+            changed = true;
+        }
+        // The configuration binding the marker is trusted against:
+        // recorded alongside the marker so a plain `check` can refuse
+        // a marker that belongs to a different configuration.
+        if let Some(binding) = bindings.get(role_name) {
+            let current_binding = entry_table
+                .get("probe_binding")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            if current_binding != binding {
+                entry_table.insert("probe_binding".into(), toml::Value::String(binding.clone()));
+                changed = true;
+            }
         }
     }
     if !changed {
@@ -1861,8 +2414,20 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
         report
     };
 
-    let (profile, diagnostics) = stage_config_parse(config_path);
-    advance(&mut report, CheckStage::ConfigParse, diagnostics);
+    let record_required = options.capabilities_required.clone();
+    let (profile, mut diagnostics) = stage_config_parse(config_path);
+    // Semantic requirement defects share stage (1): they are static
+    // configuration failures — no adapter or credential is consulted —
+    // so they fail the same stage the parse does (#837).
+    if let Some(profile) = &profile {
+        diagnostics.extend(stage_capability_requirements(
+            profile,
+            record_required.as_ref(),
+        ));
+    }
+    if !advance(&mut report, CheckStage::ConfigParse, diagnostics) {
+        return finish(report, false);
+    }
     // `profile` is `None` exactly when stage (1) failed.
     let Some(profile) = profile else {
         return finish(report, false);
@@ -1871,7 +2436,19 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
     if !advance(
         &mut report,
         CheckStage::IdentityTuples,
-        stage_identity_tuples(&profile),
+        stage_identity_tuples(
+            &profile,
+            if matches!(options.probe, ProbeMode::Disabled) {
+                probe_evidence_invalidated(&probe_invalidation_path(
+                    &options.state_root,
+                    config_path,
+                ))
+            } else {
+                Ok(()) // the probe run re-establishes the evidence itself
+            },
+            !matches!(options.probe, ProbeMode::Disabled),
+            record_required.as_ref(),
+        ),
     ) {
         return finish(report, false);
     }
@@ -1908,7 +2485,7 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
     }
 
     let now = options.now_unix_seconds;
-    let diagnostics = match &mut options.probe {
+    let mut diagnostics = match &mut options.probe {
         // Plain check: the probe stage never runs and nothing remote happens.
         ProbeMode::Disabled => {
             report.stages.push(StageResult {
@@ -1922,7 +2499,8 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
             "capability.unknown",
             "probe",
             "--probe was requested but no adapter probe backend is wired for this installation — \
-             probe reads require the host adapter; nothing was probed and nothing was written",
+             probe reads require the host adapter; nothing was probed and no readiness evidence \
+             stands (a stale probe marker is cleared)",
         )],
         ProbeMode::Enabled(port) => stage_probe(
             &profile,
@@ -1930,8 +2508,57 @@ pub fn check(config_path: &Path, options: &mut CheckOptions) -> CheckReport {
             &mut **port,
             &mut report.probe_operations,
             now,
+            record_required.as_ref(),
         ),
     };
+    let probe_success = diagnostics.is_empty();
+    // Evidence maintenance is never best-effort (#837 shadow verdict):
+    // a probe run must leave the readiness evidence in a written state —
+    // refreshed by a passing run, cleared by a failing one — and when
+    // the config cannot carry that state, the contradiction is recorded
+    // durably in the state root (validated usable at stage (4) of this
+    // very run) so a later plain `check` still refuses the stale marker
+    // the failed probe could not clear.
+    let invalidation_marker = probe_invalidation_path(&options.state_root, config_path);
+    let maintenance = if probe_success {
+        // A passing run already refreshed the config; the evidence is
+        // current, so any earlier invalidation is lifted.
+        remove_probe_invalidation(&invalidation_marker)
+    } else {
+        match clear_probe_readiness(config_path) {
+            // The clear is a no-op on a config with no marker (a failed
+            // first probe writes nothing); a cleared config carries no
+            // readiness evidence, so any earlier invalidation is lifted
+            // too (the next plain check refuses `probe_evidence_absent`).
+            Ok(()) => remove_probe_invalidation(&invalidation_marker),
+            Err(message) => {
+                // The clear could not be written: record the
+                // contradiction where this run can still write, and
+                // surface both facts.
+                match write_probe_invalidation(&invalidation_marker, config_path, now) {
+                    Ok(()) => Err(format!(
+                        "readiness-marker clear failed ({message}); the contradiction is \
+                         recorded at {}",
+                        invalidation_marker.display()
+                    )),
+                    Err(write_error) => Err(format!(
+                        "readiness-marker clear failed ({message}); invalidation marker \
+                         write also failed ({write_error})"
+                    )),
+                }
+            }
+        }
+    };
+    if let Err(message) = maintenance {
+        diagnostics.push(Diagnostic::new(
+            "identity.evidence_refresh",
+            config_path.display().to_string(),
+            format!(
+                "probe evidence maintenance failed: {message} — recorded readiness evidence must \
+                 not be trusted until check --probe passes again"
+            ),
+        ));
+    }
     let success = diagnostics.is_empty();
     advance(&mut report, CheckStage::ProbeCapabilities, diagnostics);
     finish(report, success)
@@ -2026,7 +2653,6 @@ fn documented_required_capabilities() -> BTreeMap<&'static str, Vec<&'static str
             "repository_read",
             "branch_read",
             "review_feedback",
-            "inline_comment",
             "thread_reply",
             "thread_resolve",
         ],

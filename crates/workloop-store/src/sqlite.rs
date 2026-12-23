@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `31` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `30`
+//! `PRAGMA user_version` is the format gate: `41` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `40`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -25,7 +25,7 @@ use std::time::Duration;
 use workloop_core::arm::{
     ArmDecision, ArmHold, ArmState, BindingProvenance, ChangeBinding, ReviewArm,
 };
-use workloop_core::command::{CommandDecision, CommandId};
+use workloop_core::command::{CommandDecision, CommandId, RejectionCode};
 use workloop_core::domain::*;
 use workloop_core::identity::{
     AdapterId, ChangeRequestRef, CommitRevision, HostActorRef, HostInstanceId, RepositoryId,
@@ -33,10 +33,15 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{DeliveryId, DeliveryScope, Observation};
 use workloop_core::ports::ProcessEvidence;
+use workloop_core::publication::{
+    PublicationDecision, PublicationState, PublicationVerdict, ReviewPublication,
+};
+use workloop_core::signal::{ReviewSignal, SignalDecision, SignalStatus};
 use workloop_core::store::{
     CommandRecord, Deferral, Effect, HostActionIntent, IntakeCandidate, IntakeCandidateStatus,
-    IntakeRun, IntakeRunState, IntakeSettingsRecord, IntakeSourceOwner, OutboxHold, ReadView,
-    RecoveryIntent, RecoveryIntentState, Store, StoreError, TxView,
+    IntakePinRelease, IntakeRun, IntakeRunState, IntakeSettingsRecord, IntakeSourceOwner,
+    OutboxHold, ReadView, RecoveryIntent, RecoveryIntentState, Store, StoreError, TxView,
+    released_replay_key,
 };
 use workloop_core::worker::WorkerRequestExport;
 
@@ -114,8 +119,47 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `31` adds `executions.resume_note` and
 /// `invocation_requests.resume_note`, the operator resume-note
 /// channel (#704).
+/// `32` adds `work_usage.last_dispatch_unix_seconds`, the latest
+/// dispatch commit the no-progress clock re-anchors at (#748).
+/// `33` widens `change_bindings.provenance` for the `cli_adopted` tag
+/// (#599): the CLI `adopt` acceptance commit's re-bind names its own
+/// write path instead of sharing `adopted` with the review-arm gate's
+/// D2 adoption.
+/// `34` releases parked live-marker conflict refusals (#326):
+/// `ineligible` rejections of an issue claim or a live change
+/// binding recorded before `CommandDecision::Rejected.transient`
+/// existed would replay a superseded exclusion marker forever — the
+/// upgrade transaction deletes those ledger rows and repairs their
+/// linked candidates to `capacity_deferred`. No table or column
+/// changes.
+/// `35` adds `intake_pin_releases`, the append-only operator pin
+/// release record (#789): a released `proposal/` replay pin is
+/// superseded by the family's next effective key
+/// `base_key#r<generation>` while its saved decision stays durable
+/// and replays verbatim.
+/// `36` adds `finding_decisions`, the append-only per-occurrence
+/// decision log review-finding auto-disposition records on (#787),
+/// and `finding_occurrences.disposition`, the producer's recorded
+/// decidability claim.
+/// `37` adds `work_usage.source_refresh_services`, the bounded
+/// per-source service cursor the source-refresh queue's
+/// least-recently-serviced ordering reads (#809) — the same shape
+/// `merge_check_services` gave the merge-detection and merge-scan
+/// queues.
+/// `38` adds `executions.stop_cause`, the typed cause recorded with a
+/// `fail` stop intent so writer-stop settlement names the reason —
+/// not the mechanism — as the terminal code (#816).
+/// `39` adds the `review_publications` verdict-publication ledger and
+/// the `review_publication_decisions` append-only log
+/// (`docs/review-publication.md`, #312). `40` adds the
+/// `review_signals` head-signal ledger and the
+/// `review_signal_decisions` append-only log
+/// (`docs/review-signals.md`, #334). `41` adds
+/// `work_usage.change_poll_services` and `work_usage.poll_enqueues`,
+/// the bounded per-pair change-poll service cursor and never-serviced
+/// arrival positions the source-refresh scheduler reads (#852).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 31;
+pub(crate) const FORMAT_VERSION: i64 = 41;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -139,10 +183,12 @@ const EXPECTED_TABLES: &[&str] = &[
     "executor_collections",
     "executor_operations",
     "executor_reconcile",
+    "finding_decisions",
     "finding_occurrences",
     "host_action_intents",
     "id_counters",
     "intake_candidates",
+    "intake_pin_releases",
     "intake_runs",
     "intake_settings",
     "invocations",
@@ -158,8 +204,12 @@ const EXPECTED_TABLES: &[&str] = &[
     "review_arm_decisions",
     "review_arms",
     "review_coverage",
+    "review_publication_decisions",
+    "review_publications",
     "review_repository_service",
     "review_rounds",
+    "review_signal_decisions",
+    "review_signals",
     "round_judgments",
     "run_lease",
     "specs",
@@ -281,6 +331,38 @@ const V30_ADDED_TABLES: &[&str] = &[];
 /// The v30 → v31 migration adds columns only — `executions.resume_note`
 /// and `invocation_requests.resume_note` (#704) — no new table.
 const V31_ADDED_TABLES: &[&str] = &[];
+/// The v31 → v32 migration adds no tables — it adds
+/// `work_usage.last_dispatch_unix_seconds` by guarded ALTER (#748).
+const V32_ADDED_TABLES: &[&str] = &[];
+/// The v32 → v33 migration adds no tables — it widens
+/// `change_bindings.provenance` for the `cli_adopted` tag (#599) by
+/// renaming the table aside before `SCHEMA` recreates it and copying
+/// the rows back, the same reshape `review_coverage` took at v27.
+const V33_ADDED_TABLES: &[&str] = &[];
+/// The v33 → v34 migration adds no tables — it deletes parked
+/// live-marker `ineligible` refusals (issue claim or change binding)
+/// persisted before the `transient` flag existed and repairs their
+/// linked intake candidates (#326), all row-level work the name
+/// check cannot see.
+const V34_ADDED_TABLES: &[&str] = &[];
+/// The table the v34 → v35 migration adds (the operator pin release
+/// record, #789). Installed by the same `SCHEMA` batch on upgrade.
+const V35_ADDED_TABLES: &[&str] = &["intake_pin_releases"];
+/// The table the v35 → v36 migration adds (the append-only
+/// per-occurrence decision log, #787). Installed by the same `SCHEMA`
+/// batch on upgrade; `finding_occurrences.disposition` is a guarded
+/// ALTER.
+const V36_ADDED_TABLES: &[&str] = &["finding_decisions"];
+/// The tables the v38 → v39 migration adds — the review-verdict
+/// publication ledger and its append-only decision log (#312,
+/// `docs/review-publication.md`). Installed by the same `SCHEMA`
+/// batch on upgrade.
+const V39_ADDED_TABLES: &[&str] = &["review_publication_decisions", "review_publications"];
+/// The tables the v39 → v40 migration adds — the review head-signal
+/// ledger and its append-only decision log (#334,
+/// `docs/review-signals.md`). Installed by the same `SCHEMA` batch on
+/// upgrade.
+const V40_ADDED_TABLES: &[&str] = &["review_signal_decisions", "review_signals"];
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -424,13 +506,33 @@ pub enum StoreProbe {
 impl SqliteStore {
     pub fn open(path: &std::path::Path, capacity: u32) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(internal)?;
-        Self::init(conn, capacity)
+        Self::init(conn, capacity, BUSY_TIMEOUT)
+    }
+
+    /// Open with an explicit writer-lock wait budget. Mutating operator
+    /// commands open through this with a bound that spans a normal
+    /// run-loop pass: the connection's busy handler then retries every
+    /// lock acquisition — the housekeeping writes below and each
+    /// `transact`'s `BEGIN IMMEDIATE` — on a bounded backoff instead of
+    /// surfacing `SQLITE_BUSY` to the operator mid-pass. Past the bound
+    /// the same `StoreError::Internal` refusal surfaces; the wait
+    /// changes only whether a transient lock is an immediate failure.
+    /// The budget is per lock acquisition, not a deadline across the
+    /// command: a sequence of contended acquisitions is each bounded,
+    /// never unbounded.
+    pub fn open_with_busy_timeout(
+        path: &std::path::Path,
+        capacity: u32,
+        busy_timeout: Duration,
+    ) -> Result<Self, StoreError> {
+        let conn = Connection::open(path).map_err(internal)?;
+        Self::init(conn, capacity, busy_timeout)
     }
 
     /// In-memory store for contract tests.
     pub fn in_memory(capacity: u32) -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory().map_err(internal)?;
-        Self::init(conn, capacity)
+        Self::init(conn, capacity, BUSY_TIMEOUT)
     }
 
     /// Read-only probe for the missing-store gate: classify `path` by
@@ -466,12 +568,12 @@ impl SqliteStore {
         }
     }
 
-    fn init(conn: Connection, capacity: u32) -> Result<Self, StoreError> {
+    fn init(conn: Connection, capacity: u32, busy_timeout: Duration) -> Result<Self, StoreError> {
         // Install the busy handler first so even the WAL/schema batch below
         // waits on a concurrent initializer instead of failing with
         // SQLITE_BUSY; a residual timeout still maps to `StoreError::Internal`,
         // which callers propagate without persisting a rejection.
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(internal)?;
+        conn.busy_timeout(busy_timeout).map_err(internal)?;
         // foreign_keys is per-connection state; journal_mode persists in
         // the file header, so it is deferred until after the format gate
         // — a refused file must not be mutated.
@@ -531,7 +633,7 @@ impl SqliteStore {
                 // The stamp only ever moves 0 -> FORMAT_VERSION (one
                 // atomic bootstrap commit), so the re-run reads a nonzero
                 // stamp, skips this branch, and cannot recurse again.
-                return Self::init(conn, capacity);
+                return Self::init(conn, capacity, busy_timeout);
             }
             bootstrapping = true;
         } else if version < FORMAT_VERSION {
@@ -554,8 +656,14 @@ impl SqliteStore {
             // ledger, v22's verification record, v23's
             // adopted-artifact rows, v24's coverage tables,
             // v25's gate tables, and v26's baseline record (v19
-            // and v23 each add a column, not a table; v27 and v28
-            // add no table either). A
+            // and v23 each add a column, not a table), and a
+            // v26–v33 file only v35's pin-release and v36's
+            // decision-log tables (v27 and v28 reshape tables in
+            // place, v29 adds indexes, v30–v32 add columns, v33
+            // reshapes a table in place, and v34 is a row-level
+            // cleanup — no table changes), and a v34–v37 file only
+            // v36's decision log (v37 and v38 each add a column, not a
+            // table). A
             // foreign or
             // truncated stamped file fails this check untouched, and
             // the accepted difference is a previous release's store: it
@@ -587,6 +695,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version == 2 {
@@ -611,6 +723,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 5 {
@@ -634,6 +750,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 8 {
@@ -656,6 +776,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 9 {
@@ -677,6 +801,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 11 {
@@ -697,6 +825,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 14 {
@@ -716,6 +848,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 15 {
@@ -739,6 +875,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 18 {
@@ -762,6 +902,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 20 {
@@ -783,6 +927,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 21 {
@@ -801,6 +949,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 22 {
@@ -820,6 +972,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 23 {
@@ -835,6 +991,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 24 {
@@ -849,6 +1009,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 25 {
@@ -862,6 +1026,10 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 26 {
@@ -873,13 +1041,18 @@ impl SqliteStore {
                             && !V27_ADDED_TABLES.contains(t)
                             && !V28_ADDED_TABLES.contains(t)
                             && !V29_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 27 {
-                // A v26 file is complete — v27 reshapes
-                // `review_coverage` in place, no new table (v28
-                // reshapes, v29 indexes, v30 adds a column — no new
-                // table either).
+                // A v26 file lacks only v35's pin-release table —
+                // v27 reshapes `review_coverage` in place, no new
+                // table (v28 reshapes, v29 indexes, v30–v32 add
+                // columns, v33 reshapes, v34 is a row-level cleanup —
+                // no new table either).
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -888,14 +1061,23 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V30_ADDED_TABLES.contains(t)
                             && !V31_ADDED_TABLES.contains(t)
+                            && !V32_ADDED_TABLES.contains(t)
+                            && !V33_ADDED_TABLES.contains(t)
+                            && !V34_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
             } else if version < 28 {
-                // A v27 file is complete — v28 reshapes
-                // `verification_results` and `verification_runs` in
-                // place and alters `adopted_artifacts`, no new table;
-                // v29 adds indexes, v30 and v31 add columns, no new
-                // table.
+                // A v27 file lacks only v35's pin-release table —
+                // v28 reshapes `verification_results` and
+                // `verification_runs` in place and alters
+                // `adopted_artifacts`, no new table; v29 adds
+                // indexes, v30–v32 add columns, v33 reshapes
+                // `change_bindings`, v34 is a row-level cleanup — no
+                // new table.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| {
@@ -903,11 +1085,20 @@ impl SqliteStore {
                             && !V29_ADDED_TABLES.contains(t)
                             && !V30_ADDED_TABLES.contains(t)
                             && !V31_ADDED_TABLES.contains(t)
+                            && !V32_ADDED_TABLES.contains(t)
+                            && !V33_ADDED_TABLES.contains(t)
+                            && !V34_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
-            } else {
-                // A v28–v30 file is complete — v29 adds the
-                // observation-read indexes, v30 and v31 add columns,
+            } else if version < 35 {
+                // A v28–v34 file lacks v35's pin-release table and
+                // v36's decision log — v29 adds the observation-read
+                // indexes, v30–v32 add columns, v33 reshapes
+                // `change_bindings`, and v34 is a row-level cleanup —
                 // no new table.
                 EXPECTED_TABLES
                     .iter()
@@ -915,8 +1106,45 @@ impl SqliteStore {
                         !V29_ADDED_TABLES.contains(t)
                             && !V30_ADDED_TABLES.contains(t)
                             && !V31_ADDED_TABLES.contains(t)
+                            && !V32_ADDED_TABLES.contains(t)
+                            && !V33_ADDED_TABLES.contains(t)
+                            && !V34_ADDED_TABLES.contains(t)
+                            && !V35_ADDED_TABLES.contains(t)
+                            && !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
                     })
                     .all(|t| present.contains(*t))
+            } else if version < 36 {
+                // A v35 file lacks v36's decision log, v39's
+                // publication ledger, and v40's signal ledger — every
+                // earlier addition, including v35's pin-release table,
+                // must already be present (v37 and v38 add columns,
+                // not tables).
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| {
+                        !V36_ADDED_TABLES.contains(t)
+                            && !V39_ADDED_TABLES.contains(t)
+                            && !V40_ADDED_TABLES.contains(t)
+                    })
+                    .all(|t| present.contains(*t))
+            } else if version < 39 {
+                // A v36–v38 file lacks v39's publication ledger and
+                // v40's signal ledger.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V39_ADDED_TABLES.contains(t) && !V40_ADDED_TABLES.contains(t))
+                    .all(|t| present.contains(*t))
+            } else if version < 40 {
+                // A v39 file lacks only v40's signal ledger.
+                EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !V40_ADDED_TABLES.contains(t))
+                    .all(|t| present.contains(*t))
+            } else {
+                // A v40 file holds every table — v41 adds columns only.
+                EXPECTED_TABLES.iter().all(|t| present.contains(*t))
             };
             if !required_complete {
                 return Err(StoreError::UnsupportedFormat {
@@ -936,7 +1164,11 @@ impl SqliteStore {
             // artifact_handoffs.verification_placement,
             // works.change_binding, works.provenance,
             // executions.resume_note, invocation_requests.resume_note,
-            // and the
+            // work_usage.last_dispatch_unix_seconds,
+            // finding_occurrences.disposition,
+            // work_usage.source_refresh_services,
+            // work_usage.change_poll_services, work_usage.poll_enqueues,
+            // executions.stop_cause, and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
@@ -1017,6 +1249,30 @@ impl SqliteStore {
                 tx.execute_batch(
                     "ALTER TABLE verification_runs RENAME TO verification_runs_v27; \
                      DROP INDEX IF EXISTS verification_runs_artifact",
+                )
+                .map_err(internal)?;
+            }
+            // The pre-v33 `change_bindings` CHECK names the two write
+            // paths; v33 adds `cli_adopted` (#599). SQLite cannot widen
+            // a CHECK in place — a table stamped with the narrow
+            // constraint moves aside before SCHEMA recreates the
+            // current shape; the rows copy back below. The work index
+            // name follows the renamed table, so it is dropped here —
+            // the SCHEMA `CREATE INDEX IF NOT EXISTS` recreates it on
+            // the new table instead of no-opping on the old one.
+            let has_narrow_bindings: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='change_bindings' \
+                     AND sql NOT LIKE '%''cli_adopted''%')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_narrow_bindings {
+                tx.execute_batch(
+                    "ALTER TABLE change_bindings RENAME TO change_bindings_v32; \
+                     DROP INDEX IF EXISTS change_bindings_work",
                 )
                 .map_err(internal)?;
             }
@@ -1111,6 +1367,21 @@ impl SqliteStore {
                 tx.execute_batch("ALTER TABLE finding_occurrences ADD COLUMN summary TEXT")
                     .map_err(internal)?;
             }
+            // v36: the producer decidability claim the auto-disposition
+            // gate reads (#787) — absent on occurrences sealed before
+            // the claim existed.
+            let has_occurrence_disposition: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('finding_occurrences') \
+                     WHERE name='disposition')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_occurrence_disposition {
+                tx.execute_batch("ALTER TABLE finding_occurrences ADD COLUMN disposition TEXT")
+                    .map_err(internal)?;
+            }
             let has_merge_check_services: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
@@ -1121,6 +1392,59 @@ impl SqliteStore {
                 .map_err(internal)?;
             if !has_merge_check_services {
                 tx.execute_batch("ALTER TABLE work_usage ADD COLUMN merge_check_services TEXT")
+                    .map_err(internal)?;
+            }
+            let has_source_refresh_services: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='source_refresh_services')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_source_refresh_services {
+                tx.execute_batch("ALTER TABLE work_usage ADD COLUMN source_refresh_services TEXT")
+                    .map_err(internal)?;
+            }
+            let has_change_poll_services: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='change_poll_services')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_change_poll_services {
+                tx.execute_batch("ALTER TABLE work_usage ADD COLUMN change_poll_services TEXT")
+                    .map_err(internal)?;
+            }
+            let has_poll_enqueues: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='poll_enqueues')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_poll_enqueues {
+                tx.execute_batch("ALTER TABLE work_usage ADD COLUMN poll_enqueues TEXT")
+                    .map_err(internal)?;
+            }
+            // v37 → v38: the typed cause recorded with a `fail` stop
+            // intent (#816), carried through writer-stop settlement to
+            // the terminal code. Rows written before the column existed
+            // decode to NULL — their settle keeps `stopped`, the
+            // unknown-provenance code, rather than inventing a cause.
+            let has_stop_cause: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
+                     WHERE name='stop_cause')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_stop_cause {
+                tx.execute_batch("ALTER TABLE executions ADD COLUMN stop_cause TEXT")
                     .map_err(internal)?;
             }
             let has_placement_binding: bool = tx
@@ -1413,6 +1737,27 @@ impl SqliteStore {
                 )
                 .map_err(internal)?;
             }
+            // v31 → v32: the durable latest-dispatch stamp the
+            // no-progress clock re-anchors at (#748). Rows written
+            // before the column existed decode to NULL — the
+            // derivation then anchors exactly as it did before the
+            // field existed, the conservative side: a stale progress
+            // commit keeps firing `no_progress` until the Work's next
+            // admission re-anchors it.
+            let has_last_dispatch: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='last_dispatch_unix_seconds')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_last_dispatch {
+                tx.execute_batch(
+                    "ALTER TABLE work_usage ADD COLUMN last_dispatch_unix_seconds INTEGER",
+                )
+                .map_err(internal)?;
+            }
             // v26 → v27 coverage carryover: port the rows the narrow
             // CHECK table held into the widened `review_coverage`
             // (renamed aside before SCHEMA ran). OR IGNORE keeps a
@@ -1492,6 +1837,88 @@ impl SqliteStore {
                 )
                 .map_err(internal)?;
             }
+            // v32 → v33 binding carryover (#599): port the rows the
+            // narrow-CHECK `change_bindings` held into the widened
+            // table (renamed aside before SCHEMA ran). OR IGNORE keeps
+            // a crash mid-copy restartable — a partial port leaves
+            // both tables and the stamp unset, so the rerun re-copies.
+            let has_bindings_v32: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type='table' AND name='change_bindings_v32')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if has_bindings_v32 {
+                tx.execute_batch(
+                    "INSERT OR IGNORE INTO change_bindings \
+                     (repository, change_request, work_id, target_branch, \
+                     base, target_revision, provenance, recorded_seq) \
+                     SELECT repository, change_request, work_id, target_branch, \
+                     base, target_revision, provenance, recorded_seq \
+                     FROM change_bindings_v32; \
+                     DROP TABLE change_bindings_v32",
+                )
+                .map_err(internal)?;
+            }
+            // v33 → v34 (#326): release parked live-marker conflict
+            // refusals. Before `CommandDecision::Rejected.transient`
+            // existed, a live issue-claim or live change-binding
+            // `ineligible` rejection was persisted like any durable
+            // decision and would replay the superseded exclusion
+            // marker verbatim forever — the same stale marker
+            // `live_issue_claim` or the adopt binding check releases
+            // at the admission gates, parked in the command ledger.
+            // The produced evidence strings are the discriminator
+            // from fact-based `ineligible` rejections, which keep
+            // their durable record. Each linked candidate repairs to
+            // `capacity_deferred` — the honest status for a refusal
+            // that was never a decision about the proposal's facts —
+            // before its ledger row deletes (the row's `command_id`
+            // is a foreign key target, so the link drops first).
+            let mut parked_commands: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT command_id, decision FROM commands")
+                    .map_err(internal)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(internal)?;
+                for row in rows {
+                    let (command_id, blob) = row.map_err(internal)?;
+                    if let Ok(CommandDecision::Rejected {
+                        reason: RejectionCode::Ineligible,
+                        transient: false,
+                        evidence,
+                        ..
+                    }) = serde_json::from_str::<CommandDecision>(&blob)
+                        && evidence.iter().any(|e| {
+                            (e.starts_with("issue ")
+                                && (e.contains(" already claimed by ")
+                                    || e.contains(" now owned by ")))
+                                || (e.starts_with("change request ")
+                                    && e.contains(" already bound to "))
+                        })
+                    {
+                        parked_commands.push(command_id);
+                    }
+                }
+            }
+            for command_id in &parked_commands {
+                tx.execute(
+                    "UPDATE intake_candidates SET status='capacity_deferred', \
+                     command_id=NULL, work_id=NULL, committed_seq=NULL \
+                     WHERE command_id=?1",
+                    params![command_id],
+                )
+                .map_err(internal)?;
+                tx.execute(
+                    "DELETE FROM commands WHERE command_id=?1",
+                    params![command_id],
+                )
+                .map_err(internal)?;
+            }
             tx.pragma_update(None, "user_version", FORMAT_VERSION)
                 .map_err(internal)?;
             tx.commit().map_err(internal)?;
@@ -1529,7 +1956,7 @@ impl SqliteStore {
                 .map_err(internal)?;
             if stamped != 0 {
                 tx.rollback().map_err(internal)?;
-                return Self::init(conn, capacity);
+                return Self::init(conn, capacity, busy_timeout);
             }
             tx.execute_batch(SCHEMA).map_err(internal)?;
             tx.pragma_update(None, "user_version", FORMAT_VERSION)
@@ -2123,6 +2550,7 @@ fn execution_from_row(row: &rusqlite::Row<'_>) -> Result<Execution, rusqlite::Er
         paused_seconds_total: row.get::<_, i64>(22)? as u64,
         next_role: opt_untag(row.get::<_, Option<String>>(23)?)?,
         resume_note: row.get(24)?,
+        stop_cause: row.get(25)?,
     })
 }
 
@@ -2132,7 +2560,7 @@ const EXECUTION_COLS: &str = "id, work_id, ordinal, state, waiting_reason, \
     review_rounds_used, started_seq, started_unix_seconds, \
     recovery_attempts_used, recovery_deadline_unix_seconds, \
     uncertain_since_unix_seconds, paused_since_unix_seconds, \
-    paused_seconds_total, next_role, resume_note";
+    paused_seconds_total, next_role, resume_note, stop_cause";
 
 const INVOCATION_COLS: &str = "id, request_id, execution_id, role, state, \
     process_identity, descendants, required_artifacts, evidence_refs";
@@ -2436,6 +2864,7 @@ fn binding_from_row(row: &rusqlite::Row<'_>) -> Result<ChangeBinding, rusqlite::
         target_revision: opt_de_row(row.get::<_, Option<String>>(5)?)?,
         provenance: match row.get::<_, String>(6)?.as_str() {
             "adopted" => BindingProvenance::Adopted,
+            "cli_adopted" => BindingProvenance::CliAdopted,
             _ => BindingProvenance::Lane,
         },
         recorded_seq: row.get(7)?,
@@ -2513,22 +2942,292 @@ fn arm_decision_from_row(row: &rusqlite::Row<'_>) -> Result<ArmDecision, rusqlit
     })
 }
 
+const PUB_COLS: &str = "publication_id, work_id, repository, change_request, \
+    \"change\", head, verdict, findings_count, run_id, round_id, marker, body, \
+    action_id, state, attempts, last_failure, recorded_seq, delivered_seq";
+
+fn publication_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewPublication, rusqlite::Error> {
+    Ok(ReviewPublication {
+        publication_id: row.get(0)?,
+        work_id: WorkId(row.get::<_, String>(1)?),
+        repository: de_row(&row.get::<_, String>(2)?)?,
+        change_request: row.get(3)?,
+        change: de_row(&row.get::<_, String>(4)?)?,
+        head: de_row(&row.get::<_, String>(5)?)?,
+        verdict: match row.get::<_, String>(6)?.as_str() {
+            "findings" => PublicationVerdict::Findings,
+            "inconclusive" => PublicationVerdict::Inconclusive,
+            _ => PublicationVerdict::Pass,
+        },
+        findings_count: row.get::<_, i64>(7)? as u32,
+        run_id: row.get(8)?,
+        round_id: row.get(9)?,
+        marker: row.get(10)?,
+        body: row.get(11)?,
+        action_id: row.get(12)?,
+        state: match row.get::<_, String>(13)?.as_str() {
+            "delivered" => PublicationState::Delivered,
+            "superseded" => PublicationState::Superseded,
+            _ => PublicationState::Pending,
+        },
+        attempts: row.get::<_, i64>(14)? as u32,
+        last_failure: row.get(15)?,
+        recorded_seq: row.get(16)?,
+        delivered_seq: row.get(17)?,
+    })
+}
+
+fn publication_decision_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<PublicationDecision, rusqlite::Error> {
+    Ok(PublicationDecision {
+        publication_id: row.get(0)?,
+        seq: row.get(1)?,
+        decision: row.get(2)?,
+        reason: row.get(3)?,
+    })
+}
+
+/// Version-guarded upsert of one publication-obligation row — the
+/// same `recorded_seq`-as-optimistic-version contract
+/// `upsert_review_arm` follows: an update commits only against the
+/// `recorded_seq` the writer read.
+fn upsert_review_publication(
+    tx: &Tx<'_>,
+    publication: &ReviewPublication,
+    expected_seq: i64,
+) -> Result<(), StoreError> {
+    let repo = json(&publication.repository)?;
+    let exists: bool = tx
+        .tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_publications WHERE publication_id=?1)",
+            params![publication.publication_id],
+            |r| r.get(0),
+        )
+        .map_err(map_err)?;
+    if !exists {
+        tx.exec(
+            "INSERT INTO review_publications (publication_id, work_id, \
+             repository, change_request, \"change\", head, verdict, \
+             findings_count, run_id, round_id, marker, body, action_id, \
+             state, attempts, last_failure, recorded_seq, delivered_seq) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,\
+             ?16,?17,?18)",
+            params![
+                publication.publication_id,
+                publication.work_id.0,
+                repo,
+                publication.change_request,
+                json(&publication.change)?,
+                json(&publication.head)?,
+                publication.verdict.as_str(),
+                publication.findings_count as i64,
+                publication.run_id,
+                publication.round_id,
+                publication.marker,
+                publication.body,
+                publication.action_id,
+                publication.state.as_str(),
+                publication.attempts as i64,
+                publication.last_failure,
+                publication.recorded_seq,
+                publication.delivered_seq,
+            ],
+        )?;
+        return Ok(());
+    }
+    let n = tx.exec(
+        "UPDATE review_publications SET work_id=?2, repository=?3, \
+         change_request=?4, \"change\"=?5, head=?6, verdict=?7, \
+         findings_count=?8, run_id=?9, round_id=?10, marker=?11, body=?12, \
+         action_id=?13, state=?14, attempts=?15, last_failure=?16, \
+         recorded_seq=?17, delivered_seq=?18 \
+         WHERE publication_id=?1 AND recorded_seq=?19",
+        params![
+            publication.publication_id,
+            publication.work_id.0,
+            repo,
+            publication.change_request,
+            json(&publication.change)?,
+            json(&publication.head)?,
+            publication.verdict.as_str(),
+            publication.findings_count as i64,
+            publication.run_id,
+            publication.round_id,
+            publication.marker,
+            publication.body,
+            publication.action_id,
+            publication.state.as_str(),
+            publication.attempts as i64,
+            publication.last_failure,
+            publication.recorded_seq,
+            publication.delivered_seq,
+            expected_seq,
+        ],
+    )?;
+    if n == 0 {
+        return Err(StoreError::ConstraintConflict {
+            detail: format!(
+                "review_publication {} recorded_seq conflict (expected {expected_seq})",
+                publication.publication_id
+            ),
+        });
+    }
+    Ok(())
+}
+
+const SIG_COLS: &str = "signal_id, work_id, repository, change_request, \
+    \"change\", head, artifact, run_id, detail, marker, body, action_id, \
+    state, attempts, last_failure, recorded_seq, delivered_seq";
+
+fn signal_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewSignal, rusqlite::Error> {
+    Ok(ReviewSignal {
+        signal_id: row.get(0)?,
+        work_id: WorkId(row.get::<_, String>(1)?),
+        repository: de_row(&row.get::<_, String>(2)?)?,
+        change_request: row.get(3)?,
+        change: de_row(&row.get::<_, String>(4)?)?,
+        head: de_row(&row.get::<_, String>(5)?)?,
+        artifact: row.get(6)?,
+        run_id: row.get(7)?,
+        detail: row.get(8)?,
+        marker: row.get(9)?,
+        body: row.get(10)?,
+        action_id: row.get(11)?,
+        state: match row.get::<_, String>(12)?.as_str() {
+            "delivered" => SignalStatus::Delivered,
+            "superseded" => SignalStatus::Superseded,
+            _ => SignalStatus::Pending,
+        },
+        attempts: row.get::<_, i64>(13)? as u32,
+        last_failure: row.get(14)?,
+        recorded_seq: row.get(15)?,
+        delivered_seq: row.get(16)?,
+    })
+}
+
+fn signal_decision_from_row(row: &rusqlite::Row<'_>) -> Result<SignalDecision, rusqlite::Error> {
+    Ok(SignalDecision {
+        signal_id: row.get(0)?,
+        seq: row.get(1)?,
+        decision: row.get(2)?,
+        reason: row.get(3)?,
+    })
+}
+
+/// Version-guarded upsert of one signal-obligation row — the same
+/// `recorded_seq`-as-optimistic-version contract
+/// `upsert_review_publication` follows: an update commits only
+/// against the `recorded_seq` the writer read.
+fn upsert_review_signal(
+    tx: &Tx<'_>,
+    signal: &ReviewSignal,
+    expected_seq: i64,
+) -> Result<(), StoreError> {
+    let repo = json(&signal.repository)?;
+    let exists: bool = tx
+        .tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_signals WHERE signal_id=?1)",
+            params![signal.signal_id],
+            |r| r.get(0),
+        )
+        .map_err(map_err)?;
+    if !exists {
+        tx.exec(
+            "INSERT INTO review_signals (signal_id, work_id, \
+             repository, change_request, \"change\", head, artifact, \
+             run_id, detail, marker, body, action_id, state, attempts, \
+             last_failure, recorded_seq, delivered_seq) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,\
+             ?16,?17)",
+            params![
+                signal.signal_id,
+                signal.work_id.0,
+                repo,
+                signal.change_request,
+                json(&signal.change)?,
+                json(&signal.head)?,
+                signal.artifact,
+                signal.run_id,
+                signal.detail,
+                signal.marker,
+                signal.body,
+                signal.action_id,
+                signal.state.as_str(),
+                signal.attempts as i64,
+                signal.last_failure,
+                signal.recorded_seq,
+                signal.delivered_seq,
+            ],
+        )?;
+        return Ok(());
+    }
+    let n = tx.exec(
+        "UPDATE review_signals SET work_id=?2, repository=?3, \
+         change_request=?4, \"change\"=?5, head=?6, artifact=?7, \
+         run_id=?8, detail=?9, marker=?10, body=?11, action_id=?12, \
+         state=?13, attempts=?14, last_failure=?15, recorded_seq=?16, \
+         delivered_seq=?17 \
+         WHERE signal_id=?1 AND recorded_seq=?18",
+        params![
+            signal.signal_id,
+            signal.work_id.0,
+            repo,
+            signal.change_request,
+            json(&signal.change)?,
+            json(&signal.head)?,
+            signal.artifact,
+            signal.run_id,
+            signal.detail,
+            signal.marker,
+            signal.body,
+            signal.action_id,
+            signal.state.as_str(),
+            signal.attempts as i64,
+            signal.last_failure,
+            signal.recorded_seq,
+            signal.delivered_seq,
+            expected_seq,
+        ],
+    )?;
+    if n == 0 {
+        return Err(StoreError::ConstraintConflict {
+            detail: format!(
+                "review_signal {} recorded_seq conflict (expected {expected_seq})",
+                signal.signal_id
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Upgrade-guarded upsert of the change→Work binding: a write over an
 /// existing row must read its exact `recorded_seq` (`expected_seq`), and
 /// a lane write keeps the previously recorded base/target revisions
-/// when it carries none (`COALESCE`).
+/// when it carries none (`COALESCE`). An adoption write's record is the
+/// fresh authority instead — the revision columns replace outright, so
+/// a re-bind carrying no `target_revision` clears the previous bound
+/// Work's value rather than inheriting it (#599).
 fn upsert_change_binding(
     tx: &Tx<'_>,
     binding: &ChangeBinding,
     expected_seq: i64,
 ) -> Result<(), StoreError> {
     let repo = json(&binding.repository)?;
+    let revision_columns = if binding.provenance.is_adoption() {
+        "base=?6, target_revision=?7"
+    } else {
+        "base=COALESCE(?6, base), target_revision=COALESCE(?7, target_revision)"
+    };
     let n = tx.exec(
-        "UPDATE change_bindings SET work_id=?3, provenance=?4, \
-         target_branch=COALESCE(?5, target_branch), \
-         base=COALESCE(?6, base), \
-         target_revision=COALESCE(?7, target_revision), recorded_seq=?8 \
-         WHERE repository=?1 AND change_request=?2 AND recorded_seq=?9",
+        &format!(
+            "UPDATE change_bindings SET work_id=?3, provenance=?4, \
+             target_branch=COALESCE(?5, target_branch), \
+             {revision_columns}, recorded_seq=?8 \
+             WHERE repository=?1 AND change_request=?2 AND recorded_seq=?9"
+        ),
         params![
             repo,
             binding.change_request,
@@ -2766,8 +3465,11 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
         transport_retries_used: row.get(2)?,
         equivalent_failure_streak: row.get(3)?,
         equivalent_signature: row.get(4)?,
-        automatic_seconds_used: row.get::<_, i64>(5)? as u64,
-        first_dispatch_unix_seconds: row.get(6)?,
+        // `automatic_seconds_used` stays unselected: the column is a
+        // retired slot (#817); the consumed figure derives from
+        // `first_dispatch_unix_seconds` and `human_wait_seconds_total`.
+        first_dispatch_unix_seconds: row.get(5)?,
+        last_dispatch_unix_seconds: row.get(6)?,
         last_progress_unix_seconds: row.get(7)?,
         human_wait_seconds_total: row.get::<_, i64>(8)? as u64,
         last_progress_basis: row
@@ -2780,13 +3482,34 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
+        // Same NULL decode: a source on a migrated row sorts
+        // least-recently-serviced until its first service lands (#809).
+        source_refresh_services: row
+            .get::<_, Option<String>>(11)?
+            .map(|s| de_row(&s))
+            .transpose()?
+            .unwrap_or_default(),
+        // Same NULL decode: a pair on a migrated row sorts
+        // least-recently-serviced until its first poll lands (#852).
+        change_poll_services: row
+            .get::<_, Option<String>>(12)?
+            .map(|s| de_row(&s))
+            .transpose()?
+            .unwrap_or_default(),
+        poll_enqueues: row
+            .get::<_, Option<String>>(13)?
+            .map(|s| de_row(&s))
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 
 const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used, \
-    equivalent_failure_streak, equivalent_signature, automatic_seconds_used, \
-    first_dispatch_unix_seconds, last_progress_unix_seconds, \
-    human_wait_seconds_total, last_progress_basis, merge_check_services";
+    equivalent_failure_streak, equivalent_signature, \
+    first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
+    last_progress_unix_seconds, \
+    human_wait_seconds_total, last_progress_basis, merge_check_services, \
+    source_refresh_services, change_poll_services, poll_enqueues";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
     tx.exec(
@@ -2797,8 +3520,8 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
          started_unix_seconds, recovery_attempts_used, \
          recovery_deadline_unix_seconds, uncertain_since_unix_seconds, \
          paused_since_unix_seconds, paused_seconds_total, next_role, \
-         resume_note) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+         resume_note, stop_cause) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
         params![
             e.id.0,
             e.work_id.0,
@@ -2825,6 +3548,7 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
             e.paused_seconds_total as i64,
             e.next_role.as_ref().map(tag),
             e.resume_note,
+            e.stop_cause,
         ],
     )?;
     Ok(())
@@ -2843,8 +3567,8 @@ fn update_execution(
          started_unix_seconds=?18, recovery_attempts_used=?19, \
          recovery_deadline_unix_seconds=?20, uncertain_since_unix_seconds=?21, \
          paused_since_unix_seconds=?22, paused_seconds_total=?23, next_role=?24, \
-         resume_note=?25 \
-         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?26",
+         resume_note=?25, stop_cause=?26 \
+         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?27",
         params![
             e.id.0,
             e.work_id.0,
@@ -2871,6 +3595,7 @@ fn update_execution(
             e.paused_seconds_total as i64,
             e.next_role.as_ref().map(tag),
             e.resume_note,
+            e.stop_cause,
             tag(expected),
         ],
     )?;
@@ -2892,14 +3617,34 @@ fn update_execution(
             current_state: current,
         });
     }
-    // A terminal Execution holds no capacity slot: the release is bound to
-    // the durable terminal transition itself, not to whether the deciding
-    // path remembered to push `Effect::ReleaseSlot` — a path that skipped it
-    // (or a `paused`/`queued` Execution still holding a retained row) would
-    // otherwise leak the slot forever (#593). The release is a logged one:
-    // `release_slot` records it on `event_log` when a held row is freed.
-    if e.state.is_terminal() {
+    // A non-holding state carries no capacity slot: the release is bound
+    // to the durable transition itself, not to whether the deciding path
+    // remembered to push `Effect::ReleaseSlot` — a path that skipped it
+    // (or a `paused`/`queued` Execution still holding a retained row)
+    // would otherwise leak the slot forever. #593 bound the release to
+    // terminal transitions; #324 generalizes the same rule to every
+    // non-holding state — `paused` and `queued` provably hold none
+    // (`ExecutionState::holds_capacity` is the one accounting rule), so
+    // a transition into either frees a retained row the same commit.
+    // The release is a logged one: `release_slot` records it on
+    // `event_log` when a held row is freed.
+    //
+    // The claim side binds the same way (#324 review): a holding-state
+    // resident with no row — a `queued`/`paused` Execution suppressed or
+    // discharged into `waiting` — claims a free row in the transition's
+    // own commit, so the accounting rule's "waiting holds one slot" is a
+    // ledger fact and not only a release boundary. A pool at or over the
+    // configured limit claims nothing — the held count, not just a free
+    // row below the bound, decides; shrink overhang leaves `used` at or
+    // over the limit and the transition is correctness-mandatory and
+    // cannot be refused — the resident lands `unbacked` and re-claims on
+    // a later update or competes at re-admission.
+    // The claim is logged the same way: `claim_free_slot` records it on
+    // `event_log` when a row is taken.
+    if !e.state.holds_capacity() {
         release_slot(tx, &e.id)?;
+    } else {
+        claim_free_slot(tx, &e.id)?;
     }
     Ok(())
 }
@@ -2922,6 +3667,48 @@ fn release_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreErro
             params![
                 "effect",
                 json(&Effect::ReleaseSlot {
+                    execution_id: execution_id.clone(),
+                })?,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Claim a free capacity-slot row for `execution_id` when it holds none
+/// — the conditional mirror of [`release_slot`], bound to the same
+/// durable transition (#324 review). A `waiting` resident's `waiting →
+/// queued` requeue releases and re-claims at admission; a resident that
+/// never passed admission would otherwise sit in a holding state the
+/// accounting rule counts without the row to back it. A holder keeps
+/// its single row (the `NOT EXISTS` guard — `Effect::ClaimSlot` stays
+/// the explicit, error-on-full claim), and a pool at or over the
+/// configured limit claims nothing: saturation is the held-count rule
+/// admission enforces (`slot_holders().len() >= slot_limit()`), so a
+/// free row below the bound does not alone authorize a claim — after a
+/// shrink leaves rows held past the bound, a free low row would
+/// otherwise push `used` above the limit the configuration sets.
+/// The claim is a logged one — an `Effect::ClaimSlot` record lands on
+/// `event_log` exactly when a row is taken, so the audit log never
+/// diverges from the live table (the log records the mutation, not the
+/// attempt, same as the release side).
+fn claim_free_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreError> {
+    let n = tx.exec(
+        "UPDATE capacity_slots SET execution_id=?1 \
+         WHERE slot_id = (SELECT slot_id FROM capacity_slots \
+                          WHERE execution_id IS NULL AND slot_id < ?2 \
+                          LIMIT 1) \
+         AND NOT EXISTS (SELECT 1 FROM capacity_slots WHERE execution_id=?1) \
+         AND (SELECT COUNT(*) FROM capacity_slots \
+              WHERE execution_id IS NOT NULL) < ?2",
+        params![execution_id.0, i64::from(tx.slot_limit()?)],
+    )?;
+    if n > 0 {
+        tx.exec(
+            "INSERT INTO event_log (kind, payload) VALUES (?1, ?2)",
+            params![
+                "effect",
+                json(&Effect::ClaimSlot {
                     execution_id: execution_id.clone(),
                 })?,
             ],
@@ -3054,6 +3841,56 @@ impl ReadView for Tx<'_> {
                 limit
             ],
             |row| row.get(0),
+        )
+    }
+
+    fn pin_releases(
+        &self,
+        origin: &Origin,
+        actor: &Actor,
+        base_key: &str,
+    ) -> Result<Vec<IntakePinRelease>, StoreError> {
+        let actor_kind = tag(&actor.kind);
+        self.query_all(
+            "SELECT release_id, base_key, released_key, generation, \
+                    released_command_id, released_work_id, recorded_seq, \
+                    recorded_unix_seconds \
+             FROM intake_pin_releases \
+             WHERE origin=?1 AND actor_kind=?2 AND actor_id=?3 AND base_key=?4 \
+             ORDER BY generation",
+            params![origin.0, actor_kind, actor.external_id, base_key],
+            |row| {
+                Ok(IntakePinRelease {
+                    release_id: row.get(0)?,
+                    origin: origin.clone(),
+                    actor: actor.clone(),
+                    base_key: row.get(1)?,
+                    released_key: row.get(2)?,
+                    generation: row.get::<_, i64>(3)? as u64,
+                    released_command_id: CommandId(row.get(4)?),
+                    released_work_id: row.get::<_, Option<String>>(5)?.map(WorkId),
+                    recorded_seq: row.get(6)?,
+                    recorded_unix_seconds: row.get(7)?,
+                })
+            },
+        )
+    }
+
+    fn decision_key_for_work(
+        &self,
+        origin: &Origin,
+        actor: &Actor,
+        work_id: &WorkId,
+    ) -> Result<Option<(String, CommandDecision)>, StoreError> {
+        let actor_kind = tag(&actor.kind);
+        self.query_opt(
+            "SELECT idempotency_key, decision FROM commands \
+             WHERE origin=?1 AND actor_kind=?2 AND actor_id=?3 \
+               AND idempotency_key LIKE 'proposal/%' \
+               AND json_extract(decision, '$.work_id')=?4 \
+             ORDER BY seq LIMIT 1",
+            params![origin.0, actor_kind, actor.external_id, work_id.0],
+            |row| Ok((row.get(0)?, de_row(&row.get::<_, String>(1)?)?)),
         )
     }
 
@@ -3238,9 +4075,13 @@ impl ReadView for Tx<'_> {
     }
 
     fn slot_holders(&self) -> Result<Vec<(ExecutionId, EventSequence)>, StoreError> {
+        // LEFT JOIN: a held row whose `execution_id` names no Execution
+        // is the unaccountable-leak shape (#324) — it physically blocks
+        // claims, so the holder set must surface it (with `since` -1)
+        // rather than the inner join silently hiding it.
         self.query_all(
-            "SELECT s.execution_id, e.enqueued_seq FROM capacity_slots s \
-             JOIN executions e ON e.id = s.execution_id \
+            "SELECT s.execution_id, COALESCE(e.enqueued_seq, -1) FROM capacity_slots s \
+             LEFT JOIN executions e ON e.id = s.execution_id \
              WHERE s.execution_id IS NOT NULL",
             [],
             |row| Ok((ExecutionId(row.get::<_, String>(0)?), row.get::<_, i64>(1)?)),
@@ -4106,6 +4947,123 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn publications_for_change(
+        &self,
+        repository: &RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<ReviewPublication>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {PUB_COLS} FROM review_publications \
+                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+            ),
+            params![json(repository)?, change_request],
+            publication_from_row,
+        )
+    }
+
+    fn pending_publications(&self) -> Result<Vec<ReviewPublication>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {PUB_COLS} FROM review_publications \
+                 WHERE state='pending' ORDER BY recorded_seq"
+            ),
+            [],
+            publication_from_row,
+        )
+    }
+
+    fn publications_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<ReviewPublication>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {PUB_COLS} FROM review_publications \
+                 WHERE work_id=?1 ORDER BY recorded_seq"
+            ),
+            params![work_id.0],
+            publication_from_row,
+        )
+    }
+
+    fn publication_for_action(
+        &self,
+        action_id: &str,
+    ) -> Result<Option<ReviewPublication>, StoreError> {
+        self.query_opt(
+            &format!("SELECT {PUB_COLS} FROM review_publications WHERE action_id=?1"),
+            params![action_id],
+            publication_from_row,
+        )
+    }
+
+    fn publication_decisions(
+        &self,
+        publication_id: &str,
+    ) -> Result<Vec<PublicationDecision>, StoreError> {
+        self.query_all(
+            "SELECT publication_id, seq, decision, reason \
+             FROM review_publication_decisions WHERE publication_id=?1 ORDER BY id",
+            params![publication_id],
+            publication_decision_from_row,
+        )
+    }
+
+    fn signals_for_change(
+        &self,
+        repository: &RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<ReviewSignal>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {SIG_COLS} FROM review_signals \
+                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+            ),
+            params![json(repository)?, change_request],
+            signal_from_row,
+        )
+    }
+
+    fn pending_signals(&self) -> Result<Vec<ReviewSignal>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {SIG_COLS} FROM review_signals \
+                 WHERE state='pending' ORDER BY recorded_seq"
+            ),
+            [],
+            signal_from_row,
+        )
+    }
+
+    fn signals_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewSignal>, StoreError> {
+        self.query_all(
+            &format!(
+                "SELECT {SIG_COLS} FROM review_signals \
+                 WHERE work_id=?1 ORDER BY recorded_seq"
+            ),
+            params![work_id.0],
+            signal_from_row,
+        )
+    }
+
+    fn signal_for_action(&self, action_id: &str) -> Result<Option<ReviewSignal>, StoreError> {
+        self.query_opt(
+            &format!("SELECT {SIG_COLS} FROM review_signals WHERE action_id=?1"),
+            params![action_id],
+            signal_from_row,
+        )
+    }
+
+    fn signal_decisions(&self, signal_id: &str) -> Result<Vec<SignalDecision>, StoreError> {
+        self.query_all(
+            "SELECT signal_id, seq, decision, reason \
+             FROM review_signal_decisions WHERE signal_id=?1 ORDER BY id",
+            params![signal_id],
+            signal_decision_from_row,
+        )
+    }
+
     fn latest_round(&self, work_id: &WorkId) -> Result<Option<ReviewRound>, StoreError> {
         self.query_opt(
             "SELECT id, work_id, target, source, source_revision, completeness, \
@@ -4162,7 +5120,7 @@ impl ReadView for Tx<'_> {
     fn occurrences(&self, round_id: &str) -> Result<Vec<FindingOccurrence>, StoreError> {
         self.query_all(
             "SELECT id, round_id, source_key, content_digest, severity, \
-             position, thread_id, summary FROM finding_occurrences \
+             position, thread_id, summary, disposition FROM finding_occurrences \
              WHERE round_id=?1 ORDER BY id",
             params![round_id],
             |row| {
@@ -4175,6 +5133,27 @@ impl ReadView for Tx<'_> {
                     position: row.get(5)?,
                     thread_id: row.get(6)?,
                     summary: row.get(7)?,
+                    disposition: opt_untag(row.get::<_, Option<String>>(8)?)?,
+                })
+            },
+        )
+    }
+
+    fn finding_decisions(&self, round_id: &str) -> Result<Vec<FindingDecisionRecord>, StoreError> {
+        self.query_all(
+            "SELECT id, round_id, occurrence_id, choice, actor_id, \
+             rationale, seq FROM finding_decisions \
+             WHERE round_id=?1 ORDER BY seq, id",
+            params![round_id],
+            |row| {
+                Ok(FindingDecisionRecord {
+                    id: row.get(0)?,
+                    round_id: row.get(1)?,
+                    occurrence_id: row.get(2)?,
+                    choice: untag(&row.get::<_, String>(3)?)?,
+                    actor_id: row.get(4)?,
+                    rationale: row.get(5)?,
+                    seq: row.get(6)?,
                 })
             },
         )
@@ -4616,6 +5595,42 @@ impl TxView for Tx<'_> {
         Ok(())
     }
 
+    fn write_source_refresh_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[SourceRefreshService],
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "UPDATE work_usage SET source_refresh_services=?2 WHERE work_id=?1",
+            params![work_id.0, json(&services.to_vec())?],
+        )?;
+        Ok(())
+    }
+
+    fn write_change_poll_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[ChangePollService],
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "UPDATE work_usage SET change_poll_services=?2 WHERE work_id=?1",
+            params![work_id.0, json(&services.to_vec())?],
+        )?;
+        Ok(())
+    }
+
+    fn write_poll_enqueues(
+        &mut self,
+        work_id: &WorkId,
+        enqueues: &[PollEnqueue],
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "UPDATE work_usage SET poll_enqueues=?2 WHERE work_id=?1",
+            params![work_id.0, json(&enqueues.to_vec())?],
+        )?;
+        Ok(())
+    }
+
     fn write_review_repository_service(
         &mut self,
         repository: &RepositoryRef,
@@ -4740,23 +5755,28 @@ impl TxView for Tx<'_> {
                 self.exec(
                     "INSERT INTO work_usage (work_id, fix_invocations_used, \
                      transport_retries_used, equivalent_failure_streak, \
-                     equivalent_signature, automatic_seconds_used, \
-                     first_dispatch_unix_seconds, last_progress_unix_seconds, \
+                     equivalent_signature, \
+                     first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
+                     last_progress_unix_seconds, \
                      human_wait_seconds_total, last_progress_basis, \
-                     merge_check_services) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                     merge_check_services, source_refresh_services, \
+                     change_poll_services, poll_enqueues) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
                         usage.transport_retries_used,
                         usage.equivalent_failure_streak,
                         usage.equivalent_signature,
-                        usage.automatic_seconds_used as i64,
                         usage.first_dispatch_unix_seconds,
+                        usage.last_dispatch_unix_seconds,
                         usage.last_progress_unix_seconds,
                         usage.human_wait_seconds_total as i64,
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
+                        json(&usage.source_refresh_services)?,
+                        json(&usage.change_poll_services)?,
+                        json(&usage.poll_enqueues)?,
                     ],
                 )?;
             }
@@ -5322,6 +6342,66 @@ impl TxView for Tx<'_> {
                     ],
                 )?;
             }
+            Effect::ClearExecutorReceipt {
+                request_id,
+                operation_id,
+            } => {
+                // Un-answer is the resend half of the transient rule:
+                // only a `start` receipt stored `refused:limit_exceeded`
+                // — the resendable busy status a pre-upgrade build
+                // could seal — may leave the row. Stripping it before
+                // the wire send keeps a surviving stored receipt
+                // meaning "the endpoint's last answer", so the stale-
+                // receipt shape can never mask a spawn the re-admission
+                // committed (#756). Any other stored answer is a
+                // recorded verdict and refuses — the ledger never
+                // un-answers one.
+                type OpRow = (Vec<u8>, Option<Vec<u8>>);
+                let existing: Option<OpRow> = self.query_opt(
+                    "SELECT command_body, receipt_body FROM executor_operations \
+                         WHERE request_id=?1 AND operation_id=?2",
+                    params![request_id, operation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let Some((command_body, receipt_stored)) = existing else {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "executor receipt clear for {request_id}/{operation_id} names \
+                             an unrecorded command"
+                        ),
+                    });
+                };
+                let Some(stored) = receipt_stored else {
+                    // Already unanswered — the resend already stripped it.
+                    return Ok(());
+                };
+                let clearable = workloop_core::executor::ExecutorCommandV1::parse(&command_body)
+                    .ok()
+                    .is_some_and(|command| {
+                        command.operation_kind == workloop_core::executor::OperationKind::Start
+                    })
+                    && workloop_core::executor::ExecutorReceiptV1::parse(&stored)
+                        .map(|receipt| {
+                            receipt.result.get("status").and_then(|s| s.as_str()) == Some("refused")
+                                && receipt.result.get("reason").and_then(|r| r.as_str())
+                                    == Some("limit_exceeded")
+                        })
+                        .unwrap_or(false);
+                if !clearable {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "conflicting_replay: executor receipt for \
+                             {request_id}/{operation_id} is a recorded verdict, \
+                             not the resendable transient start answer"
+                        ),
+                    });
+                }
+                self.exec(
+                    "UPDATE executor_operations SET receipt_body=NULL, receipt_digest=NULL \
+                         WHERE request_id=?1 AND operation_id=?2",
+                    params![request_id, operation_id],
+                )?;
+            }
             Effect::UpsertExecutorCollection {
                 collection,
                 expected_seq,
@@ -5719,6 +6799,44 @@ impl TxView for Tx<'_> {
                     ],
                 )?;
             }
+            Effect::UpsertReviewPublication {
+                publication,
+                expected_seq,
+            } => {
+                upsert_review_publication(self, publication, *expected_seq)?;
+            }
+            Effect::InsertPublicationDecision { decision } => {
+                self.exec(
+                    "INSERT INTO review_publication_decisions \
+                     (publication_id, seq, decision, reason) \
+                     VALUES (?1,?2,?3,?4)",
+                    params![
+                        decision.publication_id,
+                        decision.seq,
+                        decision.decision,
+                        decision.reason,
+                    ],
+                )?;
+            }
+            Effect::UpsertReviewSignal {
+                signal,
+                expected_seq,
+            } => {
+                upsert_review_signal(self, signal, *expected_seq)?;
+            }
+            Effect::InsertSignalDecision { decision } => {
+                self.exec(
+                    "INSERT INTO review_signal_decisions \
+                     (signal_id, seq, decision, reason) \
+                     VALUES (?1,?2,?3,?4)",
+                    params![
+                        decision.signal_id,
+                        decision.seq,
+                        decision.decision,
+                        decision.reason,
+                    ],
+                )?;
+            }
             Effect::UpdateInvocation {
                 invocation,
                 expected_state,
@@ -5871,7 +6989,8 @@ impl TxView for Tx<'_> {
                     self.exec(
                         "INSERT INTO finding_occurrences (id, round_id, \
                          source_key, content_digest, severity, position, \
-                         thread_id, summary) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                         thread_id, summary, disposition) \
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                         params![
                             o.id,
                             o.round_id,
@@ -5881,9 +7000,26 @@ impl TxView for Tx<'_> {
                             o.position,
                             o.thread_id,
                             o.summary,
+                            o.disposition.map(|d| tag(&d)),
                         ],
                     )?;
                 }
+            }
+            Effect::InsertFindingDecision { decision } => {
+                self.exec(
+                    "INSERT INTO finding_decisions (id, round_id, \
+                     occurrence_id, choice, actor_id, rationale, seq) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        decision.id,
+                        decision.round_id,
+                        decision.occurrence_id,
+                        tag(&decision.choice),
+                        decision.actor_id,
+                        decision.rationale,
+                        decision.seq,
+                    ],
+                )?;
             }
             Effect::InsertRoundJudgment { judgment } => {
                 self.exec(
@@ -5914,11 +7050,13 @@ impl TxView for Tx<'_> {
                 self.exec(
                     "UPDATE work_usage SET fix_invocations_used=?2, \
                      transport_retries_used=?3, equivalent_failure_streak=?4, \
-                     equivalent_signature=?5, automatic_seconds_used=?6, \
-                     first_dispatch_unix_seconds=?7, \
+                     equivalent_signature=?5, \
+                     first_dispatch_unix_seconds=?6, \
+                     last_dispatch_unix_seconds=?7, \
                      last_progress_unix_seconds=?8, \
                      human_wait_seconds_total=?9, last_progress_basis=?10, \
-                     merge_check_services=?11 \
+                     merge_check_services=?11, source_refresh_services=?12, \
+                     change_poll_services=?13, poll_enqueues=?14 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -5926,12 +7064,15 @@ impl TxView for Tx<'_> {
                         usage.transport_retries_used,
                         usage.equivalent_failure_streak,
                         usage.equivalent_signature,
-                        usage.automatic_seconds_used as i64,
                         usage.first_dispatch_unix_seconds,
+                        usage.last_dispatch_unix_seconds,
                         usage.last_progress_unix_seconds,
                         usage.human_wait_seconds_total as i64,
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
+                        json(&usage.source_refresh_services)?,
+                        json(&usage.change_poll_services)?,
+                        json(&usage.poll_enqueues)?,
                     ],
                 )?;
             }
@@ -6543,6 +7684,130 @@ impl TxView for Tx<'_> {
                         candidate.work_id.as_ref().map(|id| id.0.clone()),
                         candidate.committed_seq,
                         tag(expected_status),
+                    ],
+                )?;
+            }
+            Effect::ReleaseProposalPin { release } => {
+                // The release's structural truth, enforced inside the
+                // applying transaction (#789): `released_key` must be
+                // the family's current effective replay key —
+                // `base_key` with no prior release, `base_key#r<N>`
+                // after N — so a concurrent release conflicts rather
+                // than skipping or sharing a generation, and a stale
+                // release that names a superseded pin never lands.
+                let actor_kind = tag(&release.actor.kind);
+                let family: i64 = self
+                    .tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM intake_pin_releases \
+                         WHERE origin=?1 AND actor_kind=?2 AND actor_id=?3 \
+                           AND base_key=?4",
+                        params![
+                            release.origin.0,
+                            actor_kind,
+                            release.actor.external_id,
+                            release.base_key
+                        ],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_err)?;
+                let family = family as u64;
+                if release.base_key.contains('#')
+                    || release.released_key != released_replay_key(&release.base_key, family)
+                    || release.generation != family + 1
+                {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "pin release {} does not name the family's live pin",
+                            release.release_id
+                        ),
+                    });
+                }
+                // The released pin must be a saved decision of this
+                // identity: releasing a key the ledger never pinned
+                // mints nothing.
+                let pinned: Option<CommandDecision> = self.query_opt(
+                    "SELECT decision FROM commands \
+                     WHERE command_id=?1 AND origin=?2 AND actor_kind=?3 \
+                       AND actor_id=?4 AND idempotency_key=?5",
+                    params![
+                        release.released_command_id.0,
+                        release.origin.0,
+                        actor_kind,
+                        release.actor.external_id,
+                        release.released_key
+                    ],
+                    |row| de_row(&row.get::<_, String>(0)?),
+                )?;
+                let Some(decision) = pinned else {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "pin release {} names no saved decision under its replay key",
+                            release.release_id
+                        ),
+                    });
+                };
+                // The row must faithfully name the Work the pinned
+                // decision minted — an accepted decision's `work_id`,
+                // none for a rejection. An immutable release row that
+                // misattributes the release to an unrelated Work
+                // corrupts the ledger the operator audits.
+                let minted_work = match &decision {
+                    CommandDecision::Accepted { work_id, .. } => work_id.clone(),
+                    CommandDecision::Rejected { .. } => None,
+                };
+                if minted_work != release.released_work_id {
+                    return Err(StoreError::ConstraintConflict {
+                        detail: format!(
+                            "pin release {} misattributes the pinned decision's work",
+                            release.release_id
+                        ),
+                    });
+                }
+                // An accepted pin releases only a settled Work, checked
+                // inside the applying transaction: a concurrent Retry
+                // that revived the Work before this transaction began
+                // is visible here and conflicts — the release never
+                // unpins live work.
+                if let Some(work_id) = &release.released_work_id {
+                    let live: bool = self
+                        .tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM executions \
+                             WHERE work_id=?1 \
+                               AND state NOT IN ('succeeded','failed','cancelled'))",
+                            params![work_id.0],
+                            |r| r.get(0),
+                        )
+                        .map_err(map_err)?;
+                    if live {
+                        return Err(StoreError::ConstraintConflict {
+                            detail: format!(
+                                "pin release {} unpins a work that still holds a \
+                                 nonterminal execution",
+                                release.release_id
+                            ),
+                        });
+                    }
+                }
+                self.exec(
+                    "INSERT INTO intake_pin_releases \
+                     (release_id, origin, actor_kind, actor_id, base_key, \
+                      released_key, generation, released_command_id, \
+                      released_work_id, recorded_seq, recorded_unix_seconds) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    params![
+                        release.release_id,
+                        release.origin.0,
+                        actor_kind,
+                        release.actor.external_id,
+                        release.base_key,
+                        release.released_key,
+                        release.generation as i64,
+                        release.released_command_id.0,
+                        release.released_work_id.as_ref().map(|id| id.0.clone()),
+                        release.recorded_seq,
+                        release.recorded_unix_seconds,
                     ],
                 )?;
             }

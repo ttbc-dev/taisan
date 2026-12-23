@@ -111,8 +111,17 @@ pub enum BindingProvenance {
     /// the `attribute_change` fallback.
     Lane,
     /// The review-arm gate adopted a foreign change into a review-only
-    /// Work (D2).
+    /// Work (D2). Whether the bound Work is review-only is a property
+    /// of the Work record (`Work.provenance`), never of this field.
+    /// Rows written by the CLI `adopt` path before v33 carry this tag
+    /// too — both adoption tags get the same vehicle exemption, so the
+    /// stale tag reads correctly everywhere it is consumed.
     Adopted,
+    /// The `adopt` command's acceptance commit bound the row to its
+    /// admitted convergence Work (#599). A CLI-adopted Work is
+    /// write-capable — it shares neither the D2 Work's review-only
+    /// provenance nor its read-only capabilities.
+    CliAdopted,
 }
 
 impl BindingProvenance {
@@ -120,7 +129,16 @@ impl BindingProvenance {
         match self {
             Self::Lane => "lane",
             Self::Adopted => "adopted",
+            Self::CliAdopted => "cli_adopted",
         }
+    }
+
+    /// Whether an adoption path wrote the row — the D2 gate or the CLI
+    /// `adopt` acceptance. Both admit their bound Work's first
+    /// Execution with `next_role = Review`, so a queued Review there is
+    /// the arm's own dispatch vehicle, never a producer.
+    pub fn is_adoption(&self) -> bool {
+        matches!(self, Self::Adopted | Self::CliAdopted)
     }
 }
 
@@ -832,6 +850,32 @@ fn evaluate(
                 record_decision(tx, &arm.arm_id, arm.source, "released", None)?;
             }
             record_decision(tx, &arm.arm_id, arm.source, "armed", None)?;
+            // #334 (docs/review-signals.md): binding a vehicle to the
+            // resolved head is a head-bound signal — the `armed` and
+            // `status:armed` obligations commit in the same
+            // transaction as the arm. A re-armed arm (its own
+            // idempotency found it already armed) never reaches here
+            // twice; a recommitted one dedupes on the artifact key.
+            if let (Some(work_id), Some(head)) = (&arm.bound_work_id, &arm.resolved_head)
+                && let Some(work) = tx.work(work_id)?
+            {
+                let execution = arm
+                    .armed_execution_id
+                    .as_ref()
+                    .map(|id| tx.execution(id))
+                    .transpose()?
+                    .flatten();
+                crate::signal::commit_lifecycle(
+                    tx,
+                    &work,
+                    &arm.change,
+                    head,
+                    crate::signal::SignalState::Armed,
+                    arm.armed_request_id.as_deref().unwrap_or_default(),
+                    None,
+                    execution.as_ref(),
+                )?;
+            }
         }
         Eval::Deferred { hold, uncertain } => {
             // D4: a deferral past its revisit bound drops — binding
@@ -1054,12 +1098,18 @@ fn gate(
         });
     }
 
-    // Producer liveness (§2.3). For adopted bindings the bound Execution
-    // is the review vehicle itself — the producing-writer and
-    // head-moving-intent clauses cannot apply, and the `queued` vehicle
-    // dispatches now rather than deferring on itself.
-    let adopted = binding.provenance == BindingProvenance::Adopted;
-    if adopted {
+    // Producer liveness (§2.3). A review-only Work (D2 `adopt_change`,
+    // `work.provenance == Adopted`) can never hold a producing writer
+    // or a head-moving intent — the bound Execution is the review
+    // vehicle itself and its vehicle states are the whole check. Every
+    // other bound Work answers the full producer-liveness clauses: a
+    // CLI-`adopt`ed convergence Work is write-capable, and the
+    // `cli_adopted` provenance its binding row carries (#599) must not
+    // exempt its unresolved writers or outstanding PushRef /
+    // UpdateChangeRequest intents. Only the queued review vehicle
+    // reads as dispatchable rather than producer-live.
+    let adopted = binding.provenance.is_adoption();
+    if work.provenance == WorkProvenance::Adopted {
         match &execution.state {
             ExecutionState::Queued | ExecutionState::Waiting | ExecutionState::Paused => {}
             s if s.is_terminal() => {}
@@ -1073,7 +1123,7 @@ fn gate(
             }
         }
     } else {
-        match producer_liveness(tx, &work.id, &execution)? {
+        match producer_liveness(tx, &work.id, &execution, adopted)? {
             Liveness::Dead => {}
             Liveness::Live { uncertain } => {
                 return Ok(Eval::Deferred {
@@ -1096,14 +1146,26 @@ enum Liveness {
 /// §2.3: a producer is live while the bound Execution holds a
 /// non-terminal non-settled state, an unresolved producing writer
 /// exists, or a head-moving intent is outstanding. `uncertain` marks
-/// the unknowable half of live — the D4 drop target.
+/// the unknowable half of live — the D4 drop target. `adopted`
+/// exempts one case from the bound-Execution clause: on a binding an
+/// adoption path wrote (`adopted` or `cli_adopted`) a `queued`
+/// Execution recorded with `next_role = Review` is the arm's own
+/// dispatch vehicle, not a producer. The exemption reaches no
+/// further — the writer and head-moving-intent clauses still apply to
+/// it, because a CLI-`adopt`ed Work (unlike the review-only D2 Work)
+/// can produce.
 fn producer_liveness(
     tx: &mut dyn TxView,
     work_id: &WorkId,
     execution: &Execution,
+    adopted: bool,
 ) -> Result<Liveness, StoreError> {
     let mut uncertain = false;
+    let review_vehicle = adopted
+        && execution.state == ExecutionState::Queued
+        && execution.next_role == Some(InvocationRole::Review);
     match execution.state {
+        _ if review_vehicle => {}
         ExecutionState::Queued
         | ExecutionState::Ready
         | ExecutionState::Running
@@ -1339,6 +1401,7 @@ fn resolve_bound_work(
             HostAction::UpdateChangeRequest { change: c, .. }
             | HostAction::MarkReady { change: c, .. }
             | HostAction::PostComment { change: c, .. }
+            | HostAction::UpsertComment { change: c, .. }
             | HostAction::PublishReviewFeedback { change: c, .. }
             | HostAction::ReplyToThread { change: c, .. }
             | HostAction::ResolveThread { change: c, .. } => Some(c),

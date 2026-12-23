@@ -1,8 +1,8 @@
 # Per-change security review — issue #710 (paused time excluded from the runtime bound)
 
-- **Reviewed head**: `1b1d312dee9c11fc5544df882d24e0bc4012824f` —
+- **Reviewed head**: `5f40805cbbd088e2fe9b91348a4d46ef1725123f` —
   the pinned commit this record attests, matching the verdict
-  `557ed9cc` snapshot. The independently reviewed tree was
+  `5fda6f617575` snapshot. The independently reviewed tree was
   `0d9c14b66131a54c110ca119c1045e1352bde112`; every delta over it is
   a named commit, itemized and re-verified against the invariants
   below: `304fb12d` (the first shadow-verdict fix sites — `work.rs`
@@ -13,16 +13,24 @@
   `domain.rs` `runtime_spent`, the `paused_exhausted_limit` and
   `admit_queued` settle seams, two regression tests, the
   `halt-recovery-policy.md` marker, and this record's per-round
-  dispositions), and `1b1d312d` (the verdict `689f9a46` record fix —
+  dispositions), `1b1d312d` (the verdict `689f9a46` record fix —
   this file only: pinned head, explicit verdict, docs-only landing
-  declaration). The anchor reset tightened the bound the review
-  below claims; the boundary fix widens the *settle* seam to the
-  refusal boundary, so the claims hold on the reviewed tree. The
-  commit landing this round's update changes only
-  `docs/security/reviews/` plus a comment in `sqlite.rs` — a
-  comment/docs-only delta over the pinned head that alters no
-  behavior — so pinning the parent does not weaken the attestation.
-- **Verdict**: **pass** — every finding across the six verdict
+  declaration), `b89f787b` (the verdict `557ed9cc` migration-comment
+  fix — the `sqlite.rs` legacy-row wording scoped to closed
+  pre-field spans, plus this record's round section), the
+  `eb3b59ea` merge of post-#733 `main` — which moved
+  `paused_seconds_total` to the v29→v30 migration after #733 took
+  store format v29: the same guarded ALTER and the same
+  decode-to-zero legacy rule, re-verified at the landing tree —
+  `f5f852b2` (the preflight header gate tracks the v30 stamp), and
+  `5f40805c` (the current-format test assertions move 29→30). The
+  anchor reset tightened the bound the review below claims; the
+  boundary fix widens the *settle* seam to the refusal boundary, so
+  the claims hold on the reviewed tree. The commit landing this
+  round's update changes only `docs/security/reviews/` — a
+  docs-only delta over the pinned head that alters no behavior —
+  so pinning it does not weaken the attestation.
+- **Verdict**: **pass** — every finding across the seven verdict
   rounds on this PR is resolved with a code fix plus regression pin
   or a doc correction; the residues below are declared and
   accepted, not silent.
@@ -31,8 +39,9 @@
   rounds on `c9d6bdb885cd` (verdict `8a02778d`, 2 findings),
   `0d9c14b66131` (verdicts `93b73998` and `b7c87ce2`),
   `304fb12d3720` (verdict `1c11a780`), `561c7b92bc46` (verdict
-  `689f9a46`), and `1b1d312dee9c` (verdict `557ed9cc`) —
-  dispositions recorded below.
+  `689f9a46`), `1b1d312dee9c` (verdict `557ed9cc`), and
+  `5f40805cbbd0` (verdict `5fda6f617575`) — dispositions recorded
+  below.
 - **Scope**: `crates/workloop-core/src/domain.rs`
   (`paused_seconds_total`, `runtime_deadline_unix_seconds`,
   `close_pause_span`, `over_runtime`, `runtime_spent`),
@@ -44,7 +53,7 @@
   `crates/workloop-exec/src/supervisor.rs` (executor binding deadline
   read from the recorded request body), `crates/workloop-core/src/
   projection.rs` (`supervision` reports the active-time bound),
-  `crates/workloop-store` (v29 `executions.paused_seconds_total`
+  `crates/workloop-store` (v30 `executions.paused_seconds_total`
   column), `docs/lifecycle.md` + `docs/evidence-gates.md` (normative
   wording).
 - **Required tier**: `review-policy.md` "Review required" — the diff
@@ -60,7 +69,7 @@
   (work.rs resume + recovery-intent requeue), the `release_judgment`
   requeue, and `paused_limit_effects` — each through `close_pause_span`
   under an `UpdateExecution` `expected_state` compare-and-set
-  (`work.rs:2265`, `work.rs:3096`, `work.rs:2196`,
+  (`work.rs:2384`, `work.rs:3215`, `work.rs:2315`,
   `domain.rs:1259-1265`). No Worker-writable surface (stdout, `out/`,
   `handoff.json`) reaches the `executions` row; the span values come
   from the operator-driven `paused` lifecycle, so the deadline shift
@@ -69,7 +78,7 @@
 - **The anchor reset closes the pre-dispatch extension — verified at
   the write, not the call graph.** `started` is written once, only
   inside `admit_queued_role` under `started_seq.is_none()`
-  (`work.rs:3606-3609`); the same commit clears
+  (`work.rs:3725-3729`); the same commit clears
   `paused_seconds_total`, so the ledger a first dispatch inherits is
   exactly the post-anchor spans — zero. Every other writer path keeps
   `started_seq` set and never clears (re-admissions, `paused` →
@@ -96,7 +105,7 @@
   `close_pause_span`), so a backward clock yields a *smaller*
   exclusion — an earlier deadline, never a later one. Legacy rows and
   pre-field records decode `paused_seconds_total = 0` (the guarded
-  additive v29 ALTER, `sqlite.rs:1317-1330`): zero exclusion is the
+  additive v30 ALTER, `sqlite.rs:1358-1371`): zero exclusion is the
   conservative side.
 - **The settle seam and the refusal surface read one boundary.** The
   requeue/admission settle (`paused_exhausted_limit`, `admit_queued`)
@@ -116,7 +125,7 @@
 - **Honest accounting boundary preserved.** The anchor reset discards
   only the bound-relative ledger; the same closed span still charges
   `WorkUsage.human_wait_seconds_total` through `close_pause_effects`
-  (`work.rs:2292-2307`), so the wait remains on the Work's usage
+  (`work.rs:2412-2426`), so the wait remains on the Work's usage
   ledger — the two accounts measure different quantities (operator
   waiting vs bound exclusion) and now disagree only where the
   contract says they must.
@@ -231,14 +240,35 @@
   rounds (`review-policy.md` requires every claim cite a real line
   actually read). **Resolved** — every present-tense citation was
   re-verified against the pinned head and updated
-  (`close_pause_span` calls `work.rs:2196/2265/3096`, definition
-  `domain.rs:1259-1265`, anchor reset `work.rs:3606-3609`, binding
+  (`close_pause_span` calls `work.rs:2384/3215/2315`, definition
+  `domain.rs:1259-1265`, anchor reset `work.rs:3725-3729`, binding
   parse `supervisor.rs:3476-3484`, deadline refusal
   `request_v2.rs:1479-1485`, open-span clamp `domain.rs:1200-1206`,
-  guarded ALTER `sqlite.rs:1317-1330`, `close_pause_effects`
-  `work.rs:2292-2307`). Past-tense citations inside the per-round
+  guarded ALTER `sqlite.rs:1358-1371`, `close_pause_effects`
+  `work.rs:2412-2426`). Past-tense citations inside the per-round
   findings sections are evidence locators for the code as it stood
   at that round's head and are intentionally left unchanged.
+
+## Findings and dispositions (shadow-review round on `5f40805cbbd0`, verdict `5fda6f617575`)
+
+- **DOCS — the record named the migration as v29** (scope list and
+  the guarded-ALTER citation): the column lands via the v29→v30
+  migration after #733 took store format v29 — `FORMAT_VERSION` is
+  30 and `schema.sql` stamps the v30 format, so an audit following
+  the record would inspect the wrong migration. **Resolved** — the
+  scope entry and the guarded-ALTER citation now say v30;
+  past-tense round sections keep their historical version per this
+  record's citation convention.
+- **DOCS — stale code citations recurred**
+  (`issue-710-pause-exclusion-2026-12-14.md:63`): the post-#733
+  merge and the v30 move drifted the invariants section's
+  `file:line` cites a second time. **Resolved** — every
+  present-tense citation was re-verified against the pinned head
+  (the same updated values listed in the previous section), and the
+  head statement re-pins to `5f40805cbbd0…` with the
+  post-`1b1d312d` deltas itemized — `b89f787b`, the `eb3b59ea` main
+  merge, `f5f852b2`, `5f40805c` — since the delta over the previous
+  pin was no longer docs-only.
 
 ## Accepted residues
 

@@ -62,9 +62,11 @@ use crate::remote_dispatch::{
 };
 use crate::remote_reconcile::{
     Answer, CHUNKED_COLLECT_CAPABILITY, CHUNKED_PREPARE_CAPABILITY, CredentialDeliveryOutcome,
-    ReconcileReport, RemoteTransport, TransportError, count_fault, count_kind, deadline_payload,
-    emit_fence, issue_or_replay, mint_command, receipt_reason, reconcile_request, record_and_issue,
-    remote_identity, report_fact, required_transfer_capability, terminal_receipt, unreceipted_op,
+    ReconcileReport, RemoteTransport, TransportError, WriterState, absorb_reconcile_outcome,
+    adopt_terminal, count_fault, count_kind, deadline_payload, emit_fence, issue_or_replay,
+    mint_command, possibly_live, receipt_reason, reconcile_request, record_and_issue, refence_fact,
+    remote_identity, report_fact, required_transfer_capability, reset_cursor, settle_request,
+    stored_fence, terminal_receipt, unreceipted_op, writer_state,
 };
 use crate::supervisor::ExecError;
 
@@ -660,13 +662,17 @@ impl RemoteDispatch for ProtocolDriver {
             };
             // A different responder under a recorded binding is the
             // incarnation fence reconcile owns — dispatch never sends
-            // a command under it.
+            // a command under it, and the drift is parked, never
+            // faulted: a consume-pass abort here would starve the
+            // reconcile drive that settles the writer question.
             if transport.session_incarnation() != fields.bound_incarnation_id {
-                return Err(fault(format!(
-                    "responder incarnation {} differs from recorded binding incarnation {}",
-                    transport.session_incarnation(),
-                    fields.bound_incarnation_id
-                )));
+                return Err(RemoteDispatchError::IncarnationDrift {
+                    detail: format!(
+                        "responder incarnation {} differs from recorded binding incarnation {}",
+                        transport.session_incarnation(),
+                        fields.bound_incarnation_id
+                    ),
+                });
             }
             (fields, None)
         } else {
@@ -726,13 +732,17 @@ impl RemoteDispatch for ProtocolDriver {
             };
             // A different responder under a recorded binding is the
             // incarnation fence reconcile owns — dispatch never sends
-            // a command under it.
+            // a command under it, and the drift is parked, never
+            // faulted: a consume-pass abort here would starve the
+            // reconcile drive that settles the writer question.
             if transport.session_incarnation() != fields.bound_incarnation_id {
-                return Err(fault(format!(
-                    "responder incarnation {} differs from recorded binding incarnation {}",
-                    transport.session_incarnation(),
-                    fields.bound_incarnation_id
-                )));
+                return Err(RemoteDispatchError::IncarnationDrift {
+                    detail: format!(
+                        "responder incarnation {} differs from recorded binding incarnation {}",
+                        transport.session_incarnation(),
+                        fields.bound_incarnation_id
+                    ),
+                });
             }
 
             // --- input export: deterministic for one request ---------
@@ -1046,7 +1056,18 @@ impl RemoteDispatch for ProtocolDriver {
 /// A transport that answers every issue with the same fault — the
 /// sweep's stand-in when an endpoint session cannot be opened, so a
 /// down endpoint's recorded operations still count against the
-/// bounded fault budget instead of waiting silently.
+/// bounded fault budget instead of waiting silently. It reports the
+/// bound incarnation: a failed session proves nothing about the
+/// responder — neither that the recorded incarnation still lives nor
+/// that it died — so the honest read is the recorded one, and the
+/// down endpoint takes the bounded-fault path rather than an instant
+/// `incarnation_changed` fence it has not earned. That read is safe
+/// because verdict classification is incarnation-independent: a
+/// stored ambiguous refusal is `UnknownStart` under every reported
+/// session (`remote_reconcile.rs`'s `writer_state`), so an
+/// unreachable endpoint can never settle a binding or resolve a
+/// writer on ambiguous evidence — it only counts bounded faults
+/// (#756 review).
 struct NullTransport {
     incarnation: String,
     detail: String,
@@ -1148,6 +1169,192 @@ pub fn drive_remote(
     )
 }
 
+/// Close a durable binding the drive can never reach — its request
+/// row is gone, or the placement it was bound under is absent, so no
+/// session can ever be opened for it. The slot probe still reads the
+/// binding as a same-endpoint candidate
+/// (`executor_bindings_for_endpoint` fails closed on an unresolvable
+/// placement), so skipping it silently wedges the endpoint slot on
+/// the recorded residue (#756 review). The close mirrors the driven
+/// path's semantics on the durable record alone — terminal proofs are
+/// adopted, ledger disagreements keep the `conflicting_replay`
+/// class, never-started verdicts resolve the writer, and a possibly
+/// live residue fences `unanswerable`, the named Attention that owns
+/// the question a transport can never answer. One orphan's
+/// contention or corruption never aborts the sweep — the same
+/// absorption `reconcile_one` runs for driven bindings.
+fn reconcile_orphaned_binding(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    binding: &ExecutorBinding,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    let request_id = binding.request_id.clone();
+    absorb_reconcile_outcome(
+        reconcile_orphaned_binding_inner(store, config, binding, now_unix_seconds, report),
+        store,
+        config,
+        &request_id,
+        now_unix_seconds,
+        report,
+    )
+}
+
+fn reconcile_orphaned_binding_inner(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    binding: &ExecutorBinding,
+    now_unix_seconds: i64,
+    report: &mut ReconcileReport,
+) -> Result<(), ExecError> {
+    let request_id = binding.request_id.clone();
+    let fields = match binding.fields() {
+        Ok(f) => f,
+        Err(e) => {
+            return emit_fence(
+                store,
+                config,
+                &request_id,
+                RemoteFenceClass::RecordCorrupt,
+                &format!("executor binding failed verification: {e}"),
+                now_unix_seconds,
+                report,
+            );
+        }
+    };
+    let prior = store.transact(|tx| tx.executor_reconcile(&request_id))?;
+    // A settled orphan owes the pass nothing; inside the fault window
+    // it is owed nothing either — the persisted backoff gate the
+    // driven path applies to the same cursor.
+    if prior.as_ref().is_some_and(|c| c.settled) {
+        return Ok(());
+    }
+    if prior.as_ref().is_some_and(|c| {
+        c.fenced_class.is_none() && now_unix_seconds * 1000 < c.next_attempt_unix_ms
+    }) {
+        report.held.push(request_id);
+        return Ok(());
+    }
+    // A corrupt operation ledger fences this binding instead of
+    // aborting the sweep — the same integrity arm the driven pass
+    // runs on the same read (#756 review).
+    let ops = match store.transact(|tx| tx.executor_operations_for_request(&request_id)) {
+        Ok(ops) => ops,
+        Err(e) => {
+            let detail = e.to_string();
+            if detail.contains("integrity") {
+                return emit_fence(
+                    store,
+                    config,
+                    &request_id,
+                    RemoteFenceClass::RecordCorrupt,
+                    &format!("operation ledger failed verification: {detail}"),
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            return Err(ExecError::Store(e));
+        }
+    };
+    let request = store.transact(|tx| tx.request(&request_id))?;
+    let invocation = store.transact(|tx| tx.invocation_for_request(&request_id))?;
+
+    // A bound stop proof is adopted before any settle — the driven
+    // path's terminal arm, run on the orphan's durable record.
+    if let Some(receipt) = terminal_receipt(&ops, &fields.bound_incarnation_id) {
+        adopt_terminal(
+            store,
+            config,
+            &request,
+            &invocation,
+            &fields,
+            &receipt,
+            now_unix_seconds,
+            report,
+        )?;
+        // Fenced requests never settle: they fall through to the
+        // durable-fence arm — the `RemoteFence` fact repair duty
+        // outlives the adoption, and the receipt is durable, so a bare
+        // return would drop the re-report on every pass.
+        if prior.as_ref().is_none_or(|c| c.fenced_class.is_none()) {
+            return settle_request(store, &request_id, &prior);
+        }
+    }
+
+    // A durable fence is re-reported, never settled: marking the
+    // cursor settled would drop the `RemoteFence` fact's
+    // at-least-once repair duty. Without a request row there is no
+    // work to scan, so the re-report is skipped like the driven arm.
+    if let Some((stored_class, class)) = stored_fence(prior.as_ref()) {
+        if let Some(request) = &request {
+            refence_fact(
+                store,
+                config,
+                request,
+                invocation.as_ref().map(|i| i.id.clone()),
+                &stored_class,
+                class,
+                &request_id,
+                now_unix_seconds,
+                report,
+            )?;
+        }
+        report.fenced.push((request_id, class));
+        return Ok(());
+    }
+
+    match writer_state(&ops, &fields.bound_incarnation_id) {
+        // `conflicting_replay` is ledger disagreement, not a
+        // never-started proof — the orphan keeps the driven path's
+        // class (#756 review).
+        WriterState::LedgerConflict => emit_fence(
+            store,
+            config,
+            &request_id,
+            RemoteFenceClass::ConflictingReplay,
+            "the orphaned binding's recorded start refuses as conflicting_replay",
+            now_unix_seconds,
+            report,
+        ),
+        state if possibly_live(&state) => emit_fence(
+            store,
+            config,
+            &request_id,
+            RemoteFenceClass::Unanswerable,
+            "the binding's request or placement is missing; the possibly-live \
+             residue can never be driven to a verdict",
+            now_unix_seconds,
+            report,
+        ),
+        // A sealed never-started verdict resolves an unresolved
+        // writer as the launch refusal the driven arm reports; with
+        // the writer question already closed — or no Invocation to
+        // tell — the cursor settles like the driven arm (#756 review).
+        WriterState::NeverStarted { reason } => {
+            if let (Some(request), Some(invocation)) = (&request, &invocation)
+                && invocation.state.is_unresolved_writer()
+            {
+                report_fact(
+                    store,
+                    config,
+                    request,
+                    ObservationFact::LaunchRefused {
+                        invocation_id: invocation.id.clone(),
+                        reason: format!("remote_{reason}"),
+                    },
+                    format!("rec:{request_id}:refused:{reason}"),
+                    now_unix_seconds,
+                )?;
+                report.refused.push(request_id.clone());
+                return reset_cursor(store, &request_id, &prior);
+            }
+            settle_request(store, &request_id, &prior)
+        }
+        _ => settle_request(store, &request_id, &prior),
+    }
+}
+
 /// `drive_remote` with the pass's measured clock and absolute tick
 /// deadline (#733): the per-binding loop yields between bindings —
 /// unreached requests keep their durable state and resume next pass.
@@ -1172,6 +1379,16 @@ pub fn drive_remote_bounded(
     let mut by_endpoint: BTreeMap<String, (BoundEndpoint, Vec<ExecutorBinding>)> = BTreeMap::new();
     for binding in &bindings {
         let Some(request) = store.transact(|tx| tx.request(&binding.request_id))? else {
+            // A binding whose request row is gone can never be driven
+            // — but the slot probe reads it as a same-endpoint
+            // candidate, so it must be closed here, not skipped.
+            reconcile_orphaned_binding(
+                store,
+                config,
+                binding,
+                now_unix_seconds,
+                &mut report.reconcile,
+            )?;
             continue;
         };
         if let Some(work_id) = scope
@@ -1185,6 +1402,16 @@ pub fn drive_remote_bounded(
             .and_then(|p| p.endpoint.as_ref())
             .cloned()
         else {
+            // The placement is immutable — a bound request without
+            // one can never reach a remote session, so the same
+            // orphaned-residue close applies (#756 review).
+            reconcile_orphaned_binding(
+                store,
+                config,
+                binding,
+                now_unix_seconds,
+                &mut report.reconcile,
+            )?;
             continue;
         };
         by_endpoint
@@ -1752,6 +1979,8 @@ fn drive_collection(
                 crate::report_v2::bounded_detail_text(&wire_reason),
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -1809,6 +2038,8 @@ fn drive_collection(
                 None,
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -2010,6 +2241,8 @@ fn seal_collect_limit_exceeded(
         None,
         None,
         None,
+        vec![],
+        vec![],
         now_unix_seconds,
     )?;
     Ok(())
@@ -2076,6 +2309,8 @@ fn collect_transfer_refusal(
                 crate::report_v2::bounded_detail_text(&wire_reason),
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -2118,6 +2353,8 @@ fn collect_transfer_refusal(
                 None,
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             Ok(true)
@@ -2724,6 +2961,8 @@ fn drive_collect_transfer(
                 crate::report_v2::bounded_detail_text(&detail),
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             return Ok(true);
@@ -2857,6 +3096,8 @@ fn collect_items(
                 crate::report_v2::bounded_detail_text(reason),
                 None,
                 None,
+                vec![],
+                vec![],
                 now_unix_seconds,
             )?;
             return Ok(true);
@@ -3051,6 +3292,19 @@ fn collect_items(
         } else {
             None
         };
+        // Member claims persist only on the verdict that adopts
+        // them — a report judged `unavailable`/`failure`/`invalid`
+        // never contributed a durable claim set (#772 review).
+        let (violated_ids, inconclusive_ids) =
+            match (&classified.classification, &classified.report) {
+                (ReportClassification::Negative | ReportClassification::Unproven, Some(report)) => {
+                    (
+                        crate::report_v2::violated_ids_of(report),
+                        crate::report_v2::inconclusive_ids_of(report),
+                    )
+                }
+                _ => (vec![], vec![]),
+            };
         emit_remote_report(
             store,
             config,
@@ -3061,6 +3315,8 @@ fn collect_items(
             detail,
             report_evidence,
             log_evidence,
+            violated_ids,
+            inconclusive_ids,
             now_unix_seconds,
         )?;
     }
@@ -3269,6 +3525,8 @@ fn emit_remote_report(
     detail: Option<String>,
     report_evidence: Option<WorkerReportEvidence>,
     log_evidence: Option<WorkerReportEvidence>,
+    violated_ids: Vec<String>,
+    inconclusive_ids: Vec<String>,
     now_unix_seconds: i64,
 ) -> Result<(), ExecError> {
     let prior = store.transact(|tx| {
@@ -3326,6 +3584,8 @@ fn emit_remote_report(
             detail,
             report: report_evidence,
             log: log_evidence,
+            violated_ids,
+            inconclusive_ids,
         },
         format!("rec:{}:report:{}", request.request_id, marker),
         now_unix_seconds,
@@ -3377,6 +3637,8 @@ fn fence_corrupt_collection(
         crate::report_v2::bounded_detail_text(detail),
         None,
         None,
+        vec![],
+        vec![],
         now_unix_seconds,
     )
 }
@@ -3507,72 +3769,91 @@ fn emit_terminal_collection_report(
         .iter()
         .find(|e| canonical_item_id(&e.item_id) == "report");
     let report_member = member_bytes("report", wire.budget.max_report_bytes)?;
-    let (classification, reason_code, report_evidence) = match (report_entry, report_member) {
-        (Some(_entry), Some((bytes, evidence))) => {
-            // The shared collection classify — identical to the live
-            // receipt path's call, so a repaired emit derives the same
-            // class a fresh pass would.
-            let classified = match bodies {
-                Some(bodies) => crate::assessment_v2::classify_collected_report(
-                    store,
-                    bodies,
-                    wire,
-                    &invocation.id.0,
-                    &bytes,
-                )?,
-                None => classify_report(
-                    &bytes,
-                    &ReportBinding {
-                        request_id: &request.request_id,
-                        invocation_id: &invocation.id.0,
-                        request_digest: &wire.request_digest,
-                        role: wire.role.clone(),
-                        invariant_set: None,
+    let (classification, reason_code, report_evidence, parsed_report) =
+        match (report_entry, report_member) {
+            (Some(_entry), Some((bytes, evidence))) => {
+                // The shared collection classify — identical to the live
+                // receipt path's call, so a repaired emit derives the same
+                // class a fresh pass would.
+                let classified = match bodies {
+                    Some(bodies) => crate::assessment_v2::classify_collected_report(
+                        store,
+                        bodies,
+                        wire,
+                        &invocation.id.0,
+                        &bytes,
+                    )?,
+                    None => classify_report(
+                        &bytes,
+                        &ReportBinding {
+                            request_id: &request.request_id,
+                            invocation_id: &invocation.id.0,
+                            request_digest: &wire.request_digest,
+                            role: wire.role.clone(),
+                            invariant_set: None,
+                        },
+                        wire.budget.max_report_bytes,
+                    ),
+                };
+                // Only the report's terminal classes may ride over the
+                // collection's sealed verdict (#641): a `success`/
+                // `negative` claim over an invalid collection is a rosy
+                // claim against produce the contract never adopted, so it
+                // falls back to the row's closed reason — while a
+                // malformed report keeps its own `invalid` diagnosis.
+                let reason_code = classified
+                    .report
+                    .as_ref()
+                    .map(|report| report.reason.code.clone());
+                let classification = match classified.classification {
+                    failure @ ReportClassification::Failure { .. } => failure,
+                    ReportClassification::Unavailable => ReportClassification::Unavailable,
+                    ReportClassification::Invalid { reasons } => {
+                        ReportClassification::Invalid { reasons }
+                    }
+                    _ => ReportClassification::Invalid {
+                        reasons: vec![reason],
                     },
-                    wire.budget.max_report_bytes,
-                ),
-            };
-            // Only the report's terminal classes may ride over the
-            // collection's sealed verdict (#641): a `success`/
-            // `negative` claim over an invalid collection is a rosy
-            // claim against produce the contract never adopted, so it
-            // falls back to the row's closed reason — while a
-            // malformed report keeps its own `invalid` diagnosis.
-            let reason_code = classified
-                .report
-                .as_ref()
-                .map(|report| report.reason.code.clone());
-            let classification = match classified.classification {
-                failure @ ReportClassification::Failure { .. } => failure,
-                ReportClassification::Unavailable => ReportClassification::Unavailable,
-                ReportClassification::Invalid { reasons } => {
-                    ReportClassification::Invalid { reasons }
-                }
-                _ => ReportClassification::Invalid {
+                };
+                (
+                    classification,
+                    reason_code,
+                    Some(evidence),
+                    classified.report,
+                )
+            }
+            (Some(_entry), None) => (
+                ReportClassification::Invalid {
                     reasons: vec![reason],
                 },
-            };
-            (classification, reason_code, Some(evidence))
-        }
-        (Some(_entry), None) => (
-            ReportClassification::Invalid {
-                reasons: vec![reason],
-            },
-            None,
-            None,
-        ),
-        (None, _) if reason == "collection_incomplete" => {
-            (ReportClassification::Absent, None, None)
-        }
-        (None, _) => (
-            ReportClassification::Invalid {
-                reasons: vec![reason],
-            },
-            None,
-            None,
-        ),
-    };
+                None,
+                None,
+                None,
+            ),
+            (None, _) if reason == "collection_incomplete" => {
+                (ReportClassification::Absent, None, None, None)
+            }
+            (None, _) => (
+                ReportClassification::Invalid {
+                    reasons: vec![reason],
+                },
+                None,
+                None,
+                None,
+            ),
+        };
     let log_evidence = member_bytes("log", wire.budget.max_log_bytes)?.map(|(_, e)| e);
+    // The report's member claims persist only when its own verdict
+    // survived — this emit adopts the collection's closed `Invalid`
+    // reason over any success/negative/unproven claim, so the claims
+    // a refused report parsed are never durable (#772 review).
+    let (violated_ids, inconclusive_ids) = match (&classification, &parsed_report) {
+        (ReportClassification::Negative | ReportClassification::Unproven, Some(report)) => (
+            crate::report_v2::violated_ids_of(report),
+            crate::report_v2::inconclusive_ids_of(report),
+        ),
+        _ => (vec![], vec![]),
+    };
     emit_remote_report(
         store,
         config,
@@ -3583,6 +3864,8 @@ fn emit_terminal_collection_report(
         detail,
         report_evidence,
         log_evidence,
+        violated_ids,
+        inconclusive_ids,
         now_unix_seconds,
     )
 }
@@ -3626,6 +3909,7 @@ fn canonical_item_id(endpoint_id: &str) -> &str {
         "runtime.log" | "log" => "log",
         "handoff.json" | "handoff" => "handoff",
         "checkpoint.json" | "checkpoint" => "checkpoint",
+        "artifact.json" | "artifact" => "artifact",
         "objects.bundle" | "export-bundle" => "export-bundle",
         other => other,
     }

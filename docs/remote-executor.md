@@ -104,7 +104,12 @@ start mint defers to a later pass — the pending request or run row is
 untouched, and no `limit_exceeded` refusal is recorded. The deferral
 is recorded (`Deferral` on the deferred request's Execution; a
 `slot_busy` deferred marker for a waiting verification run), so the
-capacity surface can always explain the stall.
+capacity surface can always explain the stall. The deferral binds
+only a *first* start mint, though: a request that already carries its
+recorded start resends the same operation id and re-runs the
+endpoint's own admission — spending no new record — so it never
+defers on the probe; two pending peers holding each other's
+possibly-live residue would otherwise deadlock the slot.
 
 A possibly-live peer holds the slot for as long as it stays
 possibly-live: indefinite deferral is the intended fail-closed
@@ -126,10 +131,76 @@ never ran, since start intent commits before spawn. The coordinator
 likewise declines to attach the answer: the start operation stays
 unreceipted, the request stays pending, and — on bound-request
 dispatch — each later pass resends the recorded command until the
-slot admits it or some other verdict lands. A recorded start receipt
-is therefore final for that request by construction: the durable
-operation ledger admits exactly one `start` command per request, and
-an answered receipt replays byte-for-byte. That resend rule belongs
+slot admits it or some other verdict lands. Rows sealed before this
+rule can still carry the busy answer; a resend of such a command
+strips the stored receipt first, so the record reads unanswered
+through the re-admission window. Because rows replayed by a build
+predating the strip can already hide a spawn under the old refusal, a
+stored busy receipt is never proof for peers either — the slot probe
+reads it possibly-live until a fresh sealed verdict lands, and a
+pending start bound to a dead incarnation is disambiguated by
+reconcile resending the recorded command under the live session: a
+fresh `refused:incarnation_mismatch`/`known_not_started` — reachable
+only by a record that never passed `prepared` — settles the binding,
+while `started`/`unknown` and any refusal that cannot prove the start
+never ran fence it instead of settling on a resendable receipt. The
+same narrowing applies wherever a dead-incarnation pending start's
+sealed refusal is read — including one the ordinary replay loop just
+sealed: only the never-started verdict settles, and an ambiguous
+refusal such as `request_identity_mismatch` (durable stop intent
+answers before the process record is consulted) fences as
+`incarnation_changed`. The ambiguity itself is
+incarnation-independent: durable stop intent answers
+`request_identity_mismatch` before the process record is consulted
+under a live session too, so the coordinator classifies every sealed
+refusal outside the never-started whitelist
+(`incarnation_mismatch`, `input_invalid`, `capability_missing`,
+`configuration_mismatch`, `known_not_started`) as `UnknownStart` —
+possibly-live — under *every* session. Such a verdict never settles
+the binding and never resolves the writer as a launch refusal; the
+observe/stop drives own the question while the recorded incarnation
+lives, and the changed-incarnation fence answers it once it is dead.
+`conflicting_replay` reads possibly-live too — its own
+`LedgerConflict` class — since ledger disagreement never proves the
+writer never ran: the endpoint's replay fence makes the writer
+question unanswerable, so the binding holds its slot until the
+`conflicting_replay` fence lands.
+A settled pending start's request is then
+consumed by its dispatch pass as `request.placement_unavailable` —
+the verdict proves the recorded binding can never dispatch it again —
+while a fenced binding's pending request parks without dispatching:
+the named Attention owns the resolution. And because the consume pass
+runs before the reconcile drive, a pending request whose recorded
+binding's incarnation no longer answers — but which is neither fenced
+nor proven never-started yet — parks the same way: the driver answers
+the drift as a typed parking outcome rather than a fault that would
+abort the pass before reconcile could settle or fence the binding.
+
+Unreceipted-start residue whose request can never be re-driven —
+consumed without an Invocation, or orphaned from its request or
+placement row — is closed by the sweep rather than left holding the
+endpoint slot: under the live incarnation the stop drive mints
+`request_stop`, and a `prepared` endpoint record plus that durable
+stop intent is honest never-started proof — start intent commits
+before spawn, so no writer can exist — which the endpoint answers as
+`stopped` with a `never_started`-manner proof; the binding then
+settles and the slot frees. A possibly-live orphan the drive can
+never reach fences `unanswerable` instead of being skipped, since
+the slot probe reads it as a same-endpoint candidate either way —
+and a `conflicting_replay` residue keeps its own fence class, since
+ledger disagreement is not a never-started proof. The close runs the
+driven path's semantics on the durable record alone: a bound stop
+proof is adopted, a sealed never-started verdict reports
+`LaunchRefused` to an unresolved Invocation, a durable fence is
+re-reported rather than settled over, and one orphan's ledger
+corruption fences `record_corrupt` or defers instead of aborting the
+sweep.
+
+A *sealed* start receipt is therefore final for that request by
+construction: the durable operation ledger admits exactly one `start`
+command per request, and a non-transient answer replays byte-for-byte
+— the transient `limit_exceeded` answer is the strip-and-resend case
+above, never such a receipt. That resend rule belongs
 to bound-request dispatch — the remote-verification drive instead
 re-mints its `start` under a fresh ordinal on each pass
 (`mint_and_issue` in `crates/workloop-exec/src/remote_verify.rs`), so
@@ -272,7 +343,7 @@ every conforming transport must provide the same semantics.
 | `observe` | poll remote state | Returns remote process evidence, bounded progress, and receipt identities for the recorded Invocation. Silence is `unknown`, not `dead`; reconciliation after reboot reports both the bound and responding incarnation |
 | `request_stop` | stop one Invocation | Persisted remote stop intent, bounded SIGTERM/grace/SIGKILL escalation, inspected remote stop proof covering the descendant snapshot and the executor incarnation. A closed session or expired heartbeat is never stop evidence |
 | `collect` | retrieve outputs | Bounded, digest-verified retrieval of the report, retained log, and — for producing roles — the produced object closure through quarantine, with base-ancestry and exact-commit checks before coordinator import |
-| `acknowledge` | confirm durable receipt | The executor retains remote WIP/output until the acknowledgement command is durable. If that command never arrives, it retains the bodies. If the command commits but its response is lost, it may clean up under retention policy and replays its durable tombstone without recollection |
+| `acknowledge` | confirm durable receipt | Remote WIP/output leaves through two bounded exits: acknowledgement-driven cleanup, for which the executor retains it until the acknowledgement command is durable and commits its tombstone before removal; or bounded retention (#667) — past the collection record's own timestamp plus the endpoint's retention bound, the deadline sweep reclaims the staged bodies without a tombstone, and a late acknowledgement still commits its durable tombstone and answers `acknowledged`. If the command commits but its response is lost, it may clean up under retention policy and replays its durable tombstone without recollection |
 
 ### 4.1 Input and artifact transfer
 
@@ -321,11 +392,18 @@ every conforming transport must provide the same semantics.
   idempotent and produces no duplicate artifacts; acknowledgement of
   an Invocation whose collection never completed is refused rather
   than recorded.
-- The executor durably records an acknowledgement before it removes any
-  remote body. If the acknowledgement command never arrives, the executor
-  retains the body. If the acknowledgement commits but its response is lost,
-  the executor may clean up under retention policy and replays the stored
-  acknowledgement tombstone without requiring recollection.
+- Remote bodies leave only through two bounded exits, both durable on the
+  endpoint's own records: acknowledgement-driven cleanup, for which the
+  executor durably records the acknowledgement tombstone before it removes
+  any remote body; or bounded retention when the acknowledgement command
+  never arrives (#667) — past the collection record's `collected_at` plus
+  the retention bound on the endpoint's own clock, the deadline sweep
+  reclaims the staged bodies without fabricating a tombstone, the request
+  record stays `collected`, and a late acknowledgement still commits its
+  durable tombstone and answers `acknowledged`. If the acknowledgement
+  commits but its response is lost, the executor may clean up under
+  retention policy and replays the stored acknowledgement tombstone
+  without requiring recollection.
 - Coordinator-side availability states are unchanged: a remote body
   that cannot be collected within the artifact-recovery bound resolves
   to `unavailable`/`absent` evidence with its reason — never to a

@@ -6,21 +6,25 @@
 //! supervisor spawned.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
+use workloop_core::identity::{ActorRole, HostCapability, RoleBinding};
 use workloop_core::observation::{
     ArtifactFact, DeliveryId, DeliveryScope, Observation, ObservationFact, ProcessStateFact,
 };
 use workloop_core::placement::PlacementTarget;
 use workloop_core::ports::{
-    ProbeOutcome, ProcessControlPort, ProcessEvidence, ProcessMatch, SignalOutcome, SpawnError,
-    StopReceipt, WorkerEnv,
+    CapabilityGrant, CapabilityRead, CapabilitySupport, ProbeOutcome, ProbePort,
+    ProcessControlPort, ProcessEvidence, ProcessMatch, SignalOutcome, SpawnError, StopReceipt,
+    WorkerEnv,
 };
 use workloop_core::store::{Effect, Store, StoreError, TxView};
 use workloop_core::worker::{
@@ -44,8 +48,10 @@ use crate::spawn_retry::spawn_with_retry;
 /// The window only has to outlast the fork-exec visibility gap between
 /// `spawn` returning `Unknown` and the child appearing in the process
 /// table; it is deliberately generous because a false absence is the
-/// one outcome that could admit a second writer.
-const UNIDENTIFIED_LAUNCH_ABSENT_SECONDS: i64 = 30;
+/// one outcome that could admit a second writer. The endpoint's
+/// dead-incarnation sweep mirrors the same bound before proving its
+/// `swept` absence (#758) — this constant is the single source.
+pub const UNIDENTIFIED_LAUNCH_ABSENT_SECONDS: i64 = 30;
 
 /// Consecutive incomplete absence scans an unidentified launch
 /// tolerates before the unprovable absence is surfaced to the
@@ -616,6 +622,98 @@ pub(crate) fn signal_probe_bound(pid: i32, recorded_lstart: &str) -> ProbeSignal
     plan
 }
 
+/// How much of a probe's stderr the diagnostic capture retains
+/// (#580). stderr is worker-controlled detail for a refused launch —
+/// never part of the declared stdout payload — so the capture keeps a
+/// fixed prefix and drains the rest.
+const PROBE_STDERR_KEEP: usize = 4096;
+
+/// How long the drain may still be catching up after the leader
+/// exited before the capture is reported clipped — a straggler
+/// holding the stderr pipe open must not stall the outcome behind
+/// the leader's proven exit.
+const PROBE_STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the bound-elapsed arm may wait for the waiter thread to
+/// reap the signalled leader before reporting `Bounded` — the
+/// outcome promises the leader reaped, so the call can outlive
+/// `timeout` by at most this teardown grace, once, never per
+/// attempt (#580).
+const PROBE_BOUND_REAP_GRACE: Duration = Duration::from_secs(2);
+
+/// The drain's poll tick: short enough that an abandoned drain
+/// thread exits promptly, long enough that an idle probe's stream
+/// does not busy-loop.
+const PROBE_DRAIN_TICK_MS: i32 = 100;
+
+/// How long the exited arm may wait for an abandoned drain to report
+/// the stderr prefix it already retained — the drain observes
+/// `abandon` within one poll tick, so a few ticks of slack collects
+/// the captured evidence rather than discarding it. This is
+/// post-signal teardown slack, like `PROBE_BOUND_REAP_GRACE`: it
+/// never extends the probe's own running time (#580).
+const PROBE_STDERR_DRAIN_SETTLE: Duration = Duration::from_millis(500);
+
+/// Drain a probe's stderr to EOF, retaining the first
+/// `PROBE_STDERR_KEEP` bytes — past the cap bytes are discarded, so a
+/// verbose probe can neither grow memory nor block on a full pipe.
+/// Each read is polled on a tick so `abandon` is observed even while
+/// no bytes arrive: a straggler that escaped the group (`setsid`)
+/// holding the pipe open past the drain grace must not pin this
+/// thread for its lifetime (#580). Returns `(retained, truncated)`:
+/// `truncated` marks a clipped prefix, a read failure, an abandoned
+/// drain, or any other incomplete capture — an incomplete capture is
+/// never reported as a clean empty stream.
+fn drain_probe_stderr<R: Read + AsRawFd>(mut reader: R, abandon: &AtomicBool) -> (Vec<u8>, bool) {
+    let fd = reader.as_raw_fd();
+    let mut retained = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        if abandon.load(Ordering::Relaxed) {
+            truncated = true;
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` names the probe's pipe read end, which
+        // `reader` owns for the whole call; polling it does not
+        // mutate it.
+        let ready = unsafe { libc::poll(&mut pfd, 1, PROBE_DRAIN_TICK_MS) };
+        if ready == 0 {
+            continue; // idle tick — re-check the abandon flag
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue; // a signal landing mid-poll is not stream end
+            }
+            truncated = true;
+            break;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = PROBE_STDERR_KEEP.saturating_sub(retained.len());
+                let take = room.min(n);
+                retained.extend_from_slice(&buf[..take]);
+                if n > take {
+                    truncated = true;
+                }
+            }
+            // A signal landing mid-read is not stream end.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    (retained, truncated)
+}
+
 impl PosixProcessControl {
     /// Capture a reuse-resistant identity for an existing process —
     /// the caller's own pid when claiming the run lease. Returns an
@@ -1111,13 +1209,14 @@ impl ProcessControlPort for PosixProcessControl {
         };
         // Same containment as `spawn`: own process group so a bound can
         // reach the whole tree the leader did not let escape. stderr is
-        // dropped — only the declared stdout payload is evidence.
+        // captured bounded — diagnostic detail for a refused launch,
+        // never part of the declared stdout payload (#580).
         let mut cmd = Command::new(program);
         cmd.args(&argv[1..])
             .current_dir(cwd)
             .process_group(0)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         apply_worker_env(&mut cmd, env);
         // The bound is anchored before the spawn so a retried
         // `ETXTBSY` spends the probe's own budget, never extends it.
@@ -1146,15 +1245,62 @@ impl ProcessControlPort for PosixProcessControl {
                 });
             }
         };
+        // The stderr drain runs beside the waiter: it keeps reading to
+        // EOF past the retention cap, so a probe that writes more than
+        // we keep can neither grow memory nor stall on a full pipe.
+        // `abandon_stderr` releases it on every path that stops caring
+        // — a straggler that escaped the group (`setsid`) would
+        // otherwise pin the thread on its still-open write end for
+        // its whole lifetime.
+        let abandon_stderr = Arc::new(AtomicBool::new(false));
+        let stderr_pipe = child.stderr.take().expect("stderr was piped");
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        {
+            let abandon = abandon_stderr.clone();
+            std::thread::spawn(move || {
+                let _ = stderr_tx.send(drain_probe_stderr(stderr_pipe, &abandon));
+            });
+        }
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(child.wait_with_output());
         });
         match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Ok(output)) => Ok(ProbeOutcome::Exited {
-                stdout: output.stdout,
-                success: output.status.success(),
-            }),
+            Ok(Ok(output)) => {
+                // The leader exited — its own stderr is flushed, but a
+                // straggler can still hold the pipe. The drain wait is
+                // capped by the probe's own deadline rather than the
+                // full grace: a straggler holding the pipe past the
+                // bound can never push the return past `timeout`. Past
+                // the wait the capture is reported clipped, never as a
+                // clean empty stream — the group is signalled so a
+                // same-group straggler cannot keep writing, and the
+                // drain is abandoned so a group-escaped (`setsid`)
+                // straggler cannot pin the drain thread and its fd
+                // either. The abandoned drain reports the prefix it
+                // already retained within one poll tick — that
+                // evidence is collected under a bounded settle rather
+                // than discarded as a bare clipped marker (#580).
+                let drain_budget = PROBE_STDERR_DRAIN_GRACE
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                let (stderr, stderr_truncated) = match stderr_rx.recv_timeout(drain_budget) {
+                    Ok(report) => report,
+                    Err(_) => {
+                        signal_probe_bound(pid, &started_at);
+                        abandon_stderr.store(true, Ordering::Relaxed);
+                        stderr_rx
+                            .recv_timeout(PROBE_STDERR_DRAIN_SETTLE)
+                            .unwrap_or((Vec::new(), true))
+                    }
+                };
+                Ok(ProbeOutcome::Exited {
+                    stdout: output.stdout,
+                    success: output.status.success(),
+                    exit_code: output.status.code(),
+                    stderr,
+                    stderr_truncated,
+                })
+            }
             Ok(Err(e)) => {
                 // The wait itself failed and the child's fate is
                 // unknown — the bound still applies: signal whatever of
@@ -1163,6 +1309,7 @@ impl ProcessControlPort for PosixProcessControl {
                 // outlive the bound on a wait-channel error either.
                 signal_probe_bound(pid, &started_at);
                 let _ = self.reap(pid);
+                abandon_stderr.store(true, Ordering::Relaxed);
                 Err(SpawnError::Unknown {
                     reason: format!("wait {program}: {e}"),
                     pgid: Some(pid),
@@ -1181,7 +1328,8 @@ impl ProcessControlPort for PosixProcessControl {
                 // leader were stopped, so an unsignalled wedged probe
                 // reports unknown fate instead.
                 let plan = signal_probe_bound(pid, &started_at);
-                let _ = receiver.recv_timeout(Duration::from_secs(2));
+                let _ = receiver.recv_timeout(PROBE_BOUND_REAP_GRACE);
+                abandon_stderr.store(true, Ordering::Relaxed);
                 match plan {
                     ProbeSignalPlan::Nothing => Err(SpawnError::Unknown {
                         reason: format!(
@@ -1315,6 +1463,25 @@ pub struct Supervisor<P: ProcessControlPort> {
     /// `request.placement_unavailable`, the bound verdict, rather than
     /// ever taking the local launch path.
     pub remote_dispatch: Option<std::sync::Arc<dyn crate::remote_dispatch::RemoteDispatch>>,
+    /// The reviewer-identity permission probe a Review-role request
+    /// runs before its Invocation exists (#321): the dedicated
+    /// reviewer credential must authenticate as the Work's bound
+    /// reviewer actor and hold every grant the review lane needs on
+    /// the bound repository, or the request refuses
+    /// `reviewer_permission_unavailable` and never launches. `None`
+    /// cannot prove the set — the gate fails closed.
+    pub reviewer_probe: Option<Mutex<Box<dyn ProbePort + Send>>>,
+    /// The deployment's configured `capabilities_required.review`
+    /// floor (#321): the launch gate checks this set on top of the
+    /// review lane's structural minimum — a deployment extends its
+    /// requirement, never weakens it.
+    pub review_capability_floor: std::collections::BTreeSet<HostCapability>,
+    /// The `capabilities_required.discussion` counterpart (#321): a
+    /// Work whose dedicated reviewer identity is bound under the
+    /// discussion role proves the same structural minimum composed
+    /// with this floor — the bound identity is what the review
+    /// lane's discussion effects publish under.
+    pub discussion_capability_floor: std::collections::BTreeSet<HostCapability>,
     /// Installation-owned roots a contained launch masks with a fresh
     /// tmpfs when a fixed system bind would otherwise expose them —
     /// the state root holding the store and the workspace root
@@ -1330,6 +1497,20 @@ pub struct Supervisor<P: ProcessControlPort> {
     /// Invocation resolves.
     incomplete_scans: Mutex<HashMap<String, u32>>,
 }
+
+// The structural permission floor a Review-role launch must prove
+// on the bound repository before its Invocation exists (#321) is
+// `workloop_core::identity::REVIEW_LANE_STRUCTURAL_FLOOR` — the
+// single source `check --probe` composes its question set from
+// (#837; the probe adds both configured floors, which equals this
+// launch gate's union for a review/discussion role the record keys).
+// `inline_comment` is deliberately absent from it: `post_inline_comment`
+// has no `HostAction` variant (host-conformance HC-OPT-04), so no
+// adapter can implement it and no lane effect can mint it — asking
+// for it would refuse every launch on every adapter, fixture
+// included. A deployment that needs it names it in
+// `capabilities_required` and gets the same honest refusal until
+// the operation exists.
 
 impl<P: ProcessControlPort> Supervisor<P> {
     pub fn new(
@@ -1350,6 +1531,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
             runtime_boundary: None,
             body_store: None,
             remote_dispatch: None,
+            reviewer_probe: None,
+            review_capability_floor: std::collections::BTreeSet::new(),
+            discussion_capability_floor: std::collections::BTreeSet::new(),
             sandbox_mask_roots,
             locks: Mutex::new(HashMap::new()),
             incomplete_scans: Mutex::new(HashMap::new()),
@@ -1429,6 +1613,38 @@ impl<P: ProcessControlPort> Supervisor<P> {
         self
     }
 
+    /// Install the reviewer-identity permission probe a Review-role
+    /// launch runs before its Invocation exists (#321). With no probe
+    /// the gate fails closed: a Review request under a bound reviewer
+    /// identity cannot be proven permission-complete, so it refuses
+    /// `reviewer_permission_unavailable`.
+    pub fn with_reviewer_probe(mut self, probe: Box<dyn ProbePort + Send>) -> Self {
+        self.reviewer_probe = Some(Mutex::new(probe));
+        self
+    }
+
+    /// Install the deployment's configured review capability floor
+    /// (#321) — the `capabilities_required.review` list the launch
+    /// gate composes with the lane's structural minimum.
+    pub fn with_review_capability_floor(
+        mut self,
+        floor: std::collections::BTreeSet<HostCapability>,
+    ) -> Self {
+        self.review_capability_floor = floor;
+        self
+    }
+
+    /// Install the configured `capabilities_required.discussion`
+    /// floor (#321) — composed with the lane's structural minimum for
+    /// a Work whose bound reviewer identity is the discussion role.
+    pub fn with_discussion_capability_floor(
+        mut self,
+        floor: std::collections::BTreeSet<HostCapability>,
+    ) -> Self {
+        self.discussion_capability_floor = floor;
+        self
+    }
+
     fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
         self.locks
             .lock()
@@ -1472,11 +1688,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
             .join(format!("inv-{}", isolation::sanitize_key(invocation_id)))
     }
 
-    /// The disposable workspace snapshot an InvariantCheck Invocation
-    /// runs against — a full copy of the producing workspace taken at
-    /// consume time, so the check leg reads the produced state but can
-    /// never mutate it: its writes land in the copy, reclaimed with
-    /// the Invocation's lifecycle like the launch scratch. The
+    /// The disposable workspace snapshot a read-role Invocation —
+    /// InvariantCheck or Review — runs against. For the check it is a
+    /// clone of the produced commit; for the review, a clone of the
+    /// bound diff head carrying the bound diff base. The snapshot
+    /// reads produced state but can never mutate the producing
+    /// workspace: its writes land in the copy, reclaimed with the
+    /// Invocation's lifecycle like the launch scratch. The
     /// mount-level read-only bind the worker protocol specifies is the
     /// separate namespace slice; until it lands, the snapshot is the
     /// enforcement that keeps the producing workspace — and the
@@ -1531,12 +1749,17 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// Resolve the runtime boundary for one contained launch or probe.
     /// `Ok(None)` when no boundary is installed — the contained launch
     /// then binds no credential, provider config, or proxy (the
-    /// v1-compatible empty boundary). `Err` is a typed refusal
-    /// (`credential.*`, `provider_config.*`, `egress.*`) the caller
-    /// carries as a launch repair — never an ambient fallback.
-    fn boundary_grant(&self) -> Result<Option<BoundaryGrant>, String> {
+    /// v1-compatible empty boundary). `stage_credential` is false for
+    /// a caller that never mounts `/taisan/runtime-auth` — the grant
+    /// then skips writing the resolved secret to a staged file at all
+    /// while still resolving it for source masking and provider-config
+    /// validation (#580). `Err` is a typed refusal (`credential.*`,
+    /// `provider_config.*`, `egress.*`) the caller carries as a launch
+    /// repair — never an ambient fallback.
+    fn boundary_grant(&self, stage_credential: bool) -> Result<Option<BoundaryGrant>, String> {
         match &self.runtime_boundary {
-            Some(boundary) => boundary.ensure().map(Some),
+            Some(boundary) if stage_credential => boundary.ensure().map(Some),
+            Some(boundary) => boundary.ensure_without_staging().map(Some),
             None => Ok(None),
         }
     }
@@ -1546,8 +1769,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// runtime boundary becomes sandbox binds. The plan's boundary
     /// fields (`runtime_auth`, `provider_config`, `proxy_sock`) are
     /// filled from the grant here; a proxy grant also relay-wraps the
-    /// inner argv and exports `HTTPS_PROXY`. `Err` is a typed boundary
-    /// refusal; there is no unwrapped fallback.
+    /// inner argv and exports `HTTPS_PROXY`. `mount_runtime_auth`
+    /// keeps the resolved runtime credential out of describe probes —
+    /// a probe runs worker argv whose stderr now feeds a durable
+    /// refusal record, so a mounted credential would be a leak path;
+    /// the probe grant therefore never stages a credential file at
+    /// all (#580). Session launches always stage and mount it. `Err`
+    /// is a typed boundary refusal; there is no unwrapped fallback.
     fn contained_exec(
         &self,
         primitive: &Path,
@@ -1555,13 +1783,16 @@ impl<P: ProcessControlPort> Supervisor<P> {
         inner_argv: &[String],
         inner_cwd: &str,
         env: &WorkerEnv,
+        mount_runtime_auth: bool,
     ) -> Result<(Vec<String>, WorkerEnv), String> {
-        let grant = self.boundary_grant()?;
+        let grant = self.boundary_grant(mount_runtime_auth)?;
         let proxy_granted = grant
             .as_ref()
             .is_some_and(|grant| grant.proxy_sock.is_some());
         if let Some(grant) = &grant {
-            plan.runtime_auth = grant.credential_file.clone();
+            if mount_runtime_auth {
+                plan.runtime_auth = grant.credential_file.clone();
+            }
             plan.provider_config = grant.provider_config.clone();
             plan.proxy_sock = grant.proxy_sock.clone();
             if let Some(source) = &grant.credential_source {
@@ -1658,7 +1889,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 } else {
                     "/tmp"
                 };
-                self.contained_exec(primitive, plan, &inner_argv, inner_cwd, env)
+                self.contained_exec(primitive, plan, &inner_argv, inner_cwd, env, false)
             }
         }
     }
@@ -1751,6 +1982,142 @@ impl<P: ProcessControlPort> Supervisor<P> {
             snapshot_git(&dest, &["checkout", "--quiet", "-f", "--detach", produced])?;
         } else {
             copy_workspace_tree(&source, &dest)?;
+        }
+        Ok(dest)
+    }
+
+    /// The disposable workspace snapshot a v2 Review Invocation runs
+    /// against — the read-role counterpart of the check's snapshot,
+    /// cloned at the bound diff `head` and carrying the bound diff
+    /// `base` (#764). A review never mounts the shared `ws-<work>`
+    /// checkout: for an adopted Work nothing ever populates that tree
+    /// — mounting it handed the worker an empty directory where the
+    /// diff could resolve neither bound object and the review lane
+    /// parked on `unavailable` — and for a lane Work the reviewed
+    /// artifact is the committed produced state, not whatever
+    /// uncommitted residue the writer left. The object source is the
+    /// first trusted store carrying `head`: the installation-owned
+    /// durable handoff repository `ensure_adopted_custody` populates,
+    /// then the Work's configured source mirror, where an adopted
+    /// head lives before the handoff sweep exports it. The producing
+    /// workspace is never a fetch source — `ws-<work>` is
+    /// worker-writable, and the fetch-direction contract bounds
+    /// trusted snapshot sources to installation-owned stores and the
+    /// operator-configured mirror; a serving side would read the
+    /// source's repo-local config, which a worker controls inside its
+    /// own `.git`. The same trusted pair also supplies a `base`
+    /// unreachable from the head's history — a rebased change's fork
+    /// point the handoff repository already holds for an adopted Work
+    /// via `ensure_adopted_custody`, or the mirror under the raw-sha
+    /// fetch allowance `build_staging` already relies on. The snapshot fetches only the bound objects, never clones:
+    /// a local clone copies every advertised ref — and for the
+    /// installation-wide handoff repository every Work's export —
+    /// into the worker-visible `.git`, while a fetch-by-sha imports
+    /// just the bound head's closure; a fresh `.git` keeps the
+    /// worker-writable source's hooks, filters, and `core.worktree`
+    /// redirect off the supervisor side alike. Bound object ids are
+    /// proven `cat-file -t == commit` — the same type proof the
+    /// remote workspace builder requires — so a tree or blob bound in
+    /// the target refuses rather than launches. A launch whose bound
+    /// objects resolve nowhere refuses — it never mounts an empty
+    /// tree.
+    fn snapshot_review_workspace(
+        &self,
+        invocation: &Invocation,
+        base: &str,
+        head: &str,
+        mirror: Option<&Path>,
+    ) -> Result<PathBuf, ExecError> {
+        let dest = self.check_workspace(&invocation.id.0);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)?;
+        }
+        // A bound object id is proven a commit, never merely present:
+        // `checkout --detach` would catch a non-commit `head`, but
+        // `base` is only ever read by the worker's diff — a tree or
+        // blob bound there would launch against the wrong target
+        // unless the snapshot demands `cat-file -t == commit` exactly
+        // as the remote workspace builder does.
+        let is_commit = |repo: &Path, object: &str| {
+            crate::workspace::git(repo, &["cat-file", "-t", object])
+                .map(|kind| kind == "commit")
+                .unwrap_or(false)
+        };
+        // Trusted stores only: the durable handoff repository first —
+        // it already owns produced/head custody — then the
+        // operator-configured mirror. The worker-writable `ws-<work>`
+        // is never consulted: a fetched-from repository's serving
+        // side reads its repo-local config, and the worker controls
+        // every bit inside its own `.git`.
+        let trusted_source_for = |sha: &str| {
+            self.handoff
+                .as_ref()
+                .filter(|layout| is_commit(&layout.repository, sha))
+                .map(|layout| layout.repository.clone())
+                .or_else(|| {
+                    mirror
+                        .filter(|mirror| is_commit(mirror, sha))
+                        .map(Path::to_path_buf)
+                })
+        };
+        let Some(object_source) = trusted_source_for(head) else {
+            return Err(ExecError::Fault(
+                "review snapshot: no repository carries the bound head".into(),
+            ));
+        };
+        std::fs::create_dir_all(&dest)?;
+        let snapshot_git = |dir: &Path, args: &[&str]| {
+            crate::workspace::git(dir, args).map_err(|e| {
+                ExecError::Fault(format!("review snapshot git {}: {e}", args.join(" ")))
+            })
+        };
+        // The worker-visible `.git` carries only the bound objects'
+        // closure — a fetch-by-sha, never a clone, so no source ref
+        // (workspace branches, the handoff repository's other-Work
+        // exports, mirror branches) lands in the checkout.
+        snapshot_git(&dest, &["init", "--quiet"])?;
+        snapshot_git(
+            &dest,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                object_source.to_string_lossy().as_ref(),
+                &format!("+{head}"),
+            ],
+        )?;
+        snapshot_git(&dest, &["checkout", "--quiet", "-f", "--detach", head])?;
+        if !is_commit(&dest, base) {
+            // The bound fork point may be unreachable from the head's
+            // history; import the raw object from the first trusted
+            // store carrying it — the handoff repository holds the
+            // fork point `ensure_adopted_custody` imported for an
+            // adopted Work, the mirror is the store `build_staging`
+            // already fetches raw objects from under the same
+            // upload-pack allowance — never the worker-writable
+            // workspace.
+            let Some(base_source) = trusted_source_for(base) else {
+                return Err(ExecError::Fault(
+                    "review snapshot: no repository carries the bound base".into(),
+                ));
+            };
+            snapshot_git(
+                &dest,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                    base_source.to_string_lossy().as_ref(),
+                    &format!("+{base}"),
+                ],
+            )?;
+            if !is_commit(&dest, base) {
+                return Err(ExecError::Fault(
+                    "review snapshot: no repository carries the bound base".into(),
+                ));
+            }
         }
         Ok(dest)
     }
@@ -2004,11 +2371,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // sandbox wherever a covered bind carries it unless the mount
         // plans shadow it — the same source `contained_exec` masks for
         // launches. Resolved once per pass (only when a verification
-        // sandbox is configured); a boundary refusal fails the
-        // verification closed — recorded `Inconclusive` — rather than
-        // masking nothing.
+        // sandbox is configured); this path only reads the source, so
+        // the grant is non-staging — a consumerless `runtime-auth.*`
+        // copy would be secret material written for nothing (#580).
+        // A boundary refusal fails the verification closed — recorded
+        // `Inconclusive` — rather than masking nothing.
         let credential_source = if layout.verification.is_some() {
-            self.boundary_grant()
+            self.boundary_grant(false)
                 .map(|grant| grant.and_then(|grant| grant.credential_source))
         } else {
             Ok(None)
@@ -2789,6 +3158,142 @@ impl<P: ProcessControlPort> Supervisor<P> {
         Ok(())
     }
 
+    /// The pre-launch reviewer permission probe (#321): a Review
+    /// request launches only after every dedicated reviewer identity
+    /// its Work binds — the frozen `review` and `discussion` actors
+    /// and credential slots recorded at acceptance — proves every
+    /// required capability supported and granted on the bound
+    /// repository. Both roles are the review lane's dedicated
+    /// identities: a Work whose reviewer identity is bound under
+    /// `discussion` alone, or that carries both roles on separate
+    /// credential slots, launches nothing until that identity's own
+    /// binding is proven. Any shortfall refuses the request
+    /// `reviewer_permission_unavailable`, naming the first
+    /// unconfirmed permission; the Execution pauses for an operator
+    /// decision and no Invocation ever exists.
+    ///
+    /// A Work carrying no reviewer binding skips the gate: with no
+    /// dedicated identity recorded there is nothing to prove, and the
+    /// effects that binding would have authorized fail closed at
+    /// mint. Every other shortfall — no probe wired, an unresolvable
+    /// credential slot, a credential authenticating as a foreign
+    /// identity, a failed permission read, an unconfirmed or denied
+    /// grant — refuses closed. A request whose Execution is not
+    /// `Ready` skips the gate entirely — a non-launchable Execution
+    /// spends no probe and earns no refusal record.
+    fn reviewer_preflight(
+        &self,
+        store: &impl Store,
+        request: &InvocationRequest,
+    ) -> Result<Option<DispatchRefusal>, StoreError> {
+        // The Execution-state gate precedes every spend, exactly as
+        // the v1 probe gate and `start_v2`'s check below it: a
+        // request whose Execution is not `Ready` can never launch, so
+        // the preflight spends no live credential resolution or
+        // remote capability read on it — and a refusal committed here
+        // would land on `DispatchRefused` ingest that only acts on a
+        // `Ready` Execution.
+        let launchable = store
+            .transact(|tx| tx.execution(&request.execution_id))?
+            .is_some_and(|e| e.state == ExecutionState::Ready);
+        if !launchable {
+            return Ok(None);
+        }
+        let unavailable = |capability: &str| {
+            Some(DispatchRefusal::ReviewerPermissionUnavailable {
+                capability: capability.to_string(),
+            })
+        };
+        let work = store.transact(|tx| tx.work(&request.work_id))?;
+        let Some(work) = work else {
+            // A request whose Work is absent is an integrity fault the
+            // request-integrity refusals report — the probe has
+            // nothing to ask.
+            return Ok(None);
+        };
+        // The review lane binds dedicated identities under both the
+        // `review` and `discussion` roles — the publish path and the
+        // `reviewer_actor_mismatch` class treat them alike. Every
+        // bound one must prove itself; an unproven bound identity is
+        // never a skipped question.
+        let reviewers: Vec<&RoleBinding> = work
+            .binding
+            .actors
+            .iter()
+            .filter(|binding| matches!(binding.role, ActorRole::Review | ActorRole::Discussion))
+            .collect();
+        if reviewers.is_empty() {
+            return Ok(None);
+        }
+        // The question set is the lane's structural floor composed
+        // with the deployment's configured `capabilities_required
+        // .<role>` floor for the binding under test — a deployment
+        // extends its requirement, never weakens what the lane's
+        // effects need.
+        let question_set = |role: ActorRole| -> Vec<String> {
+            let mut required: Vec<String> = workloop_core::identity::REVIEW_LANE_STRUCTURAL_FLOOR
+                .iter()
+                .map(|capability| capability.name().to_string())
+                .collect();
+            let floor = match role {
+                ActorRole::Review => &self.review_capability_floor,
+                ActorRole::Discussion => &self.discussion_capability_floor,
+                ActorRole::Publication => {
+                    unreachable!("the review-lane filter admits no publication binding")
+                }
+            };
+            for capability in floor {
+                let name = capability.name().to_string();
+                if !required.contains(&name) {
+                    required.push(name);
+                }
+            }
+            required
+        };
+        let Some(probe) = &self.reviewer_probe else {
+            // No probe is wired — the reviewer identity's permissions
+            // cannot be proven, and unproven never launches.
+            return Ok(unavailable(&question_set(reviewers[0].role)[0]));
+        };
+        for reviewer in reviewers {
+            let required = question_set(reviewer.role);
+            // The read pins exactly what the publish path resolves:
+            // the bound role, its recorded actor, its own credential
+            // slot, and the Work's bound repository.
+            let observation = probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .read_capabilities(&CapabilityRead {
+                    role: reviewer.role.name().to_string(),
+                    actor: reviewer.actor.actor.as_str().to_string(),
+                    host_instance: work.binding.repository.host.as_str().to_string(),
+                    repository: work.binding.repository.repository.as_str().to_string(),
+                    credential_ref: Some(reviewer.credential_ref.as_str().to_string()),
+                    capabilities: required.clone(),
+                });
+            let statuses = match observation {
+                Ok(observation) => observation.statuses,
+                Err(_) => return Ok(unavailable(&required[0])),
+            };
+            for capability in &required {
+                // A capability the probe did not answer, or answered as
+                // unsupported/unknown/denied, is unconfirmed — never an
+                // empty pass.
+                let confirmed = statuses
+                    .iter()
+                    .find(|status| status.capability == *capability)
+                    .is_some_and(|status| {
+                        status.support == CapabilitySupport::Supported
+                            && status.grant == CapabilityGrant::Allowed
+                    });
+                if !confirmed {
+                    return Ok(unavailable(capability));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn reconcile_or_start(
         &self,
         store: &impl Store,
@@ -2857,6 +3362,28 @@ impl<P: ProcessControlPort> Supervisor<P> {
             return Ok(());
         }
 
+        // The reviewer permission preflight (#321): a Review launch
+        // starts only when the Work's dedicated reviewer identity
+        // provably holds every grant the review lane needs on the
+        // bound repository — proven before the Invocation exists, so
+        // a shortfall refuses the request rather than surfacing as a
+        // denied publish downstream. Remote-placed requests left
+        // through `dispatch_remote` above run the same gate inside
+        // that path — the credential that publishes review effects
+        // resolves coordinator-side no matter where the worker runs.
+        if request.role == InvocationRole::Review
+            && let Some(refusal) = self.reviewer_preflight(store, request)?
+        {
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                refusal,
+                now_unix_seconds,
+            );
+        }
+
         // The v2 consume path materializes the immutable request body
         // from durable state before any Invocation exists; a request
         // already consumed above replays its recorded Invocation
@@ -2919,8 +3446,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // The probe gets the same containment the launch
                     // will: the workspace bound read-only, the
                     // generated gitconfig, no writable surfaces — and
-                    // the same runtime boundary. A boundary refusal is
-                    // a configuration repair like a refused gate.
+                    // the same runtime boundary minus the session
+                    // credential, which a probe never mounts (#580).
+                    // A boundary refusal is a configuration repair
+                    // like a refused gate.
                     match self.contained_probe(
                         gate,
                         &probe_argv,
@@ -3200,6 +3729,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &inner_argv,
                     "/workspace",
                     &launch_env_base,
+                    true,
                 ) {
                     Ok(contained) => contained,
                     Err(reason) => {
@@ -3355,6 +3885,127 @@ impl<P: ProcessControlPort> Supervisor<P> {
             return Ok(());
         }
 
+        // A fenced binding is parked on reconcile's named Attention:
+        // the pending dispatch mints nothing under it and must not
+        // fault on it either — the recorded-start incarnation gate
+        // would abort the whole consume pass for every later request.
+        // Lifting the fence re-arms the request (#756).
+        if store
+            .transact(|tx| tx.executor_reconcile(&request.request_id))?
+            .is_some_and(|cursor| cursor.fenced_class.is_some())
+        {
+            return Ok(());
+        }
+
+        // A recorded start the endpoint already answered with a
+        // never-started verdict can never run under the recorded
+        // binding again — and where the bound incarnation is dead the
+        // recorded-start gate refuses the mismatched session with a
+        // fault that would stall the consume pass. The sealed verdict
+        // makes the refusal durable: consume the request as the
+        // placement refusal it is (#756).
+        let recorded_ops =
+            store.transact(|tx| tx.executor_operations_for_request(&request.request_id))?;
+        if crate::remote_reconcile::start_verdict_proves_never_started(&recorded_ops) {
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                DispatchRefusal::PlacementUnavailable {
+                    detail: "the recorded start's sealed verdict proves the \
+                             writer never ran; the binding's recorded incarnation \
+                             can never dispatch it again"
+                        .into(),
+                },
+                now_unix_seconds,
+            );
+        }
+
+        // The same terminal for a start the resend could not prove
+        // never-started: the endpoint's `unknown`/`started` verdict
+        // spent the one start slot the request admits, and the bound
+        // `stopped` proof reconcile's probe then adopted is durable
+        // evidence the writer is gone (#758). The recorded binding
+        // can never dispatch the request again — without this gate
+        // the drift park repeats forever on a settled binding. Only
+        // the adopted proof admits the consume: a sealed `unknown`
+        // verdict alone is still possibly-live, and a binding with
+        // no recorded start belongs to dispatch.
+        let has_recorded_start = recorded_ops
+            .iter()
+            .any(|o| o.operation_kind == workloop_core::executor::OperationKind::Start);
+        let adopted_terminal = if has_recorded_start {
+            store
+                .transact(|tx| tx.executor_binding(&request.request_id))?
+                .and_then(|b| b.fields().ok())
+                .and_then(|f| {
+                    crate::remote_reconcile::terminal_receipt(
+                        &recorded_ops,
+                        &f.bound_incarnation_id,
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some(terminal) = adopted_terminal {
+            // The detail names the adopted manner's terminal class:
+            // a `never_started` proof reports the start never ran,
+            // while `swept`/`exit`/`signaled` prove the writer gone
+            // without proving it never ran.
+            let manner = terminal
+                .result
+                .get("proof")
+                .and_then(|p| p.get("manner"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown");
+            let detail = if manner == "never_started" {
+                "the endpoint's bound `never_started` proof proves the recorded start \
+                 never ran — and the binding's recorded incarnation can never dispatch \
+                 it again"
+                    .to_string()
+            } else {
+                format!(
+                    "the endpoint's bound `{manner}` proof proves the writer gone \
+                     — the recorded start may have run — and the binding's recorded \
+                     incarnation can never dispatch it again"
+                )
+            };
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                DispatchRefusal::PlacementUnavailable { detail },
+                now_unix_seconds,
+            );
+        }
+
+        // The reviewer permission preflight applies to remote launches
+        // the same as local ones (#321): the reviewer credential that
+        // publishes review effects resolves coordinator-side, so the
+        // coordinator's probe proves the grant set before the remote
+        // dispatch records anything. A request whose `start` op is
+        // already recorded is past that boundary — the gate proved (or
+        // a pass predating the gate committed) on the dispatch that
+        // recorded it, and what remains is replay/reconcile work:
+        // re-probing spends nothing useful, and a probe failure must
+        // never consume the request or pause its Execution while a
+        // possibly-live remote writer holds the binding.
+        if request.role == InvocationRole::Review
+            && !has_recorded_start
+            && let Some(refusal) = self.reviewer_preflight(store, request)?
+        {
+            let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
+            return self.refuse_dispatch(
+                store,
+                request,
+                &invocation_id.0,
+                refusal,
+                now_unix_seconds,
+            );
+        }
+
         let invocation_id = InvocationId(store.transact(|tx| tx.alloc_id("inv"))?);
         let unavailable = |detail: String| DispatchRefusal::PlacementUnavailable { detail };
         let endpoint = request.placement.as_ref().and_then(|p| p.endpoint.as_ref());
@@ -3391,12 +4042,20 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // pass — the request simply stays `ready` — while racing the
         // start would spend the one start record a request admits
         // (`executor_operations` uniqueness) on a busy answer the
-        // reconcile pass must then re-drive.
-        if crate::remote_reconcile::remote_slot_busy(
-            store,
-            &_endpoint.endpoint_id,
-            &request.request_id,
-        )? {
+        // reconcile pass must then re-drive. A request that already
+        // carries its recorded start spends nothing by resending —
+        // the same operation id replays and re-runs admission — so it
+        // must not defer: two pending peers that each read the other's
+        // stored transient answer as possibly-live would otherwise
+        // wait on one another forever, and the wire's fresh verdict is
+        // the only thing that clears the probe (#756 review).
+        if !has_recorded_start
+            && crate::remote_reconcile::remote_slot_busy(
+                store,
+                &_endpoint.endpoint_id,
+                &request.request_id,
+            )?
+        {
             // The stall must be explicable on the capacity surface:
             // the same `Deferral` row local admission records for
             // `capacity_exhausted` — cleared the pass the dispatch
@@ -3567,6 +4226,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 })?;
                 Ok(())
             }
+            // The recorded binding's incarnation is dead and the
+            // driver sent nothing — whether the recorded start ran is
+            // reconcile's question (#756). Park the request pending
+            // exactly like a fenced one: the consume pass continues to
+            // the requests queued behind, and the reconcile drive that
+            // runs later in the same pass resends under the live
+            // session and settles or fences the binding.
+            Err(crate::remote_dispatch::RemoteDispatchError::IncarnationDrift { .. }) => Ok(()),
             Err(crate::remote_dispatch::RemoteDispatchError::Fault(detail)) => {
                 Err(ExecError::Fault(detail))
             }
@@ -3727,8 +4394,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         // launch will: the workspace bound read-only
                         // when it exists, the generated gitconfig, and
                         // no writable surfaces — `describe` answers
-                        // inside the boundary it declares for, runtime
-                        // credential and egress profile included.
+                        // inside the boundary it declares for, egress
+                        // profile included but the session credential
+                        // excluded: a probe never mounts
+                        // `/taisan/runtime-auth` (#580).
                         let probe_workspace = self.workspace_of(&request.work_id);
                         let selected = match self.contained_probe(
                             gate,
@@ -3869,10 +4538,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // Writer roles launch inside the exact prepared workspace —
         // `workspace::prepare` re-validates the durable body, the
         // pins, the reservations, and the predecessor against live git
-        // state and refuses rather than approximating. Read roles keep
-        // their existing launch trees: the check's per-Invocation
-        // snapshot and the review's managed workspace (mount-level
-        // read-only enforcement is the containment slice).
+        // state and refuses rather than approximating. Read roles
+        // launch inside their own per-Invocation snapshots — the
+        // check's clone of the produced commit and the review's clone
+        // of the bound diff target — never the shared `ws-<work>`
+        // checkout (mount-level read-only enforcement is the
+        // containment slice).
         let workspace = match request.role {
             InvocationRole::Coding | InvocationRole::Fix => {
                 let work = store.transact(|tx| tx.work(&work_id))?.ok_or_else(|| {
@@ -3931,7 +4602,39 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     }
                 }
             }
-            InvocationRole::Review => self.workspace_of(&work_id),
+            InvocationRole::Review => {
+                // The review diffs the wire target — cloned at
+                // `target.head`, carrying `target.base` — inside its
+                // own per-Invocation snapshot, never the shared
+                // `ws-<work>` checkout an adopted Work never populates
+                // (#764). A role/task mismatch is impossible, the
+                // builder proved the wire before consume.
+                let (base, head) = match &wire.task {
+                    workloop_core::worker_v2::TaskBody::CodeReview { target, .. } => {
+                        (target.base.as_str(), target.head.as_str())
+                    }
+                    _ => unreachable!("code review request carries a different task"),
+                };
+                let work = store.transact(|tx| tx.work(&work_id))?.ok_or_else(|| {
+                    ExecError::Fault(format!("request {} names no work", request.request_id))
+                })?;
+                let mirror = dispatch
+                    .source_for(&work.binding.repository)
+                    .map(|source| source.path.clone());
+                match self.snapshot_review_workspace(&invocation, base, head, mirror.as_deref()) {
+                    Ok(path) => path,
+                    Err(why) => {
+                        self.refuse_launch(
+                            store,
+                            request,
+                            &invocation,
+                            format!("review workspace snapshot failed: {why}"),
+                            now_unix_seconds,
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
         };
         std::fs::create_dir_all(&workspace)?;
 
@@ -4021,6 +4724,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &inner_argv,
                     "/workspace",
                     &launch_env_base,
+                    true,
                 ) {
                     Ok(contained) => contained,
                     Err(reason) => {
@@ -4063,8 +4767,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
             // writer workspace must go together with its `.prepare`
             // receipt — the tree is pinned to this consumed request's
             // head, and a re-bindable receipt that outlives the launch
-            // would let a retry adopt a stale tree sight-unseen — while
-            // a read role's workspace is never released.
+            // would let a retry adopt a stale tree sight-unseen — and
+            // a read role's per-Invocation snapshot is this launch's
+            // own scratch, released without touching the shared
+            // `ws-<work>` checkout.
             let reason = if deadline_ok {
                 "execution left Ready during launch preparation"
             } else {
@@ -4127,8 +4833,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
             Err(SpawnError::Refused { reason }) => {
                 // No process exists; the workspace a writer role
                 // prepared must not wedge a retry on 'receipt belongs
-                // to another request', and a read role's workspace is
-                // never released.
+                // to another request', and a read role's per-Invocation
+                // snapshot is released as this launch's own scratch.
                 self.release_launch_workspace(store, request, &workspace);
                 self.refuse_launch(store, request, &invocation, reason, now_unix_seconds)?;
             }
@@ -4211,13 +4917,11 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// control area, not inside `ws-<work>`, so a deleted workspace
     /// alone still refuses the Work's next preparation on 'receipt
     /// belongs to another request' — and with the preserved-tree
-    /// archive entries no incomplete handoff still names. The
-    /// check's per-Invocation snapshot is this launch's own scratch.
-    /// The review leg's workspace is the shared writer checkout
-    /// `ws-<work>` — never released here:
+    /// archive entries no incomplete handoff still names. Each read
+    /// role's per-Invocation snapshot is this launch's own scratch —
+    /// releasing it never touches the shared `ws-<work>` checkout
     /// `run_recovery_scoped`/`drive_handoffs` still read the artifact
-    /// and recovery source from it, so a refused review launch must
-    /// not destroy the producing tree.
+    /// and recovery source from.
     fn release_launch_workspace(
         &self,
         store: &impl Store,
@@ -4225,8 +4929,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
         workspace: &Path,
     ) {
         match request.role {
-            InvocationRole::Review => {}
-            InvocationRole::InvariantCheck => isolation::release(workspace),
+            InvocationRole::Review | InvocationRole::InvariantCheck => {
+                isolation::release(workspace)
+            }
             _ => {
                 isolation::release(workspace);
                 crate::workspace::release_receipt(&self.workspace_root, &request.work_id.0);
@@ -4356,6 +5061,40 @@ impl<P: ProcessControlPort> Supervisor<P> {
         Ok(store
             .transact(|tx| tx.executor_binding(request_id))?
             .is_some())
+    }
+
+    /// Whether a remote-bound request's durable ops ledger still admits
+    /// a live writer — the same `possibly_live` vocabulary the
+    /// reconcile driver applies (`docs/executor-transport-contract.md`
+    /// §14). A binding or ops ledger that fails integrity is never
+    /// proof the writer is gone: unverifiable liveness fails closed per
+    /// request — matching the reconcile pass's `record_corrupt` fence —
+    /// so one corrupt row blocks only that request's settle instead of
+    /// aborting the stop sweep for every Execution in the pass.
+    fn remote_writer_possibly_live(
+        &self,
+        store: &impl Store,
+        request_id: &str,
+    ) -> Result<bool, ExecError> {
+        let binding = match store.transact(|tx| tx.executor_binding(request_id)) {
+            Ok(binding) => binding,
+            Err(e) if e.to_string().contains("integrity") => return Ok(true),
+            Err(e) => return Err(ExecError::Store(e)),
+        };
+        let Some(binding) = binding else {
+            return Ok(false);
+        };
+        let Ok(fields) = binding.fields() else {
+            return Ok(true);
+        };
+        let ops = match store.transact(|tx| tx.executor_operations_for_request(request_id)) {
+            Ok(ops) => ops,
+            Err(e) if e.to_string().contains("integrity") => return Ok(true),
+            Err(e) => return Err(ExecError::Store(e)),
+        };
+        Ok(crate::remote_reconcile::possibly_live(
+            &crate::remote_reconcile::writer_state(&ops, &fields.bound_incarnation_id),
+        ))
     }
 
     fn mark_consumed(&self, store: &impl Store, request_id: &str) -> Result<(), ExecError> {
@@ -4707,6 +5446,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     detail: None,
                     report: None,
                     log: None,
+                    violated_ids: vec![],
+                    inconclusive_ids: vec![],
                 }),
             };
             if let Some(fact) = fact {
@@ -4807,11 +5548,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     detail: "invocation without execution".into(),
                 })
             })?;
+        let body = store.transact(|tx| tx.worker_request_body(&request.request_id))?;
         // The directory this launch ran in — the producing workspace
-        // for a writer, the per-Invocation snapshot for the read-only
-        // check — is the attribution evidence, never the match alone.
+        // for a writer, the per-Invocation snapshot for the v2 read
+        // roles (the check's and the review's `check-<inv>` scratch;
+        // a v1 review still mounted the shared checkout) — is the
+        // attribution evidence, never the match alone.
         let launch_dir = match request.role {
             InvocationRole::InvariantCheck => self.check_workspace(&invocation.id.0),
+            InvocationRole::Review if body.is_some() => self.check_workspace(&invocation.id.0),
             _ => self.workspace_of(&request.work_id),
         };
         let canonical_dir =
@@ -4848,7 +5593,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // alone is never a v2 signature either — the spawn exec'd none
         // of it, so a foreign process running just those words must
         // neither adopt the launch nor hold absence open forever.
-        let body = store.transact(|tx| tx.worker_request_body(&request.request_id))?;
         let mut signatures = Vec::new();
         if body.is_none() {
             signatures.push(binding.argv.join(" "));
@@ -4928,7 +5672,18 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     input: mounts_io.then(|| io_dir.join("input")),
                     out: mounts_io.then(|| io_dir.join("out")),
                     gitconfig: Some(self.launch_scratch(&invocation.id.0).join("gitconfig")),
-                    runtime_auth: None,
+                    // The rebuilt signature must carry the real
+                    // launch's `--ro-bind <staged> /taisan/runtime-auth`
+                    // token — `normalize_signature` folds every
+                    // staging-shaped name to `runtime-auth.*`, so a
+                    // placeholder path that is never written keeps the
+                    // token without materializing a credential file
+                    // for a call that never spawns (#580).
+                    runtime_auth: self
+                        .runtime_boundary
+                        .as_ref()
+                        .filter(|b| b.config().credential_ref.is_some())
+                        .map(|b| b.staging_placeholder()),
                     provider_config: None,
                     proxy_sock: None,
                     toolchain: None,
@@ -4948,6 +5703,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     &inner_argv,
                     "/workspace",
                     &WorkerEnv::default(),
+                    false,
                 ) {
                     Ok((argv, _)) => signatures.push(argv.join(" ")),
                     Err(reason) => {
@@ -5712,11 +6468,22 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 .iter()
                 .filter(|i| i.state.is_unresolved_writer())
             {
-                if self.remote_bound(store, &invocation.request_id)? {
-                    remote_unresolved = true;
-                    continue;
+                match self.remote_bound(store, &invocation.request_id) {
+                    Ok(true) => {
+                        remote_unresolved = true;
+                        continue;
+                    }
+                    Ok(false) => unresolved.push(invocation.clone()),
+                    // A binding that fails integrity is never proof the
+                    // writer is local — the request fails closed as
+                    // remote-bound for its Execution alone instead of
+                    // aborting the sweep.
+                    Err(e) if e.to_string().contains("integrity") => {
+                        remote_unresolved = true;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 }
-                unresolved.push(invocation.clone());
             }
             // A resolved record is not stop proof on its own: an
             // unverified `Exited` report (e.g. a worker's own done claim)
@@ -5730,9 +6497,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     continue;
                 }
                 // A remote-bound writer's proof lives in the receipt
-                // store, not in local identities.
-                if self.remote_bound(store, &invocation.request_id)? {
-                    continue;
+                // store, not in local identities — and a binding that
+                // fails integrity can never be proven local, so it takes
+                // the same skip for its Execution alone.
+                match self.remote_bound(store, &invocation.request_id) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) if e.to_string().contains("integrity") => continue,
+                    Err(e) => return Err(e),
                 }
                 let intent = store.transact(|tx| tx.stop_intent(&invocation.id))?;
                 let unproven = match self.proof_identities(invocation, intent.as_ref()) {
@@ -5747,23 +6519,84 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             }
             if unresolved.is_empty() && !remote_unresolved {
+                // Request rows outlive tombstoning: a request the
+                // dispatch gate consumed without minting an Invocation
+                // is invisible to the invocation scans above, and a
+                // remote-bound one's recorded ops may still admit a
+                // live writer — an unresolved remote writer blocks the
+                // local settle the same way an unresolved remote-bound
+                // Invocation does. Requests an Invocation covers stay
+                // on those scans.
+                let requests = store.transact(|tx| tx.requests_for_execution(&execution.id))?;
+                // The durable 'dispatch finished' witness: the consume
+                // mark lands either in the dispatch's own commit
+                // (Invocation + consumed, after a `started` answer) or
+                // in the gate's tombstone. A request row still pending
+                // is not yet closed — a remote-bound one may already
+                // hold a committed binding (or a prepared op) its
+                // dispatch can still mint a start under, and settling
+                // here would release the Execution while a remote
+                // writer can still be launched under it
+                // (docs/executor-transport-contract.md §14).
+                let pending: HashSet<String> = store
+                    .transact(|tx| tx.pending_requests())?
+                    .into_iter()
+                    .map(|request| request.request_id)
+                    .collect();
+                let mut blocked = false;
+                for request in &requests {
+                    if invocations
+                        .iter()
+                        .any(|i| i.request_id == request.request_id)
+                    {
+                        continue;
+                    }
+                    if pending.contains(&request.request_id)
+                        || self.remote_writer_possibly_live(store, &request.request_id)?
+                    {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    continue;
+                }
                 // Every recorded writer is resolved and every recorded
                 // process is verified stopped (or none ever ran):
                 // reporting the exit fact lets `work` settle the
                 // stopping/uncertain Execution — without this it would
                 // wait forever for a process-exit observation that can
                 // never arrive.
-                if let Some(latest) = invocations.last()
-                    && let Some(request) = store.transact(|tx| tx.request(&latest.request_id))?
-                {
+                let settle_report = if let Some(latest) = invocations.last() {
+                    store
+                        .transact(|tx| tx.request(&latest.request_id))?
+                        .map(|request| {
+                            (request, latest.id.clone(), latest.process_identity.clone())
+                        })
+                } else {
+                    // No Invocation was ever minted: a request the
+                    // dispatch gate tombstoned without launching (a
+                    // consumed row with no writer) leaves nothing for
+                    // the loops above to resolve, so the settle is
+                    // exactly the wait-forever hole named above. The
+                    // request row survives without an Invocation and
+                    // names the fact's identity.
+                    requests.last().map(|request| {
+                        (
+                            request.clone(),
+                            InvocationId(request.request_id.clone()),
+                            None,
+                        )
+                    })
+                };
+                if let Some((request, invocation_id, identity)) = settle_report {
                     self.report_tagged(
                         store,
                         &request,
                         "stop-settle",
                         ObservationFact::ProcessState {
-                            invocation_id: latest.id.clone(),
-                            process_identity: latest
-                                .process_identity
+                            invocation_id,
+                            process_identity: identity
                                 .as_ref()
                                 .map(|i| format!("{}@{}", i.pid, i.started_at))
                                 .unwrap_or_default(),
@@ -6047,7 +6880,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             }
             // Recover from workspace + checkpoints + worker-runtime store.
             let workspace = self.workspace_of(&execution.work_id);
-            let mut recovered: Vec<(RequiredArtifact, String, PathBuf)> = Vec::new();
+            let mut recovered: Vec<(RequiredArtifact, String, Vec<PathBuf>)> = Vec::new();
             for invocation in store.transact(|tx| tx.invocations_for_execution(&execution.id))? {
                 for required in &invocation.required_artifacts {
                     // A declared path has an fs effect only as its
@@ -6058,17 +6891,33 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     else {
                         continue;
                     };
-                    if let Some(dir) = find_artifact(&workspace, &name) {
-                        recovered.push((required.clone(), name, dir));
+                    let dirs = find_artifact_dirs(&workspace, &name);
+                    if !dirs.is_empty() {
+                        recovered.push((required.clone(), name, dirs));
                     }
                 }
             }
             // Promote and evaluate every recovered artifact first: the
             // facts a pass can report decide whether the pass consumed
             // the bounded-recovery policy at all.
+            let invocations = store.transact(|tx| tx.invocations_for_execution(&execution.id))?;
+            // The supersede of root debris belongs to the producing
+            // writer — the latest Coding/Fix Invocation that resolved
+            // `Done`, the same record `assess_completion` reads. Every
+            // other Invocation sharing the required set still reports
+            // its own verdict on the bytes the pass leaves, but letting
+            // a superseded writer promote would flip the workspace out
+            // from under the producing verdict mid-pass (#826).
+            let producing_id = invocations
+                .iter()
+                .rposition(|i| {
+                    matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
+                        && i.state == InvocationState::Done
+                })
+                .map(|i| invocations[i].id.clone());
             let mut reports: Vec<(InvocationRequest, InvocationId, String, ArtifactFact)> =
                 Vec::new();
-            for invocation in store.transact(|tx| tx.invocations_for_execution(&execution.id))? {
+            for invocation in &invocations {
                 let request = match store.transact(|tx| tx.request(&invocation.request_id))? {
                     Some(r) => r,
                     None => continue,
@@ -6076,22 +6925,105 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 let v2_manifest = store
                     .transact(|tx| tx.worker_request_body(&invocation.request_id))?
                     .is_some();
-                for (required, name, dir) in &recovered {
+                for (required, name, dirs) in &recovered {
                     if !invocation.required_artifacts.contains(required) {
                         continue;
                     }
                     // Promote into the workspace root so downstream
                     // evidence paths are uniform. A hit already in
                     // the root needs no copy (copying a file onto
-                    // itself truncates it), and a symlinked slot is
-                    // never written through — the fact evaluation
-                    // below reports it on its own. The walk covers
-                    // every component of the workspace-relative path,
-                    // not only the leaf: under a nested declared name
-                    // a symlinked ancestor resolves `dest` outside the
-                    // workspace just as a leaf link does.
+                    // itself truncates it) — except while the root
+                    // bytes are not this invocation's evidence: a
+                    // recoverable verdict — `Missing`, `Corrupt`, or
+                    // `ManifestDebris` — means the slot is
+                    // thinner-than-evidence the run's own stored copy
+                    // may still replace rather than being shadowed by
+                    // the first hit forever — an untracked opaque
+                    // payload included, which `artifact_fact` reports
+                    // `Missing` but a `Foreign`-only gate would leave
+                    // shadowing the bound copy to exhaustion (#826).
+                    // `Unfulfillable` marks tracked repository content
+                    // the shim never rewrites and `Present` already
+                    // *is* the invocation's evidence — neither is
+                    // written over. Whether the pass supersedes a root
+                    // hit or fills an absent slot, only the producing
+                    // writer writes — every other Invocation reports
+                    // its verdict on the bytes the pass leaves — and
+                    // the pick never takes directory precedence over
+                    // the bound copy: an earlier `.checkpoints`
+                    // opaque payload promoted ahead of a bound
+                    // `.artifact-store` copy would turn a recoverable
+                    // absence into a tracked `Unfulfillable` fast-fail
+                    // (#826). A symlinked slot is never written
+                    // through — the fact evaluation below reports it
+                    // on its own. The walk covers every component of
+                    // the workspace-relative path, not only the leaf:
+                    // under a nested declared name a symlinked
+                    // ancestor resolves `dest` outside the workspace
+                    // just as a leaf link does.
                     let dest = workspace.join(name);
-                    if dir != &workspace
+                    let binding_of = |dir: &PathBuf| {
+                        std::fs::read(dir.join(name))
+                            .map(|bytes| manifest_binding(&bytes, invocation))
+                            .unwrap_or(ManifestBinding::Foreign { producer: None })
+                    };
+                    // The stored-copy pick is identical whichever slot
+                    // state the pass found: the copy bound to this
+                    // invocation is preferred; absent one, the first
+                    // stored copy that is not itself foreign debris
+                    // still earns its promoted verdict — an opaque
+                    // payload reads `Unfulfillable` on a tracked slot
+                    // exactly like the absent-slot promotion. A stored
+                    // copy that is also foreign debris supersedes
+                    // nothing and is never promoted.
+                    let stored_copy = || {
+                        dirs.iter()
+                            .filter(|dir| *dir != &workspace)
+                            .find(|dir| matches!(binding_of(dir), ManifestBinding::Bound))
+                            .or_else(|| {
+                                dirs.iter().filter(|dir| *dir != &workspace).find(|dir| {
+                                    !matches!(binding_of(dir), ManifestBinding::Foreign { .. })
+                                })
+                            })
+                    };
+                    // Promotion belongs to the producing writer when
+                    // it declares this artifact — a pass that let a
+                    // superseded Invocation's earlier-precedence copy
+                    // (foreign debris or an opaque payload) land first
+                    // could turn a recoverable absence into a tracked
+                    // `Unfulfillable` fast-fail ahead of the bound
+                    // store copy. An artifact no producing writer
+                    // declares keeps the every-invocation promotion.
+                    let producing_declares = producing_id
+                        .as_ref()
+                        .and_then(|pid| invocations.iter().find(|i| i.id == *pid))
+                        .is_some_and(|p| p.required_artifacts.contains(required));
+                    let promote_from = if dirs.first() == Some(&workspace) {
+                        // The root already holds the file — copy
+                        // nothing for ordinary invocations (copying a
+                        // file onto itself truncates it). Only the
+                        // producing writer may supersede here, and
+                        // only while the slot's verdict is
+                        // recoverable.
+                        if producing_id.as_ref() == Some(&invocation.id)
+                            && matches!(
+                                artifact_fact(&workspace, required, invocation, v2_manifest),
+                                ArtifactFact::Missing
+                                    | ArtifactFact::Corrupt { .. }
+                                    | ArtifactFact::ManifestDebris { .. }
+                            )
+                        {
+                            stored_copy()
+                        } else {
+                            None
+                        }
+                    } else if !producing_declares || producing_id.as_ref() == Some(&invocation.id) {
+                        stored_copy()
+                    } else {
+                        None
+                    };
+                    if let Some(dir) = promote_from
+                        && dir != &workspace
                         && !path_has_symlink_component(&workspace, Path::new(name))
                         && std::fs::copy(dir.join(name), &dest).is_err()
                     {
@@ -6102,11 +7034,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     // `Unfulfillable` lets Core settle the collision
                     // instead of charging the bounded-recovery bound
                     // for a slot that can never hold the bound
-                    // manifest. Thinner states stay unreported —
-                    // recovery is still in flight for them.
-                    let state = match artifact_fact(&workspace, required, &invocation, v2_manifest)
-                    {
+                    // manifest, and a `ManifestDebris` verdict keeps
+                    // the promoted foreign copy's binding on the
+                    // record — the debris class the finish path may
+                    // never have observed (#826). Thinner states stay
+                    // unreported — recovery is still in flight for
+                    // them.
+                    let state = match artifact_fact(&workspace, required, invocation, v2_manifest) {
                         fact @ (ArtifactFact::Present { .. }
+                        | ArtifactFact::ManifestDebris { .. }
                         | ArtifactFact::Unfulfillable { .. }) => fact,
                         _ => continue,
                     };
@@ -6391,15 +7327,28 @@ pub(crate) fn required_artifacts(request: &InvocationRequest) -> Vec<RequiredArt
 
 /// Whether `name` exists in the workspace root, checkpoints, or the
 /// worker-runtime artifact store. Returns the directory holding it.
+#[cfg(test)]
 fn find_artifact(workspace: &Path, name: &str) -> Option<PathBuf> {
-    for dir in [
+    find_artifact_dirs(workspace, name).into_iter().next()
+}
+
+/// Every directory holding `name` — the workspace root, checkpoints,
+/// and the worker-runtime artifact store — in shadowing precedence.
+/// The recovery pass needs the full list: a workspace-root hit that
+/// classifies as supersede-able `ManifestDebris` is replaced by the
+/// run's own stored copy (#826), so the copies behind the root must
+/// stay visible rather than being shadowed by the first hit.
+fn find_artifact_dirs(workspace: &Path, name: &str) -> Vec<PathBuf> {
+    [
         workspace.to_path_buf(),
         workspace.join(".checkpoints"),
         workspace.join(".artifact-store"),
-    ] {
+    ]
+    .into_iter()
+    .filter(|dir| {
         let candidate = dir.join(name);
         let Ok(rel) = candidate.strip_prefix(workspace) else {
-            continue;
+            return false;
         };
         // symlink_metadata, never metadata: a link's target may live
         // outside the workspace, and a found artifact is promoted —
@@ -6410,16 +7359,13 @@ fn find_artifact(workspace: &Path, name: &str) -> Option<PathBuf> {
         // component — a link planted at either re-roots the candidate
         // onto host files. Only a non-empty regular file counts.
         if path_has_symlink_component(workspace, rel) {
-            continue;
+            return false;
         }
-        if std::fs::symlink_metadata(&candidate)
+        std::fs::symlink_metadata(&candidate)
             .map(|m| m.is_file() && m.len() > 0)
             .unwrap_or(false)
-        {
-            return Some(dir);
-        }
-    }
-    None
+    })
+    .collect()
 }
 
 /// Whether any component of the workspace-relative `rel_path` is a
@@ -6458,8 +7404,10 @@ fn path_has_symlink_component(root: &Path, rel_path: &Path) -> bool {
 pub(crate) enum ManifestBinding {
     /// `taisan.worker.artifact/1` naming this invocation and request.
     Bound,
-    /// The manifest format naming another producer.
-    Foreign,
+    /// The manifest format naming another producer — `producer` keeps
+    /// the manifest's declared `invocation_id` when it names one, so a
+    /// debris verdict retains whose evidence the slot carries (#826).
+    Foreign { producer: Option<String> },
     /// Not the manifest format — an opaque artifact payload.
     Opaque,
 }
@@ -6476,7 +7424,12 @@ pub(crate) fn manifest_binding(bytes: &[u8], invocation: &Invocation) -> Manifes
     {
         ManifestBinding::Bound
     } else {
-        ManifestBinding::Foreign
+        ManifestBinding::Foreign {
+            producer: value
+                .get("invocation_id")
+                .and_then(|v| v.as_str())
+                .map(workloop_core::mergeability::bound_reason_text),
+        }
     }
 }
 
@@ -6493,15 +7446,21 @@ pub(crate) fn manifest_binding(bytes: &[u8], invocation: &Invocation) -> Manifes
 /// require the manifest contract — a v1 artifact stays opaque.
 ///
 /// A tracked `artifact.json` is one exception to that degradation,
-/// but only while the slot holds provable bytes: a present tracked
-/// file that is not the bound manifest is repository content the
-/// shim never rewrites, so under a v2 dispatch it can never become
-/// `Present` and is reported `Unfulfillable` — Core fails the
-/// request at once instead of spending the artifact-recovery budget.
-/// An absent or empty worktree entry is different: nothing at the
-/// slot proves different bytes, and `.checkpoints/`/`.artifact-store`
-/// may still hold the bound manifest recovery promotes into the
-/// root, so it stays `missing` on the recovery path.
+/// but only while the slot holds provable bytes — and the verdict
+/// splits on what those bytes are (#826). Bytes that parse as
+/// `taisan.worker.artifact/1` bound to another producer are
+/// superseded shim debris, not repository content: the run's own
+/// bound manifest may still replace them, so the slot is reported
+/// `ManifestDebris` and stays on the bounded-recovery path exactly
+/// like `missing`. A present tracked file that is *not* the manifest
+/// format — opaque repository content the shim never rewrites — can
+/// never become `Present` under a v2 dispatch and is reported
+/// `Unfulfillable`: Core fails the request at once instead of
+/// spending the artifact-recovery budget. An absent or empty
+/// worktree entry is different: nothing at the slot proves
+/// different bytes, and `.checkpoints/`/`.artifact-store` may still
+/// hold the bound manifest recovery promotes into the root, so it
+/// stays `missing` on the recovery path.
 fn artifact_fact(
     workspace: &Path,
     required: &RequiredArtifact,
@@ -6565,16 +7524,39 @@ fn artifact_fact(
     }
     let binding = manifest_binding(&bytes, invocation);
     if artifact_slot {
-        if !matches!(binding, ManifestBinding::Bound) {
+        match binding {
+            ManifestBinding::Bound => {}
+            // A tracked manifest bound to another producer is
+            // superseded shim debris, never repository content — the
+            // run's own bound manifest may still replace it, so the
+            // slot reads as recoverable debris on the `missing` path
+            // while the verdict retains the foreign binding for
+            // diagnosis (#826 class D). An untracked stale manifest
+            // keeps the ordinary `missing` verdict instead.
+            ManifestBinding::Foreign { producer } if tracked => {
+                return ArtifactFact::ManifestDebris {
+                    reason: format!(
+                        "workspace-root {} is tracked and holds a \
+                         taisan.worker.artifact/1 manifest bound to {} \
+                         — superseded shim evidence the bound manifest \
+                         replaces, never repository content",
+                        required.path,
+                        producer.as_deref().unwrap_or("an unnamed producer")
+                    ),
+                };
+            }
             // An untracked stale or malformed file is output recovery
-            // may still replace; only the tracked collision is final.
-            return if tracked {
-                unfulfillable()
-            } else {
-                ArtifactFact::Missing
-            };
+            // may still replace; only the tracked *non-manifest*
+            // collision is final (#826 class E).
+            _ => {
+                return if tracked {
+                    unfulfillable()
+                } else {
+                    ArtifactFact::Missing
+                };
+            }
         }
-    } else if matches!(binding, ManifestBinding::Foreign) {
+    } else if matches!(binding, ManifestBinding::Foreign { .. }) {
         return ArtifactFact::Missing;
     }
     let digest = sha256_hex("artifact-v1", &bytes);
@@ -6595,8 +7577,10 @@ fn artifact_fact(
 
 /// Whether the workspace repository tracks `path` — staged or
 /// committed. Outside a git repository nothing is tracked. A tracked
-/// path is repository content the shim's manifest write path refuses
-/// to rewrite; it is not stale manifest debris. The probe runs
+/// path is content the shim's manifest write path refuses to rewrite:
+/// tracked *non-manifest* bytes are repository content, while tracked
+/// manifest-shaped bytes are superseded shim debris — the caller's
+/// binding check, not this probe, decides which (#826). The probe runs
 /// through `workspace::git`'s scrubbed environment — the same
 /// hardened settings workspace preparation uses — so an ambient
 /// `GIT_DIR`, planted config, or transport override can never
@@ -6645,6 +7629,72 @@ pub fn write_artifact(path: &Path, content: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stderr drain keeps a bounded prefix and keeps reading past
+    /// it: an over-cap stream is consumed to EOF (the child never
+    /// blocks on a full pipe) and reports `truncated`, never a clean
+    /// prefix masquerading as the whole stream.
+    #[test]
+    fn drain_probe_stderr_retains_a_bounded_prefix_and_keeps_draining() {
+        let dir = std::env::temp_dir().join(format!("taisan-drain-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stderr.log");
+        let body: Vec<u8> = std::iter::repeat_n(b'x', PROBE_STDERR_KEEP + 10_000).collect();
+        std::fs::write(&path, &body).unwrap();
+        let (retained, truncated) =
+            drain_probe_stderr(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false));
+        assert_eq!(retained.len(), PROBE_STDERR_KEEP);
+        assert_eq!(retained, &body[..PROBE_STDERR_KEEP]);
+        assert!(truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A short stream is retained whole and reported clean; a read
+    /// failure marks the capture truncated rather than clean.
+    #[test]
+    fn drain_probe_stderr_marks_every_incomplete_capture() {
+        let dir = std::env::temp_dir().join(format!("taisan-drain-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stderr.log");
+        std::fs::write(&path, b"short\n").unwrap();
+        let (retained, truncated) =
+            drain_probe_stderr(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false));
+        assert_eq!(retained, b"short\n");
+        assert!(!truncated);
+
+        // A write-only descriptor's read fails on the first call —
+        // the failure marks the capture truncated, never clean.
+        let write_only = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let (_, truncated) = drain_probe_stderr(write_only, &AtomicBool::new(false));
+        assert!(truncated, "a read failure is never a clean capture");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A straggler that escaped the group (`setsid`) keeps the pipe
+    /// open past the drain grace — `abandon` releases the blocked
+    /// drain within a poll tick rather than pinning its thread and
+    /// fd for the straggler's lifetime (#580).
+    #[test]
+    fn drain_probe_stderr_abandon_releases_a_blocked_read() {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both pipe ends are wrapped in File so they close on
+        // drop; the write end stays open through the drain so the
+        // read blocks until `abandon` fires.
+        let read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let _write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let abandon = Arc::new(AtomicBool::new(false));
+        let flag = abandon.clone();
+        let drained = std::thread::spawn(move || drain_probe_stderr(read_end, &flag));
+        std::thread::sleep(Duration::from_millis(2 * PROBE_DRAIN_TICK_MS as u64));
+        abandon.store(true, Ordering::Relaxed);
+        let (retained, truncated) = drained.join().expect("abandon released the drain");
+        assert!(retained.is_empty());
+        assert!(truncated);
+    }
 
     #[test]
     fn failed_ps_status_cannot_prove_absence() {
@@ -6955,15 +8005,16 @@ mod tests {
         ));
     }
 
-    /// A tracked `artifact.json` is repository content the shim never
-    /// rewrites: under a v2 dispatch an untracked stale or opaque file
-    /// stays `missing` for recovery, and a *present* tracked file that
-    /// is not the bound manifest is a structural `Unfulfillable`. An
-    /// absent or empty worktree entry is only recoverable absence —
-    /// `.artifact-store` may still hold the bound copy — so it stays
-    /// `missing` too. A bound manifest is `Present` whatever the
-    /// index says, and the untracked rule returns once the path
-    /// leaves the index.
+    /// A tracked `artifact.json` splits on what the bytes are (#826):
+    /// under a v2 dispatch an untracked stale or opaque file stays
+    /// `missing` for recovery, a *present* tracked manifest bound to
+    /// another producer is supersede-able `ManifestDebris`, and a
+    /// present tracked file that is not the manifest format is a
+    /// structural `Unfulfillable`. An absent or empty worktree entry
+    /// is only recoverable absence — `.artifact-store` may still hold
+    /// the bound copy — so it stays `missing` too. A bound manifest
+    /// is `Present` whatever the index says, and the untracked rule
+    /// returns once the path leaves the index.
     #[test]
     fn a_tracked_artifact_json_is_unfulfillable_under_a_v2_dispatch() {
         let dir = std::env::temp_dir().join(format!(
@@ -7055,8 +8106,10 @@ mod tests {
             ArtifactFact::Missing
         ));
 
-        // A tracked manifest naming another producer is the same
-        // collision, not the ordinary stale-manifest `missing`.
+        // A tracked manifest naming another producer is superseded
+        // shim debris — recoverable like `missing`, never the
+        // non-manifest collision, and the verdict retains the foreign
+        // binding for diagnosis (#826 class D).
         write(
             &serde_json::json!({
                 "format_version": "taisan.worker.artifact/1",
@@ -7065,10 +8118,15 @@ mod tests {
             })
             .to_string(),
         );
-        assert!(matches!(
-            artifact_fact(&dir, &required, &invocation, true),
-            ArtifactFact::Unfulfillable { .. }
-        ));
+        let ArtifactFact::ManifestDebris { reason } =
+            artifact_fact(&dir, &required, &invocation, true)
+        else {
+            panic!("tracked foreign manifest is manifest debris");
+        };
+        assert!(
+            reason.contains("inv-other"),
+            "the debris verdict names the foreign producer: {reason}"
+        );
 
         // A manifest bound to this invocation is evidence regardless of
         // the index.
@@ -7901,6 +8959,65 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
     }
 
+    /// #580: a straggler that survives its leader can hold the stderr
+    /// pipe open past the drain grace — whatever of the group is
+    /// still ours is signalled so the abandoned drain thread and its
+    /// fd cannot be pinned by a worker-controlled process for its
+    /// whole lifetime, and the prefix the drain already retained is
+    /// still reported — the leader's diagnostic detail is not
+    /// discarded with the drain. `truncated` reads honest either way:
+    /// the signal may EOF the pipe before the drain observes the
+    /// abandon flag (a complete capture), or abandon may win.
+    #[test]
+    fn an_exited_probes_stderr_straggler_is_signalled_past_the_grace() {
+        let marker =
+            std::env::temp_dir().join(format!("workloop-probe-straggler-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        // The leader writes its diagnostic and exits at once; the
+        // straggler keeps the group — and the inherited stderr pipe —
+        // alive well past the drain grace. Its stdout is detached so
+        // the waiter does not block on the straggler's own lifetime.
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "(sleep 4; touch \"{}\") 1>/dev/null & echo detail >&2; exit 1",
+                marker.display()
+            ),
+        ];
+        let outcome = PosixProcessControl
+            .run_probe(
+                &argv,
+                Path::new("/tmp"),
+                &WorkerEnv::default(),
+                Duration::from_secs(30),
+            )
+            .expect("a spawned probe reports its outcome");
+        match outcome {
+            ProbeOutcome::Exited {
+                stdout,
+                success,
+                exit_code,
+                stderr,
+                ..
+            } => {
+                assert!(stdout.is_empty() && !success && exit_code == Some(1));
+                assert_eq!(
+                    stderr,
+                    b"detail\n".to_vec(),
+                    "the retained stderr prefix is reported, not discarded with the drain"
+                );
+            }
+            other => panic!("expected an exited probe, got {other:?}"),
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(
+            !marker.exists(),
+            "a straggler past the drain grace must be signalled with its group"
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+
     /// #530: the probe's retry gate reads the probe's own bound. A
     /// program held open for writing refuses every execve, so a call
     /// site that passed no deadline would spend the whole retry count
@@ -8041,6 +9158,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), "true".into()],
                 "/tmp",
                 &WorkerEnv::default(),
+                true,
             )
             .unwrap_err();
         assert!(err.contains("credential.unresolvable"), "{err}");
@@ -8085,6 +9203,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), "true".into()],
                 "/tmp",
                 &WorkerEnv::default(),
+                true,
             )
             .unwrap();
         let joined = argv.join("\n");
@@ -8111,6 +9230,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A describe probe never touches the resolved runtime credential:
+    /// the probe runs worker argv and its stderr feeds a durable
+    /// refusal record, so a read-only credential bind in the sandbox
+    /// would ride that bounded excerpt straight back out — and a
+    /// staged copy with no mount consumer is secret material left on
+    /// disk for nothing (#580). The grant still resolves the credential
+    /// for source masking and validates the provider contract, but no
+    /// `runtime-auth.*` file may exist afterwards. The rest of the
+    /// grant surface — provider config, proxy, relay — still applies.
+    #[test]
+    fn contained_probe_never_mounts_the_session_credential() {
+        // SAFETY: test-only env mutation; the name is unique to this
+        // test so parallel tests cannot observe it.
+        unsafe { std::env::set_var("TAISAN_CONTAINED_PROBE_TOKEN", "sekrit-probe-value") };
+        let dir =
+            std::env::temp_dir().join(format!("taisan-boundary-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider_config = dir.join("provider.json");
+        std::fs::write(
+            &provider_config,
+            "{\"format_version\":\"taisan.worker.bindings/1\",\"model\":\"demo\"}\n",
+        )
+        .unwrap();
+        let mut cfg = boundary_config(&dir);
+        cfg.credential_ref = Some("env:TAISAN_CONTAINED_PROBE_TOKEN".into());
+        cfg.provider_config = Some(provider_config.clone());
+        cfg.model_api_hosts = vec!["model.example".into()];
+        let sup = Supervisor::new(
+            crate::scripted::ScriptedProcessControl::new(),
+            dir.clone(),
+            vec![],
+            scripted_config(),
+        )
+        .with_runtime_boundary(crate::boundary::RuntimeBoundary::new(cfg));
+        let (argv, _env) = sup
+            .contained_probe(
+                &Gate::Ready {
+                    primitive: PathBuf::from("/opt/bwrap"),
+                    worker: Some(PathBuf::from("/opt/worker")),
+                },
+                &["/opt/worker".into()],
+                None,
+                &dir.join("gitconfig"),
+                &WorkerEnv::default(),
+            )
+            .unwrap();
+        let joined = argv.join("\n");
+        assert!(
+            !joined.contains("runtime-auth") && !joined.contains("sekrit-probe-value"),
+            "the resolved credential stays out of a describe probe: {joined}"
+        );
+        assert!(joined.contains("/taisan/provider-config"), "{joined}");
+        assert!(joined.contains("/taisan/proxy.sock"), "{joined}");
+        // With no mount consumer the grant stages nothing: a probe
+        // must leave no `runtime-auth.*` file behind.
+        let runtime_dir = dir.join("runtime");
+        let staged: Vec<_> = std::fs::read_dir(&runtime_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("runtime-auth"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            staged.is_empty(),
+            "a describe probe stages no credential file: {staged:?}"
+        );
+        unsafe { std::env::remove_var("TAISAN_CONTAINED_PROBE_TOKEN") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// No boundary installed is the v1-compatible empty boundary:
     /// contained argv carries no credential, provider config, proxy,
     /// or relay — and no proxy variables.
@@ -8133,6 +9326,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), "true".into()],
                 "/tmp",
                 &WorkerEnv::default(),
+                true,
             )
             .unwrap();
         let joined = argv.join("\n");

@@ -329,3 +329,175 @@ fn concurrent_first_open_bootstraps_once_without_a_unique_failure() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// #742: a mutating operator command opens through
+/// `open_with_busy_timeout` with a bound sized to span a run-loop
+/// pass. A writer held longer than the 5 s default but shorter than
+/// the configured bound is waited out — the command's
+/// `BEGIN IMMEDIATE` commits once the writer releases — and the
+/// effect lands exactly once (the wait precedes the transaction, so
+/// nothing partial is replayed). Holding past the default bound is
+/// what proves the configured bound is the one doing the waiting.
+#[test]
+fn mutating_wait_commits_exactly_once_after_release() {
+    let root = std::env::temp_dir().join(format!(
+        "workloop-store-operator-wait-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+
+    let a = SqliteStore::open(&db, 1).unwrap();
+    let b = SqliteStore::open_with_busy_timeout(&db, 1, Duration::from_secs(30)).unwrap();
+
+    // `started` is stamped before the writer thread exists — hence
+    // before its hold can begin — so send/recv and scheduling latency
+    // can only inflate the measurement, never shrink it below the
+    // writer's hold.
+    let started = std::time::Instant::now();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        a.transact(|tx| -> Result<(), workloop_core::store::StoreError> {
+            tx.alloc_seq()?;
+            ready_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(6));
+            Ok(())
+        })
+    });
+
+    ready_rx.recv().unwrap();
+    // A holds the write lock past the 5 s default; B's insert waits
+    // on the configured busy bound for A's commit instead of
+    // surfacing SQLITE_BUSY at the default bound.
+    b.transact(|tx| tx.alloc_seq())
+        .expect("an operator connection waits out a short-held writer");
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "the commit landed inside the default bound — the configured \
+         bound was not the one doing the waiting"
+    );
+    let last = b.transact(|tx| tx.last_seq()).unwrap();
+    assert_eq!(last, 2, "the waited write applied exactly once");
+
+    drop(b);
+    writer.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #742: the wait stays fail-closed — a writer held past the
+/// `open_with_busy_timeout` budget still surfaces the same
+/// `StoreError::Internal` lock refusal, never a silent success and
+/// never a new error class.
+#[test]
+fn a_held_writer_past_the_bound_still_refuses_store() {
+    use workloop_core::store::StoreError;
+
+    let root = std::env::temp_dir().join(format!(
+        "workloop-store-operator-bound-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+
+    let a = SqliteStore::open(&db, 1).unwrap();
+    let bound = Duration::from_millis(300);
+    let b = SqliteStore::open_with_busy_timeout(&db, 1, bound).unwrap();
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        a.transact(|tx| -> Result<(), StoreError> {
+            tx.alloc_seq()?;
+            ready_tx.send(()).unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+            Ok(())
+        })
+    });
+
+    ready_rx.recv().unwrap();
+    let started = std::time::Instant::now();
+    let err = b
+        .transact(|tx| tx.alloc_seq())
+        .expect_err("a writer held past the bound still refuses");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= bound,
+        "the bound was not honored: refusal after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the refusal took {elapsed:?} — indistinguishable from the 5 s \
+         default, so the configured bound cannot have been applied"
+    );
+    match err {
+        StoreError::Internal { detail } => assert!(
+            detail.contains("locked"),
+            "the same lock refusal surfaces: {detail}"
+        ),
+        other => panic!("expected the Internal lock refusal, got {other:?}"),
+    }
+
+    done_tx.send(()).unwrap();
+    writer.join().unwrap().unwrap();
+    // After the writer releases, the same connection commits normally.
+    b.transact(|tx| tx.alloc_seq()).unwrap();
+    assert_eq!(b.transact(|tx| tx.last_seq()).unwrap(), 2);
+    drop(b);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #742: the configured bound also covers `init`'s housekeeping writes
+/// — a store opened while the writer is held waits through them and
+/// comes up usable, so a mutating command cannot fail before reaching
+/// its own transaction.
+#[test]
+fn open_waits_out_init_writes_under_a_held_writer() {
+    let root = std::env::temp_dir().join(format!(
+        "workloop-store-operator-open-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+
+    let a = SqliteStore::open(&db, 1).unwrap();
+
+    // `started` is stamped before the writer thread exists — hence
+    // before its hold can begin — so send/recv and scheduling latency
+    // can only inflate the measurement, never shrink it below the
+    // writer's hold.
+    let started = std::time::Instant::now();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        a.transact(|tx| -> Result<(), workloop_core::store::StoreError> {
+            tx.alloc_seq()?;
+            ready_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(6));
+            Ok(())
+        })
+    });
+    ready_rx.recv().unwrap();
+    // Open in a thread while A holds the writer: init's housekeeping
+    // writes queue behind it on the configured bound and land once the
+    // writer commits. Holding the writer past the 5 s default proves
+    // the configured bound — not the default — carried the wait.
+    let opener = std::thread::spawn(move || {
+        SqliteStore::open_with_busy_timeout(&db, 1, Duration::from_secs(30))
+    });
+    let b = opener
+        .join()
+        .unwrap()
+        .expect("open waits through init writes under a held writer");
+    assert!(
+        started.elapsed() >= Duration::from_secs(5),
+        "open finished inside the default bound — the configured bound \
+         was not the one doing the waiting"
+    );
+    writer.join().unwrap().unwrap();
+
+    b.transact(|tx| tx.alloc_seq()).unwrap();
+    drop(b);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -110,6 +110,7 @@ fn execution(exec_id: &str, work_id: &str, state: ExecutionState) -> Execution {
         state,
         waiting_reason: None,
         desired_action: None,
+        stop_cause: None,
         terminal_code: None,
         pause_reason: None,
         repair_prerequisites: vec![],
@@ -238,6 +239,7 @@ fn round(round_id: &str, work_id: &str, head: &str, occurrences: &[&str]) -> Eff
                 position: None,
                 thread_id: None,
                 summary: None,
+                disposition: None,
             })
             .collect(),
     }

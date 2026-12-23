@@ -236,6 +236,28 @@ pub struct IdentityEvidence {
     /// When the observation was made (unix seconds). Refreshed by a
     /// passing `check --probe`.
     pub observed_unix_seconds: i64,
+    /// When a fully passing `check --probe` last verified this role's
+    /// identity and capability surface against the live adapter (#837).
+    /// Absent means no probe run was ever recorded — `init` seeds
+    /// identity evidence from explicit observed pointers and does not
+    /// mint probe evidence it never ran. A plain `check` requires the
+    /// marker per bound role: deploy readiness rests on a recorded
+    /// probe, never on init-time observation alone.
+    #[serde(default)]
+    pub probe_unix_seconds: Option<i64>,
+    /// The configuration binding the probe verified (#837 shadow
+    /// verdict 76aec25c): a 64-hex tagged digest over the role's bound
+    /// actor, credential reference, canonical host instance and the
+    /// resolved capability question set the probe asked. Written only
+    /// by a passing `check --probe` refresh alongside
+    /// `probe_unix_seconds`; a plain `check` recomputes it from the
+    /// current configuration and refuses readiness
+    /// (`identity.probe_evidence_stale`) when the recorded binding is
+    /// absent or differs — editing the credential reference or a
+    /// required-capability floor after a passing probe never leaves
+    /// `check` green on an unprobed configuration.
+    #[serde(default)]
+    pub probe_binding: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -305,6 +327,8 @@ pub struct RecoverySection {
     pub automatic_time_limit_seconds: LimitInput,
     #[serde(default = "default_unavailable_retries")]
     pub unavailable_retries: LimitInput,
+    #[serde(default = "default_max_review_publication_attempts")]
+    pub max_review_publication_attempts: LimitInput,
 }
 
 impl Default for RecoverySection {
@@ -317,6 +341,7 @@ impl Default for RecoverySection {
             no_progress_seconds: default_no_progress_seconds(),
             automatic_time_limit_seconds: default_automatic_time_limit_seconds(),
             unavailable_retries: default_unavailable_retries(),
+            max_review_publication_attempts: default_max_review_publication_attempts(),
         }
     }
 }
@@ -556,9 +581,10 @@ fn default_selector_version() -> u32 {
 }
 
 /// The selector protocol's selection-deadline bound: the request's
-/// `deadline_unix_ms` may be at most 300,000 ms after construction, so
-/// a configured timeout above 300 seconds could never be honored.
-const MAX_INTAKE_TIMEOUT_SECONDS: i64 = 300;
+/// `deadline_unix_ms` may be at most `MAX_DEADLINE_AHEAD_MS` ms after
+/// construction, so a configured timeout above that many seconds
+/// could never be honored.
+const MAX_INTAKE_TIMEOUT_SECONDS: i64 = workloop_selector::protocol::MAX_DEADLINE_AHEAD_MS / 1_000;
 /// The protocol's argv bounds (docs/selector-protocol.md).
 const MAX_ARGV_ITEMS: usize = 64;
 const MAX_ARGV_ITEM_BYTES: usize = 4096;
@@ -618,6 +644,10 @@ fn default_automatic_time_limit_seconds() -> LimitInput {
 }
 fn default_unavailable_retries() -> LimitInput {
     LimitInput::Int(3)
+}
+
+fn default_max_review_publication_attempts() -> LimitInput {
+    LimitInput::Int(8)
 }
 fn default_sweep_interval_seconds() -> LimitInput {
     LimitInput::Int(3600)
@@ -811,6 +841,23 @@ impl Profile {
                     evidence.observed_unix_seconds
                 ));
             }
+            if let Some(probed) = evidence.probe_unix_seconds
+                && probed < 0
+            {
+                return Err(format!(
+                    "identity_evidence.{name}.probe_unix_seconds: negative probe time {probed} is refused"
+                ));
+            }
+            if let Some(binding) = &evidence.probe_binding
+                && (binding.len() != 64
+                    || !binding
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            {
+                return Err(format!(
+                    "identity_evidence.{name}.probe_binding: must be a 64-hex digest"
+                ));
+            }
         }
         Ok(())
     }
@@ -966,6 +1013,10 @@ impl Profile {
             (
                 "recovery.unavailable_retries",
                 &self.recovery.unavailable_retries,
+            ),
+            (
+                "recovery.max_review_publication_attempts",
+                &self.recovery.max_review_publication_attempts,
             ),
         ] {
             checked_limit(key, value, Unlimited::Forbidden, Zero::Refused)?;

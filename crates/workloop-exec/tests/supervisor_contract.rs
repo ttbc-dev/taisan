@@ -235,6 +235,26 @@ fn wait_for(mut pred: impl FnMut() -> bool, what: &str) {
     panic!("timed out waiting for {what}");
 }
 
+/// Drive supervisor passes until `pred` holds or a bounded wall-clock
+/// deadline expires. Real fixture-worker processes need wall-clock
+/// settle; a fixed pass count turns host load into a contract failure.
+fn drive_until<P: ProcessControlPort>(
+    sup: &Supervisor<P>,
+    store: &SqliteStore,
+    what: &str,
+    mut pred: impl FnMut() -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        sup.run_once(store, NOW).unwrap();
+        if pred() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {what}");
+}
+
 fn cancel(store: &SqliteStore, work_id: &WorkId, key: &str) {
     let version = store
         .transact(|tx| tx.work(work_id))
@@ -1688,15 +1708,15 @@ fn invariant_check_runs_as_its_own_invocation_before_publication() {
     let root = tmp_root("invcheck");
     let (_w, eid) = submit_and_admit(&store, "k-ic1");
     let sup = supervisor("clean-exit", root);
-    for _ in 0..60 {
-        sup.run_once(&store, NOW).unwrap();
-        let e = execution(&store, &eid);
-        if e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    drive_until(
+        &sup,
+        &store,
+        "publication waits for the invariant check HostWrite gate",
+        || {
+            let e = execution(&store, &eid);
+            e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
+        },
+    );
     let e = execution(&store, &eid);
     assert_eq!(
         e.waiting_reason,
@@ -1770,15 +1790,15 @@ fn invariant_check_runs_against_a_snapshot_never_the_producing_workspace() {
         vec![script.to_string_lossy().into_owned()],
         config(),
     );
-    for _ in 0..60 {
-        sup.run_once(&store, NOW).unwrap();
-        let e = execution(&store, &eid);
-        if e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    drive_until(
+        &sup,
+        &store,
+        "publication waits for the invariant check HostWrite gate",
+        || {
+            let e = execution(&store, &eid);
+            e.state == ExecutionState::Waiting && e.waiting_reason == Some(WaitingReason::HostWrite)
+        },
+    );
     let e = execution(&store, &eid);
     assert_eq!(
         e.waiting_reason,
@@ -3086,6 +3106,70 @@ fn an_exited_report_settles_a_requested_stop() {
     assert_eq!(held_claims(&store), (0, 0), "terminal release");
 }
 
+/// The zero-invocation settle (#711): a request the dispatch gate
+/// tombstones without ever minting an Invocation leaves the stop drive
+/// nothing to resolve — the Execution would wait forever for a
+/// process-exit observation that can never arrive. The surviving
+/// request row names the settle fact's identity: with every writer
+/// vacuously resolved the stopping Execution reaches `cancelled` and
+/// releases the slot and reservations, and a later pass re-driving the
+/// same scope (the restart-mid-settle case) changes nothing.
+#[test]
+fn a_tombstoned_request_with_no_invocation_settles_the_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("zero-inv-settle");
+    let (w, eid) = submit_and_admit(&store, "k-zi1");
+    let sup = supervisor("hang", root);
+
+    // Cancel while the minted request is still pending, then tombstone
+    // it the way the dispatch gate does: the consumed mark lands with
+    // no Invocation row ever recorded.
+    cancel(&store, &w, "k-zi2");
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Stopping);
+    assert_eq!(
+        held_claims(&store),
+        (1, 2),
+        "the stop request alone releases nothing"
+    );
+    let request_id = format!("{}:inv:0", eid.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })
+        })
+        .unwrap();
+    assert!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .is_empty(),
+        "no writer was ever minted"
+    );
+
+    sup.drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    assert_eq!(
+        execution(&store, &eid).state,
+        ExecutionState::Cancelled,
+        "the surviving request row carries the settle fact"
+    );
+    assert_eq!(
+        held_claims(&store),
+        (0, 0),
+        "the slot and the change-binding reservations release on settle"
+    );
+
+    // A pass re-driving the scope after the fact landed — the
+    // restart-mid-settle shape — emits no conflicting report and moves
+    // nothing.
+    sup.drive_stops_scoped(&store, NOW + 1, None, &mut || NOW + 1, None)
+        .unwrap();
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Cancelled);
+    assert_eq!(held_claims(&store), (0, 0));
+}
+
 /// A missing PID alone releases nothing: an unresolved writer with no
 /// recorded identity cannot be signaled or proven, so the stop drives the
 /// Execution to `uncertain` and the slot and reservation stay held.
@@ -3395,6 +3479,9 @@ fn a_failed_liveness_read_spawns_no_replacement_until_verified() {
                     "adapter_version":"1.0.0","runtime_version":"fixture-1.0.0"}"#
                     .to_vec(),
                 success: true,
+                exit_code: Some(0),
+                stderr: Vec::new(),
+                stderr_truncated: false,
             })
         }
     }

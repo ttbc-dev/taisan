@@ -82,7 +82,11 @@ type CommandEffect =
 	| { kind: "execution_created"; execution_id: ExecutionId }
 	| { kind: "resources_claimed"; expires_at?: string }
 	| { kind: "resources_released" }
-	| { kind: "state_changed" };
+	| { kind: "state_changed" }
+	| { kind: "automatic_time_limit_extended"; previous_seconds: number;
+	    new_seconds: number }
+	| { kind: "fix_invocation_limit_extended"; previous_invocations: number;
+	    new_invocations: number };
 
 type CommandRequest = CommandMeta & (
 	| { kind: "submit"; intent: string; issue_refs: IssueRef[];
@@ -92,6 +96,8 @@ type CommandRequest = CommandMeta & (
 	| (ExistingWork & (
 		| { kind: "retry"; expected_execution_id: ExecutionId }
 		| { kind: "resume"; execution_id: ExecutionId }
+		| { kind: "extend_budget"; additional_seconds: number; rationale: string }
+		| { kind: "extend_fix_budget"; additional_invocations: number; rationale: string }
 		| { kind: "cancel"; execution_id?: ExecutionId }
 		| { kind: "acknowledge"; attention_id: string }
 		| { kind: "judge_findings"; expected_head: CommitRevision; decisions: FindingDecision[] }
@@ -168,12 +174,17 @@ type WorkDetail = { work_id: WorkId; version: WorkVersion; host_binding: HostBin
 	findings: FindingRef[]; outcome?: OutcomeView;
 	attention: AttentionView[]; evidence: EvidenceRef[] };
 type CapacityView = {
-	slots: { used: number; limit: number;
-	    holders: { execution_id: ExecutionId; state: ExecutionStateKind;
-	               since: EventSequence }[] };
+	used: number; limit: number;
+	holders: { execution_id: ExecutionId; state: ExecutionStateKind;
+	           since: EventSequence; hold: SlotHold }[];
 	reservations: (ResourceReservation & { since: EventSequence })[];
 	deferred: { execution_id: ExecutionId; reason: RejectionCode;
-	            diagnostic: string; since: EventSequence }[] };
+	            diagnostic: string; since_seq: EventSequence }[];
+	leaks: ExecutionId[];
+	unbacked: ExecutionId[] };
+type SlotHold = { kind: "occupied" }
+	| { kind: "retained_pending_proof"; missing_proof: string }
+	| { kind: "leak"; detail: string };
 type AnomalyCensus = { as_of: EventSequence;
 	judgment_waits: DetectorSection<JudgmentWaitItem>;
 	released_wait_blocked: DetectorSection<ReleasedWaitBlock>;
@@ -193,7 +204,7 @@ type DetectorSection<T> = { applicable: boolean; note?: string;
 
 `work.preview(CommandRequest) → ActionPreview` uses saved facts and is advisory. It reserves neither capacity nor execution ownership. A Query never refreshes the repository host or starts a worker. `projection` exposes current Attention but does not evaluate Command eligibility. A Command handler may obtain a new Observation before deciding. The final Command decision always rechecks preconditions.
 
-The `capacity` Query returns a `CapacityView`: which Executions hold slots and why, all held resource reservations including external claims, and queued Executions deferred by a diagnostic such as a conflicting claim or an unavailable source. It is the explanation surface for queue stalls — no separate reservation bookkeeping exists for it to disagree with. `AttentionView` carries the investigation threshold that produced it and the next responsible actor/action; acknowledgement marks the displayed version as seen, and a new version is the only thing that resurfaces it.
+The `capacity` Query returns a `CapacityView`: which Executions hold slots and why, all held resource reservations including external claims, and queued Executions deferred by a diagnostic such as a conflicting claim or an unavailable source. It is the explanation surface for queue stalls — no separate reservation bookkeeping exists for it to disagree with. Each hold is classified under the accounting rule (`ExecutionState::holds_capacity`): `occupied` for a live hold, `retained_pending_proof` naming the missing writer proof (a process-exit receipt, an invalidated fencing token, or verified absence of the recorded writer), or `leak` for a held slot with no live holder — the `leaks` list reports exactly those. `unbacked` is the mirror image: nonterminal Executions in a holding state that own no slot row — the residents the accounting rule counts but a saturated pool could not back at transition time; the resident re-claims on a later holding-state update, so an entry is transient by design. `AttentionView` carries the investigation threshold that produced it and the next responsible actor/action; acknowledgement marks the displayed version as seen, and a new version is the only thing that resurfaces it.
 
 `anomalies` returns the bounded read-only anomaly census — the structured inventory of stuck lane states that a doctor pass consumes as its Phase-1 input. It writes nothing, launches nothing, and refreshes no external source; every detector section is always present and individually capped at `item_limit` items with `truncated` reporting the cap honestly, and an empty `items` with `applicable: true` is a clean bill for that detector rather than missing coverage. `judgment_waits` reports sealed `review_rounds` lacking `round_judgments` coverage of their `set_digest` whose occurrence set is non-empty or unreadable — a sealed round whose occurrence set read empty awaits no judgment, so it is excluded from `items` and counted in the section `context` as `excluded_empty_rounds` — plus `paused` Executions whose `paused_judgment` Attention is unacknowledged, and undecodable store records — unreadable evidence is reported, never silently dropped. `released_wait_blocked` reports nonterminal `paused`/`waiting` Executions whose wait Attention was acknowledged but which saw no accepted `resume`/`retry` Command; rejected attempts stay visible as context. `orphaned_findings` reports `finding_occurrences` on uncovered rounds with no unresolved writer Invocation, each classified `proven` (bound to this installation's host with recorded invocations), `foreign` (bound to a different host binding), or `uncertain` (missing binding or unreadable source); `uncertain` and `foreign` are report-only and no write-capable path may consume them. `parked_selector_starvation` reports `deferrals` aged past `deferral_age_events` in event-sequence distance — queue-order time, not wall clock — with the capacity-slot and reservation context that explains them. `stale_spec_halts` is `not_applicable_v0.1`: no spec-halt record exists in the v0.1 store, so the section is emitted with `applicable: false` and an explicit note rather than dropped. `source_gate_holds` covers `works.source_gate` ∈ {`changed`, `needs_check`} holds and Executions `waiting` on `human_judgment` — the spec:ambiguous / needs-human sweep records. `outbox_holds` reports every recorded outbox hold (#516): pending intents the last drain pass did not attempt, each with its `skipped`/`credential_blocked`/`deferred` verdict, the recorded reason, and hold age in event-sequence distance — a held intent can never starve invisibly.
 
@@ -513,7 +524,7 @@ No external board record is created in this flow. The CLI and its planned agent 
 The interaction is interface-independent: read Work detail, choose a decision for each finding, optionally preflight, and submit a typed action. For v0.1 the operator uses the CLI directly or through a planned agent skill. The existing TUI implements this interaction against fixtures but is deferred from release requirements. Its tests remain useful evidence for specific cases, not a release gate for an interactive console.
 
 1. Query Work detail and current Attention. The Projection includes Work ID, Work version, PR head SHA, finding IDs, evidence references, and source availability. Caller selection state does not classify Attention.
-2. Choose exactly one supported decision for every finding in the current head-scoped set. The target contract requires `work` to reject missing, duplicate, unknown, or empty finding IDs and unsupported decisions at acceptance, even if the head and Work version have not changed. Optional preflight is read-only and reserves nothing.
+2. Choose exactly one supported decision for every finding in the current head-scoped set. The target contract requires `work` to reject missing, duplicate, unknown, or empty finding IDs and unsupported decisions at acceptance, even if the head and Work version have not changed. Findings the producer marked decidable carry machine-recorded `Fix` decisions (#787): they count toward exact-set coverage without appearing in the submission, and a submission that names one appends a re-decision that supersedes the recorded one. Optional preflight is read-only and reserves nothing.
 3. Submit `judge_findings` with the observed Work version, PR head, and stable idempotency key. A replay returns the saved result. For a new Command the target contract requires current-head verification and validation against the current finding set; an unavailable source cannot authorize an unverified judgment.
 4. A changed head or finding set requires refreshed evidence and a new operator decision. Do not silently rebind prior choices to a new head or omit newly arrived findings.
 5. Acceptance records the decisions against finding IDs and head SHA. A later `release_judgment` may requeue the same paused or waiting Execution if policy permits; internal dispatch checks the head again. The caller never creates an Invocation directly.

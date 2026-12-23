@@ -194,6 +194,18 @@ fn release_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
         .collect()
 }
 
+/// The `claim_slot` records `event_log` holds for `id`, in commit order
+/// — each claiming the execution took a slot row.
+fn claim_records(store: &SqliteStore, id: &ExecutionId) -> Vec<Effect> {
+    store
+        .events("effect")
+        .unwrap()
+        .iter()
+        .map(|p| serde_json::from_str::<Effect>(p).expect("effect record parses"))
+        .filter(|e| matches!(e, Effect::ClaimSlot { execution_id } if execution_id == id))
+        .collect()
+}
+
 /// Move an Execution to a target state through the store's guarded update.
 fn force_state(store: &SqliteStore, id: &ExecutionId, to: ExecutionState) {
     let from = read_execution(store, id).state;
@@ -341,6 +353,7 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -532,6 +545,151 @@ fn retry_requires_confirmed_failure() {
     assert_eq!(e2.ordinal, 1);
 }
 
+/// Seed the Work's usage row so `first_dispatch` sits `used` automatic
+/// seconds before `NOW` — the durable record `automatic_seconds_used`
+/// reads.
+fn spend_automatic_seconds(store: &SqliteStore, work_id: &WorkId, used: u64) {
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(work_id)?
+                .unwrap_or_else(|| WorkUsage::new(work_id));
+            usage.first_dispatch_unix_seconds = Some(NOW - used as i64);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .expect("usage row seeds");
+}
+
+fn retry_cmd(
+    key: &str,
+    work_id: &WorkId,
+    version: WorkVersion,
+    eid: &ExecutionId,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Retry {
+            work_id: work_id.clone(),
+            expected_work_version: version,
+            expected_execution_id: eid.clone(),
+        },
+    )
+}
+
+#[test]
+fn retry_refuses_once_the_automatic_time_ceiling_is_consumed() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("at1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let limit = work.policy.automatic_time_limit_seconds;
+    let used = limit + 100;
+    spend_automatic_seconds(&store, &work_id, used);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("at2", &work_id, work.version, &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{used} s used of {limit} s limit")),
+        "the refusal names the consumed figure and the limit: {evidence}"
+    );
+    assert!(
+        evidence.contains("extend-budget") && evidence.contains("new Work"),
+        "the refusal names the repair path: {evidence}"
+    );
+    // No dead-letter Execution is minted and no version is burned.
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .unwrap()
+            .version,
+        work.version
+    );
+}
+
+#[test]
+fn retry_refuses_at_the_exact_automatic_time_boundary() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ab1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let limit = work.policy.automatic_time_limit_seconds;
+    // `used == limit`: zero automatic seconds remain, so the refusal is
+    // "meets or exceeds", stricter than the dispatch seam's `>`.
+    spend_automatic_seconds(&store, &work_id, limit);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("ab2", &work_id, work.version, &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "the boundary mints no successor"
+    );
+}
+
+#[test]
+fn retry_accepted_after_the_automatic_time_limit_is_extended() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ax1"), NOW).unwrap());
+    force_state(&store, &e1, ExecutionState::Failed);
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let limit = work.policy.automatic_time_limit_seconds;
+    spend_automatic_seconds(&store, &work_id, limit + 100);
+
+    // The recorded extension widens the stored policy bound — what an
+    // extend-budget decision writes. The gate reads the current policy
+    // row, not a cached one.
+    store
+        .transact(|tx| {
+            let mut work_row = tx.work(&work_id)?.expect("work exists");
+            let expected = work_row.version;
+            work_row.policy.automatic_time_limit_seconds += 1_000;
+            tx.apply(&Effect::UpdateWork {
+                work: work_row,
+                expected,
+            })
+        })
+        .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_cmd("ax2", &work_id, work.version, &e1),
+        NOW,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    let e2 = read_execution(&store, &e2);
+    assert_eq!(e2.state, ExecutionState::Queued);
+    assert_eq!(e2.ordinal, 1);
+}
+
 #[test]
 fn stale_work_version_is_rejected() {
     let store = SqliteStore::in_memory(1).unwrap();
@@ -543,6 +701,8 @@ fn stale_work_version_is_rejected() {
         &req(
             "v2",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id,
                 expected_work_version: 99,
@@ -567,6 +727,8 @@ fn resume_requeues_paused_and_rejects_others() {
         &req(
             "p2",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: work_id.clone(),
                 expected_work_version: 1,
@@ -586,6 +748,8 @@ fn resume_requeues_paused_and_rejects_others() {
         &req(
             "p3",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id,
                 expected_work_version: 1,
@@ -1080,6 +1244,8 @@ fn resume_readmission_keeps_reservations_sequence_and_budget_anchor() {
         &req(
             "m2",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id,
                 expected_work_version: 1,
@@ -1211,6 +1377,8 @@ fn resume_replays_and_readmits_once() {
     let resume = req(
         "rp2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -1590,6 +1758,8 @@ fn resume_fails_when_invocation_budget_exhausted() {
     let resume = req(
         "rb2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -1678,6 +1848,8 @@ fn resume_defers_terminal_settlement_while_a_host_write_is_outstanding() {
     let resume = req(
         "rbo2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -1739,6 +1911,8 @@ fn resume_defers_terminal_settlement_while_a_host_write_is_outstanding() {
     let resume_after = req(
         "rbo3",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -1824,6 +1998,8 @@ fn resume_settles_terminally_when_the_only_outstanding_write_can_never_apply() {
     let resume = req(
         "rbd2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -2551,6 +2727,8 @@ fn cancel_resumed_queued_execution_releases_retained_reservations() {
             &req(
                 "cr2",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 1,
@@ -2706,8 +2884,13 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
     );
     assert_eq!(
         e.repair_prerequisites,
-        vec![RepairPrerequisite::OperatorDecision],
-        "the pause is a human-decision repair, not an automatic retry"
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "no unjudged findings stand on h2 — the stale seal resolves without an operator command"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "the recorded continuation seals a fresh round on the moved head"
     );
     let (slots, requests) = store
         .transact(|tx| Ok((tx.slot_holders()?.len(), tx.pending_requests()?.len())))
@@ -2753,7 +2936,298 @@ fn admission_refuses_to_honor_a_judgment_for_a_moved_head() {
     );
 }
 
-// ---- Judgment-gate reachability (issues #573, #574) ----
+// ---- Mechanical stale-seal auto-resolution (#784) ----
+
+/// Seed the judged-fix-moved-head setup shared by the #784 tests: a
+/// judgment with a `fix` disposition released on h1, then the produced
+/// head observed as h2 while the Execution waits queued — the exact
+/// stale seal w-148/e-2178 hit.
+fn seed_stale_seal(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(store, &config(), &submit(key), NOW).unwrap());
+    seed_change(store, &work_id, "h1", NOW);
+    seal_review(store, &work_id, "h1", &["f1"]);
+    force_state(store, &e1, ExecutionState::Paused);
+    accepted(
+        &handle_command(
+            store,
+            &config(),
+            &judge_request(
+                store,
+                &format!("{key}-j"),
+                &work_id,
+                2,
+                "h1",
+                FindingChoice::Fix,
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            store,
+            &config(),
+            &release_request(&format!("{key}-r"), &work_id, 3, "h1"),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(store, &e1).state, ExecutionState::Queued);
+    seed_head(store, &work_id, "h2", NOW + 10);
+    (work_id, e1)
+}
+
+/// #784: a stale seal with no unjudged findings on the moved head is
+/// mechanical, not a judgment call — the pause records an automatic
+/// requeue with a `Review` continuation, the scheduled intent fires
+/// without any operator command, and the resolved mint seals the round
+/// the next judgment binds. Findings on that fresh round still pause
+/// for a human disposition.
+#[test]
+fn a_stale_seal_pause_auto_resolves_into_a_fresh_review_round() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar1");
+
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none(),
+                "the writer mint holds for the uncovered moved head"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "a mechanical stale seal authorizes its own continuation"
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    // The resolution is recorded as an attributed automatic event —
+    // which act (the admission gate's stale-seal resolution), against
+    // which head, on whose authority.
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded = decisions
+        .iter()
+        .find(|d| d.classification == "target_moved_after_judgment")
+        .expect("the pause records its recovery decision");
+    assert_eq!(
+        recorded.prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert!(
+        recorded.detail.contains("h2") && recorded.detail.contains("automatic requeue"),
+        "the record names the moved head and the automatic authority: {}",
+        recorded.detail
+    );
+
+    // No operator command: the scheduled requeue intent fires, and the
+    // resolved Review mints the round for the moved head.
+    fire_due_recovery(&store, NOW + 30);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 40)?.is_some(),
+                "the resolved Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Review),
+        "the re-review request is minted without an operator command"
+    );
+
+    // The fresh round's findings still pause for a human disposition —
+    // auto-resolution never decides a finding.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seal_review(&store, &work_id, "h2", &["f2"]);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "undispositioned occurrences on the new round hold for judge-findings"
+    );
+}
+
+/// #784: a complete sealed round already covering the moved head with
+/// no undispositioned occurrences resolves the stale seal on the spot —
+/// the writer admits without an operator command, and the ledger
+/// records the attributed automatic event exactly once.
+#[test]
+fn a_complete_round_covering_the_moved_head_releases_the_stale_seal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar2");
+    seal_review(&store, &work_id, "h2", &[]);
+
+    let covering = store
+        .transact(|tx| workloop_core::work::latest_round_for_target(tx, &work_id, &target("h2")))
+        .unwrap()
+        .expect("the clean h2 round sealed");
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_some(),
+                "the clean covering round resolves the seal — the writer admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded: Vec<_> = decisions
+        .iter()
+        .filter(|d| d.classification == "stale_seal_auto_resolved")
+        .collect();
+    assert_eq!(recorded.len(), 1, "one attributed automatic resolution");
+    assert!(
+        recorded[0].detail.contains("h2")
+            && recorded[0].detail.contains(&covering.id)
+            && recorded[0].detail.contains("lane's authority"),
+        "the record names head, covering round, and authority: {}",
+        recorded[0].detail
+    );
+
+    // A repeated admission under the same staleness re-resolves
+    // silently — the ledger does not append a duplicate event.
+    force_state(&store, &e1, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 30)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.classification == "stale_seal_auto_resolved")
+            .count(),
+        1,
+        "the resolution dedupes on (execution, judgment, covering round)"
+    );
+}
+
+/// #784: a manual `resume` issued ahead of the automatic resolution
+/// stays valid — it fires the authorized continuation early — and the
+/// scheduled intent then retires instead of double-resolving the pause.
+#[test]
+fn a_manual_resume_ahead_of_the_automatic_resolution_is_idempotent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar3");
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    // The operator's resume lands first: the automatic requeue is
+    // already authorized, so the Command is eligible.
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "ar3-resume",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
+                    work_id: work_id.clone(),
+                    expected_work_version: 4,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW + 30,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+
+    // The scheduled intent observes the resolved pause and retires —
+    // it does not requeue a second time.
+    fire_due_recovery(&store, NOW + 40);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Queued,
+        "the retired intent does not re-fire the resolved pause"
+    );
+    let intents = store.transact(|tx| tx.recovery_intents()).unwrap();
+    assert!(
+        intents.iter().all(|i| {
+            !(i.execution_id.as_ref() == Some(&e1)
+                && i.kind == "requeue"
+                && i.state == RecoveryIntentState::Pending)
+        }),
+        "no requeue intent stays pending past the manual resolution: {intents:?}"
+    );
+}
+
+/// #784: undispositioned occurrences on the moved head's covering round
+/// are a real judgment pause, never an automatic resolution — the
+/// writer gate keeps the operator hold.
+#[test]
+fn undispositioned_findings_on_the_moved_head_keep_the_operator_hold() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = seed_stale_seal(&store, "ar4");
+    // A complete round seals on h2 with occurrences and no judgment —
+    // the level-triggered findings gate may already have parked the
+    // Execution; force the queued mint to exercise the writer gate.
+    seal_review(&store, &work_id, "h2", &["f2"]);
+    force_state(&store, &e1, ExecutionState::Queued);
+
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 20)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "unjudged occurrences on the current target keep the human hold"
+    );
+    assert!(
+        e.pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("sealed target")),
+        "the stale-seal pause reason is recorded: {:?}",
+        e.pause_reason
+    );
+
+    // The scheduled requeue intent holds on the operator prerequisite —
+    // firing changes nothing.
+    fire_due_recovery(&store, NOW + 30);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the operator hold never resolves automatically"
+    );
+}
 
 /// A 40-hex commit object spelling — the adopt binding pins exact
 /// objects, so bound heads/bases are hex-shaped. `tag` is a hex digit;
@@ -3223,6 +3697,7 @@ fn all_dismiss_judgment_still_mints_when_the_judged_round_is_incomplete() {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 }],
             })?;
             tx.apply(&Effect::InsertRoundJudgment {
@@ -3303,6 +3778,7 @@ fn all_dismiss_judgment_still_admits_a_retry_successors_owed_produce() {
                     position: None,
                     thread_id: None,
                     summary: None,
+                    disposition: None,
                 }],
             })?;
             tx.apply(&Effect::InsertRoundJudgment {
@@ -3483,6 +3959,7 @@ fn seal_review_for_target(
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -4090,14 +4567,14 @@ fn a_terminal_update_records_the_release_it_performs() {
     );
 }
 
-/// #593: a decide path that also pushes `Effect::ReleaseSlot` records the
-/// release exactly once — the release bound to the terminal
-/// `UpdateExecution` and the pushed effect must never mint two records
-/// for the one release the commit performed.
+/// #593/#324: a settle path that also pushes `Effect::ReleaseSlot`
+/// records the release exactly once — the release bound to the
+/// non-holding `UpdateExecution` and the pushed effect must never mint
+/// two records for the one release the commit performed.
 #[test]
 fn a_decide_emitted_release_is_not_double_recorded() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (work_id, e1) =
+    let (_work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("dr1"), NOW).unwrap());
     store
         .transact(|tx| {
@@ -4105,35 +4582,46 @@ fn a_decide_emitted_release_is_not_double_recorded() {
             Ok(())
         })
         .unwrap();
-    // Carry the held row into `paused` — the #593 shape — so the cancel
-    // has a real release to perform alongside its pushed ReleaseSlot.
-    force_state(&store, &e1, ExecutionState::Paused);
+    // Carry the held row into `stopping` — a holding state, so the row
+    // stays — and give the settle its recorded writer; the
+    // `ProcessState::Exited` fact then drives `settle_after_writer_gone`,
+    // which emits `UpdateExecution` plus the pushed `ReleaseSlot` in the
+    // same commit.
+    force_state(&store, &e1, ExecutionState::Stopping);
     assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
-
-    accepted(
-        &handle_command(
-            &store,
-            &config(),
-            &req(
-                "dr2",
-                CommandBody::Cancel {
-                    work_id,
-                    expected_work_version: 1,
-                    execution_id: None,
-                },
-            ),
-            NOW,
-        )
-        .unwrap(),
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-dr1"),
+        }],
     );
 
-    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Cancelled);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-dr1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
     assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
     let releases = release_records(&store, &e1);
     assert_eq!(
         releases.len(),
         1,
-        "the transition emitted UpdateExecution + ReleaseSlot but the one release it performed is recorded once: {releases:?}"
+        "the settle emitted UpdateExecution + ReleaseSlot but the one release it performed is recorded once: {releases:?}"
     );
 }
 
@@ -4151,7 +4639,9 @@ fn a_release_before_a_terminal_update_is_recorded_once() {
             Ok(())
         })
         .unwrap();
-    force_state(&store, &e1, ExecutionState::Paused);
+    // `stopping` is the holding state that carries the row into the
+    // commit — `paused`/`queued` can never hold under #324's rule.
+    force_state(&store, &e1, ExecutionState::Stopping);
     assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
 
     let mut e = read_execution(&store, &e1);
@@ -4217,6 +4707,361 @@ fn a_release_that_frees_nothing_mints_no_record() {
         }],
     );
     assert!(release_records(&store, &phantom).is_empty());
+}
+
+/// #324: the accounting rule is one predicate — `paused` and `queued`
+/// provably hold nothing, so a transition into either frees a retained
+/// row in the same commit, exactly as a terminal transition does. The
+/// writer-serving states retain it: `stopping` and `uncertain` hold
+/// until writer-stop or fencing proof settles the record.
+#[test]
+fn a_transition_into_a_nonholding_state_releases_the_held_row() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("nh1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let held = |store: &SqliteStore| store.transact(|tx| tx.slot_holders()).unwrap().len();
+
+    // The terminal-blocked states retain: a status label never
+    // releases — only writer proof does.
+    force_state(&store, &e1, ExecutionState::Stopping);
+    assert_eq!(held(&store), 1, "stopping retains the slot");
+    force_state(&store, &e1, ExecutionState::Uncertain);
+    assert_eq!(held(&store), 1, "uncertain retains the slot");
+
+    // `paused` provably holds none — the bound release frees the row
+    // the same commit the transition lands, no ReleaseSlot effect
+    // required.
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(held(&store), 0, "entering paused freed the row");
+
+    // `queued` provably holds none the same way: a retained row on a
+    // queued record — the leak shape a skipped release used to leave —
+    // frees on the next transition into a non-holding state.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    assert_eq!(held(&store), 1);
+    force_state(&store, &e1, ExecutionState::Queued);
+    assert_eq!(held(&store), 0, "entering queued freed the row");
+}
+
+/// #324 review: the claim side binds the same way — an update landing an
+/// Execution in a holding state with no held row claims a free one in
+/// the same commit, so a `queued`/`paused` record suppressed or
+/// discharged into `waiting` physically holds the slot the accounting
+/// rule counts it under. A holder never takes a second row, and a
+/// saturated pool claims nothing — the transition still commits. Each
+/// bound claim is a *logged* claim: `event_log` holds an
+/// `Effect::ClaimSlot` record per row actually taken, so the audit log
+/// cannot diverge from the live table.
+#[test]
+fn a_transition_into_a_holding_state_claims_a_free_row() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (_w1, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc1"), NOW).unwrap());
+    let (_w2, e2) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc2"), NOW).unwrap());
+    let (_w3, e3) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("hc3"), NOW).unwrap());
+    let held = |store: &SqliteStore| store.transact(|tx| tx.slot_holders()).unwrap().len();
+
+    // `waiting` holds one slot: a never-admitted `queued` record parked
+    // on the settle lane claims a free row, and the row is released and
+    // re-claimed across the `waiting → paused → waiting` span. Each
+    // actual claim leaves its own `claim_slot` record — never a phantom
+    // record for a no-op transition.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "queued → waiting claimed a free row");
+    assert_eq!(claim_records(&store, &e1).len(), 1, "the claim is logged");
+    force_state(&store, &e1, ExecutionState::Paused);
+    assert_eq!(held(&store), 0, "entering paused freed the row");
+    force_state(&store, &e1, ExecutionState::Waiting);
+    assert_eq!(held(&store), 1, "paused → waiting re-claimed");
+    assert_eq!(
+        claim_records(&store, &e1).len(),
+        2,
+        "each actual claim is logged once"
+    );
+
+    // A holder never takes a second row across holding-state moves —
+    // and never mints a claim record for the no-op.
+    force_state(&store, &e1, ExecutionState::Uncertain);
+    assert_eq!(held(&store), 1, "still exactly one row");
+    assert_eq!(claim_records(&store, &e1).len(), 2, "no phantom record");
+
+    // A saturated pool claims nothing: the suppression/discharge
+    // transition is correctness-mandatory and still commits — `used`
+    // already reads the limit there, and no claim record is minted.
+    force_state(&store, &e2, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2);
+    assert_eq!(claim_records(&store, &e2).len(), 1);
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(held(&store), 2, "a full pool commits without a row");
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "a saturated pool mints no record"
+    );
+
+    // The unbacked hold is surfaced, never silent: the capacity view
+    // names the rowless `waiting` resident — the mirror image of
+    // `leaks` — while every row-backed resident stays off the list.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(view.unbacked, vec![e3.clone()], "the rowless hold is named");
+}
+
+/// #324 review: the bound claim honors the same saturation rule
+/// admission enforces — a pool at or over the configured limit claims
+/// nothing, even while a free row sits below the bound. After a shrink
+/// leaves a held row past the bound, that overhang still counts toward
+/// `used`: a transition into a holding state must not push `used`
+/// further above the limit — the resident lands `unbacked` and the
+/// transition still commits.
+#[test]
+fn a_shrink_overhang_blocks_the_bound_claim_below_the_bound() {
+    let root = std::env::temp_dir().join(format!("workloop-shrink-claim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let (e2, e3);
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (_w1, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov1"), NOW).unwrap(),
+        );
+        let (_w2, e2_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov2"), NOW).unwrap(),
+        );
+        let (_w3, e3_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("ov3"), NOW).unwrap(),
+        );
+        e2 = e2_;
+        e3 = e3_;
+        force_state(&store, &e1, ExecutionState::Waiting);
+        force_state(&store, &e2, ExecutionState::Waiting);
+        // e1 drains slot 0 — the freed low row is what used to invite a
+        // claim the overhang should have refused.
+        force_state(&store, &e1, ExecutionState::Paused);
+        assert_eq!(
+            store.transact(|tx| tx.slot_holders()).unwrap().len(),
+            1,
+            "e2 holds slot 1 alone"
+        );
+    }
+    // Reopening with a smaller capacity keeps e2's held row past the
+    // bound: `used` already reads the limit before anything new lands.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_limit()).unwrap(), 1);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+
+    force_state(&store, &e3, ExecutionState::Waiting);
+    assert_eq!(read_execution(&store, &e3).state, ExecutionState::Waiting);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the over-limit pool claims nothing — used must not grow past the bound"
+    );
+    assert!(
+        claim_records(&store, &e3).is_empty(),
+        "no claim record is minted"
+    );
+
+    // The rowless hold is named, not silent — the same surface a
+    // saturated pool uses.
+    use workloop_core::projection::{QueryResult, capacity};
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(
+        view.unbacked,
+        vec![e3.clone()],
+        "the overhang hold is named"
+    );
+
+    // When the overhang drains, the resident re-claims on its next
+    // holding-state update.
+    force_state(&store, &e2, ExecutionState::Paused);
+    force_state(&store, &e3, ExecutionState::Uncertain);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "e3 claims once a row below the bound is actually free"
+    );
+    assert_eq!(claim_records(&store, &e3).len(), 1);
+}
+
+/// #324: a terminal-blocked record whose writer is unproven keeps its
+/// slot and the capacity surface reports the hold as
+/// retained-pending-proof, naming the missing proof — the status label
+/// alone never releases, and the hold never reads as a leak while the
+/// writer question is open. Once the writer-stop proof lands the
+/// settle frees the row.
+#[test]
+fn an_unproven_terminal_blocked_record_is_retained_and_surfaced() {
+    use workloop_core::projection::{QueryResult, SlotHold, capacity};
+
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("up1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    // A stop is in flight with no recorded writer proof yet — the
+    // `stopping` label alone releases nothing.
+    force_state(&store, &e1, ExecutionState::Stopping);
+    assert_eq!(
+        store.transact(|tx| tx.slot_holders()).unwrap().len(),
+        1,
+        "the unproven writer keeps the slot"
+    );
+
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert!(view.leaks.is_empty(), "an open writer question is no leak");
+    match &view.holders[0].hold {
+        SlotHold::RetainedPendingProof { missing_proof } => assert!(
+            missing_proof.contains("stop or fencing proof"),
+            "the surface names the missing proof: {missing_proof}"
+        ),
+        other => panic!("expected retained_pending_proof, got {other:?}"),
+    }
+
+    // The writer-stop proof lands: the settle emits the terminal
+    // transition and the held row frees.
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-up1"),
+        }],
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-up1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+}
+
+/// #324: a provisioned-but-never-started admission releases its
+/// reservation — the refused-before-spawn record leaves `ready` for
+/// `paused` and the held row frees, because no writer can ever appear
+/// for it.
+#[test]
+fn a_never_started_admission_releases_its_reservation() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ns1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-ns1"),
+        }],
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::LaunchRefused {
+                invocation_id: InvocationId("inv-ns1".into()),
+                reason: "worker rejected the launch".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+    assert!(
+        store.transact(|tx| tx.slot_holders()).unwrap().is_empty(),
+        "the never-started record released the slot it can never serve"
+    );
+}
+
+/// #324: held slots with no live holder are first-class on the
+/// capacity surface — a row held by a record that provably holds none
+/// (a `queued` Execution can never hold), or one naming no Execution
+/// record at all, reports as a leak.
+#[test]
+fn a_held_slot_with_no_live_holder_is_reported_as_a_leak() {
+    use workloop_core::projection::{QueryResult, SlotHold, capacity};
+
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("lk1"), NOW).unwrap());
+    // The never-admitted record is still `queued`: a raw claim writes
+    // the retained-row leak shape directly.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    // And a row whose holder has no Execution record at all.
+    let ghost = ExecutionId("e-ghost".into());
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: ghost.clone(),
+            })
+        })
+        .unwrap();
+
+    let QueryResult::Found { value: view, .. } = store.transact(|tx| capacity(tx)).unwrap() else {
+        panic!("capacity view found")
+    };
+    assert_eq!(view.used, 2);
+    assert_eq!(
+        view.leaks,
+        vec![e1.clone(), ghost.clone()],
+        "both holds report as leaks: {view:?}"
+    );
+    for holder in &view.holders {
+        assert!(
+            matches!(holder.hold, SlotHold::Leak { .. }),
+            "{holder:?} classifies as a leak"
+        );
+    }
 }
 
 /// #593: when the conflict-repair requeue admits cleanly, the released
@@ -4307,6 +5152,8 @@ fn resume_requeues_the_judged_fix_role() {
             &req(
                 "rs3",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 3,
@@ -4346,6 +5193,8 @@ fn resume_requeues_the_judged_fix_role() {
             &req(
                 "rs5",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id2,
                     expected_work_version: 1,
@@ -4587,6 +5436,8 @@ fn resume_on_an_adopted_work_requeues_the_judged_fix_role() {
             &req(
                 "ad-resume3",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 3,
@@ -4619,6 +5470,8 @@ fn resume_on_an_adopted_work_requeues_the_judged_fix_role() {
             &req(
                 "ad-resume5",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id2,
                     expected_work_version: 1,
@@ -4798,6 +5651,14 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
                 expected_work_version,
                 ..
             }
+            | CommandBody::ExtendBudget {
+                expected_work_version,
+                ..
+            }
+            | CommandBody::ExtendFixBudget {
+                expected_work_version,
+                ..
+            }
             | CommandBody::Cancel {
                 expected_work_version,
                 ..
@@ -4886,6 +5747,8 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(req(
             "mx-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id,
                 expected_work_version: 1,
@@ -4979,7 +5842,28 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(release_request("mx-release-judgment", &work_id, 3, "h1"));
         cases.push(("release_judgment", store, original, mutant));
     }
-    assert_eq!(cases.len(), 9, "one case per CommandBody kind");
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, _) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-extend-seed"), NOW).unwrap(),
+        );
+        let (original, mutant) = pair(extend_budget("mx-extend", &work_id, 1, 3600, "reason"));
+        cases.push(("extend_budget", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, _) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-extend-fix-seed"), NOW).unwrap(),
+        );
+        let (original, mutant) = pair(extend_fix_budget("mx-extend-fix", &work_id, 1, 2, "reason"));
+        cases.push(("extend_fix_budget", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (original, mutant) = pair(adopt("mx-adopt", 'a', "cr-1"));
+        cases.push(("adopt", store, original, mutant));
+    }
+    assert_eq!(cases.len(), 12, "one case per CommandBody kind");
 
     for (label, store, original, mutant) in cases {
         let first = handle_command(&store, &config(), &original, NOW).unwrap();
@@ -5396,13 +6280,15 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
             Ok(())
         })
         .unwrap();
-    // The exhaustion-stop shape: `stopping` + `desired=fail` as the
-    // runtime-limit/automatic-time sweep records it — unlike a cancel
-    // decision, that transition does not retire `pending` intents.
+    // The exhaustion-stop shape: `stopping` + `desired=fail` + the
+    // recorded cause as the runtime-limit/automatic-time sweep records
+    // it — unlike a cancel decision, that transition does not retire
+    // `pending` intents.
     let mut parked = read_execution(&store, &e1);
     let from = parked.state.clone();
     parked.state = ExecutionState::Stopping;
     parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
     apply_effects(
         &store,
         &[Effect::UpdateExecution {
@@ -5467,7 +6353,14 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
         ExecutionState::Failed,
         "an unattemptable pending intent never wedges the settle"
     );
-    assert_eq!(e.terminal_code.as_deref(), Some("stopped"));
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    let outcome = e.outcome.as_ref().expect("a terminal outcome");
+    assert_eq!(outcome.code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        outcome.detail.as_deref(),
+        Some("writer stop proven; recorded failure"),
+        "the detail names the stop mechanism; the code carries the cause"
+    );
     let status = store
         .transact(|tx| {
             Ok(tx
@@ -5497,6 +6390,329 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
         None,
         "the failed settle releases the Work's issue claims"
     );
+}
+/// #816: a `fail` stop intent recorded without a cause — a row
+/// predating `stop_cause`, or a `stopping` record that never named one
+/// — still settles `failed`, but the terminal code keeps `stopped`,
+/// the unknown-provenance code, rather than inventing a cause.
+#[test]
+fn a_causeless_fail_stop_settles_with_the_unknown_provenance_code() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fw2"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-fw2".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("stopped"),
+        "no recorded cause means no invented provenance"
+    );
+    assert_eq!(
+        e.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("stopped")
+    );
+}
+/// #816: the work-wide automatic-time mint records its cause on the
+/// stop intent, and the writer-stop settle reports the cause — not the
+/// stop mechanism — as the terminal code the production checkup lost.
+#[test]
+fn the_automatic_time_sweep_carries_its_cause_through_the_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ate1"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some(),
+                "admission puts the Execution on a live lane"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let limit = WorkPolicy::default().automatic_time_limit_seconds as i64;
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.first_dispatch_unix_seconds = Some(NOW - limit - 60);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.stops_recorded, 1);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(e.desired_action, Some(DesiredAction::Fail));
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the mint records the typed cause on the intent"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-ate1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    let outcome = e.outcome.as_ref().expect("a terminal outcome");
+    assert_eq!(outcome.code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        outcome.detail.as_deref(),
+        Some("writer stop proven; recorded failure")
+    );
+    assert_eq!(e.stop_cause, None, "the settle consumes the intent's cause");
+    // A replayed exit report is inert — the recorded outcome stands.
+    let recorded_seq = outcome.recorded_seq;
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-ate1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        e.outcome.as_ref().map(|o| o.recorded_seq),
+        Some(recorded_seq),
+        "a replayed stop proof never rewrites the recorded outcome"
+    );
+}
+/// #816: the per-Execution runtime bound records its own cause through
+/// the same stop — `runtime_budget_exhausted`, not the mechanism.
+#[test]
+fn the_runtime_sweep_carries_its_cause_through_the_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rtb1"), NOW).unwrap());
+    let mut running = read_execution(&store, &e1);
+    let from = running.state.clone();
+    running.state = ExecutionState::Running;
+    running.started_seq = Some(1);
+    running.started_unix_seconds = Some(NOW - running.budget.runtime_limit_seconds as i64 - 60);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: running,
+            expected_state: from,
+        }],
+    );
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.stops_recorded, 1);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Stopping);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("runtime_budget_exhausted"),
+        "the runtime mint records its own typed cause"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-rtb1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+}
+/// #816: an unverifiable writer mid-stop moves the Execution to
+/// `uncertain` keeping the recorded intent — and its cause — so a
+/// later stop proof still settles on the recorded reason.
+#[test]
+fn an_uncertain_fail_stop_keeps_its_recorded_cause() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("unc1"), NOW).unwrap());
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Unknown,
+                exit_code: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Uncertain);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the recorded cause follows the intent through uncertainty"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-unc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+}
+/// #816: the recorded cause is durable — a store restart between the
+/// stop intent and the writer-gone proof settles on the same recorded
+/// cause, not a re-derived or forgotten one.
+#[test]
+fn a_recorded_stop_cause_survives_a_store_restart() {
+    let root = std::env::temp_dir().join(format!("workloop-stop-cause-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let e1;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (_work_id, e1_) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("rsc1"), NOW).unwrap(),
+        );
+        e1 = e1_;
+        let mut parked = read_execution(&store, &e1);
+        let from = parked.state.clone();
+        parked.state = ExecutionState::Stopping;
+        parked.desired_action = Some(DesiredAction::Fail);
+        parked.stop_cause = Some("automatic_time_exhausted".into());
+        apply_effects(
+            &store,
+            &[Effect::UpdateExecution {
+                execution: parked,
+                expected_state: from,
+            }],
+        );
+    }
+    let store = SqliteStore::open(&db, 1).expect("the recorded intent reopens");
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.stop_cause.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the recorded cause is durable across a restart"
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("inv-rsc1".into()),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("automatic_time_exhausted"),
+        "the settle reports the durably recorded cause"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 /// A repeat cancel while the first cancel's stop is still resolving is
 /// the same contractual idempotent no-op as `desired=fail`: no version
@@ -5687,6 +6903,8 @@ fn cancel_queued_releases_the_resumed_executions_reservations() {
             &req(
                 "n5",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id: work_id.clone(),
                     expected_work_version: 1,
@@ -5839,6 +7057,8 @@ fn resumed_execution_reuses_its_own_reservations() {
             &req(
                 "rr2",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id,
                     expected_work_version: 1,
@@ -5886,6 +7106,8 @@ fn invocation_budget_exhaustion_is_a_committed_failure() {
             &req(
                 "b2",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id,
                     expected_work_version: 1,
@@ -6285,6 +7507,8 @@ fn launch_refused_rearms_the_judged_role_for_resume() {
         &req(
             "lr-role-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
@@ -6379,6 +7603,8 @@ fn dispatch_refused_refunds_the_judged_role() {
         &req(
             "dr-fix-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
@@ -6476,6 +7702,8 @@ fn dispatch_refused_refunds_the_review_round_ledger() {
         &req(
             "dr-rv-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w,
                 expected_work_version: version,
@@ -6581,6 +7809,8 @@ fn launch_refused_refunds_the_review_round_ledger() {
         &req(
             "lr-rv-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: e.work_id.clone(),
                 expected_work_version: version,
@@ -6648,6 +7878,8 @@ fn a_stale_launch_refusal_during_a_new_ready_window_never_refunds_twice() {
         &req(
             "lr-stale-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
@@ -6723,6 +7955,8 @@ fn a_stale_dispatch_refusal_during_a_new_ready_window_never_refunds_twice() {
         &req(
             "dr-stale-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: None,
                 work_id: w.clone(),
                 expected_work_version: version,
@@ -7570,6 +8804,8 @@ fn sweep_leaves_a_within_budget_paused_execution_resumable() {
     let resume = req(
         "pr2-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -7596,6 +8832,8 @@ fn resume_requeues_a_paused_execution_past_the_old_wall_deadline() {
     let resume = req(
         "pr4-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -7672,6 +8910,8 @@ fn admission_fails_a_resumed_execution_past_its_runtime_deadline() {
     let resume = req(
         "pr6-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -7707,6 +8947,8 @@ fn a_resume_note_is_recorded_and_consumed_by_the_next_mint() {
     let resume = req(
         "rn1-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: Some("fix only the TS2554 errors".into()),
             work_id,
             expected_work_version: 1,
@@ -7755,6 +8997,8 @@ fn a_note_less_resume_clears_a_pending_resume_note() {
             &req(
                 "rn2-resume-note",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: Some("first instruction".into()),
                     work_id: work_id.clone(),
                     expected_work_version: 1,
@@ -7780,6 +9024,8 @@ fn a_note_less_resume_clears_a_pending_resume_note() {
             &req(
                 "rn2-resume-bare",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: None,
                     work_id,
                     expected_work_version: 2,
@@ -7824,6 +9070,8 @@ fn launch_refused_restores_the_consumed_resume_note() {
             &req(
                 "rn5-resume-note",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: Some("rebase onto main first".into()),
                     work_id,
                     expected_work_version: 1,
@@ -7886,6 +9134,8 @@ fn dispatch_refused_restores_the_consumed_resume_note() {
             &req(
                 "rn6-resume-note",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: Some("keep the public API unchanged".into()),
                     work_id,
                     expected_work_version: 1,
@@ -7945,6 +9195,8 @@ fn an_over_bound_resume_note_is_a_typed_refusal() {
         &req(
             "rn3-resume",
             CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: Some(note.clone()),
                 work_id,
                 expected_work_version: 1,
@@ -7991,6 +9243,8 @@ fn a_resume_note_at_the_byte_bound_is_accepted() {
             &req(
                 "rn4-resume",
                 CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
                     note: Some(note.clone()),
                     work_id,
                     expected_work_version: 1,
@@ -8061,6 +9315,8 @@ fn restart_mid_pause_preserves_the_paused_subtraction() {
     let resume = req(
         "pr8-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -8113,6 +9369,8 @@ fn pause_resume_cycles_accumulate_paused_seconds_total() {
     let resume = req(
         "pr9-resume-1",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -8139,6 +9397,8 @@ fn pause_resume_cycles_accumulate_paused_seconds_total() {
     let resume = req(
         "pr9-resume-2",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 2,
@@ -8194,6 +9454,8 @@ fn the_first_dispatch_anchor_does_not_inherit_pre_dispatch_pause_time() {
     let resume = req(
         "ppa-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id: work_id.clone(),
             expected_work_version: 1,
@@ -8269,6 +9531,8 @@ fn resume_fails_a_paused_execution_at_exactly_its_runtime_deadline() {
     let resume = req(
         "pr11-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -8297,6 +9561,8 @@ fn admission_fails_an_execution_at_exactly_its_runtime_deadline() {
     let resume = req(
         "pr12-resume",
         CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
             note: None,
             work_id,
             expected_work_version: 1,
@@ -9380,6 +10646,8 @@ fn record_check_report(
                 subject_work_id: None,
                 subject_execution_id: Some(eid.clone()),
                 fact: ObservationFact::WorkerReport {
+                    violated_ids: vec![],
+                    inconclusive_ids: vec![],
                     invocation_id: InvocationId(check_invocation_id.into()),
                     request_id: request_id.into(),
                     classification,
@@ -9412,6 +10680,8 @@ fn emit_check_report(
             subject_work_id: Some(w.clone()),
             subject_execution_id: Some(eid.clone()),
             fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
                 invocation_id: InvocationId(check_invocation_id.into()),
                 request_id: request_id.into(),
                 classification,
@@ -9963,7 +11233,9 @@ fn the_unavailable_retry_account_is_policy_configured() {
     let mut cfg = config();
     cfg.policy.unavailable_retries = 1;
     // `check_wedge` under the tightened policy: the configured bound is
-    // stamped into the Work's frozen `WorkPolicy` at acceptance.
+    // stamped into the Work's `WorkPolicy` at acceptance — every field
+    // frozen but the `extend-budget`-widenable
+    // `automatic_time_limit_seconds` (#709).
     let (w, e1) =
         accepted_with_execution(&handle_command(&store, &cfg, &submit("uacfg"), NOW).unwrap());
     seed_completion_evidence_minus_assessment(&store, &w, &e1, "uacfg");
@@ -11018,7 +12290,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -11083,7 +12355,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -11135,7 +12407,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -11228,7 +12500,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -11326,7 +12598,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -11435,7 +12707,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -11495,7 +12767,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 31, "the upgrade lands on the current format");
+    assert_eq!(version, 41, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -11577,7 +12849,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -11957,6 +13229,291 @@ fn claimed_source_issue_rejects_the_overlap() {
         )
         .unwrap(),
     );
+}
+
+/// Regression (#326): an `issue_claims` row is a re-checkable marker,
+/// never a permanent veto — a row whose owner holds no non-terminal
+/// Execution is the residue a lost release write left behind: the
+/// gate releases it in-transaction and never trusts it to refuse.
+#[test]
+fn a_stale_claim_is_released_not_trusted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-stale-owner", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    // The stale shape: the Execution is terminal but the claim row
+    // its settle path should have released still names it — the
+    // residue a crash between those writes leaves behind.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(owner.clone()),
+        "the residue row still names the dead owner"
+    );
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-fresh", vec![source(11)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&second);
+    assert_ne!(new_owner, owner);
+    // The gate released the residue and re-claimed under the live
+    // Work — the row now names the new owner, not the dead one.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(11))).unwrap(),
+        Some(new_owner)
+    );
+}
+
+/// Regression (#326): a live claim still excludes — and the refusal
+/// names the holder's current Execution state, so a triage-parked
+/// claimant is told apart from live contention.
+#[test]
+fn a_live_refusal_names_the_holders_execution_state() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-holder", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    let (_, holder_exec) = accepted_with_execution(&first);
+    // Parked the way triage leaves a Work — non-terminal, so its
+    // marker stays live.
+    force_state(&store, &holder_exec, ExecutionState::Paused);
+    let second = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-parked-overlap", vec![source(21)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&second), RejectionCode::Ineligible);
+    match &second {
+        CommandDecision::Rejected { evidence, .. } => assert!(
+            evidence.iter().any(|e| e.contains("(execution paused)")),
+            "the refusal must name the holder's live state: {evidence:?}"
+        ),
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): a claim-conflict refusal is a bounded
+/// re-checkable condition — never persisted for replay — so the
+/// identical resubmission after the marker freed is decided fresh,
+/// not replayed as a stale rejection.
+#[test]
+fn a_claim_refusal_is_rechecked_never_replayed() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let first = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck-owner", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (owner, owner_exec) = accepted_with_execution(&first);
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    // No persisted decision under the refusal's key — a saved
+    // rejection would freeze the marker's verdict past the marker's
+    // own death.
+    assert!(
+        store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("cli".into()),
+                &actor(),
+                "k-recheck"
+            ))
+            .unwrap()
+            .is_none(),
+        "a claim-conflict refusal must never persist for replay"
+    );
+    // The marker frees the way residue does: the owner's Execution
+    // went terminal and the release write never reached the row.
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    // The identical resubmission is re-decided — admitted, the stale
+    // residue released in-transaction, never replayed as refused.
+    let retried = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-recheck", vec![source(31)]),
+        NOW,
+    )
+    .unwrap();
+    let (new_owner, _) = accepted_with_execution(&retried);
+    assert_ne!(new_owner, owner);
+}
+
+/// Regression (#326): a grouped submission resolves every member's
+/// marker — one live claim refuses the whole group and the refusal
+/// names each claimed member with its holder; a group whose claimed
+/// members are all stale residue is admitted.
+#[test]
+fn a_grouped_submit_names_every_live_claim() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (owner_a, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-a", vec![source(41)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let (owner_b, _) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-b", vec![source(42)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let refused = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group", vec![source(41), source(42), source(43)]),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&refused), RejectionCode::Ineligible);
+    match &refused {
+        CommandDecision::Rejected { evidence, .. } => {
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-41") && e.contains(&owner_a.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("issue-42") && e.contains(&owner_b.0)),
+                "each claimed member is named with its holder: {evidence:?}"
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Regression (#326): the grouped gate re-checks each member's marker
+/// the same way — a group whose only claimed member is stale residue
+/// is admitted and the residue released.
+#[test]
+fn a_group_with_only_stale_claims_is_admitted() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (_, owner_exec) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-grp-stale", vec![source(51)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &owner_exec, ExecutionState::Failed);
+    let group = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &submit_with_sources("k-group-fresh", vec![source(51), source(52)]),
+        NOW,
+    )
+    .unwrap();
+    accepted(&group);
+}
+
+/// Regression (#326): retry re-checks the Work's claim rows too — a
+/// failed Execution whose release write never reached its claim row
+/// leaves residue that must be released in-transaction, never wedged
+/// on by the successor's `InsertIssueClaims`.
+#[test]
+fn retry_rechecks_and_releases_stale_self_claims() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = |n: u64| SourceSnapshot {
+        issue: issue(n),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("k-retry-claim", vec![source(61)]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    force_state(&store, &e1, ExecutionState::Failed);
+    // The stale shape: E1's claim release never reached the row —
+    // `issue_key` is the primary key, so an un-released residue would
+    // wedge the successor's re-claim on a constraint.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id.clone()),
+        "the residue row still names this Work"
+    );
+    let d = handle_command(
+        &store,
+        &config_with_issue_read(),
+        &req(
+            "k-retry",
+            CommandBody::Retry {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                expected_execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let (_, e2) = accepted_with_execution(&d);
+    // The residue was released and re-claimed under the same Work —
+    // the row is still held, by the still-live owner.
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(61))).unwrap(),
+        Some(work_id)
+    );
+    assert_ne!(e2, e1);
 }
 
 /// Regression (upgrade): claims and immutable membership rows
@@ -12790,6 +14347,7 @@ fn seal_review_digested(store: &SqliteStore, work_id: &WorkId, head: &str, sourc
                         position: None,
                         thread_id: None,
                         summary: None,
+                        disposition: None,
                     })
                     .collect(),
             },
@@ -15792,12 +17350,188 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31, "the upgrade lands on the current format");
+        assert_eq!(version, 41, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
     let again = SqliteStore::open(&db, 1).expect("reopen after upgrade");
     assert!(again.body_state("no-such-body").unwrap().is_none());
+}
+
+/// #326 upgrade path: a live-marker conflict `ineligible` refusal
+/// persisted before `CommandDecision::Rejected.transient` existed is
+/// a parked exclusion marker — it would replay verbatim forever even
+/// after the claim or binding released. The v34 upgrade deletes that
+/// ledger row (linked candidates repair to `capacity_deferred`) so
+/// the same replay identity re-decides fresh, while a fact-based
+/// `ineligible` keeps its durable record.
+#[test]
+fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
+    let root = temp_root("cutover-v34-parked");
+    let db = root.join("store.db");
+    let request = submit("k-parked");
+    {
+        let _store = SqliteStore::open(&db, 1).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        // The row exactly as pre-change code persisted it: a rejected
+        // `ineligible` decision with no `transient` member and the
+        // claim-conflict evidence string, keyed to this request's
+        // replay identity so a resubmission would replay it.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                request.origin.0,
+                "human",
+                "op",
+                request.idempotency_key,
+                payload_digest(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                canonical_payload(
+                    &request.origin,
+                    &request.actor,
+                    &request.idempotency_key,
+                    &request.body
+                ),
+                "cmd-parked",
+                "{\"status\":\"rejected\",\"command_id\":\"cmd-parked\",\"reason\":\"ineligible\",\"current_work_id\":\"w_owner\",\"current_version\":null,\"evidence\":[\"issue i_7 already claimed by w_owner\"],\"committed_at\":4}",
+                4,
+            ],
+        )
+        .unwrap();
+        // The same pre-change persistence shape for an adopt's live
+        // change-binding conflict — a parked marker that must release
+        // alongside the claim-conflict row.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli','human','op', \
+             'k-adopt-parked', 'd', X'00', 'cmd-adopt-parked', \
+             '{\"status\":\"rejected\",\"command_id\":\"cmd-adopt-parked\",\"reason\":\"ineligible\",\"current_work_id\":\"w_bound\",\"current_version\":null,\"evidence\":[\"change request cr_9 already bound to w_bound\"],\"committed_at\":5}', 5)",
+            [],
+        )
+        .unwrap();
+        // A fact-based `ineligible` refusal is durable by contract and
+        // must survive the cleanup.
+        conn.execute(
+            "INSERT INTO commands (origin, actor_kind, actor_id, \
+             idempotency_key, payload_digest, canonical_payload, \
+             command_id, decision, seq) VALUES ('cli','human','op', \
+             'k-fact', 'd', X'00', 'cmd-fact', \
+             '{\"status\":\"rejected\",\"command_id\":\"cmd-fact\",\"reason\":\"ineligible\",\"current_work_id\":\"w_x\",\"current_version\":null,\"evidence\":[\"retry requires a confirmed failed Execution\"],\"committed_at\":6}', 6)",
+            [],
+        )
+        .unwrap();
+        // A run row and the two link-bearing candidate statuses
+        // pointing at the parked decision.
+        conn.execute_batch(
+            "INSERT INTO intake_runs (run_id, trigger, selector_id, \
+             selector_version, policy_revision, state, request_payload, \
+             request_digest, owner_pid, owner_started_at, owner_nonce, \
+             created_unix_seconds, recorded_seq) \
+             VALUES ('r-parked', 'manual', 'sel', 1, 0, 'interrupted', X'00', 'd', \
+             1, 't', 'n', 0, 0); \
+             INSERT INTO intake_candidates (run_id, ordinal, proposal_key, \
+             replay_key, payload, payload_digest, status, status_reason, \
+             command_id, work_id, committed_seq, recorded_seq) VALUES \
+             ('r-parked', 0, 'pk-1', 'proposal/sel:pk-1', X'00', 'd', \
+             'rejected', 'ineligible', 'cmd-parked', NULL, 4, 0), \
+             ('r-parked', 1, 'pk-2', 'proposal/sel:pk-2', X'00', 'd', \
+             'replayed', 'ineligible', 'cmd-parked', NULL, 4, 0); \
+             PRAGMA user_version=33;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 41, "the upgrade lands on the current format");
+        let parked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parked, 0, "the parked claim-conflict refusal is released");
+        let adopt_parked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-adopt-parked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            adopt_parked, 0,
+            "the parked binding-conflict refusal is released"
+        );
+        let fact: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE command_id='cmd-fact'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fact, 1, "a fact-based ineligible keeps its durable record");
+        let mut stmt = conn
+            .prepare(
+                "SELECT status, command_id, work_id, committed_seq \
+                 FROM intake_candidates ORDER BY ordinal",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .unwrap();
+        let mut repaired = 0;
+        for row in rows {
+            let (status, command_id, work_id, committed_seq) = row.unwrap();
+            assert_eq!(status, "capacity_deferred");
+            assert!(
+                command_id.is_none() && work_id.is_none() && committed_seq.is_none(),
+                "a released decision's candidate carries no decision links"
+            );
+            repaired += 1;
+        }
+        assert_eq!(repaired, 2);
+    }
+    // The same replay identity re-decides fresh — the parked refusal
+    // is gone — and the new decision replays durably from now on.
+    let decision = handle_command(&store, &config(), &request, NOW).unwrap();
+    accepted(&decision);
+    let replayed = handle_command(&store, &config(), &request, NOW).unwrap();
+    match (&decision, &replayed) {
+        (
+            CommandDecision::Accepted {
+                command_id: first, ..
+            },
+            CommandDecision::Accepted {
+                command_id: second, ..
+            },
+        ) => assert_eq!(
+            first, second,
+            "the fresh decision replays under the same key"
+        ),
+        _ => panic!("expected accepted decisions, got {decision:?} then {replayed:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// #577: a produce that settles `invalid:nothing_produced` can never
@@ -16451,4 +18185,2264 @@ fn a_degraded_baseline_attributes_nothing() {
         split.degraded.as_deref(),
         Some("verification.base_unresolvable: ...")
     );
+}
+
+// ---- #709: extend-budget — the recorded operator answer to automatic_time_exhausted ----
+
+fn extend_budget(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    seconds: u64,
+    rationale: &str,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::ExtendBudget {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            additional_seconds: seconds,
+            rationale: rationale.into(),
+        },
+    )
+}
+
+fn retry_execution(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    execution_id: &ExecutionId,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Retry {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            expected_execution_id: execution_id.clone(),
+        },
+    )
+}
+
+/// Seed usage so the work-wide ceiling reads as exceeded by `over`
+/// seconds at NOW — the fixture equivalent of elapsed automatic time.
+/// Returns the Work's recorded `automatic_time_limit_seconds`.
+fn exhaust_automatic_time(store: &SqliteStore, work_id: &WorkId, over: i64) -> u64 {
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    let mut usage = store
+        .transact(|tx| tx.work_usage(work_id))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    usage.first_dispatch_unix_seconds = Some(NOW - limit as i64 - over);
+    apply_effects(store, &[Effect::UpdateWorkUsage { usage }]);
+    limit
+}
+
+/// #709: the recorded extension is the operator answer that makes an
+/// exhausted Work's retry runnable — the successor clears the same
+/// work-wide gate the exhausted ceiling tripped.
+#[test]
+fn an_extended_automatic_time_limit_lets_the_retried_execution_dispatch() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xb1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+
+    // The recorded ceiling settles the queued Execution terminal.
+    sweep(&store, &config(), NOW).unwrap();
+    let settled = read_execution(&store, &e1);
+    assert_eq!(settled.state, ExecutionState::Failed);
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xb2",
+            &work_id,
+            work_version(&store, &work_id),
+            3600,
+            "operator reviewed the halt; the fix needs more lane time",
+        ),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "automatic_time_limit_extended",
+                    "previous_seconds": limit,
+                    "new_seconds": limit + 3600,
+                })
+            );
+            assert_eq!(*work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+
+    let (_, e2) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config(),
+            &retry_execution("xb3", &work_id, work_version(&store, &work_id), &e1),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Queued);
+
+    // The minted successor is not instantly re-failed: the sweep leaves
+    // it queued under the widened bound and the admission seam admits it.
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e2).state,
+        ExecutionState::Queued,
+        "the extension must hold at the sweep's ceiling check"
+    );
+    let admitted = store
+        .transact(|tx| dispatch_once(tx, &config(), NOW))
+        .unwrap();
+    assert!(
+        admitted.contains(&e2),
+        "the retried Execution is dispatchable: {admitted:?}"
+    );
+    assert_eq!(read_execution(&store, &e2).state, ExecutionState::Ready);
+}
+
+/// #709/#741: without a recorded extension the ceiling stays answerable —
+/// `retry` on the exhausted Work is refused `ineligible` at decision
+/// time rather than minting a successor that instantly re-fails.
+#[test]
+fn an_unextended_automatic_time_limit_refuses_the_retry() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xu1"), NOW).unwrap());
+    exhaust_automatic_time(&store, &work_id, 100);
+    sweep(&store, &config(), NOW).unwrap();
+    let settled = read_execution(&store, &e1);
+    assert_eq!(settled.state, ExecutionState::Failed);
+    assert_eq!(
+        settled.terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+
+    // The unchanged ceiling refuses the retry at decision time — no
+    // dead-letter successor is minted and no version is burned.
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_execution("xu2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains("automatic-time ceiling consumed"),
+        "the refusal names the consumed ceiling: {evidence}"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "the refusal mints no successor Execution"
+    );
+}
+
+/// #709: the extension decision names actor, old and new limits, and
+/// rationale — recorded under the Work's recovery ledger — while the
+/// consumed usage counters stay byte-identical.
+#[test]
+fn extend_budget_records_the_operator_decision_and_preserves_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xr1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+    let usage_before = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("xr2", &work_id, 1, 3600, "fix needs more lane time"),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_id: accepted_work,
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(accepted_work, &Some(work_id.clone()));
+            assert_eq!(*work_version, Some(2));
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "automatic_time_limit_extended",
+                    "previous_seconds": limit,
+                    "new_seconds": limit + 3600,
+                })
+            );
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2);
+    assert_eq!(work.policy.automatic_time_limit_seconds, limit + 3600);
+
+    // Consumed automatic time is cumulative — the decision writes the
+    // policy and the ledger, never the usage counters.
+    let usage_after = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+    assert_eq!(usage_before, usage_after, "usage counters are untouched");
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let row = decisions
+        .iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert!(row.execution_id.is_none());
+    assert!(
+        row.detail.contains(&format!("{limit} -> {}", limit + 3600)),
+        "old and new limits named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("by human op"),
+        "the actor is named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("fix needs more lane time"),
+        "the rationale is recorded: {}",
+        row.detail
+    );
+    assert_eq!(
+        row.usage_after, usage_after,
+        "the ledger row carries the preserved usage snapshot"
+    );
+}
+
+/// The standard command contract holds for the new kind: identical
+/// replay returns the recorded decision, a changed payload conflicts.
+#[test]
+fn extend_budget_replays_the_same_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xp1"), NOW).unwrap());
+    let request = extend_budget("xp2", &work_id, 1, 3600, "recorded reason");
+    let d = assert_replay_locked(&store, &request, NOW, NOW + 60);
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2, "replay must not bump the version again");
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "replay records no second ledger row"
+    );
+
+    let mut other = extend_budget("xp2", &work_id, 1, 3600, "recorded reason");
+    if let CommandBody::ExtendBudget {
+        additional_seconds, ..
+    } = &mut other.body
+    {
+        *additional_seconds = 7200;
+    }
+    let conflict = handle_command(&store, &config(), &other, NOW).unwrap();
+    assert_eq!(reject_reason(&conflict), RejectionCode::IdempotencyConflict);
+}
+
+/// #709: the extension is bounded and validated — unknown Work, stale
+/// version, non-positive or overflowing amounts, and a missing
+/// rationale are recorded refusals, never silent writes.
+#[test]
+fn extend_budget_rejects_ineligible_requests() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xe1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+
+    let cases: Vec<(CommandRequest, RejectionCode)> = vec![
+        (
+            extend_budget("xe-unknown", &WorkId("w-missing".into()), 1, 3600, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-stale", &work_id, 99, 3600, "reason"),
+            RejectionCode::StaleWorkVersion,
+        ),
+        (
+            extend_budget("xe-zero", &work_id, 1, 0, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-over", &work_id, 1, u64::MAX - limit + 1, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-empty", &work_id, 1, 3600, ""),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget("xe-blank", &work_id, 1, 3600, "   "),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_budget(
+                "xe-big",
+                &work_id,
+                1,
+                3600,
+                &"x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1),
+            ),
+            RejectionCode::InvalidRequest,
+        ),
+    ];
+    for (request, expected) in cases {
+        let d = handle_command(&store, &config(), &request, NOW).unwrap();
+        assert_eq!(reject_reason(&d), expected, "{}", request.idempotency_key);
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.automatic_time_limit_seconds, limit,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+}
+
+/// #709: the command is not gated on exhaustion — an operator may widen
+/// the bound proactively on a running Work.
+#[test]
+fn extend_budget_applies_to_a_work_that_is_not_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xf1"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("xf2", &work_id, 1, 600, "proactive widening"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.automatic_time_limit_seconds, limit + 600);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+}
+
+/// #709: an extension that does not lift the recorded ceiling above the
+/// automatic seconds already consumed cannot deliver the command's
+/// outcome — the retried successor would instantly re-fail the unchanged
+/// gate — so it is a recorded `invalid_request` naming the consumed
+/// figure the next delta must clear, and it writes nothing.
+#[test]
+fn an_insufficient_extension_is_rejected_naming_consumed_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xh1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+    // Elapsed since first dispatch minus zero recorded human waiting.
+    let used = limit + 100;
+
+    // Strictly below consumed: refused, and the refusal names the
+    // consumed figure in-band.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xh2",
+            &work_id,
+            work_version(&store, &work_id),
+            50,
+            "not enough to clear the ceiling",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains(&format!("automatic_seconds_used {used}"))),
+        "the consumed figure is named: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // Exactly at consumed: the widened bound leaves the next retry with
+    // no headroom — still insufficient.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xh3",
+            &work_id,
+            work_version(&store, &work_id),
+            100,
+            "brings the limit exactly to consumed",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.automatic_time_limit_seconds, limit,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "budget_extension"),
+        "no ledger row is recorded for a refused extension"
+    );
+
+    // Strictly above consumed: accepted — the boundary is the consumed
+    // figure, not the previous limit.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xh4",
+            &work_id,
+            work_version(&store, &work_id),
+            200,
+            "enough to clear the ceiling",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+}
+
+/// #709: the sufficiency check reads consumed automatic time the way
+/// the ceiling gates will once the Work's still-open pause closes —
+/// the unclosed span is human-decision waiting, never automatic usage.
+/// While a Work is paused, an extension clearing the pause-excluding
+/// figure is accepted, a still-insufficient one is refused naming that
+/// same figure, and the recorded usage row is untouched.
+#[test]
+fn an_open_pause_does_not_inflate_extend_budget_consumed_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = admit_then_pause(&store, "xj1", Some(NOW - 2000));
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+    let limit = exhaust_automatic_time(&store, &work_id, 3600);
+    // Elapsed since first dispatch is `limit + 3600`; the open pause
+    // covers the last 2000s of it, so the figure the gates will read
+    // once the pause folds is `limit + 1600`.
+    let used = limit + 1600;
+
+    // A widening that lands between the real consumed figure and the
+    // pause-inflated one is refused — naming the real figure.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xj2",
+            &work_id,
+            work_version(&store, &work_id),
+            1000,
+            "does not clear the real consumed figure",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains(&format!("automatic_seconds_used {used}"))),
+        "the pause-excluding figure is named: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // Clearing the real figure is accepted — the open pause is not
+    // automatic usage.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xj3",
+            &work_id,
+            work_version(&store, &work_id),
+            2000,
+            "clears the consumed ceiling",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+
+    // The charge was read-side only: the recorded usage row — and the
+    // snapshot riding the ledger — keeps the un-inflated stored values.
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total, 0,
+        "the open pause is not folded early"
+    );
+    let row = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert_eq!(
+        row.usage_after,
+        serde_json::to_value(&usage).unwrap(),
+        "the ledger snapshot carries the recorded row, not the derivation"
+    );
+}
+
+// ---- #817: the retired work_usage.automatic_seconds_used column ----
+
+/// #817 — the reported checkup discrepancy, reproduced: a bare read of
+/// the `work_usage.automatic_seconds_used` column always sees the zero
+/// default while the consumed figure every gate enforces — elapsed
+/// since first dispatch minus recorded human-decision waiting — can
+/// exceed the ceiling. The column is a retired slot, not a projection
+/// of the consumed figure: it is never written and never read.
+#[test]
+fn the_stored_automatic_seconds_column_stays_at_its_zero_default() {
+    let root = temp_root("auto-seconds-col-retired");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("as1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 50);
+
+    // The checkup's read: the raw column.
+    let stored: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT automatic_seconds_used FROM work_usage WHERE work_id=?1",
+            [&work_id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored, 0,
+        "the retired column is never written — its zero is not a consumed figure"
+    );
+
+    // The authoritative read: the derived figure, `limit + 50` here,
+    // is what enforcement charges — the sweep settles the ceiling and
+    // the retry refusal names the consumed seconds.
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &retry_execution("as2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+    let evidence = rejection_evidence(&d).join(" ");
+    assert!(
+        evidence.contains(&format!("{} s used of {} s limit", limit + 50, limit)),
+        "enforcement names the derived figure, not the column: {evidence}"
+    );
+}
+
+/// #817: a nonzero figure planted in the retired column — the shape a
+/// legacy or externally-written row could carry — is never read into
+/// accounting, and usage writes leave it untouched.
+#[test]
+fn a_nonzero_stored_automatic_seconds_column_is_never_read() {
+    let root = temp_root("auto-seconds-col-ignored");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("as3"), NOW).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE work_usage SET automatic_seconds_used=99999999 WHERE work_id=?1",
+        [&work_id.0],
+    )
+    .unwrap();
+
+    // A usage-row write leaves the planted figure untouched — the
+    // column is write-retired as well.
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+            usage.first_dispatch_unix_seconds = Some(NOW - 100);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let stored: i64 = conn
+        .query_row(
+            "SELECT automatic_seconds_used FROM work_usage WHERE work_id=?1",
+            [&work_id.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 99999999, "usage writes never touch the column");
+
+    // The planted figure never reaches enforcement: the derived
+    // 100 consumed seconds are far inside the ceiling, so the sweep
+    // leaves the Execution queued.
+    sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert!(e.terminal_code.is_none());
+}
+
+/// #817: the derivation — not the column — carries the consumed figure
+/// across a store reopen: recorded human-decision waiting still
+/// subtracts from elapsed, the ceiling still fires on the derived
+/// figure, and the ledger `usage_after` snapshot no longer echoes the
+/// retired column.
+#[test]
+fn the_derived_automatic_seconds_survive_a_store_reopen() {
+    let root = temp_root("auto-seconds-reopen");
+    let db = root.join("store.db");
+    let work_id;
+    let e1;
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (w, e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("as6"), NOW).unwrap(),
+        );
+        work_id = w;
+        e1 = e;
+        // 14,600 elapsed seconds, 100 recorded as human waiting →
+        // derived consumption 14,500, over the 14,400 ceiling.
+        store
+            .transact(|tx| {
+                let mut usage = tx.work_usage(&work_id)?.expect("usage row exists");
+                usage.first_dispatch_unix_seconds = Some(NOW - 14_600);
+                usage.human_wait_seconds_total = 100;
+                tx.apply(&Effect::UpdateWorkUsage { usage })
+            })
+            .unwrap();
+    }
+
+    // The reopened store reads the same derivation: the sweep fires
+    // the ceiling on the derived 14,500.
+    let store = SqliteStore::open(&db, 2).unwrap();
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+
+    // An extension lifting the limit to exactly the derived figure is
+    // refused naming it — the excluded 100 seconds of human waiting
+    // are still charged out, across the reopen.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("as7", &work_id, 1, 100, "lands exactly on consumed"),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains("automatic_seconds_used 14500")),
+        "the refusal names the derived figure across the reopen: {:?}",
+        rejection_evidence(&d)
+    );
+
+    // A clearing extension is accepted — and its ledger snapshot
+    // carries no retired-column echo.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("as8", &work_id, 1, 200, "clears the derived figure"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let row = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.classification == "budget_extension")
+        .expect("the operator decision is recorded");
+    assert!(
+        row.usage_after.get("automatic_seconds_used").is_none(),
+        "the retired column leaves no misleading zero in the ledger snapshot: {}",
+        row.usage_after
+    );
+}
+
+/// #709: the rationale lands verbatim on the durable ledger, so it is
+/// byte-bounded like the resume note — an over-bound text is a typed
+/// `invalid_request` refusal whose evidence names a length and a
+/// digest, never the operator's text; nothing moves.
+#[test]
+fn an_over_bound_rationale_is_a_typed_refusal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xj4"), NOW).unwrap());
+    let limit = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .automatic_time_limit_seconds)
+        })
+        .unwrap();
+    let rationale = "x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1);
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget("xj5", &work_id, 1, 3600, &rationale),
+        NOW,
+    )
+    .unwrap();
+    match d {
+        CommandDecision::Rejected {
+            reason, evidence, ..
+        } => {
+            assert_eq!(reason, RejectionCode::InvalidRequest);
+            let joined = evidence.join(" ");
+            assert!(
+                joined.contains(&(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1).to_string()),
+                "the refusal names the offending length: {joined}"
+            );
+            assert!(joined.contains("sha256:"), "the refusal names a digest");
+            assert!(
+                !joined.contains(&rationale[..64]),
+                "the refusal never echoes the rationale text"
+            );
+        }
+        other => panic!("expected rejected, got {other:?}"),
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.automatic_time_limit_seconds, limit,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+}
+
+/// #709: exactly `MAX_EXTEND_BUDGET_RATIONALE_BYTES` is inside the
+/// bound — the byte boundary is inclusive on the UTF-8 length.
+#[test]
+fn a_rationale_at_the_byte_bound_is_accepted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xj6"), NOW).unwrap());
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xj7",
+            &work_id,
+            1,
+            3600,
+            &"x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES),
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+}
+
+/// #709: an extension that carries the recorded ceiling to or past the
+/// i64 deadline domain saturates the derived supervision deadline — the
+/// widened bound reads as "far future", never a wrapped instant or a
+/// panicking add.
+#[test]
+fn an_extension_past_i64_saturates_the_supervision_deadline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("xg1"), NOW).unwrap());
+    let limit = exhaust_automatic_time(&store, &work_id, 100);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+
+    // Exactly i64::MAX: `first + limit` overflows the i64 domain.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xg2",
+            &work_id,
+            work_version(&store, &work_id),
+            i64::MAX as u64 - limit,
+            "effectively unbounded",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(i64::MAX)
+    );
+
+    // Beyond i64::MAX: the cast itself would wrap negative.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_budget(
+            "xg3",
+            &work_id,
+            work_version(&store, &work_id),
+            1,
+            "still unbounded",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(
+        store
+            .transact(|tx| workloop_core::projection::supervision(tx, &e1, NOW))
+            .unwrap()
+            .expect("supervision record exists")
+            .deadline_unix_seconds,
+        Some(i64::MAX)
+    );
+}
+
+// ---- #769: extend-fix-budget — the recorded operator answer to fix_budget_exhausted ----
+
+fn extend_fix_budget(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    invocations: u32,
+    rationale: &str,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::ExtendFixBudget {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            additional_invocations: invocations,
+            rationale: rationale.into(),
+        },
+    )
+}
+
+fn resume_execution(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    execution_id: &ExecutionId,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::Resume {
+            override_invariant: None,
+            rationale: None,
+            note: None,
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            execution_id: execution_id.clone(),
+        },
+    )
+}
+
+/// Drive a queued Execution into the `fix_budget_exhausted` pause the
+/// dispatch gate records: the Work-wide fix account reads spent and the
+/// resolved role is `Fix`.
+fn pause_on_fix_budget(store: &SqliteStore, work_id: &WorkId, execution_id: &ExecutionId) {
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    let mut usage = store
+        .transact(|tx| tx.work_usage(work_id))
+        .unwrap()
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    usage.fix_invocations_used = bound;
+    apply_effects(store, &[Effect::UpdateWorkUsage { usage }]);
+    let mut execution = read_execution(store, execution_id);
+    let from = execution.state.clone();
+    execution.next_role = Some(InvocationRole::Fix);
+    apply_effects(
+        store,
+        &[Effect::UpdateExecution {
+            execution,
+            expected_state: from,
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), execution_id, NOW)?.is_none(),
+                "the spent fix bound pauses the dispatch"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let paused = read_execution(store, execution_id);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some("Work-wide fix invocation bound reached; human action required")
+    );
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "fix_budget_exhausted"),
+        "the pause records its decision"
+    );
+}
+
+/// #769: the pause was unanswerable — `resume` re-evaluates the
+/// unchanged bound at the dispatch boundary and re-pauses.
+#[test]
+fn a_fix_budget_exhausted_pause_re_pauses_on_a_bare_resume() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fb1"), NOW).unwrap());
+    pause_on_fix_budget(&store, &work_id, &e1);
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &resume_execution("fb2", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // The next dispatch pass re-reads the unchanged bound and re-pauses
+    // — the resume alone cannot satisfy the OperatorDecision.
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some("Work-wide fix invocation bound reached; human action required")
+    );
+}
+
+/// #769 AC: pause → raise → resume → fix minted. The recorded
+/// extension is the operator answer that lets the resumed Execution
+/// clear the same gate the spent bound tripped.
+#[test]
+fn an_extended_fix_budget_lets_the_resumed_execution_mint_a_fix() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fr1"), NOW).unwrap());
+    pause_on_fix_budget(&store, &work_id, &e1);
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget(
+            "fr2",
+            &work_id,
+            work_version(&store, &work_id),
+            2,
+            "reviewed the halt; the converge needs two more fixes",
+        ),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "fix_invocation_limit_extended",
+                    "previous_invocations": bound,
+                    "new_invocations": bound + 2,
+                })
+            );
+            assert_eq!(*work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let ledger = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let row = ledger
+        .iter()
+        .find(|d| d.classification == "fix_budget_extension")
+        .expect("the bound raise is recorded on the recovery ledger");
+    assert!(
+        row.detail.contains(&format!("{bound} -> {}", bound + 2)),
+        "old and new bounds named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("by human op"),
+        "actor named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("reviewed the halt"),
+        "rationale recorded: {}",
+        row.detail
+    );
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &resume_execution("fr3", &work_id, work_version(&store, &work_id), &e1),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // The raised bound clears the same dispatch gate: the resumed
+    // Execution mints its Fix instead of re-pausing.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some(),
+                "the widened bound admits the fix dispatch"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.last().unwrap().role, InvocationRole::Fix);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.fix_invocations_used,
+        bound + 1,
+        "the minted fix charges the account under the widened bound"
+    );
+}
+
+/// #769: the extension decision names actor, old and new bounds, and
+/// rationale on the recovery ledger — while consumed
+/// `fix_invocations_used` stays byte-identical.
+#[test]
+fn extend_fix_budget_records_the_operator_decision_and_preserves_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fd1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    let usage_before = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .unwrap_or_else(|| WorkUsage::new(&work_id)),
+    )
+    .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget("fd2", &work_id, 1, 2, "converge needs more fixes"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2);
+    assert_eq!(work.policy.max_fix_invocations, bound + 2);
+
+    // Consumed fix invocations are cumulative — the decision writes the
+    // policy and the ledger, never the usage counters.
+    let usage_after = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+    assert_eq!(usage_before, usage_after, "usage counters are untouched");
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .find(|d| d.classification == "fix_budget_extension")
+            .expect("the operator decision is recorded")
+            .usage_after,
+        usage_after,
+        "the ledger row carries the preserved usage snapshot"
+    );
+}
+
+/// The standard command contract holds for the new kind: identical
+/// replay returns the recorded decision, a changed payload conflicts.
+#[test]
+fn extend_fix_budget_replays_the_same_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fp1"), NOW).unwrap());
+    let request = extend_fix_budget("fp2", &work_id, 1, 2, "recorded reason");
+    let d = assert_replay_locked(&store, &request, NOW, NOW + 60);
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.version, 2, "replay must not bump the version again");
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "replay records no second ledger row"
+    );
+
+    let mut other = extend_fix_budget("fp2", &work_id, 1, 2, "recorded reason");
+    if let CommandBody::ExtendFixBudget {
+        additional_invocations,
+        ..
+    } = &mut other.body
+    {
+        *additional_invocations = 4;
+    }
+    let conflict = handle_command(&store, &config(), &other, NOW).unwrap();
+    assert_eq!(reject_reason(&conflict), RejectionCode::IdempotencyConflict);
+}
+
+/// #769: the extension is bounded and validated — unknown Work, stale
+/// version, non-positive or overflowing amounts, a missing rationale,
+/// and a widening that cannot clear the consumed account are recorded
+/// refusals, never silent writes.
+#[test]
+fn extend_fix_budget_rejects_ineligible_requests() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fe1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+
+    let cases: Vec<(CommandRequest, RejectionCode)> = vec![
+        (
+            extend_fix_budget("fe-unknown", &WorkId("w-missing".into()), 1, 2, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-stale", &work_id, 99, 2, "reason"),
+            RejectionCode::StaleWorkVersion,
+        ),
+        (
+            extend_fix_budget("fe-zero", &work_id, 1, 0, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-over", &work_id, 1, u32::MAX - bound + 1, "reason"),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-empty", &work_id, 1, 2, ""),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget("fe-blank", &work_id, 1, 2, "   "),
+            RejectionCode::InvalidRequest,
+        ),
+        (
+            extend_fix_budget(
+                "fe-big",
+                &work_id,
+                1,
+                2,
+                &"x".repeat(MAX_EXTEND_BUDGET_RATIONALE_BYTES + 1),
+            ),
+            RejectionCode::InvalidRequest,
+        ),
+    ];
+    for (request, expected) in cases {
+        let d = handle_command(&store, &config(), &request, NOW).unwrap();
+        assert_eq!(reject_reason(&d), expected, "{}", request.idempotency_key);
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.max_fix_invocations, bound,
+        "a refused extension writes nothing"
+    );
+    assert_eq!(work.version, 1);
+}
+
+/// #769: an extension that does not lift the recorded bound above the
+/// fix invocations already consumed cannot deliver the command's
+/// outcome — the resumed Execution would instantly re-pause on the
+/// unchanged gate — so it is a recorded `invalid_request` naming the
+/// consumed figure the next delta must clear, and it writes nothing.
+#[test]
+fn an_insufficient_fix_extension_is_rejected_naming_consumed_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fs1"), NOW).unwrap());
+    pause_on_fix_budget(&store, &work_id, &e1);
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    // The pause charges `used` to exactly `bound`, so any positive
+    // delta clears it; the boundary only bites when the consumed
+    // account already exceeds the recorded bound — the shape a
+    // repaired store row (the w-145 surgery class) can leave. Seed it.
+    let mut usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    usage.fix_invocations_used = bound + 1;
+    apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
+    let used = bound + 1;
+
+    // Exactly at consumed: the widened bound leaves the next dispatch
+    // with no headroom — still insufficient.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget(
+            "fs2",
+            &work_id,
+            work_version(&store, &work_id),
+            1,
+            "brings the bound exactly to consumed",
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains(&format!("fix_invocations_used {used}"))),
+        "the consumed figure is named: {:?}",
+        rejection_evidence(&d)
+    );
+
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "fix_budget_extension"),
+        "no ledger row is recorded for a refused extension"
+    );
+
+    // Strictly above consumed: accepted — the boundary is the consumed
+    // figure, not the previous bound.
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget(
+            "fs4",
+            &work_id,
+            work_version(&store, &work_id),
+            2,
+            "enough to clear the bound",
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+}
+
+/// #769: the command is not gated on the pause — an operator may widen
+/// the bound proactively on a running Work.
+#[test]
+fn extend_fix_budget_applies_to_a_work_that_is_not_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("fx1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .max_fix_invocations)
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_fix_budget("fx2", &work_id, 1, 1, "proactive widening"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.max_fix_invocations, bound + 1);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+}
+
+// ---------- #787: producer-decidable finding auto-disposition ----------
+
+/// Seal a complete round whose occurrences carry the producer's
+/// decidability claim — `Some(FindingDecidability::Finding)` marks the
+/// occurrence producer-confirmed actionable; `None` and `Inconclusive`
+/// keep it for human judgment.
+fn seal_review_marked(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    head: &str,
+    occurrences: &[(&str, Option<FindingDecidability>)],
+) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target(head),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: occurrences
+                    .iter()
+                    .map(|(key, disposition)| OccurrenceInput {
+                        source_key: key.to_string(),
+                        content_digest: None,
+                        severity: None,
+                        position: None,
+                        thread_id: None,
+                        summary: None,
+                        disposition: *disposition,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+fn latest_round_id(store: &SqliteStore, work_id: &WorkId) -> String {
+    store
+        .transact(|tx| Ok(tx.latest_round(work_id)?.expect("round sealed").id))
+        .unwrap()
+}
+
+fn round_decisions(store: &SqliteStore, round_id: &str) -> Vec<FindingDecisionRecord> {
+    store.transact(|tx| tx.finding_decisions(round_id)).unwrap()
+}
+
+/// The sealed occurrence carries the producer's decidability claim
+/// verbatim — never invented for an unmarked member, never stripped
+/// from a marked one.
+#[test]
+fn sealed_occurrence_carries_the_producer_disposition() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sd1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Inconclusive)),
+            ("f3", None),
+        ],
+    );
+    let claims = store
+        .transact(|tx| {
+            let round = tx.latest_round(&work_id)?.expect("round sealed");
+            Ok(tx
+                .occurrences(&round.id)?
+                .into_iter()
+                .map(|o| (o.source_key, o.disposition))
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert_eq!(
+        claims,
+        vec![
+            ("f1".to_string(), Some(FindingDecidability::Finding)),
+            ("f2".to_string(), Some(FindingDecidability::Inconclusive)),
+            ("f3".to_string(), None),
+        ]
+    );
+}
+
+/// A fully producer-decidable round needs no operator command: the
+/// gate records one machine disposition per marked occurrence, the
+/// pause carries `AutomaticRequeue`, the due intent fires on its own,
+/// the materialized judgment routes `next_role = Fix`, and the fix
+/// mints through the ordinary admission.
+#[test]
+fn all_actionable_findings_auto_disposition_into_a_fix_mint() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("aa1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Finding)),
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "a fully decidable round is not a human hold"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    let records = round_decisions(&store, &round_id);
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|d| d.choice == FindingChoice::Fix && d.actor_id == "auto-disposition"),
+        "every marked occurrence gets one machine-recorded fix: {records:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "the judgment materializes in the consuming transaction, not at pause time"
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the consuming requeue materializes the judgment");
+    assert_eq!(judgment.actor_id, "auto-disposition");
+    assert_eq!(judgment.decisions.len(), 2);
+    assert!(
+        judgment
+            .decisions
+            .iter()
+            .all(|d| d.choice == FindingChoice::Fix)
+    );
+
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?.is_some(),
+                "the requeued execution admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(requests.last().unwrap().role, InvocationRole::Fix);
+}
+
+/// Strict fallback: an `inconclusive` mark and an absent claim alike
+/// keep the OperatorDecision human gate and record no machine
+/// disposition — the scheduled requeue intent can never fire past the
+/// explicit hold.
+#[test]
+fn undecidable_findings_keep_the_human_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ud1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Inconclusive)),
+            ("f2", None),
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.pause_reason.as_deref(),
+        Some("review findings require human disposition")
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        round_decisions(&store, &round_id).is_empty(),
+        "undecidable occurrences record no machine decision"
+    );
+    fire_due_recovery(&store, NOW + 1);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the operator hold survives the automatic pass"
+    );
+}
+
+/// The recorded machine dispositions satisfy their share of the exact
+/// set: a submission covering only the undecidable occurrences
+/// completes the judgment, and every recorded row — machine and
+/// operator — lands on the append-only log.
+#[test]
+fn mixed_auto_and_human_decisions_complete_the_judgment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("mx1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "a mixed round still owes the human gate"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    let records = round_decisions(&store, &round_id);
+    assert_eq!(records.len(), 1, "only the marked occurrence auto-decides");
+    assert_eq!(records[0].actor_id, "auto-disposition");
+
+    let marked_id = records[0].occurrence_id.clone();
+    // The submission names only the undecidable occurrence — the
+    // recorded machine row covers the rest of the exact set.
+    let undecidable: Vec<FindingDecision> = store
+        .transact(|tx| {
+            Ok(tx
+                .occurrences(&round_id)?
+                .into_iter()
+                .filter(|o| o.id != marked_id)
+                .map(|o| FindingDecision {
+                    occurrence_id: o.id,
+                    choice: FindingChoice::Dismiss,
+                    rationale: Some("not a defect".into()),
+                })
+                .collect())
+        })
+        .unwrap();
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "mx2",
+                CommandBody::JudgeFindings {
+                    work_id: work_id.clone(),
+                    expected_work_version: 2,
+                    expected_head: rev("h1"),
+                    decisions: undecidable,
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the merged submission materializes the judgment");
+    let by_occurrence: std::collections::BTreeMap<String, FindingChoice> = judgment
+        .decisions
+        .iter()
+        .map(|d| (d.occurrence_id.clone(), d.choice.clone()))
+        .collect();
+    assert_eq!(by_occurrence.len(), 2);
+    assert_eq!(by_occurrence[&marked_id], FindingChoice::Fix);
+    assert!(
+        judgment
+            .decisions
+            .iter()
+            .any(|d| d.choice == FindingChoice::Dismiss)
+    );
+    let records = round_decisions(&store, &round_id);
+    assert_eq!(records.len(), 2, "one machine row + one operator row");
+    assert_eq!(records[1].actor_id, "op");
+    let _ = e;
+}
+
+/// Naming a machine-decided occurrence in the submission re-decides
+/// it: the operator's row appends and the merged judgment binds the
+/// operator's choice — an override, never a rewrite.
+#[test]
+fn a_submission_overrides_a_recorded_auto_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ov1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    let marked_id = round_decisions(&store, &round_id)[0].occurrence_id.clone();
+    let undecidable_id = store
+        .transact(|tx| {
+            Ok(tx
+                .occurrences(&round_id)?
+                .into_iter()
+                .find(|o| o.id != marked_id)
+                .expect("the unmarked occurrence")
+                .id)
+        })
+        .unwrap();
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &req(
+                "ov2",
+                CommandBody::JudgeFindings {
+                    work_id: work_id.clone(),
+                    expected_work_version: 2,
+                    expected_head: rev("h1"),
+                    decisions: vec![
+                        FindingDecision {
+                            occurrence_id: marked_id.clone(),
+                            choice: FindingChoice::Dismiss,
+                            rationale: Some("not actionable".into()),
+                        },
+                        FindingDecision {
+                            occurrence_id: undecidable_id,
+                            choice: FindingChoice::Dismiss,
+                            rationale: Some("not actionable".into()),
+                        },
+                    ],
+                },
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the overriding submission materializes the judgment");
+    assert!(
+        judgment
+            .decisions
+            .iter()
+            .all(|d| d.choice == FindingChoice::Dismiss),
+        "the override flips the machine fix to the operator's dismiss: {:?}",
+        judgment.decisions
+    );
+    let records = round_decisions(&store, &round_id);
+    let marked_rows: Vec<_> = records
+        .iter()
+        .filter(|d| d.occurrence_id == marked_id)
+        .collect();
+    assert_eq!(
+        marked_rows.len(),
+        2,
+        "the machine row stays; the operator row appends"
+    );
+    assert_eq!(marked_rows[0].actor_id, "auto-disposition");
+    assert_eq!(marked_rows[1].actor_id, "op");
+}
+
+/// A materialized judgment closes the round: a second `judge-findings`
+/// is a typed ineligible refusal, never a store constraint error.
+#[test]
+fn a_judged_round_refuses_rejudgment() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("rj1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config(),
+            &judge_request(&store, "rj2", &work_id, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &judge_request(&store, "rj3", &work_id, 3, "h1", FindingChoice::Dismiss),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::Ineligible);
+}
+
+/// The machine disposition attributes itself: the recorded rows, the
+/// materialized judgment, and the work-detail surface all name the
+/// `auto-disposition` actor — never an operator's id.
+#[test]
+fn auto_dispositions_record_a_machine_actor() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("am1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    fire_due_recovery(&store, NOW + 1);
+
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        round_decisions(&store, &round_id)
+            .iter()
+            .all(|d| d.actor_id == "auto-disposition")
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .expect("judgment materialized")
+            .actor_id,
+        "auto-disposition"
+    );
+    let judged = store
+        .transact(|tx| {
+            let workloop_core::projection::QueryResult::Found { value, .. } =
+                workloop_core::projection::work_detail(tx, &work_id, NOW)?
+            else {
+                panic!("work must exist");
+            };
+            Ok(value.judged)
+        })
+        .unwrap();
+    assert_eq!(judged.len(), 1);
+    assert!(
+        judged[0].ends_with("@auto-disposition"),
+        "work-detail marks the machine decider: {judged:?}"
+    );
+}
+
+/// The auto pause consumes the same guards a human judgment's release
+/// does: an exhausted equivalent-failure account suppresses the
+/// automatic requeue — the intent stays pending and the Execution
+/// keeps its operator-facing hold.
+#[test]
+fn auto_disposition_respects_the_equivalent_failure_suppression() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ag1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Paused);
+
+    store
+        .transact(|tx| {
+            let work = tx.work(&work_id)?.expect("work exists");
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.equivalent_failure_streak = work.policy.equivalent_failure_limit;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    fire_due_recovery(&store, NOW + 1);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a spent failure budget suppresses the automatic requeue"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "a suppressed requeue never materializes the judgment"
+    );
+}
+
+/// The fix bound binds the auto path the same as a released human
+/// judgment: a spent `max_fix_invocations` account stops at
+/// `fix_budget_exhausted`, not at a mint.
+#[test]
+fn auto_disposition_respects_the_fix_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("ab1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    fire_due_recovery(&store, NOW + 1);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Queued,
+        "the due intent requeued the pause"
+    );
+
+    store
+        .transact(|tx| {
+            let work = tx.work(&work_id)?.expect("work exists");
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.fix_invocations_used = work.policy.max_fix_invocations;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+
+    store
+        .transact(|tx| {
+            workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?;
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.pause_reason.as_deref(),
+        Some("Work-wide fix invocation bound reached; human action required"),
+        "the spent fix account holds for an operator: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::Fix),
+        "no fix mints past the spent account"
+    );
+}
+
+/// Gate re-entry before the judgment materializes re-appends nothing:
+/// the recorded set is durable and the pause re-derives from it.
+#[test]
+fn the_gate_never_re_appends_a_recorded_auto_decision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("id1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    let round_id = latest_round_id(&store, &work_id);
+    assert_eq!(round_decisions(&store, &round_id).len(), 1);
+
+    // Re-assess before the requeue fires: the gate re-derives the same
+    // hold from the durable records instead of appending a second row.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW + 1).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(
+        round_decisions(&store, &round_id).len(),
+        1,
+        "gate re-entry never re-appends a recorded decision"
+    );
+}
+
+/// Same-head growth while the auto-dispositioned pause waits for its
+/// requeue intent: a new complete round with an undispositioned
+/// occurrence seals before the intent fires. Firing must re-evaluate
+/// the CURRENT round's coverage — reverting the hold to the operator
+/// gate — never requeueing a default-role writer past the human gate.
+#[test]
+fn same_head_growth_during_the_pause_reverts_the_requeue_to_the_human_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // Growth: a second complete round seals on the same head carrying
+    // an occurrence the producer did not mark decidable.
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding)), ("f2", None)],
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the new round's undispositioned occurrence keeps the Execution held"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "the hold reverts to the human gate"
+    );
+    let round_id = latest_round_id(&store, &work_id);
+    assert!(
+        store
+            .transact(|tx| tx.judgment_for_round(&round_id))
+            .unwrap()
+            .is_none(),
+        "no judgment materializes for an uncovered round"
+    );
+}
+
+/// The same growth with a fully marked set still resolves
+/// mechanically: the new round's marked occurrences earn machine
+/// decisions at seal time and the fired intent materializes the
+/// judgment and wires the Fix continuation.
+#[test]
+fn fully_decidable_same_head_growth_still_auto_dispositions_on_fire() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg2"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[
+            ("f1", Some(FindingDecidability::Finding)),
+            ("f2", Some(FindingDecidability::Finding)),
+        ],
+    );
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let round_id = latest_round_id(&store, &work_id);
+    let judgment = store
+        .transact(|tx| tx.judgment_for_round(&round_id))
+        .unwrap()
+        .expect("the fired requeue materializes the covering judgment");
+    assert_eq!(judgment.actor_id, "auto-disposition");
+    assert_eq!(judgment.decisions.len(), 2);
+}
+
+/// A clean (empty) replacement round sealed during the pause carries
+/// no decision material: firing must not requeue a default-role writer
+/// — the continuation admits `Review`, which the covering-round
+/// suppression parks on the settle lane.
+#[test]
+fn an_empty_replacement_round_requeues_for_review_not_a_writer() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("sg3"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review_marked(
+        &store,
+        &work_id,
+        "h1",
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // A re-review on the same head seals a clean empty round.
+    seal_review_marked(&store, &work_id, "h1", &[]);
+
+    fire_due_recovery(&store, NOW + 1);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued);
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Review),
+        "a clean pass owes the settle pass — never a default writer mint"
+    );
+
+    store
+        .transact(|tx| {
+            // Admission suppresses the re-review against the covering
+            // round and parks the Execution on the settle lane.
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW + 1)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
+}
+
+/// #852: v40 → v41 adds the change-poll service cursor and poll-arrival
+/// columns by guarded ALTER; an existing Work usage row survives and
+/// decodes the new fields empty, sorting least-recently-serviced until
+/// its first poll lands.
+#[test]
+fn a_v40_store_gains_the_fair_refresh_cursors_preserving_rows() {
+    let root = temp_root("upgrade-v40");
+    let db = root.join("store.db");
+    let work_id = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, _e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("upgrade-v40"), NOW).unwrap(),
+        );
+        work_id
+    };
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE work_usage DROP COLUMN change_poll_services;
+             ALTER TABLE work_usage DROP COLUMN poll_enqueues;
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 41, "the upgrade lands on the current format");
+    }
+    let usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("the existing usage row survives the additive upgrade");
+    assert!(usage.change_poll_services.is_empty());
+    assert!(usage.poll_enqueues.is_empty());
+    assert!(
+        store
+            .transact(|tx| tx.work(&work_id))
+            .unwrap()
+            .is_some_and(|work| work.id == work_id),
+        "the existing Work row is preserved"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #852: a v40-stamped file missing its v40 review_signals tables is
+/// incomplete/foreign, not a legitimate earlier release — open refuses
+/// it instead of silently repairing the tables during migration.
+#[test]
+fn a_v40_store_missing_its_tables_is_refused() {
+    let root = temp_root("v40-missing-tables");
+    let db = root.join("store.db");
+    drop(SqliteStore::open(&db, 1).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE review_signal_decisions;
+             DROP TABLE review_signals;
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    match SqliteStore::open(&db, 1) {
+        Err(StoreError::UnsupportedFormat { detail }) => {
+            assert!(
+                detail.contains("recognized schema"),
+                "the refusal names the incomplete schema: {detail}"
+            );
+        }
+        Err(e) => panic!("expected UnsupportedFormat, got {e:?}"),
+        Ok(_) => panic!("expected UnsupportedFormat, got an open store"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

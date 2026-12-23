@@ -73,7 +73,7 @@ through their test modes, not through this transport.
 | `/taisan/request.json` | Supervisor writes before spawn; read-only bind | Canonical `WorkerRequest`; its digest is stored with the request |
 | `/taisan/out/` | Fresh per-Invocation directory under the installation state root; read-write bind | `report.json`, `runtime.log` (bounded stream copy), optional `checkpoint.json`, and assessment scratch |
 | `/workspace` | The Execution's managed workspace; read-write bind for `coding`/`fix`, read-only bind for `invariant_check`/`review` | Git worktree on `work/<work_id>`; the only writable source tree for a writer |
-| `/taisan/runtime-auth` | Read-only bind of only the selected runtime credential file, if the credential reference resolves to a file | Never repository-host credentials |
+| `/taisan/runtime-auth` | Read-only bind of only the selected runtime credential file, if the credential reference resolves to a file; absent on `describe` probes, whose grant never stages or mounts it (#580) | Never repository-host credentials |
 | `/taisan/provider-config` | Supervisor-validated, read-only bind | Non-secret model/provider configuration as the `taisan.worker.bindings/1` contract document ([runtime-bindings.md](runtime-bindings.md): model identity, endpoint host, adapter-owned extensions); no credential value and no workspace override |
 
 Provider-config delivery, the runtime credential reference, the
@@ -244,32 +244,76 @@ the custody sandbox carries no toolchain, so the declared
 `verification_argv` defers to the supervisor verification stage on
 either side rather than running inside the worker. Only under the
 marker does the custody contract apply. The shim
-then sweeps the workspace `artifact.json` manifest and whatever the
-runtime left behind into one produced commit, and rewrites the
+then sweeps whatever the runtime left behind into one produced
+commit — the one member never swept in is the reserved manifest
+slot, which the shim writes to the workspace but strips from the
+index, and rides the collection channel as `out/artifact.json`
+instead (#788): a produced commit destined for publication carries
+no orchestrator evidence. The shim rewrites the
 report's `claimed_head` and `continuation.workspace_commit` to that
 commit — the report's head claim names the commit collection
 promotes, so the claim check compares like-for-like, while the
 manifest's embedded `claimed_head` stays the runtime's own head.
 Beside `report.json` the shim writes `out/handoff.json`, the
 `taisan.remote.handoff/1` manifest naming the produced commit and the
-descriptor set the produced tree carries. An uncontained local launch
+descriptor set the collection carries — the `artifact.json`
+descriptor's bytes and digest bind the collected member. An
+uncontained local launch
 never sees the marker and keeps the workspace-manifest evidence path;
 a read-only grant sweeps no commit and writes no handoff manifest.
 
-Because the produced commit carries the manifest, a successor run's
-checkout holds the predecessor's bound manifest as tracked content.
-Under the remote marker the shim treats a tracked `artifact.json`
-whose bytes parse as `taisan.worker.artifact/1` as superseded shim
-evidence — the new produced commit carries the current invocation's
-own bound manifest — while any other tracked bytes remain repository
-content it never rewrites (the local `Unfulfillable` collision
-applies unchanged). A produced commit whose only delta over the
-run's expected head is that manifest slot — its add or its
-supersede, still carrying the invocation's own bound manifest — is
-the remote `nothing_produced`, matching the local
-`produced == branch_start` verdict on an empty run; a slot write
-leaving any other bytes is real work the per-artifact verdicts
-judge.
+A chain staged before the manifest moved to the collection channel
+may still hold a predecessor's bound manifest as tracked content.
+Under the remote marker the shim treats an `artifact.json` whose
+*committed* regular-file entry parses as `taisan.worker.artifact/1`
+as superseded shim evidence — the workspace write supersedes it and
+the produced sweep drops the slot from the index — while any other
+committed entry remains repository content it never rewrites: a
+non-manifest payload, a body beyond the probe bound, or a non-file
+entry such as a symlink, whose blob body is link-target text and
+never manifest evidence (the supervisor's
+local finish/recovery classification in `artifact_fact` applies
+unchanged to non-manifest bytes as `Unfulfillable`, while a tracked
+manifest-shaped entry there classifies as supersede-able
+`ManifestDebris` — the collection-side evidence-binding check keeps
+`Unfulfillable` for any non-`Bound` blob, #826). The slot's class is
+decided by the committed tree at HEAD, never the runtime-writable
+workspace file: letting the current bytes classify the slot would
+let an untrusted runtime launder tracked repository content into the
+debris class — an overwrite with manifest-shaped bytes stays staged
+as the runtime's own `M`, and an honest `git rm` rides the delta as
+`D` either way. The coordinator holds the same line on
+the collection side: when the channel carries the member, a produced
+commit that still holds any entry at the slot — manifest-shaped or
+repository content, file or not — is refused `Unfulfillable`, so a
+produced entry can never be excused by the member's own bytes. A produced commit that never moved
+past the run's expected head is the remote `nothing_produced`,
+matching the local `produced == branch_start` verdict on an empty
+run; the legacy manifest-only delta — a commit-carried bound
+manifest add or supersede and nothing else — classifies the same
+way for collections produced under the old contract, and the
+sweep's own slot-drop does too: a produced delta of nothing but
+the deletion of a tracked manifest-shaped slot removes superseded
+shim evidence, never runtime work. A deletion of tracked
+non-manifest content stays real work.
+
+The custody screen is the one refusal inside managed custody (#780):
+before the managed commit is written it checks the staged diff for
+credential-shaped literals — a private-key block, a token-shaped
+assignment, the sentinels the screen itself mints — and refuses the
+commit when any fire. The Worker then reports `status: failed` with
+`reason.code: commit_screen_refused` and an optional `reason.refusal`
+member carrying bounded evidence: the closed pattern-class labels,
+the flagged `file:line` coordinates, and the marked sentinel shape
+the literals rename to — never the matched bytes. The refusal leaves
+the branch unmoved, so the produce reads `nothing_produced` and the
+verdict is orchestrator-retryable rather than terminal: the
+empty-produce requeue re-drives the producing role under the ordinary
+admission seam, and the retried request carries the bounded evidence
+as a marked `commit-screen-refusal:` `constraints` entry ([v0.3
+contract](v0.3.md) §4, §6.2). A `commit_screen_refused` under any
+other status is a malformed report, and any other `failed` reason
+keeps the terminal `worker_report_failure` settle.
 
 ### Ownership
 
@@ -285,7 +329,7 @@ The workspace's own git config, hooks, and attributes are never executed by trus
 
 ### Fetch direction and trust boundary
 
-The export-transport decision rejects a direct fetch **only for exporting objects out of the runtime-controlled worker workspace**. `build_staging` (workspace materialization) reads the opposite direction, and both of its sources are inside the installation's trust boundary: `RepositorySource.path` is the operator-configured local mirror (the dispatch profile's `source_path`), never the worker workspace, and the handoff repository is installation-owned and contains only verified imported objects. A local-path fetch does spawn `git-upload-pack` inside the source and that server reads its repository's own `.git/config`. Git strips the client's `-c` parameters (`GIT_CONFIG_PARAMETERS`) and environment-scope config (`GIT_CONFIG_COUNT`) from the spawned server's environment before it execs, so the workspace's `-c` hardening — including the `core.alternateRefsCommand=/bin/false` override in `GIT_CONFIG_ARGS` — governs only the staging repository's own git invocations and cannot unset the spawned server's repo-local keys. R317 is still satisfied because neither source is an untrusted revision's repository: the untrusted workspace is only ever exported from as plain bundle data, never trusted as a fetch source.
+The export-transport decision rejects a direct fetch **only for exporting objects out of the runtime-controlled worker workspace**. `build_staging` (workspace materialization) reads the opposite direction, and both of its sources are inside the installation's trust boundary: `RepositorySource.path` is the operator-configured local mirror (the dispatch profile's `source_path`), never the worker workspace, and the handoff repository is installation-owned and contains only verified imported objects. A local-path fetch does spawn `git-upload-pack` inside the source and that server reads its repository's own `.git/config`. Git strips the client's `-c` parameters (`GIT_CONFIG_PARAMETERS`) and environment-scope config (`GIT_CONFIG_COUNT`) from the spawned server's environment before it execs, so the workspace's `-c` hardening — including the `core.alternateRefsCommand=/bin/false` override in `GIT_CONFIG_ARGS` — governs only the staging repository's own git invocations and cannot unset the spawned server's repo-local keys. R317 is still satisfied because neither source is an untrusted revision's repository: the untrusted workspace is only ever exported from as plain bundle data, never trusted as a fetch source. When a bound base, produced commit, or conflict target is absent from the mirror, workspace preparation may run one bounded refresh pass against that operator-owned mirror's own `origin` remote (#848): an advertised-ref fetch plus a raw-object fetch for each missing bound object, sharing one 30 s fetch ceiling, bounded by a 45 s per-mirror lock wait and a 5 s ceiling per local git check, run coordinator-side with hooks and fsmonitor disabled, the operator's `gh auth git-credential` helper pinned, and only the https and file transports admitted; the Worker never sees the mirror, its remote URL, or the helper's credentials.
 
 What the spawned server does read is the trusted source's repository-local configuration. Most of it is non-executable (`uploadpack.allowFilter`, `uploadpack.allowTipSHA1InWant`, and similar), but exec-capable keys such as `core.alternateRefsCommand` can also be honored when the source configures alternates. That is acceptable because both sources are installation-controlled — the operator's mirror and the installation-owned handoff repository — so their configuration sits inside the same trust boundary as the objects fetched from them and is not attacker-controlled input. Git also ignores `uploadpack.packObjectsHook` from a repository's own `.git/config` on every release that provides the hook, but the direct fetch is safe because of the trust boundary, not because of a minimum git version; this is stated in a comment at both fetch arms. The fetch transport itself is unchanged: `build_staging` keeps the direct `git fetch` and does not rewrite it as bundle-as-data.
 

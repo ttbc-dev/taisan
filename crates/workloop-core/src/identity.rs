@@ -386,7 +386,48 @@ impl HostCapability {
             _ => None,
         }
     }
+
+    /// The contract effect operation this capability names when that
+    /// operation has no `HostAction` variant — no adapter can implement
+    /// it and no lane effect can mint it (host-conformance HC-CAP-03,
+    /// HC-OPT-01/03/04). Requiring one of these in a capability floor
+    /// is unsatisfiable on every transport — a configuration defect,
+    /// never a deployment option.
+    pub fn unimplemented_operation(&self) -> Option<&'static str> {
+        match self {
+            Self::Approve => Some("approve_change"),
+            Self::RequestChanges => Some("request_changes"),
+            Self::InlineComment => Some("post_inline_comment"),
+            _ => None,
+        }
+    }
 }
+
+/// The review lane's structural capability floor (#321): what the
+/// review lane's effects mechanically require on the bound repository —
+/// read the repository and the change request, post the verdict, work
+/// the review threads. The launch gate composes this set with the
+/// deployment's configured `capabilities_required.<role>` floor — a
+/// deployment extends its requirement, never weakens what the lane's
+/// effects need. `check --probe` asks this set ∪ the profile's
+/// `[capabilities.required].<role>` ∪ the record's
+/// `capabilities_required.<role>`: equal to the launch gate's union
+/// for a `review`/`discussion` role the record keys (stage 1 requires
+/// the two configured floors to agree there), stricter when the
+/// record omits a role's floor entry; no parity applies to
+/// `publication` (no launch-side floor consumer, F-7) (#837).
+///
+/// `inline_comment` is deliberately absent: `post_inline_comment` has
+/// no `HostAction` variant (host-conformance HC-OPT-04), so no adapter
+/// can implement it and no lane effect can mint it — asking for it
+/// would refuse every launch on every adapter, fixture included.
+pub const REVIEW_LANE_STRUCTURAL_FLOOR: [HostCapability; 5] = [
+    HostCapability::RepositoryRead,
+    HostCapability::BranchRead,
+    HostCapability::ReviewFeedback,
+    HostCapability::ThreadReply,
+    HostCapability::ThreadResolve,
+];
 
 /// Host-side actor role used by a Work binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -22,15 +22,21 @@ use workloop_core::executor::{
     ExecutorCollectionRecord, ExecutorCollectionState, ExecutorLimits, MAX_VERIFY_ATTEMPTS,
     VerificationRunRecord, collection_digest,
 };
+use workloop_core::executor::{
+    ExecutorCommandV1, ExecutorIdentity, ExecutorOperation, OperationKind,
+};
 use workloop_core::identity::*;
 use workloop_core::mergeability::{ConflictEpisode, conflict_payload};
 use workloop_core::observation::{
     ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState, Completeness,
     HostActionStatus, IssueState, NormalizedEffectFact, Observation, ObservationFact,
-    ProcessStateFact, RefRelation,
+    ProcessStateFact, RefRelation, WorkerReportEvidence,
 };
-use workloop_core::placement::PlacementTarget;
-use workloop_core::ports::ProcessControlPort;
+use workloop_core::placement::{BoundEndpoint, PlacementBinding, PlacementTarget};
+use workloop_core::ports::{
+    CapabilityGrant, CapabilityObservation, CapabilityRead, CapabilityStatus, CapabilitySupport,
+    IdentityRead, ObservedIdentity, ProbePort, ProcessControlPort,
+};
 use workloop_core::store::{
     BodyCatalog, Effect, HostAction, HostActionIntent, RecoveryIntent, RecoveryIntentState, Store,
     StoreError, TxView,
@@ -494,12 +500,34 @@ fn insert_request(
     role: InvocationRole,
     payload: serde_json::Value,
 ) {
+    insert_request_placed(
+        store,
+        work_id,
+        execution_id,
+        request_id,
+        role,
+        payload,
+        None,
+    );
+}
+
+/// `insert_request` with an explicit placement binding — the shape a
+/// remote-stamped pending row carries.
+fn insert_request_placed(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    role: InvocationRole,
+    payload: serde_json::Value,
+    placement: Option<PlacementBinding>,
+) {
     store
         .transact(|tx| {
             tx.apply(&Effect::InsertRequest {
                 request: InvocationRequest {
                     resume_note: None,
-                    placement: None,
+                    placement,
                     request_id: request_id.into(),
                     work_id: work_id.clone(),
                     execution_id: execution_id.clone(),
@@ -540,7 +568,31 @@ fn done_writer_with_handoff(
     base: &str,
     produced: &str,
 ) -> String {
-    let invocation_id = "inv-prev".to_string();
+    done_writer_named_with_handoff(
+        store,
+        work_id,
+        execution_id,
+        "inv-prev",
+        request_id,
+        base,
+        produced,
+    )
+}
+
+/// `done_writer_with_handoff` under an explicit Invocation id — a
+/// lane whose writer re-produces keeps one artifact per producing
+/// Invocation, so a second writer needs its own id.
+#[allow(clippy::too_many_arguments)]
+fn done_writer_named_with_handoff(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    invocation_id: &str,
+    request_id: &str,
+    base: &str,
+    produced: &str,
+) -> String {
+    let invocation_id = invocation_id.to_string();
     let artifact_id = format!("{invocation_id}/artifact.json");
     store
         .transact(|tx| {
@@ -803,6 +855,7 @@ fn judged_round(
                     position: None,
                     thread_id: None,
                     summary: Some(format!("summary for {key}")),
+                    disposition: None,
                 })
                 .collect();
             let judgment = RoundJudgment {
@@ -1526,6 +1579,126 @@ fn conflict_repair_dispatch_binds_the_reported_pair() {
     assert!(
         invocation_for(&store, &rid1).is_some(),
         "the conflict repair dispatches instead of refusing evidence_missing"
+    );
+}
+
+/// #848: a conflict-repair launch whose source mirror lacks the bound
+/// target refreshes from the mirror's origin once and launches without
+/// operator fetch + resume.
+#[test]
+fn a_conflict_repair_launches_after_refreshing_a_stale_source_mirror() {
+    let root = tmp_root("v2-conflict-target-refresh");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let origin = root.join("origin");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            src.to_str().unwrap(),
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    std::fs::write(origin.join("target.txt"), "target").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "post-merge target"]);
+    let target = git(&origin, &["rev-parse", "HEAD"]);
+    git(&src, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    let present = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&src)
+        .args(["cat-file", "-t", &target])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    assert!(!present, "fixture: target must be absent from the mirror");
+
+    let (w, e, rid0) = admit(&store, "v2-conflict-target-refresh", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let lo = layout(&root);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&lo, &src, &artifact_id, &produced);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_conflict_request(&store, &w, &e, &rid1, &produced, &target);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = launch_refusals(&store, &w);
+    assert!(refusals.is_empty(), "launch is not refused: {refusals:?}");
+    let invocation = invocation_for(&store, &rid1).expect("invocation recorded");
+    assert_ne!(
+        invocation.state,
+        InvocationState::Abandoned,
+        "the refreshed launch proceeds past preparation"
+    );
+    let ws = sup.workspace_of(&w);
+    assert_eq!(
+        git(&ws, &["cat-file", "-t", &target]),
+        "commit",
+        "the launched workspace carries the refreshed conflict target"
+    );
+}
+
+/// #848: when the stale mirror's refresh cannot bring the bound
+/// conflict target in, the existing fail-closed path is preserved —
+/// the launch is refused with the exact missing-base detail, no
+/// workspace is created, and the LaunchRefused fact still parks the
+/// Execution in the operator `paused_judgment` repair pause.
+#[test]
+fn a_conflict_repair_with_an_unrefreshable_target_pauses_with_the_existing_refusal() {
+    let root = tmp_root("v2-conflict-target-missing");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-conflict-target-missing", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let lo = layout(&root);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&lo, &src, &artifact_id, &produced);
+    // A configured origin whose path does not exist: the bounded
+    // refresh attempts and fails, leaving the refusal unchanged.
+    let missing_origin = root.join("no-such-origin");
+    git(
+        &src,
+        &["remote", "add", "origin", missing_origin.to_str().unwrap()],
+    );
+    let target_revision = "1".repeat(40);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_conflict_request(&store, &w, &e, &rid1, &produced, &target_revision);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid1).expect("invocation recorded");
+    assert_eq!(invocation.state, InvocationState::Abandoned);
+    let refusals = launch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0],
+        "workspace preparation refused: missing base: conflict target is not present in the source"
+    );
+    assert!(
+        !sup.workspace_of(&w).exists(),
+        "a refused preparation creates no workspace"
+    );
+
+    let launch_fact = store
+        .transact(|tx| tx.observations_for_work(&w))
+        .unwrap()
+        .into_iter()
+        .find(|o| matches!(o.fact, ObservationFact::LaunchRefused { .. }))
+        .expect("LaunchRefused observation recorded");
+    handle_observation(&store, &config(), &launch_fact, NOW).unwrap();
+    let paused = execution(&store, &e);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some("repair: launch refused before spawn")
     );
 }
 
@@ -2473,6 +2646,842 @@ fn a_review_whose_target_head_moved_past_the_produced_commit_is_head_stale() {
     assert!(!pending_ids(&store).contains(&rid1));
 }
 
+/// A scripted capability answer for the reviewer preflight (#321):
+/// the probe reports exactly the statuses the test seats and retains
+/// every `CapabilityRead` it was asked so the test can prove which
+/// binding the read pinned.
+struct SeatedProbe {
+    statuses: Vec<CapabilityStatus>,
+    reads: std::sync::Arc<std::sync::Mutex<Vec<CapabilityRead>>>,
+}
+
+impl ProbePort for SeatedProbe {
+    fn read_actor_identity(&mut self, _read: &IdentityRead) -> Result<ObservedIdentity, String> {
+        Err("the reviewer preflight performs no identity read".into())
+    }
+
+    fn read_capabilities(
+        &mut self,
+        read: &CapabilityRead,
+    ) -> Result<CapabilityObservation, String> {
+        self.reads.lock().unwrap().push(read.clone());
+        Ok(CapabilityObservation {
+            statuses: self.statuses.clone(),
+        })
+    }
+}
+
+/// The required reviewer capabilities the #321 gate asks about,
+/// each with the grant the test seats for it.
+fn probe_reporting(
+    report: &[(&str, CapabilityGrant)],
+) -> (
+    SeatedProbe,
+    std::sync::Arc<std::sync::Mutex<Vec<CapabilityRead>>>,
+) {
+    let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    (
+        SeatedProbe {
+            statuses: report
+                .iter()
+                .map(|(name, grant)| CapabilityStatus {
+                    capability: name.to_string(),
+                    support: CapabilitySupport::Supported,
+                    grant: *grant,
+                })
+                .collect(),
+            reads: reads.clone(),
+        },
+        reads,
+    )
+}
+
+fn reviewer_binding() -> RoleBinding {
+    RoleBinding {
+        role: ActorRole::Review,
+        actor: HostActorRef {
+            host: host(),
+            actor: HostActorId::trusted("review-agent"),
+        },
+        credential_ref: CredentialRef::trusted("env:TAISAN_TEST_REVIEW_CRED"),
+    }
+}
+
+/// A dedicated reviewer identity bound under the `discussion` role —
+/// the review lane's other publish-side identity (#321): the
+/// preflight must prove it exactly as it proves the `review` one.
+fn discussion_binding() -> RoleBinding {
+    RoleBinding {
+        role: ActorRole::Discussion,
+        actor: HostActorRef {
+            host: host(),
+            actor: HostActorId::trusted("discussion-agent"),
+        },
+        credential_ref: CredentialRef::trusted("env:TAISAN_TEST_DISCUSSION_CRED"),
+    }
+}
+
+/// The endpoint descriptor a remote placement binding stamps.
+fn bound_endpoint() -> BoundEndpoint {
+    BoundEndpoint {
+        installation_id: "inst-fixture".into(),
+        endpoint_id: "edge-1".into(),
+        kind: "ssh".into(),
+        host: "edge-1.internal".into(),
+        port: 2222,
+        expected_identity_digest: "ab".repeat(32),
+        endpoint_credential_ref: "env:TAISAN_ENDPOINT_KEY".into(),
+        coordinator_credential_ref: "env:TAISAN_COORDINATOR_KEY".into(),
+        allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
+        limits: ExecutorLimits::default(),
+    }
+}
+
+/// A Work carrying the dedicated reviewer identity the #321 preflight
+/// must prove, admitted with its Coding request already consumed so
+/// the consume pass reaches the Review request under test.
+fn review_pending(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId, String) {
+    review_pending_with_actors(store, key, vec![reviewer_binding()])
+}
+
+/// `review_pending` with the caller choosing which dedicated
+/// identities the Work binds — a `discussion`-bound reviewer alone,
+/// or both review-lane roles on separate credential slots.
+fn review_pending_with_actors(
+    store: &SqliteStore,
+    key: &str,
+    actors: Vec<RoleBinding>,
+) -> (WorkId, ExecutionId, String) {
+    let mut cfg = config();
+    cfg.host.actors.extend(actors);
+    let (w, e, rid0) = admit_ex_cfg(store, key, vec![], vec![], vec![], &cfg);
+    store
+        .transact(|tx| tx.apply(&Effect::MarkRequestConsumed { request_id: rid0 }))
+        .unwrap();
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    (w, e, rid1)
+}
+
+/// The #321 launch gate: a Review request never starts its Invocation
+/// while the dedicated reviewer identity's permission set is
+/// unproven — `reviewer_permission_unavailable` names the first
+/// unconfirmed permission, the refusal pauses for an operator
+/// decision, and the charged review round is refunded.
+#[test]
+fn a_review_launch_refuses_when_no_probe_can_prove_the_permission_set() {
+    let root = tmp_root("review-noprobe");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let (w, e, rid1) = review_pending(&store, "v2-revnoprobe");
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0],
+        (
+            "reviewer_permission_unavailable".to_string(),
+            "repository_read".to_string()
+        ),
+        "an unwired probe cannot prove any permission — the refusal names the first required capability"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Paused);
+    assert_eq!(
+        exec.pause_reason.as_deref(),
+        Some("repair: dispatch refused reviewer_permission_unavailable: repository_read")
+    );
+    assert!(
+        exec.repair_prerequisites
+            .iter()
+            .any(|p| matches!(p, RepairPrerequisite::OperatorDecision)),
+        "the refusal parks on an operator decision, not an automatic retry"
+    );
+    assert_eq!(
+        exec.review_rounds_used, 0,
+        "the refused attempt refunds the charged review round"
+    );
+}
+
+/// The Execution-state gate precedes the reviewer probe (#768): a
+/// pending Review request on a non-`Ready` Execution can never
+/// launch, so the preflight spends no live credential resolution or
+/// capability read on it, records no refusal, and the consume path
+/// retires the request exactly like every other role's.
+#[test]
+fn a_review_request_on_a_non_ready_execution_spends_no_probe() {
+    let root = tmp_root("review-notready");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[("repository_read", CapabilityGrant::Denied)]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, e, rid1) = review_pending(&store, "v2-revnotready");
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&e)?.expect("execution exists");
+            let from = exec.state.clone();
+            exec.state = ExecutionState::Paused;
+            exec.paused_since_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "a non-launchable Execution spends no capability read"
+    );
+    assert!(
+        dispatch_refusals(&store, &w).is_empty(),
+        "a non-`Ready` Execution earns no refusal record — `DispatchRefused` ingest only acts on `Ready`"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// A probe answering with a denied grant is the same refusal, naming
+/// the missing permission — the launch never reaches the publish
+/// path that would surface it downstream (#321).
+#[test]
+fn a_review_launch_refuses_naming_the_denied_reviewer_permission() {
+    let root = tmp_root("review-denied");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, e, rid1) = review_pending(&store, "v2-revdenied");
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0],
+        (
+            "reviewer_permission_unavailable".to_string(),
+            "thread_resolve".to_string()
+        )
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    // The probe read pinned the Work's frozen reviewer binding — the
+    // same actor and credential slot the publish path resolves.
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert_eq!(read[0].role, "review");
+    assert_eq!(read[0].actor, "review-agent");
+    assert_eq!(
+        read[0].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_REVIEW_CRED")
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Paused);
+    assert_eq!(exec.review_rounds_used, 0);
+}
+
+/// The passing case: every required capability proven supported and
+/// granted lets the launch through the #321 gate — the Review
+/// request materializes its request body and records its Invocation.
+#[test]
+fn a_permission_complete_reviewer_launches_the_review() {
+    let root = tmp_root("review-allowed");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (probe, ..) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let mut cfg = config();
+    cfg.host.actors.push(reviewer_binding());
+    let (w, e, rid0) = admit_ex_cfg(&store, "v2-revallowed", vec![], vec![], vec![], &cfg);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), produced.clone()).unwrap();
+    open_change_target(&store, &w, &change, &head, "main");
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert!(
+        dispatch_refusals(&store, &w)
+            .iter()
+            .all(|(code, _)| code != "reviewer_permission_unavailable"),
+        "a proven reviewer permission set never refuses"
+    );
+    let wire = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(wire.role, InvocationRole::Review);
+    assert!(
+        invocation_for(&store, &rid1).is_some(),
+        "the Invocation exists — the launch passed the preflight"
+    );
+}
+
+/// The deployment's configured review floor composes with the lane's
+/// structural set (#321): a `capabilities_required.review` entry the
+/// structural six do not name reaches the probe's question set, and an
+/// unconfirmed grant on it refuses the launch naming that capability —
+/// a configured floor is never silently dropped.
+#[test]
+fn a_configured_review_floor_reaches_the_launch_gate() {
+    let root = tmp_root("review-floor");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+        ("mark_ready", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe))
+        .with_review_capability_floor([HostCapability::MarkReady].into_iter().collect());
+    let (w, _e, rid1) = review_pending(&store, "v2-revfloor");
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert!(
+        read[0].capabilities.iter().any(|c| c == "mark_ready"),
+        "the configured floor's capability reaches the question set: {:?}",
+        read[0].capabilities
+    );
+    drop(read);
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(
+        refusals,
+        vec![(
+            "reviewer_permission_unavailable".to_string(),
+            "mark_ready".to_string()
+        )],
+        "an unconfirmed configured-floor grant refuses the launch"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+}
+
+/// A reviewer identity bound under `discussion` is the same dedicated
+/// identity the publish path resolves (#321): the preflight questions
+/// its own actor and credential slot — never the `review` binding's —
+/// and an unconfirmed grant refuses the launch closed.
+#[test]
+fn a_review_launch_probes_a_discussion_bound_reviewer_identity() {
+    let root = tmp_root("review-discussion-denied");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, _e, rid1) =
+        review_pending_with_actors(&store, "v2-revdiscd", vec![discussion_binding()]);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert_eq!(read[0].role, "discussion");
+    assert_eq!(read[0].actor, "discussion-agent");
+    assert_eq!(
+        read[0].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_DISCUSSION_CRED"),
+        "the read pins the discussion binding's own credential slot"
+    );
+    drop(read);
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(
+        refusals,
+        vec![(
+            "reviewer_permission_unavailable".to_string(),
+            "thread_resolve".to_string()
+        )],
+        "a discussion-bound reviewer's denied grant refuses the launch"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+}
+
+/// A Work binding both review-lane roles proves each dedicated
+/// identity against its own binding — two reads, each pinned to its
+/// role's actor and credential slot — and only then launches (#321).
+#[test]
+fn a_review_launch_probes_every_bound_reviewer_identity() {
+    let root = tmp_root("review-both-roles");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let (w, _e, _rid1) = review_pending_with_actors(
+        &store,
+        "v2-revboth",
+        vec![reviewer_binding(), discussion_binding()],
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(
+        read.len(),
+        2,
+        "each bound reviewer identity is proven independently"
+    );
+    assert_eq!(read[0].role, "review");
+    assert_eq!(read[0].actor, "review-agent");
+    assert_eq!(
+        read[0].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_REVIEW_CRED")
+    );
+    assert_eq!(read[1].role, "discussion");
+    assert_eq!(read[1].actor, "discussion-agent");
+    assert_eq!(
+        read[1].credential_ref.as_deref(),
+        Some("env:TAISAN_TEST_DISCUSSION_CRED")
+    );
+    drop(read);
+    assert!(
+        dispatch_refusals(&store, &w)
+            .iter()
+            .all(|(code, _)| code != "reviewer_permission_unavailable"),
+        "every bound identity proven — the gate passes"
+    );
+}
+
+/// The configured `capabilities_required.discussion` floor composes
+/// with the structural set for a discussion-bound binding (#321): the
+/// configured capability reaches that binding's question set and an
+/// unconfirmed grant refuses the launch.
+#[test]
+fn a_configured_discussion_floor_reaches_the_launch_gate() {
+    let root = tmp_root("review-disc-floor");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Allowed),
+        ("mark_ready", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe))
+        .with_discussion_capability_floor([HostCapability::MarkReady].into_iter().collect());
+    let (w, _e, rid1) =
+        review_pending_with_actors(&store, "v2-revdiscfloor", vec![discussion_binding()]);
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let read = reads.lock().unwrap();
+    assert_eq!(read.len(), 1, "exactly one capability read");
+    assert_eq!(read[0].role, "discussion");
+    assert!(
+        read[0].capabilities.iter().any(|c| c == "mark_ready"),
+        "the configured discussion floor reaches the question set: {:?}",
+        read[0].capabilities
+    );
+    drop(read);
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(
+        refusals,
+        vec![(
+            "reviewer_permission_unavailable".to_string(),
+            "mark_ready".to_string()
+        )],
+        "an unconfirmed configured-floor grant refuses the launch"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+}
+
+/// The remote dispatch path runs the same #321 gate before it records
+/// anything: the credential that publishes review effects resolves
+/// coordinator-side no matter where the worker runs, so a remote-
+/// placed Review request with an unproven grant set refuses
+/// `reviewer_permission_unavailable` — no operation, no binding, no
+/// Invocation.
+#[test]
+fn a_remote_review_launch_refuses_naming_the_denied_reviewer_permission() {
+    let root = tmp_root("review-remote-denied");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, ..) = git_source(&root);
+    let (probe, ..) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Allowed),
+        ("branch_read", CapabilityGrant::Allowed),
+        ("review_feedback", CapabilityGrant::Allowed),
+        ("thread_reply", CapabilityGrant::Allowed),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe));
+    let mut cfg = config();
+    cfg.host.actors.push(reviewer_binding());
+    let (w, e, rid0) = admit_ex_cfg(&store, "v2-revremoted", vec![], vec![], vec![], &cfg);
+    store
+        .transact(|tx| tx.apply(&Effect::MarkRequestConsumed { request_id: rid0 }))
+        .unwrap();
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request_placed(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+        Some(PlacementBinding {
+            executor: "edge-1".into(),
+            target: PlacementTarget::Remote,
+            endpoint: Some(bound_endpoint()),
+            schema_version: 1,
+            config_digest: "0".repeat(64),
+        }),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0],
+        (
+            "reviewer_permission_unavailable".to_string(),
+            "thread_resolve".to_string()
+        )
+    );
+    // The refusal committed before the remote dispatch recorded
+    // anything: no operation, no binding, no Invocation.
+    store
+        .transact(|tx| {
+            assert!(tx.executor_binding(&rid1)?.is_none());
+            assert!(tx.executor_operations_for_request(&rid1)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Paused);
+    assert_eq!(exec.review_rounds_used, 0);
+}
+
+/// The dispatch port a resumed request reaches: it records each call
+/// so the test can prove the pass drove all the way to the driver,
+/// then answers `IncarnationDrift` — the park a request whose recorded
+/// binding's incarnation is dead takes while reconcile decides (#756).
+struct DriftDispatch {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl workloop_exec::remote_dispatch::RemoteDispatch for DriftDispatch {
+    fn dispatch(
+        &self,
+        _store: &dyn workloop_exec::remote_dispatch::RemoteStore,
+        _request: &InvocationRequest,
+        _invocation_id: &InvocationId,
+        _body: &WorkerRequestBody,
+        _launch: &workloop_exec::remote_dispatch::RemoteLaunch<'_>,
+    ) -> Result<
+        workloop_exec::remote_dispatch::RemoteDispatchOutcome,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(
+            workloop_exec::remote_dispatch::RemoteDispatchError::IncarnationDrift {
+                detail: "the recorded incarnation is dead".into(),
+            },
+        )
+    }
+
+    fn session(
+        &self,
+        _endpoint: &workloop_core::placement::BoundEndpoint,
+        _now_unix_ms: i64,
+    ) -> Result<
+        Box<dyn workloop_exec::remote_reconcile::RemoteTransport>,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        Err(
+            workloop_exec::remote_dispatch::RemoteDispatchError::Unavailable {
+                detail: "no session in this test".into(),
+            },
+        )
+    }
+}
+
+/// Regression (#768 review): the durable rows a crashed dispatch
+/// leaves — an executor binding and its recorded-but-unanswered
+/// `start` — mean the launch boundary is already crossed. Resuming
+/// that remote Review request must skip the reviewer permission
+/// preflight: the gate proved on the dispatch that recorded the
+/// start, the endpoint's writer is possibly-live, and a probe
+/// failure must never consume the request or pause its Execution
+/// while reconcile still owns the binding. The pass drives straight
+/// to the resume — no capability read, no refusal, the request
+/// stays pending for the reconcile drive.
+#[test]
+fn a_remote_review_request_past_its_recorded_start_spends_no_probe() {
+    let root = tmp_root("review-remote-resume");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _produced) = git_source(&root);
+    // The probe would deny every permission the gate asks about — if
+    // the resume ran the preflight again the request would refuse
+    // `reviewer_permission_unavailable` and pause the Execution.
+    let (probe, reads) = probe_reporting(&[
+        ("repository_read", CapabilityGrant::Denied),
+        ("branch_read", CapabilityGrant::Denied),
+        ("review_feedback", CapabilityGrant::Denied),
+        ("thread_reply", CapabilityGrant::Denied),
+        ("thread_resolve", CapabilityGrant::Denied),
+    ]);
+    let port = std::sync::Arc::new(DriftDispatch {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_reviewer_probe(Box::new(probe))
+        .with_remote_dispatch(port.clone());
+    let mut cfg = config();
+    cfg.host.actors.push(reviewer_binding());
+    let (w, e, rid0) = admit_ex_cfg(&store, "v2-revresume", vec![], vec![], vec![], &cfg);
+    store
+        .transact(|tx| tx.apply(&Effect::MarkRequestConsumed { request_id: rid0 }))
+        .unwrap();
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request_placed(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+        Some(PlacementBinding {
+            executor: "edge-1".into(),
+            target: PlacementTarget::Remote,
+            endpoint: Some(bound_endpoint()),
+            schema_version: 1,
+            config_digest: "0".repeat(64),
+        }),
+    );
+    // The rows the crashed first dispatch committed, in order: the
+    // immutable request body (durable before any remote operation
+    // exists), the endpoint binding, and its recorded-but-unanswered
+    // `start` — the commit-before-send split leaves a possibly-live
+    // writer no Invocation row can attest.
+    let repository = WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let mut wire = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: rid1.clone(),
+        invocation_id: "inv-recorded".into(),
+        request_digest: String::new(),
+        store_id: store.transact(|tx| tx.store_id()).unwrap().0,
+        work_id: w.0.clone(),
+        execution_id: e.0.clone(),
+        role: InvocationRole::Review,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: base.clone(),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: store
+                .transact(|tx| tx.spec(&w, Some(1)))
+                .unwrap()
+                .unwrap()
+                .digest,
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", w.0),
+            mount: "/workspace".into(),
+            read_only: true,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: NOW + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::Review,
+            protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.into()],
+            capabilities: vec![],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::CodeReview {
+            target: workloop_core::worker_v2::DiffTarget {
+                change: "cr-1".into(),
+                base: base.clone(),
+                head: "f".repeat(40),
+                diff_digest: "d".repeat(64),
+                target_revision: None,
+            },
+            review_source: ReviewSourceRef {
+                source: "ghcr".into(),
+                bytes: 4,
+                digest: "0".repeat(64),
+                source_revision: "rev-1".into(),
+            },
+        },
+    };
+    wire.request_digest = wire.digest();
+    let body_digest = wire.digest();
+    let fields = ExecutorBindingFields {
+        installation_id: "inst-fixture".into(),
+        endpoint_id: "edge-1".into(),
+        endpoint_identity_digest: "e".repeat(64),
+        bound_incarnation_id: "inc-1".into(),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "c".repeat(64),
+        launch_config_digest: "d".repeat(64),
+        request_id: rid1.clone(),
+        invocation_id: "inv-recorded".into(),
+        request_digest: body_digest.clone(),
+        deadline_unix_ms: (NOW + 3600) * 1000,
+        limits: ExecutorLimits::default(),
+    };
+    let start = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: fields.installation_id.clone(),
+            endpoint_id: fields.endpoint_id.clone(),
+            endpoint_identity_digest: fields.endpoint_identity_digest.clone(),
+            bound_incarnation_id: fields.bound_incarnation_id.clone(),
+            request_id: rid1.clone(),
+            invocation_id: fields.invocation_id.clone(),
+            request_digest: fields.request_digest.clone(),
+        },
+        format!("{rid1}:start:1"),
+        OperationKind::Start,
+        serde_json::json!({}),
+    )
+    .unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody {
+                body: WorkerRequestBody {
+                    request_id: rid1.clone(),
+                    format_version: WORKER_REQUEST_V2_FORMAT.into(),
+                    canonical_body: wire.to_canonical_bytes(),
+                    body_digest,
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: ExecutorBinding::new(fields).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&start).unwrap(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "the resume spends no capability read — the preflight already proved on the recorded dispatch"
+    );
+    let refusals = dispatch_refusals(&store, &w);
+    assert!(
+        refusals.is_empty(),
+        "no refusal — a possibly-live writer is reconcile's, never this gate's: {refusals:?}"
+    );
+    assert_eq!(
+        port.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the resume drove to the dispatch port, which parked it for reconcile"
+    );
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(
+        pending_ids(&store).contains(&rid1),
+        "the request stays pending — the drift park re-arms it for the reconcile drive"
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Ready,
+        "the Execution is never paused on a recorded-start resume"
+    );
+}
+
 // The adopted (review-only) Work has no acknowledged handoff — its
 // workspace pins at the accepted target's head instead of the handoff
 // base a lane Work produced (review-arming.md D2).
@@ -2569,6 +3578,8 @@ fn a_resume_note_lands_as_a_marked_trailing_constraint() {
             origin: Origin("cli".into()),
             idempotency_key: "v2-note-resume".into(),
             body: CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
                 note: Some("fix only the TS2554 errors".into()),
                 work_id,
                 expected_work_version: 1,
@@ -3399,11 +4410,12 @@ fn a_resumed_request_deadline_excludes_recorded_pause_time() {
     );
 }
 
-/// The review leg launches inside the shared writer checkout — a
-/// refused or abandoned review launch must never release `ws-<work>`,
-/// the artifact and recovery source `run_recovery_scoped` and
-/// `drive_handoffs` still read. The racing stop lands the same
-/// abandonment the refuse paths take; the checkout outlives it.
+/// The review leg launches inside its own per-Invocation snapshot —
+/// a refused or abandoned review launch releases only that scratch,
+/// never `ws-<work>`, the artifact and recovery source
+/// `run_recovery_scoped` and `drive_handoffs` still read. The racing
+/// stop lands the same abandonment the refuse paths take; the
+/// checkout outlives it.
 #[test]
 fn an_abandoned_review_launch_never_releases_the_shared_checkout() {
     let root = tmp_root("review-ws-kept");
@@ -3459,6 +4471,671 @@ fn an_abandoned_review_launch_never_releases_the_shared_checkout() {
     assert!(
         ws.join("artifact.json").is_file(),
         "the abandoned review launch never releases the shared checkout"
+    );
+}
+
+/// #764: a review on an adopted (review-only) Work launches inside a
+/// populated checkout — the per-Invocation snapshot checked out at
+/// the bound target head and carrying the bound target base — never
+/// the shared `ws-<work>` checkout nothing ever prepares. The assertion
+/// runs the review worker's own diff shape inside the launch's
+/// workspace — `git diff --name-status -z <base> <head>`, the exact
+/// call the production failure could not run on the empty mount —
+/// and the shared `ws-<work>` stays writer-owned: review activity
+/// neither populates nor touches it, so a later writer's prepare
+/// meets the absent state it already handles.
+#[test]
+fn a_review_on_an_adopted_work_launches_in_a_populated_checkout() {
+    let root = tmp_root("review-adopted-ws");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-reviewws", 21, &head, &base);
+    // Dispatch refuses while the target branch is unobserved — an
+    // adopted binding's revision is only the fallback until a poller
+    // pins where `main` sits.
+    observe_branch_state(
+        &store,
+        &w,
+        &CommitRevision::new(repo(), head.clone()).unwrap(),
+    );
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+    let e = store
+        .transact(|tx| tx.executions_for_work(&w))
+        .unwrap()
+        .into_iter()
+        .next()
+        .map(|e| e.id)
+        .expect("adopt minted the Execution");
+    // Adopt leaves the Execution `Queued`; the dispatch gate only
+    // launches for `Ready`.
+    store
+        .transact(|tx| {
+            let exec = tx.execution(&e)?.expect("execution exists");
+            let mut next = exec.clone();
+            next.state = ExecutionState::Ready;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).unwrap_or_else(|| {
+        panic!(
+            "review invocation: dispatch={:?} launch={:?} pending={:?} exec={:?}",
+            dispatch_refusals(&store, &w),
+            launch_refusals(&store, &w),
+            pending_ids(&store),
+            execution(&store, &e).state
+        )
+    });
+    assert_eq!(
+        invocation.state,
+        InvocationState::Running,
+        "the review launch was not refused: {:?}",
+        launch_refusals(&store, &w)
+    );
+    // The shared checkout stays writer-owned — the review never
+    // populated it, so a later writer's prepare meets the absent
+    // state it already handles, never an unreceipted tree.
+    assert!(
+        !sup.workspace_of(&w).exists(),
+        "the review never populates the shared ws-<work>"
+    );
+    // The launch's workspace is the per-Invocation snapshot — a real
+    // clone pinned at the bound head that resolves the bound base.
+    let snapshot = workloop_exec::isolation::scratch_root(&root.join("ws")).join(format!(
+        "check-{}",
+        workloop_exec::isolation::sanitize_key(&invocation.id.0)
+    ));
+    assert!(
+        snapshot.join(".git").is_dir(),
+        "the snapshot is a real repository"
+    );
+    assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), head);
+    let diff = git(
+        &snapshot,
+        &[
+            "-c",
+            "safe.directory=*",
+            "diff",
+            "--name-status",
+            "-z",
+            &base,
+            &head,
+        ],
+    );
+    assert!(
+        diff.contains("seed.txt"),
+        "the bound diff resolves inside the launch's checkout: {diff:?}"
+    );
+
+    // A second review Invocation — the review a settled lane re-arms
+    // or a retry Execution's own request — rebuilds its own snapshot
+    // the same way; the finished Invocation's is reclaimed with it.
+    drive_to_done(&sup, &store, &rid);
+    assert!(
+        !snapshot.exists(),
+        "the snapshot is reclaimed with the Invocation"
+    );
+    let rid2 = format!("{}:inv:2", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid2,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    // Dispatch admits only a Ready execution — a retry round puts the
+    // lane back before its next review request is consumed.
+    let exec = execution(&store, &e);
+    let mut next = exec.clone();
+    next.state = ExecutionState::Ready;
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    sup.consume_requests(&store, NOW).unwrap();
+    let invocation2 = invocation_for(&store, &rid2).expect("second review invocation");
+    assert_eq!(
+        invocation2.state,
+        InvocationState::Running,
+        "the second review launch was not refused: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let snapshot2 = workloop_exec::isolation::scratch_root(&root.join("ws")).join(format!(
+        "check-{}",
+        workloop_exec::isolation::sanitize_key(&invocation2.id.0)
+    ));
+    assert_eq!(git(&snapshot2, &["rev-parse", "HEAD"]), head);
+    git(
+        &snapshot2,
+        &[
+            "-c",
+            "safe.directory=*",
+            "diff",
+            "--name-status",
+            "-z",
+            &base,
+            &head,
+        ],
+    );
+    assert!(
+        !sup.workspace_of(&w).exists(),
+        "the retried review still never populates ws-<work>"
+    );
+}
+
+/// #764: the bound fork point need not be reachable from the adopted
+/// head — a rebased change's `base` is a sibling commit the head's
+/// history never names. The snapshot still carries it: the bound
+/// head is fetched from the durable repository the sweep exported
+/// its closure into, then `base` is backfilled by raw-sha fetch from
+/// the configured source mirror — the trusted store `build_staging`
+/// already fetches raw objects from under the same upload-pack
+/// allowance.
+#[test]
+fn a_review_snapshot_imports_a_fork_point_unreachable_from_the_head() {
+    let root = tmp_root("review-rebased");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    // A source where the bound base never appears in the adopted
+    // head's history: `main` holds the recorded fork point, the
+    // `rebased` branch carries a root commit of its own.
+    let src = root.join("source");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["config", "user.email", "t@t"]);
+    git(&src, &["config", "user.name", "t"]);
+    git(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    std::fs::write(src.join("seed.txt"), "base").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "base"]);
+    let base = git(&src, &["rev-parse", "HEAD"]);
+    git(&src, &["checkout", "--orphan", "rebased"]);
+    git(&src, &["rm", "-rf", "."]);
+    std::fs::write(src.join("seed.txt"), "rebased").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "rebased head"]);
+    let head = git(&src, &["rev-parse", "HEAD"]);
+    let w = adopt_bound_work(&store, "cr-rebased-review", 23, &head, &base);
+    observe_branch_state(
+        &store,
+        &w,
+        &CommitRevision::new(repo(), base.clone()).unwrap(),
+    );
+    // The handoff repository holds only the swept head's closure —
+    // the fork point stays mirror-only, so the snapshot's clone
+    // carries the head but not the base.
+    let bare = layout(&root).repository;
+    git(
+        &bare,
+        &[
+            "fetch",
+            src.to_str().unwrap(),
+            "+refs/heads/rebased:refs/heads/rebased",
+        ],
+    );
+    assert_eq!(git(&bare, &["cat-file", "-t", &head]), "commit");
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+    let e = store
+        .transact(|tx| tx.executions_for_work(&w))
+        .unwrap()
+        .into_iter()
+        .next()
+        .map(|e| e.id)
+        .expect("adopt minted the Execution");
+    store
+        .transact(|tx| {
+            let exec = tx.execution(&e)?.expect("execution exists");
+            let mut next = exec.clone();
+            next.state = ExecutionState::Ready;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("review invocation");
+    assert_eq!(
+        invocation.state,
+        InvocationState::Running,
+        "the review launch was not refused: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let snapshot = workloop_exec::isolation::scratch_root(&root.join("ws")).join(format!(
+        "check-{}",
+        workloop_exec::isolation::sanitize_key(&invocation.id.0)
+    ));
+    assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(&snapshot, &["cat-file", "-t", &base]),
+        "commit",
+        "the unreachable fork point was imported"
+    );
+    let diff = git(
+        &snapshot,
+        &[
+            "-c",
+            "safe.directory=*",
+            "diff",
+            "--name-status",
+            "-z",
+            &base,
+            &head,
+        ],
+    );
+    assert!(
+        diff.contains("seed.txt"),
+        "the bound diff resolves inside the launch's checkout: {diff:?}"
+    );
+}
+
+/// A bound `base` naming a non-commit object — head's own tree —
+/// never launches the review: the bound fork point is proven
+/// `cat-file -t == commit` exactly as the remote workspace builder
+/// requires, and a hex sha that resolves to a tree is a malformed
+/// binding, refused through the same launch path.
+#[test]
+fn a_review_with_a_non_commit_bound_base_is_refused() {
+    let root = tmp_root("review-tree-base");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, head) = git_source(&root);
+    // The tree bound as `base` is a real object inside head's own
+    // closure — every store that carries head carries it, so only a
+    // type check (never an existence probe) refuses it.
+    let tree = git(&src, &["rev-parse", &format!("{head}^{{tree}}")]);
+    let w = adopt_bound_work(&store, "cr-tree-base", 29, &head, &tree);
+    observe_branch_state(
+        &store,
+        &w,
+        &CommitRevision::new(repo(), head.clone()).unwrap(),
+    );
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+    let e = store
+        .transact(|tx| tx.executions_for_work(&w))
+        .unwrap()
+        .into_iter()
+        .next()
+        .map(|e| e.id)
+        .expect("adopt minted the Execution");
+    store
+        .transact(|tx| {
+            let exec = tx.execution(&e)?.expect("execution exists");
+            let mut next = exec.clone();
+            next.state = ExecutionState::Ready;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = launch_refusals(&store, &w);
+    assert!(
+        refusals.iter().any(|r| r.contains("bound base")),
+        "a non-commit bound base refuses the launch: {refusals:?}"
+    );
+    let invocation = invocation_for(&store, &rid).expect("review invocation recorded");
+    assert_eq!(invocation.state, InvocationState::Abandoned);
+    assert!(invocation.process_identity.is_none(), "no process started");
+}
+
+/// The snapshot imports only the bound objects — a clone would copy
+/// every advertised ref into the worker-visible `.git`, and for the
+/// installation-wide handoff repository every Work's export with
+/// them (worker-requirements R25). Fetching the bound head by sha
+/// leaves foreign commits and every source ref behind.
+#[test]
+fn a_review_snapshot_exposes_only_the_bound_objects() {
+    let root = tmp_root("review-bound-objects");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-bound-objects", 31, &head, &base);
+    observe_branch_state(
+        &store,
+        &w,
+        &CommitRevision::new(repo(), head.clone()).unwrap(),
+    );
+    // The handoff repository — installation-wide — carries the bound
+    // head under one export ref and a foreign Work's artifact commit
+    // under another; a clone would import both into the review
+    // worker's checkout.
+    git(&src, &["checkout", "-b", "foreign"]);
+    std::fs::write(src.join("foreign.txt"), "other work").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "foreign artifact"]);
+    let foreign = git(&src, &["rev-parse", "HEAD"]);
+    git(&src, &["checkout", "main"]);
+    let bare = layout(&root).repository;
+    git(
+        &bare,
+        &[
+            "fetch",
+            src.to_str().unwrap(),
+            "+refs/heads/main:refs/taisan/artifacts/w-a/head",
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "fetch",
+            src.to_str().unwrap(),
+            "+refs/heads/foreign:refs/taisan/artifacts/w-b/head",
+        ],
+    );
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+    let e = store
+        .transact(|tx| tx.executions_for_work(&w))
+        .unwrap()
+        .into_iter()
+        .next()
+        .map(|e| e.id)
+        .expect("adopt minted the Execution");
+    store
+        .transact(|tx| {
+            let exec = tx.execution(&e)?.expect("execution exists");
+            let mut next = exec.clone();
+            next.state = ExecutionState::Ready;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("review invocation");
+    assert_eq!(
+        invocation.state,
+        InvocationState::Running,
+        "the review launch was not refused: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let snapshot = workloop_exec::isolation::scratch_root(&root.join("ws")).join(format!(
+        "check-{}",
+        workloop_exec::isolation::sanitize_key(&invocation.id.0)
+    ));
+    assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), head);
+    assert!(
+        git(&snapshot, &["for-each-ref"]).is_empty(),
+        "no source ref lands in the worker-visible .git"
+    );
+    let foreign_probe = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&snapshot)
+        .args(["cat-file", "-e", &foreign])
+        .output()
+        .unwrap();
+    assert!(
+        !foreign_probe.status.success(),
+        "another Work's artifact commit never entered the snapshot"
+    );
+}
+
+/// The producing workspace is worker-writable and never a fetch
+/// source (the fetch-direction contract): a `.git` the worker
+/// planted there — even a symlink a stat would follow — cannot
+/// steer a supervisor fetch through it. The bound head resolves
+/// from the installation-owned handoff repository.
+#[test]
+fn a_review_never_reads_the_producing_workspace() {
+    let root = tmp_root("review-no-ws-source");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-review-nows", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), produced.clone()).unwrap();
+    open_change_target(&store, &w, &change, &head, "main");
+    // The worker owns its workspace: swap `.git` for a symlink. Any
+    // read of the workspace as a git source — probe, clone, or
+    // fetch — would trip on it; the snapshot must never look.
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    let decoy = root.join("decoy-repo");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::os::unix::fs::symlink(&decoy, ws.join(".git")).unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("review invocation");
+    assert_eq!(
+        invocation.state,
+        InvocationState::Running,
+        "the review launch was not refused: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let snapshot = workloop_exec::isolation::scratch_root(&root.join("ws")).join(format!(
+        "check-{}",
+        workloop_exec::isolation::sanitize_key(&invocation.id.0)
+    ));
+    assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), produced);
+}
+
+/// A bound head only the producing workspace carries refuses: the
+/// untrusted `ws-<work>` is never a fetch source, so a commit that
+/// exists nowhere else — not exported to the handoff repository,
+/// not in the operator mirror — cannot launch a review.
+#[test]
+fn a_review_whose_head_lives_only_in_the_untrusted_workspace_is_refused() {
+    let root = tmp_root("review-ws-only-head");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _unused) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-review-wsonly", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    // The bound head is reachable only inside the worker-writable
+    // checkout: the writer's commit lives in `ws-<work>/.git` and no
+    // sweep has exported it — the handoff repository and the
+    // configured mirror never saw it.
+    let ws = sup.workspace_of(&w);
+    git(
+        &root,
+        &["clone", src.to_str().unwrap(), ws.to_str().unwrap()],
+    );
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    std::fs::write(ws.join("unpublished.txt"), "ws only").unwrap();
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-m", "workspace-only commit"]);
+    let head = git(&ws, &["rev-parse", "HEAD"]);
+    done_writer_with_handoff(&store, &w, &e, &rid0, &base, &head);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    open_change_target(
+        &store,
+        &w,
+        &change,
+        &CommitRevision::new(repo(), head.clone()).unwrap(),
+        "main",
+    );
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("review invocation recorded");
+    let refusals = launch_refusals(&store, &w);
+    assert!(
+        refusals.iter().any(|r| r.contains("bound head")),
+        "a head only the untrusted workspace carries refuses: {refusals:?} invocation: {:?}",
+        invocation.state
+    );
+    assert_eq!(invocation.state, InvocationState::Abandoned);
+    assert!(invocation.process_identity.is_none(), "no process started");
+}
+
+/// A bound fork point the mirror lost still launches: a lane Work's
+/// `base` the sweep already imported into the handoff repository is a
+/// trusted custody object — the snapshot backfills it from that
+/// store, not only the operator mirror.
+#[test]
+fn a_review_snapshot_backfills_a_fork_point_from_the_handoff_repo() {
+    let root = tmp_root("review-handoff-base");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    // The mirror carries only an orphan produced commit — the bound
+    // fork point is not part of its closure and not in the mirror.
+    let src = root.join("source");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "-b", "feat"]);
+    git(&src, &["config", "user.email", "t@t"]);
+    git(&src, &["config", "user.name", "t"]);
+    git(&src, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    std::fs::write(src.join("seed.txt"), "produced").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "produced"]);
+    let produced = git(&src, &["rev-parse", "HEAD"]);
+    let fork = root.join("fork-store");
+    std::fs::create_dir_all(&fork).unwrap();
+    git(&fork, &["init", "-b", "main"]);
+    git(&fork, &["config", "user.email", "t@t"]);
+    git(&fork, &["config", "user.name", "t"]);
+    git(&fork, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    std::fs::write(fork.join("seed.txt"), "base").unwrap();
+    git(&fork, &["add", "."]);
+    git(&fork, &["commit", "-m", "fork point"]);
+    let base = git(&fork, &["rev-parse", "HEAD"]);
+    let (w, e, rid0) = admit(&store, "v2-review-hbase", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    // Custody: the handoff repository carries the produced commit and
+    // the imported fork point — mirror-side base coverage is gone.
+    let bare = layout(&root).repository;
+    git(
+        &bare,
+        &[
+            "fetch",
+            src.to_str().unwrap(),
+            "+refs/heads/*:refs/taisan/imported/*",
+        ],
+    );
+    git(
+        &bare,
+        &["fetch", fork.to_str().unwrap(), &format!("+{base}")],
+    );
+    assert_eq!(git(&bare, &["cat-file", "-t", &base]), "commit");
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), produced.clone()).unwrap();
+    open_change_target(&store, &w, &change, &head, "main");
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("review invocation");
+    assert_eq!(
+        invocation.state,
+        InvocationState::Running,
+        "the review launch was not refused: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let snapshot = workloop_exec::isolation::scratch_root(&root.join("ws")).join(format!(
+        "check-{}",
+        workloop_exec::isolation::sanitize_key(&invocation.id.0)
+    ));
+    assert_eq!(git(&snapshot, &["rev-parse", "HEAD"]), produced);
+    assert_eq!(
+        git(&snapshot, &["cat-file", "-t", &base]),
+        "commit",
+        "the fork point the mirror no longer carries backfilled from custody"
     );
 }
 
@@ -3622,7 +5299,121 @@ fn an_unanswered_declaration_is_a_configuration_repair() {
         "the refusal names the unanswered declaration: {}",
         refusals[0]
     );
+    // #580: the refusal carries the probe's proven failure detail —
+    // `exit 1` where /bin/false exists, a refused spawn where it does
+    // not — plus the spent bounded-attempt count: diagnosable without
+    // repro.
+    assert!(
+        refusals[0].contains("exit 1") || refusals[0].contains("spawn refused"),
+        "the refusal carries the probe's failure detail: {}",
+        refusals[0]
+    );
+    assert!(
+        refusals[0].contains("3 describe attempts exhausted"),
+        "the refusal names the bounded attempts spent: {}",
+        refusals[0]
+    );
     assert!(!pending_ids(&store).contains(&rid));
+}
+
+/// #580: when every bounded describe attempt fails, the refusal
+/// records the probe's own stderr — bounded, single-line — so a
+/// systemd-context failure is diagnosable from the record alone.
+#[test]
+fn a_describe_probe_refusal_carries_the_probes_stderr() {
+    let root = tmp_root("decl-stderr");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let (w, _e, rid) = admit(&store, "v2-stderr", vec![]);
+    let sup = supervisor_v2_argv(
+        &root,
+        &state_root,
+        &src,
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo no such worker: binary missing >&2; exit 3".into(),
+        ],
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    assert_eq!(invocation.state, InvocationState::Abandoned);
+    let refusals = launch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].contains("exit 3"),
+        "the refusal names the probe's exit status: {}",
+        refusals[0]
+    );
+    assert!(
+        refusals[0].contains("no such worker: binary missing"),
+        "the refusal carries the probe's stderr detail: {}",
+        refusals[0]
+    );
+    assert!(!pending_ids(&store).contains(&rid));
+}
+
+/// #580: a describe probe that flakes once is retried inside the
+/// bounded budget — the flag file proves the first attempt failed,
+/// and the launch still proceeds on the retry's declaration.
+#[test]
+fn a_flaky_describe_probe_is_retried_and_the_launch_proceeds() {
+    let root = tmp_root("decl-flake");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let (w, _e, rid) = admit(&store, "v2-flake", vec![]);
+    // A worker whose first `describe` exits non-zero — every later
+    // call delegates to the real fixture. The flag file records that
+    // the failing attempt actually ran.
+    let flag = root.join("flaked");
+    let wrapper = root.join("flaky-worker.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = describe ] && is_describe=1; done\n\
+             if [ -n \"${{is_describe:-}}\" ] && [ ! -f \"{flag}\" ]; then\n\
+             \ttouch \"{flag}\"\n\techo transient describe flake >&2\n\texit 1\n\
+             fi\nexec \"{bin}\" \"$@\"\n",
+            flag = flag.display(),
+            bin = fixture_bin(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &wrapper,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .unwrap();
+    let argv = vec![
+        wrapper.to_string_lossy().into_owned(),
+        "clean-exit".into(),
+        "--wire".into(),
+        "v2".into(),
+    ];
+    let sup = supervisor_v2_argv(&root, &state_root, &src, argv);
+
+    sup.consume_requests(&store, NOW).unwrap();
+    drive_to_done(&sup, &store, &rid);
+
+    assert!(
+        flag.exists(),
+        "the first describe attempt failed as scripted"
+    );
+    assert!(
+        launch_refusals(&store, &w).is_empty(),
+        "a single flake never refuses the launch"
+    );
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    assert!(
+        invocation.process_identity.is_some(),
+        "the retry declared and the worker launched: {invocation:?}"
+    );
 }
 
 /// A declaration that answers but does not offer the request's role
@@ -3805,6 +5596,9 @@ fn an_unknown_spawn_outcome_stays_unknown_and_never_starts_a_second_writer() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: scripted_v2_declaration().into_bytes(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     port.push_plan(SpawnPlan::Unknown {
         reason: "identity capture failed".into(),
@@ -3879,6 +5673,9 @@ fn a_lost_v2_launch_is_rebound_by_its_transport_signature() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: scripted_v2_declaration().into_bytes(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     port.push_plan(SpawnPlan::Unknown {
         reason: "identity capture failed".into(),
@@ -3938,6 +5735,9 @@ fn a_lost_v2_launch_never_binds_a_bare_argv_lookalike() {
     port.set_default_probe(Ok(ProbeOutcome::Exited {
         stdout: scripted_v2_declaration().into_bytes(),
         success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
     }));
     port.push_plan(SpawnPlan::Unknown {
         reason: "identity capture failed".into(),
@@ -5491,6 +7291,9 @@ struct AssessRig {
     artifact_id: String,
     change: ChangeRequestRef,
     head: CommitRevision,
+    /// The fixture's bodies root — retained request bodies (failed
+    /// evidence, goals) resolve through `BodyStore` over it.
+    state_root: PathBuf,
 }
 
 fn assess_rig(tag: &str, argv: Vec<String>, with_target: bool) -> AssessRig {
@@ -5605,6 +7408,7 @@ fn assess_rig_driven(
         artifact_id,
         change,
         head,
+        state_root,
     }
 }
 
@@ -5821,7 +7625,7 @@ fn invariant_item_verdicts_map_to_assessment_verdicts() {
     let rig = assess_rig_cfg(
         "ic-verdicts",
         ic_argv(
-            r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
         ),
         true,
         &stamped_cfg(&["no-todo".into(), "tests-pass".into()]),
@@ -6724,8 +8528,14 @@ fn a_bound_verification_failure_auto_requeues_a_bounded_fix_round() {
             .iter()
             .map(|f| (f.evidence_id.as_str(), f.kind.as_str()))
             .collect::<Vec<_>>(),
-        [("vr-a", "verification")],
-        "the fix binds exactly the stored `Fail` row"
+        [
+            ("vr-a", "verification"),
+            (
+                format!("invariant:{}:tests-pass", rig.produced).as_str(),
+                "invariant"
+            ),
+        ],
+        "the fix binds the stored `Fail` row and the judged violation item"
     );
     let invocation = invocation_for(&rig.store, &fix_rid).expect("fix invocation");
     let input = invocation_io_root(&rig.sup.workspace_root)
@@ -6887,8 +8697,14 @@ fn an_auto_requeue_drops_the_stale_conflict_repair_payload() {
             .iter()
             .map(|f| (f.evidence_id.as_str(), f.kind.as_str()))
             .collect::<Vec<_>>(),
-        [("vr-a", "verification")],
-        "the fix binds exactly the stored `Fail` row"
+        [
+            ("vr-a", "verification"),
+            (
+                format!("invariant:{}:tests-pass", rig.produced).as_str(),
+                "invariant"
+            ),
+        ],
+        "the fix binds the stored `Fail` row and the judged violation item"
     );
 }
 
@@ -7647,6 +9463,372 @@ fn a_deterministically_refused_remote_verification_pauses_for_repair() {
         "the ledger names the unavailable class"
     );
     assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// #726 regression — the verify-144/145 shape (execution e-2156):
+/// three consecutive refusals whose recorded detail proves the remote
+/// run never started — the deadline elapsed in `bound`/`prepared`
+/// staging under coordinator starvation — never consume the attempt
+/// bound. The requirement stays retry-eligible pending and no
+/// `invariant_verification_unavailable` repair pause mints. Pre-flag
+/// rows carry only the deadline note plus an unspent start ordinal.
+#[test]
+fn pre_launch_deadline_refusals_do_not_spend_the_verify_attempt_bound() {
+    let items = bound_only_set("verification_argv[0]");
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-mech-prelaunch", ic_argv("[]"), true, &cfg, items);
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    for attempt in 0..MAX_VERIFY_ATTEMPTS {
+        seed_verify_run(
+            &rig.store,
+            &rig.artifact_id,
+            attempt,
+            "refused",
+            Some(
+                r#"{"note":"verification deadline elapsed before the remote run started","deterministic_refusal":false,"op_counts":{"prepare":37}}"#,
+            ),
+        );
+    }
+    // The inconclusive bound-marker rows verify-144/145 recorded —
+    // freed refusals leave the slot unsettled, never repair-owed.
+    seed_verification_row(
+        &rig.store,
+        "verify-144",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &placement_bound_marker("executor-a"),
+        VerificationOutcome::Inconclusive,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "pre-launch refusals keep the requirement retry-eligible: {e:?}"
+    );
+    assert!(
+        !rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_verification_unavailable"),
+        "no repair pause mints for coordinator-side slowness"
+    );
+    assert_no_check_minted(&rig.store, &rig.execution_id);
+}
+
+/// #738: a complete-but-unproven checker assessment holds while the
+/// artifact's machine evidence is still retryable — a refused remote
+/// run that spent its staging window owes its bounded attempts, and
+/// the `verification_argv` rows it could still land are the staged
+/// `verification_evidence` the unproven read depends on. Pending
+/// machine evidence outranks the settle exactly as it outranks every
+/// other nonconclusive class (#602 D-1); once the attempts exhaust,
+/// the unproven settle proceeds. Production shape: run
+/// `verify/inv-454/artifact.json` refused on consumed transport time
+/// (`deterministic_refusal: false`) and the Execution terminalled
+/// `invariant_unproven` while the retry was still owed.
+#[test]
+fn pending_bound_evidence_holds_the_unproven_assessment_settle() {
+    let rig = assess_rig(
+        "ic-unproven-hold",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        true,
+    );
+    // The retryable refusal is seeded before the checker binds its
+    // assessment — the lane's own passes see pending machine evidence
+    // from the first sweep.
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":false}"#),
+    );
+    // The checker judged the current head and honestly reported
+    // unproven — complete evidence carrying an inconclusive item.
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(facts[0].0, "the bound assessment is complete: {facts:?}");
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "pending machine evidence holds the unproven settle: {e:?}"
+    );
+
+    // The bounded attempts exhaust without a verdict — evidence can
+    // no longer arrive, and the assessment's unproven read settles
+    // the lane.
+    for attempt in 1..MAX_VERIFY_ATTEMPTS {
+        seed_verify_run(&rig.store, &rig.artifact_id, attempt, "acknowledged", None);
+    }
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Failed {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+}
+
+/// #738: a bound-marker row whose outcome field reads `pass` carries
+/// no proof authority (D-7) — it is corrupt evidence, not a settled
+/// verdict, so it cannot close out the slot a retryable run still
+/// owes. The pending-evidence read must see through it to the live
+/// lifecycle: the unproven assessment settle holds until the bounded
+/// attempts exhaust, then proceeds.
+#[test]
+fn a_marker_bound_row_does_not_settle_pending_evidence() {
+    let rig = assess_rig(
+        "ic-unproven-hold-marker",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "inconclusive",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"conforms"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            ],
+        ),
+        true,
+    );
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    // The deadline marker records that no environment ever resolved —
+    // the `pass` in its outcome field is not a verdict — while the
+    // run behind it stays retryable.
+    seed_verification_row(
+        &rig.store,
+        "vr-marker",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        &deadline_bound_marker(),
+        VerificationOutcome::Pass,
+    );
+    // The sibling slots carry resolved-environment verdicts, so the
+    // marker-bound row is the only thing between the pending read
+    // and the retryable run behind it.
+    for (id, index, argv) in [
+        (
+            "vr-clippy",
+            "verification_argv[1]",
+            &["cargo", "clippy"][..],
+        ),
+        ("vr-doc", "verification_argv[2]", &["cargo", "doc"][..]),
+    ] {
+        seed_verification_row(
+            &rig.store,
+            id,
+            &rig.artifact_id,
+            index,
+            argv,
+            &rig.produced,
+            "env-resolved",
+            VerificationOutcome::Pass,
+        );
+    }
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":false}"#),
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "a marker-bound row is not settled evidence: {e:?}"
+    );
+
+    // The bounded attempts exhaust without a verdict — evidence can
+    // no longer arrive, and the assessment's unproven read settles
+    // the lane.
+    for attempt in 1..MAX_VERIFY_ATTEMPTS {
+        seed_verify_run(&rig.store, &rig.artifact_id, attempt, "acknowledged", None);
+    }
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Failed {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("invariant_unproven"));
+}
+
+/// #738 (review): suppressing the `invariant_unproven` terminal on
+/// pending machine evidence must not fall through to the v1 publish
+/// branch. A v1 check — `Done`+exit0 with no `worker_request_body` —
+/// whose unbound lane assessment is complete-but-inconclusive reached
+/// `return Ok(true)` and authorized publication while the retryable
+/// remote run was still owed: the held "could not prove" became a
+/// released revision.
+#[test]
+fn pending_evidence_holds_the_v1_publish_fallthrough() {
+    let rig = assess_rig("ic-v1-pendpub", v2_argv("clean-exit", &[]), true);
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":false}"#),
+    );
+
+    // A v1-shaped check: a `Done` InvariantCheck with a proven exit0
+    // process fact and — unlike `run_assessment_role`'s v2 dispatch —
+    // no `worker_request_body`, so the gate classifies it v1.
+    let rid = format!("{}:inv:7", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("ic-v1".into()),
+                    request_id: rid.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed { request_id: rid })?;
+            Ok(())
+        })
+        .unwrap();
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: InvocationId("ic-v1".into()),
+                process_identity: "4242@11".into(),
+                state: ProcessStateFact::Exited,
+                exit_code: Some(0),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    // The unbound lane assessment the v1 gate reads separately: a
+    // complete pass carrying an inconclusive item — the unproven
+    // settle the pending run may still contradict.
+    let target = rig
+        .store
+        .transact(|tx| workloop_core::work::current_target(tx, &rig.work_id))
+        .unwrap()
+        .expect("an accepted target exists");
+    let set_digest = InvariantSetBody::new(
+        "invariants-1",
+        1,
+        vec!["no-todo".into(), "tests-pass".into()],
+    )
+    .wire_digest();
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Assessment {
+                        target: target.clone(),
+                        set_digest,
+                        complete: true,
+                        items: vec![
+                            workloop_core::observation::AssessmentItem {
+                                id: "no-todo".into(),
+                                verdict: AssessmentVerdict::Positive,
+                                refs: vec![],
+                            },
+                            workloop_core::observation::AssessmentItem {
+                                id: "tests-pass".into(),
+                                verdict: AssessmentVerdict::Inconclusive,
+                                refs: vec![],
+                            },
+                        ],
+                        invocation_id: None,
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    authorize_push(&rig.store);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "pending machine evidence holds the suppressed unproven settle: {e:?}"
+    );
+    let pushes = rig
+        .store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .filter(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .count();
+    assert_eq!(
+        pushes, 0,
+        "the held unproven read must not fall through to an authorized publish"
+    );
 }
 
 /// A requirement naming a slot the spec never declared has no
@@ -8866,6 +11048,47 @@ fn a_remote_pinned_adopted_head_defers_like_a_handoff() {
     );
 }
 
+/// #760 regression: an adopted head has no producing invocation, so
+/// `artifact_handoff` yields no row — the bound lookup fell through
+/// to the 300 s v1 class and a real test suite could never finish
+/// (`verify/adopted/w-143/…` runs minted `timeout_ms: 300000` under
+/// `npm test`, staying `inconclusive` forever). The sweep-minted
+/// adopted row is the subject's own trusted declaration, so the
+/// bound is the approved v2 class; a bare `adopted/` id with no
+/// recorded row — like any non-subject — keeps the recorded v1 class.
+#[test]
+fn an_adopted_head_verification_gets_the_v2_bound() {
+    let root = tmp_root("adopt-v2-bound");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-v2bound", 13, &head, &base);
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+
+    sup.drive_handoffs(&store).unwrap();
+    let artifact_id = format!("adopted/{}/{}", w.0, head);
+    assert!(
+        store
+            .transact(|tx| tx.artifact_handoff(&artifact_id))
+            .unwrap()
+            .is_none(),
+        "an adopted subject has no handoff row — the #760 fall-through"
+    );
+    let (timeout, output_cap) =
+        workloop_exec::handoff::verification_bounds(&store, &artifact_id, NOW).unwrap();
+    assert_eq!(timeout, Duration::from_secs(30 * 60));
+    assert_eq!(output_cap, 8 * 1024 * 1024);
+
+    // A bare `adopted/` id with no provenance row — like any artifact
+    // id that is no verification subject — keeps the v1 class.
+    let (timeout, output_cap) =
+        workloop_exec::handoff::verification_bounds(&store, "adopted/w-none/deadbeef", NOW)
+            .unwrap();
+    assert_eq!(timeout, Duration::from_secs(300));
+    assert_eq!(output_cap, 64 * 1024);
+}
+
 /// A moved head mints a new artifact id and reverifies it (#664):
 /// the recorded `ChangeHead` observation moves the assessed subject,
 /// the new head's row mints, custody lands, and the declared argv's
@@ -9555,7 +11778,7 @@ fn an_inconclusive_report_carrying_a_violation_is_contradictory() {
                 "--report-mode",
                 "inconclusive",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
             ],
         ),
         true,
@@ -9710,7 +11933,7 @@ fn a_pending_inconclusive_check_carrying_a_violation_pauses_invariant_violation(
                 "--report-mode",
                 "inconclusive",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
             ],
         ),
         false,
@@ -9730,6 +11953,410 @@ fn a_pending_inconclusive_check_carrying_a_violation_pauses_invariant_violation(
             .iter()
             .any(|d| d.classification == "invariant_violation"),
         "the pending revision's violation claim pauses the lane: {decisions:?}"
+    );
+}
+
+// ------------------------------------------------------------------
+// #793 — a `violates` claim citing no `refs` is unfalsifiable: the
+// lane adjudicates it inconclusive (re-drivable), never the
+// operator-decision `invariant_violation` pause. The durable fact
+// still enumerates the claim under `violated_ids` — its presence in
+// `inconclusive_ids` marks the unsubstantiated side, and only
+// `violated_ids − inconclusive_ids` is a pausable violation.
+// ------------------------------------------------------------------
+
+/// The accepted report's enumerable fields, panicking unless it is a
+/// `negative` claim.
+fn negative_report_sets(rig: &AssessRig) -> (Vec<String>, Vec<String>) {
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport {
+        classification,
+        violated_ids,
+        inconclusive_ids,
+        ..
+    } = the_report_fact(&reports)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        *classification,
+        ReportClassification::Negative,
+        "a refs-empty `violates` member still classifies the report negative"
+    );
+    (violated_ids.clone(), inconclusive_ids.clone())
+}
+
+/// #793 pending shape: a `violates` member with `refs: []` keeps the
+/// claim enumerable but substantiates no violation — the pending
+/// revision takes the bounded recheck like any unsettled judgment,
+/// never the operator-decision pause.
+#[test]
+fn a_refs_empty_violation_rechecks_the_pending_revision() {
+    let rig = assess_rig(
+        "ic-pend-noref-viol",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"conforms"}]"#,
+            ],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let (violated_ids, inconclusive_ids) = negative_report_sets(&rig);
+    assert_eq!(
+        violated_ids.as_slice(),
+        ["no-todo"],
+        "the claim stays enumerable"
+    );
+    assert_eq!(
+        inconclusive_ids.as_slice(),
+        ["no-todo"],
+        "the unsubstantiated claim adjudicates inconclusive"
+    );
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the refs-empty negative re-drives the lane: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "an unsubstantiated claim never pauses as a violation: {decisions:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
+    );
+}
+
+/// #793 pending shape, bound exhaustion: the same unfalsifiable
+/// report on every minted check spends the per-subject recheck bound
+/// and the exhaustion hold names the assessment disposition —
+/// `invariant_assessment_incomplete` — never `invariant_violation`.
+#[test]
+fn a_refs_empty_violation_exhaustion_names_the_assessment_disposition() {
+    let rig = assess_rig(
+        "ic-pend-noref-exh",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"conforms"}]"#,
+            ],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..10 {
+        let state = execution(&rig.store, &rig.execution_id).state;
+        if state == ExecutionState::Paused {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Ready {
+            drive_minted_check(&rig);
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the bounded recheck exhausts into a hold: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_assessment_incomplete"),
+        "the exhaustion hold names the assessment disposition: {decisions:?}"
+    );
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "never the operator-decision violation pause: {decisions:?}"
+    );
+}
+
+/// #793 current-head shape: the bound Assessment records the
+/// unsubstantiated member `Inconclusive` — `complete` never seals on
+/// the negative classification — so the lane re-drives instead of
+/// pausing `invariant_violation`.
+#[test]
+fn a_refs_empty_violation_binds_an_inconclusive_item_on_the_head() {
+    let rig = assess_rig(
+        "ic-head-noref-viol",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"conforms"}]"#,
+            ],
+        ),
+        true,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let (violated_ids, inconclusive_ids) = negative_report_sets(&rig);
+    assert_eq!(violated_ids.as_slice(), ["no-todo"]);
+    assert_eq!(inconclusive_ids.as_slice(), ["no-todo"]);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(
+        !facts[0].0,
+        "a refs-empty violation never seals complete: {facts:?}"
+    );
+    assert_eq!(
+        facts[0].1.as_slice(),
+        [
+            ("no-todo".to_string(), AssessmentVerdict::Inconclusive),
+            ("tests-pass".to_string(), AssessmentVerdict::Positive),
+        ],
+        "the unsubstantiated claim adjudicates inconclusive"
+    );
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the refs-empty negative re-drives the lane: {e:?}"
+    );
+    assert!(
+        !rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "an unsubstantiated claim never pauses as a violation"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
+    );
+}
+
+/// #793 mixed claims: the refs-bearing `violates` still pauses the
+/// lane while its refs-empty sibling adjudicates inconclusive — the
+/// enumerated sets split per member, never flipping the whole report.
+#[test]
+fn a_partially_substantiated_violation_still_pauses() {
+    let rig = assess_rig(
+        "ic-pend-mixed-viol",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]}]"#,
+            ],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let (violated_ids, inconclusive_ids) = negative_report_sets(&rig);
+    assert_eq!(violated_ids.as_slice(), ["no-todo", "tests-pass"]);
+    assert_eq!(inconclusive_ids.as_slice(), ["no-todo"]);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the substantiated claim pauses the lane: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the refs-bearing claim still owns the violation pause: {decisions:?}"
+    );
+}
+
+/// #793 meets #772: the substantiated violation is discharged by
+/// `invariant_override` while the only residual inconclusive id is a
+/// refs-empty `violates` claim — unfalsifiable, so the lane owes the
+/// pending revision the same bounded re-drive, never the
+/// `invariant_unproven` terminal an honest inconclusive member earns.
+#[test]
+fn an_override_with_only_refs_empty_residuals_redrives_the_check() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig(
+        "ic-override-noref",
+        r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates"}]"#,
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-noref-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let state = execution(&rig.store, &rig.execution_id).state;
+        if state.is_terminal() || state == ExecutionState::Ready {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the unfalsifiable residual re-drives the lane: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
+    );
+}
+
+/// #793 pending shape meets pending machine evidence: a refused
+/// remote verify run that still owes attempts outranks the unsettled
+/// negative exactly as it outranks every other nonconclusive class —
+/// the lane holds without minting the recheck; once the attempts
+/// exhaust, the bounded recheck proceeds.
+#[test]
+fn a_refs_empty_violation_waits_for_pending_machine_evidence() {
+    let rig = assess_rig(
+        "ic-pend-noref-evid",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"conforms"}]"#,
+            ],
+        ),
+        false,
+    );
+    pin_remote_verification(&rig.store, &rig.artifact_id);
+    seed_verify_run(
+        &rig.store,
+        &rig.artifact_id,
+        0,
+        "refused",
+        Some(r#"{"deterministic_refusal":false}"#),
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "pending machine evidence holds the recheck: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "no recheck mints while machine evidence is owed"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "an unsubstantiated claim never pauses as a violation: {decisions:?}"
+    );
+    // The bounded attempts exhaust without a verdict — the unsettled
+    // negative then takes the same bounded recheck as before.
+    for attempt in 1..MAX_VERIFY_ATTEMPTS {
+        seed_verify_run(&rig.store, &rig.artifact_id, attempt, "acknowledged", None);
+    }
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &config(), NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the recheck proceeds once evidence can no longer arrive: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
     );
 }
 
@@ -10003,7 +12630,7 @@ fn a_pending_success_report_with_a_violation_never_publishes() {
                 "--report-mode",
                 "success",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"conforms"}]"#,
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"conforms"}]"#,
             ],
         ),
         false,
@@ -11898,15 +14525,15 @@ fn an_absent_tracked_artifact_json_stays_on_the_recovery_path() {
     );
 }
 
-/// A store copy bound to another producer, promoted onto a tracked
-/// slot, is the same structural refusal the finish path reports: the
-/// slot can never hold this invocation's bound manifest, so the
-/// recovery pass reports `Unfulfillable` instead of dropping it —
-/// the Execution settles `artifact_unfulfillable` at once rather
-/// than charging the bounded-recovery bound into
-/// `artifact_recovery_exhausted`.
+/// A store copy bound to another producer is never promoted onto a
+/// tracked slot (#826): superseding nothing, writing it would only
+/// manufacture debris the slot never held, so the pass leaves the
+/// absent slot absent — the verdict stays recoverable `missing`, no
+/// `ManifestDebris` or `Unfulfillable` fact is minted, and the
+/// Execution keeps the bounded-recovery path for a bound copy that
+/// may still appear on a later pass.
 #[test]
-fn a_promoted_foreign_copy_on_a_tracked_slot_fails_unfulfillable() {
+fn a_foreign_store_copy_is_never_promoted_onto_a_tracked_slot() {
     let root = tmp_root("tracked-artifact-foreign");
     let state_root = root.join("state");
     std::fs::create_dir_all(&state_root).unwrap();
@@ -11921,9 +14548,9 @@ fn a_promoted_foreign_copy_on_a_tracked_slot_fails_unfulfillable() {
 
     // The tracked worktree entry is absent while the index still
     // tracks it, and the runtime's artifact store holds a manifest
-    // bound to a DIFFERENT producer — the stale copy recovery
-    // promotes onto the tracked slot, where it can never become this
-    // invocation's bound evidence.
+    // bound to a DIFFERENT producer — foreign to every local
+    // Invocation, so the recovery pass promotes nothing and the slot
+    // keeps its recoverable `missing` verdict.
     let ws = sup.workspace_of(&w);
     std::fs::remove_file(ws.join("artifact.json")).unwrap();
     let store_dir = ws.join(".artifact-store");
@@ -11945,17 +14572,299 @@ fn a_promoted_foreign_copy_on_a_tracked_slot_fails_unfulfillable() {
     let exec = execution(&store, &e);
     assert_eq!(
         exec.state,
+        ExecutionState::Waiting,
+        "debris is recoverable — the wait is bounded recovery, not a refusal: {exec:?}"
+    );
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the debris verdict keeps the recovery lane: {exec:?}"
+    );
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    assert!(
+        !ws.join("artifact.json").exists(),
+        "a foreign store copy supersedes nothing — the slot stays absent"
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        invocation_id,
+                        state: workloop_core::observation::ArtifactFact::ManifestDebris { .. },
+                        ..
+                    } if invocation_id == &invocation.id
+                )
+            }),
+        "no debris verdict is manufactured for a copy that was never promoted"
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        state: workloop_core::observation::ArtifactFact::Unfulfillable { .. },
+                        ..
+                    }
+                )
+            }),
+        "debris never records the structural refusal"
+    );
+}
+
+/// A tracked `artifact.json` whose bytes are a manifest bound to
+/// another producer is superseded shim debris at the finish itself
+/// (#826 class D): the finish reports `ManifestDebris` — the
+/// `missing`/recoverable path with the foreign binding retained —
+/// and bounded recovery then promotes this invocation's bound copy
+/// over it exactly like an absent slot.
+#[test]
+fn a_tracked_foreign_manifest_at_finish_is_recoverable_debris() {
+    let root = tmp_root("tracked-artifact-debris");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    // The source repository tracks a manifest bound to a previous
+    // invocation — the shape a merged produced commit re-seeds onto
+    // `main` while the custody contracts disagree (#826).
+    std::fs::write(
+        src.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": "predecessor:inv:0",
+            "invocation_id": "inv-predecessor",
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&src, &["add", "artifact.json"]);
+    git(&src, &["commit", "-m", "track predecessor manifest"]);
+    let (w, e, rid) = admit(&store, "v2-tracked-debris", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "exit-no-artifact", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    // The runtime's artifact store holds this invocation's bound
+    // manifest — the copy bounded recovery promotes over the debris.
+    let ws = sup.workspace_of(&w);
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(
+        store_dir.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": rid,
+            "invocation_id": invocation.id.0,
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    drive_to_done(&sup, &store, &rid);
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Waiting,
+        "debris is recoverable — the wait is bounded recovery, not a refusal: {exec:?}"
+    );
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the debris verdict keeps the recovery lane: {exec:?}"
+    );
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&e))
+        .unwrap();
+    assert!(
+        observations.iter().any(|o| {
+            matches!(
+                &o.fact,
+                ObservationFact::Artifact {
+                    invocation_id,
+                    state: workloop_core::observation::ArtifactFact::ManifestDebris { reason },
+                    ..
+                } if invocation_id == &invocation.id && reason.contains("inv-predecessor")
+            )
+        }),
+        "the finish recorded the debris class with the foreign binding"
+    );
+    assert!(
+        !observations.iter().any(|o| {
+            matches!(
+                &o.fact,
+                ObservationFact::Artifact {
+                    state: workloop_core::observation::ArtifactFact::Unfulfillable { .. },
+                    ..
+                }
+            )
+        }),
+        "debris never records the structural refusal"
+    );
+
+    // The debris is supersede-able in fact: the same bounded pass
+    // promotes this invocation's bound store copy over the tracked
+    // debris — the root entry never needs deleting — and reports
+    // `Present`, exactly like an absent slot.
+    sup.run_recovery(&store, NOW + 1).unwrap();
+    assert!(
+        std::fs::read_to_string(ws.join("artifact.json"))
+            .unwrap()
+            .contains(&invocation.id.0),
+        "the bound manifest replaced the foreign debris at the slot"
+    );
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&e))
+        .unwrap();
+    assert!(
+        observations.iter().any(|o| {
+            matches!(
+                &o.fact,
+                ObservationFact::Artifact {
+                    invocation_id,
+                    state: workloop_core::observation::ArtifactFact::Present { .. },
+                    ..
+                } if invocation_id == &invocation.id
+            )
+        }),
+        "recovery promoted the bound copy over the debris"
+    );
+    assert_eq!(
+        execution(&store, &e).recovery_attempts_used,
+        2,
+        "the finish-pass read and the promotion each consumed one bounded attempt"
+    );
+}
+
+/// A tracked non-manifest `artifact.json` keeps the structural
+/// `Unfulfillable` verdict (#826 class E) — but it never masks the
+/// request-level outcome: a writer that refused the request records
+/// its own report classification, and that terminal report settles
+/// the Execution before the artifact collision is read (#826 class
+/// A). The collision evidence stays on the record for diagnosis.
+#[test]
+fn a_refused_run_over_a_tracked_collision_reports_its_own_failure() {
+    let root = tmp_root("tracked-artifact-refused");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    std::fs::write(src.join("artifact.json"), "repository content\n").unwrap();
+    git(&src, &["add", "artifact.json"]);
+    git(&src, &["commit", "-m", "track artifact.json"]);
+    let (_w, e, rid) = admit(&store, "v2-tracked-refused", vec![]);
+    let sup = supervisor_v2_argv(
+        &root,
+        &state_root,
+        &src,
+        v2_argv(
+            "exit-no-artifact",
+            &["--report-mode", "failed:invalid_request"],
+        ),
+    );
+    sup.consume_requests(&store, NOW).unwrap();
+    drive_to_done(&sup, &store, &rid);
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
         ExecutionState::Failed,
-        "the structural refusal settles at once: {exec:?}"
+        "the refused run settles the request-level outcome: {exec:?}"
     );
     assert_eq!(
         exec.terminal_code.as_deref(),
-        Some("artifact_unfulfillable"),
-        "the collision code is recorded, never recovery-exhausted: {exec:?}"
+        Some("worker_report_failure"),
+        "the primary failure is the refused request, never the secondary \
+         artifact collision: {exec:?}"
+    );
+    let outcome = exec.outcome.as_ref().expect("failed terminal outcome");
+    assert!(
+        outcome
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("invalid_request")),
+        "the request-level refusal keeps its closed code: {outcome:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        state: workloop_core::observation::ArtifactFact::Unfulfillable { .. },
+                        ..
+                    }
+                )
+            }),
+        "the collision stays recorded as diagnostic evidence"
+    );
+}
+
+/// The same precedence holds while the Execution is parked on bounded
+/// artifact recovery: tracked manifest debris records `ManifestDebris`
+/// and keeps the recovery lane, but a refused run's terminal report
+/// still settles the request-level outcome — never a masked
+/// `artifact_recovery_exhausted` (#826 classes A and D).
+#[test]
+fn a_refused_run_over_manifest_debris_reports_its_own_failure() {
+    let root = tmp_root("tracked-debris-refused");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    std::fs::write(
+        src.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": "predecessor:inv:0",
+            "invocation_id": "inv-predecessor",
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&src, &["add", "artifact.json"]);
+    git(&src, &["commit", "-m", "track predecessor manifest"]);
+    let (_w, e, rid) = admit(&store, "v2-debris-refused", vec![]);
+    let sup = supervisor_v2_argv(
+        &root,
+        &state_root,
+        &src,
+        v2_argv(
+            "exit-no-artifact",
+            &["--report-mode", "failed:invalid_request"],
+        ),
+    );
+    sup.consume_requests(&store, NOW).unwrap();
+    drive_to_done(&sup, &store, &rid);
+
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Failed,
+        "the refused run settles the request-level outcome: {exec:?}"
     );
     assert_eq!(
-        exec.recovery_attempts_used, 0,
-        "a pass that decides a refused slot never consumes the bound: {exec:?}"
+        exec.terminal_code.as_deref(),
+        Some("worker_report_failure"),
+        "the report classification owns the outcome, never recovery \
+         exhaustion: {exec:?}"
     );
     let invocation = invocation_for(&store, &rid).expect("invocation recorded");
     assert!(
@@ -11968,12 +14877,16 @@ fn a_promoted_foreign_copy_on_a_tracked_slot_fails_unfulfillable() {
                     &o.fact,
                     ObservationFact::Artifact {
                         invocation_id,
-                        state: workloop_core::observation::ArtifactFact::Unfulfillable { .. },
+                        state: workloop_core::observation::ArtifactFact::ManifestDebris { .. },
                         ..
                     } if invocation_id == &invocation.id
                 )
             }),
-        "the recovery pass reported the structural refusal to Core"
+        "the debris class stays recorded as diagnostic evidence"
+    );
+    assert_eq!(
+        exec.recovery_attempts_used, 0,
+        "the decided request burns no recovery attempt: {exec:?}"
     );
 }
 
@@ -12688,6 +15601,8 @@ fn record_worker_report(
             subject_work_id: None,
             subject_execution_id: Some(execution_id.clone()),
             fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
                 invocation_id: invocation_id.clone(),
                 request_id: request_id.to_string(),
                 classification,
@@ -13127,6 +16042,8 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
                         subject_work_id: None,
                         subject_execution_id: Some(e.clone()),
                         fact: ObservationFact::WorkerReport {
+                            violated_ids: vec![],
+                            inconclusive_ids: vec![],
                             invocation_id: InvocationId("inv-current".into()),
                             request_id: rid.clone(),
                             classification: classification.clone(),
@@ -13183,6 +16100,326 @@ fn a_terminal_report_over_nothing_produced_holds_through_the_sweep_pass() {
             "{key}: the sweep pass mints no re-drive request"
         );
     }
+}
+
+/// #780: `commit_screen_refused` is the one `failed` verdict the
+/// orchestrator retries — the managed-commit custody screen refused
+/// the staged diff, so the produce settles terminally empty and
+/// #577's bounded requeue owns the re-drive, never the
+/// `worker_report_failure` settle. The retried request carries the
+/// report's bounded `reason.refusal` evidence as the marked
+/// `commit-screen-refusal:` `constraints` entry — rendered into the
+/// retained goal body the same way the resume note is.
+#[test]
+fn a_commit_screen_refused_report_requeues_with_refusal_evidence() {
+    let root = tmp_root("refusal-retry");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-refusal", vec![], vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    seed_nothing_produced_collection(&store, &rid, "inv-current");
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+
+    // The retained report bytes a collection keeps: `reason.refusal`
+    // carries closed pattern-class labels and flagged coordinates —
+    // never the matched literals themselves.
+    let report_json = serde_json::json!({
+        "claimed_checks": [],
+        "claimed_head": null,
+        "continuation": {"report_refs": [], "workspace_commit": null},
+        "findings": [],
+        "format_version": "taisan.worker.report/2",
+        "invariant_items": [],
+        "invocation_id": "inv-current",
+        "reason": {
+            "code": "commit_screen_refused",
+            "refusal": {
+                "locations": [
+                    {"file": "src/config.ts", "line": 42, "pattern_class": "private_key_block"},
+                    {"pattern_class": "token_assignment"}
+                ],
+                "pattern_classes": ["private_key_block", "token_assignment"],
+                "sentinel_form": "sk-ant-sentinel-<label>"
+            }
+        },
+        "report_digest": "d".repeat(64),
+        "request_digest": "d".repeat(64),
+        "request_id": rid,
+        "role": "coding",
+        "status": "failed"
+    });
+    let report_bytes = serde_json::to_vec(&report_json).unwrap();
+    let bodies = BodyStore::new(state_root.to_path_buf());
+    let body_id = bodies
+        .retain(store.body_catalog(), CAS_CATEGORY, &report_bytes, NOW, None)
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-current".into()),
+                request_id: rid.clone(),
+                classification: ReportClassification::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                reason_code: Some("commit_screen_refused".into()),
+                detail: None,
+                report: Some(WorkerReportEvidence {
+                    body_id,
+                    bytes: report_bytes.len() as u64,
+                    truncated: false,
+                }),
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    // The custody refusal is orchestrator-retryable: the parked
+    // Execution re-drives the producing role through the ordinary
+    // admission seam, never the `worker_report_failure` settle.
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Ready,
+        "a refused empty produce requeues, never settles: {exec:?}"
+    );
+    assert_eq!(exec.terminal_code, None, "no terminal outcome: {exec:?}");
+    let retry = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e && r.request_id != rid)
+        .expect("the requeue minted a producing request");
+
+    // The retry's request context carries the bounded refusal
+    // evidence as the marked trailing constraint — identical inside
+    // the retained goal body.
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &retry,
+        "inv-retry",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding {
+        goal, constraints, ..
+    } = &wire.task
+    else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    let entry = constraints
+        .iter()
+        .find(|c| c.starts_with(REFUSAL_CONSTRAINT_PREFIX))
+        .expect("the retry carries the marked refusal entry");
+    assert!(
+        entry.contains("sk-ant-sentinel-<label>")
+            && entry.contains("private_key_block@src/config.ts:42")
+            && entry.contains("token_assignment (unattributed)"),
+        "coordinates and the sentinel form forward: {entry}"
+    );
+    assert!(entry.len() <= MAX_REFUSAL_CONSTRAINT_BYTES);
+    let resolved = bodies
+        .resolve_at(store.body_catalog(), CAS_CATEGORY, &goal.body_ref)
+        .unwrap()
+        .expect("goal body resolves");
+    let goal_text = String::from_utf8(resolved.bytes).unwrap();
+    assert!(
+        goal_text.contains(entry.as_str()),
+        "the retained goal renders the same entry: {goal_text}"
+    );
+}
+
+/// The marker still forwards when the retained report carried no
+/// `reason.refusal` member — or the fact kept no bytes at all: the
+/// durable classification, not the body, is the evidence a refusal
+/// happened, and the retry is told to re-check its diff (#780).
+#[test]
+fn a_commit_screen_refused_report_without_evidence_forwards_the_bare_marker() {
+    let root = tmp_root("refusal-bare");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-refusal-bare", vec![], vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    seed_nothing_produced_collection(&store, &rid, "inv-current");
+    park_waiting_reason(&store, &e, WaitingReason::Reconciliation);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-current".into()),
+                request_id: rid.clone(),
+                classification: ReportClassification::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                reason_code: Some("commit_screen_refused".into()),
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let retry = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e && r.request_id != rid)
+        .expect("the requeue minted a producing request");
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &retry,
+        "inv-retry",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding { constraints, .. } = &wire.task else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    let entry = constraints
+        .iter()
+        .find(|c| c.starts_with(REFUSAL_CONSTRAINT_PREFIX))
+        .expect("the retry carries the bare refusal marker");
+    assert!(
+        entry.contains("carried no refusal evidence"),
+        "the fallback marker names the missing evidence: {entry}"
+    );
+}
+
+/// The refusal evidence binds the freshest producing outcome only: a
+/// successor whose accepted report is anything else forwards nothing —
+/// an older refusal is consumed context, never a permanent rider on
+/// every later request (#780).
+#[test]
+fn a_later_non_refusal_report_forwards_no_refusal_evidence() {
+    let root = tmp_root("refusal-stale");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-refusal-stale", vec![], vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-refused", &rid, InvocationState::Done);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-refused".into()),
+                request_id: rid.clone(),
+                classification: ReportClassification::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                reason_code: Some("commit_screen_refused".into()),
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    // The retried writer then finished without a report — the newest
+    // producing outcome is `absent`, so the consumed refusal forwards
+    // nothing.
+    insert_writer(
+        &store,
+        &e,
+        "inv-retried",
+        "req-retried",
+        InvocationState::Done,
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-retried".into()),
+                request_id: "req-retried".into(),
+                classification: ReportClassification::Absent,
+                reason_code: None,
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let request = store
+        .transact(|tx| tx.request(&rid))
+        .unwrap()
+        .expect("the admitted request row exists");
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &request,
+        "inv-fresh",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding { constraints, .. } = &wire.task else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    assert!(
+        constraints
+            .iter()
+            .all(|c| !c.starts_with(REFUSAL_CONSTRAINT_PREFIX)),
+        "a consumed refusal forwards nothing: {constraints:?}"
+    );
 }
 
 /// The empty-produce requeue drains behind the same outstanding-outbox
@@ -13646,12 +16883,12 @@ fn save_v2_request_body(
 
 /// The recovery-detected half of the refused slot's zero-burn rule:
 /// when the bounded-recovery pass itself uncovers the collision — a
-/// foreign store copy promoted onto a tracked slot — the refusal
-/// takes the Execution off the lane exactly like a finish-detected
-/// one. The discovering pass charges no attempt: the settle defers
-/// onto the outstanding write as outbox reconciliation, no further
-/// pass selects the Execution, and the reconciling receipt lands
-/// `artifact_unfulfillable`.
+/// non-manifest store copy promoted onto a tracked slot — the
+/// refusal takes the Execution off the lane exactly like a
+/// finish-detected one. The discovering pass charges no attempt: the
+/// settle defers onto the outstanding write as outbox
+/// reconciliation, no further pass selects the Execution, and the
+/// reconciling receipt lands `artifact_unfulfillable`.
 #[test]
 fn a_recovery_detected_refusal_charges_no_attempt() {
     let root = tmp_root("unfulfillable-recovery-defer");
@@ -13678,6 +16915,18 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
     // commit the pending push intent carries.
     save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    // A v2 dispatch always owes the collected report fact — the
+    // `absent` classification the deferred sweep would record — and
+    // the collision settle reads it before the secondary artifact
+    // evidence (#826): a non-terminal report lets the refusal stand
+    // on its own.
+    record_worker_report(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        &rid,
+        ReportClassification::Absent,
+    );
     store
         .transact(|tx| {
             let seq = tx.alloc_seq()?;
@@ -13733,8 +16982,9 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
     );
 
     // A real workspace whose index still tracks `artifact.json` while
-    // the worktree entry is absent, and a foreign bound manifest the
-    // recovery pass promotes onto the slot.
+    // the worktree entry is absent, and a non-manifest store copy the
+    // recovery pass promotes onto the slot — tracked *content*, never
+    // supersede-able manifest debris (#826 class E).
     let sup = Supervisor::new(
         PosixProcessControl,
         root.join("workspaces"),
@@ -13752,21 +17002,10 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
     std::fs::remove_file(ws.join("artifact.json")).unwrap();
     let store_dir = ws.join(".artifact-store");
     std::fs::create_dir_all(&store_dir).unwrap();
-    std::fs::write(
-        store_dir.join("artifact.json"),
-        serde_json::json!({
-            "format_version": "taisan.worker.artifact/1",
-            "worker": "taisan-worker-claude",
-            "request_id": "other-execution:inv:0",
-            "invocation_id": "inv-foreign",
-            "status": "success",
-        })
-        .to_string(),
-    )
-    .unwrap();
+    std::fs::write(store_dir.join("artifact.json"), "foreign bytes\n").unwrap();
 
-    // The discovering pass: the promoted foreign copy reports the
-    // structural refusal, the settle defers onto the outstanding
+    // The discovering pass: the promoted non-manifest copy reports
+    // the structural refusal, the settle defers onto the outstanding
     // write, and the refused slot never consumes the policy — no
     // attempt is charged.
     sup.run_recovery(&store, NOW + 3).unwrap();
@@ -13842,16 +17081,325 @@ fn a_recovery_detected_refusal_charges_no_attempt() {
     );
 }
 
-/// The bound keeps pricing a refusal that does not end the wait: a
-/// collision recorded under a superseded Invocation is stale
-/// evidence — the producing writer's own record carries no refusal,
-/// so `assess_completion` cannot settle and the Execution stays on
-/// the lane. That pass is still bounded recovery, charged after its
-/// reports prove the wait continued, and every later pass that
-/// re-finds the stale collision is charged again — the attempt
-/// bound, not only the deadline, prices the loop.
+/// The same lane handoff the collision deferral applies (#826): a
+/// refused writer's terminal report settling behind an outstanding
+/// host write leaves the recovery lane too — an Execution kept on
+/// `artifact_recovery` would keep being selected, burn attempts, and
+/// settle `artifact_recovery_exhausted` ahead of the outbox, masking
+/// the request-level `worker_report_failure` the deferral is holding.
 #[test]
-fn a_lane_bound_refusal_still_charges_an_attempt() {
+fn a_deferred_report_failure_leaves_the_recovery_lane() {
+    let root = tmp_root("deferred-report-debris");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (w, e, rid) = admit_ex_cfg(
+        &store,
+        "v2-deferred-report-debris",
+        vec![],
+        vec![],
+        vec![],
+        &cfg,
+    );
+    let (_src, base, newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "inv-current/artifact.json".into(),
+                    invocation_id: inv_current.clone(),
+                    request_id: rid.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: Some(newer.clone()),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    park_waiting(&store, &e);
+
+    // A recoverable absence parks the lane; the publish chain then
+    // leaves a delivery-bound intent outstanding — the write the
+    // terminal report settle must defer behind — and a second loss
+    // re-parks the lane.
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+    authorize_push(&store);
+    record_artifact_fact(
+        &store,
+        &e,
+        &inv_current,
+        ArtifactFact::Present {
+            digest: "ab".repeat(32),
+        },
+        NOW + 1,
+    );
+    let pending = store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .expect("the publish chain recorded a push_ref intent");
+    assert_eq!(pending.status, HostActionStatus::Pending);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW + 2);
+    assert_eq!(
+        execution(&store, &e).waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the re-lost artifact re-parked the Execution on the recovery lane"
+    );
+
+    // The writer's refused terminal report lands: the settle defers
+    // onto the outstanding write — and leaves the recovery lane,
+    // never burning an attempt nor risking an exhaustion settle
+    // ahead of the receipt.
+    record_worker_report(
+        &store,
+        &e,
+        &inv_current,
+        &rid,
+        ReportClassification::Failure {
+            code: "invalid_request".into(),
+        },
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Waiting,
+        "the outstanding host write defers the report failure: {exec:?}"
+    );
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::Reconciliation),
+        "the deferred report settle waits on the outbox, not on recovery: {exec:?}"
+    );
+    assert_eq!(
+        exec.recovery_attempts_used, 0,
+        "a decided request burns no recovery attempt: {exec:?}"
+    );
+
+    // The reconciling receipt lands the request-level outcome the
+    // report carried — never recovery exhaustion.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(exec.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: pending.action_id.clone(),
+                authenticated_actor: None,
+                status: HostActionStatus::Failed {
+                    reason: "transport lost".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Failed);
+    assert_eq!(
+        exec.terminal_code.as_deref(),
+        Some("worker_report_failure"),
+        "the deferred report outcome, never recovery exhaustion: {exec:?}"
+    );
+}
+
+/// A settle deferred on the outbox is decided, not recovering (#826):
+/// a late artifact fact landing while the deferral stands must not
+/// re-park the Execution on `artifact_recovery` — the sweep's
+/// exhaustion bound would then hold a settle the deferred terminal
+/// outcome already owns.
+#[test]
+fn a_deferred_settle_is_never_re_parked_onto_the_recovery_lane() {
+    let root = tmp_root("deferred-settle-repark");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (w, e, rid) = admit_ex_cfg(
+        &store,
+        "v2-deferred-settle-repark",
+        vec![],
+        vec![],
+        vec![],
+        &cfg,
+    );
+    let (_src, base, newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "inv-current/artifact.json".into(),
+                    invocation_id: inv_current.clone(),
+                    request_id: rid.clone(),
+                    work_id: w.clone(),
+                    execution_id: e.clone(),
+                    base: base.clone(),
+                    produced: Some(newer.clone()),
+                    manifest_digest: Some("ab".repeat(32)),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    park_waiting(&store, &e);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+    authorize_push(&store);
+    record_artifact_fact(
+        &store,
+        &e,
+        &inv_current,
+        ArtifactFact::Present {
+            digest: "ab".repeat(32),
+        },
+        NOW + 1,
+    );
+    let pending = store
+        .transact(|tx| tx.action_intents())
+        .unwrap()
+        .into_iter()
+        .find(|i| matches!(i.action, HostAction::PushRef { .. }))
+        .expect("the publish chain recorded a push_ref intent");
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW + 2);
+    record_worker_report(
+        &store,
+        &e,
+        &inv_current,
+        &rid,
+        ReportClassification::Failure {
+            code: "invalid_request".into(),
+        },
+    );
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::Reconciliation),
+        "the deferred report settle waits on the outbox: {exec:?}"
+    );
+
+    // A late artifact fact landing while the deferral stands must not
+    // move the wait back onto the recovery lane.
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW + 3);
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::Reconciliation),
+        "a deferred settle is decided, not recovering: {exec:?}"
+    );
+
+    // The reconciling receipt still lands the deferred request-level
+    // outcome.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(exec.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: pending.action_id.clone(),
+                authenticated_actor: None,
+                status: HostActionStatus::Failed {
+                    reason: "transport lost".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let exec = execution(&store, &e);
+    assert_eq!(exec.state, ExecutionState::Failed);
+    assert_eq!(
+        exec.terminal_code.as_deref(),
+        Some("worker_report_failure"),
+        "the deferred report outcome survived the late fact: {exec:?}"
+    );
+}
+
+/// The sweep's own backstop for the same rule (#826): an Execution
+/// carrying an `outbox_reconciliation` deferral is never settled
+/// `artifact_recovery_exhausted`, however it came to sit on the
+/// recovery lane — the deferred terminal outcome owns the settle.
+#[test]
+fn an_outbox_deferred_execution_is_never_recovery_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, e, _rid) = admit(&store, "v2-deferred-sweep-guard", vec![]);
+    park_waiting(&store, &e);
+    let inv_current = InvocationId("inv-current".into());
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+    assert_eq!(
+        execution(&store, &e).waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the missing artifact parked the lane"
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::RecordDeferral {
+                execution_id: e.clone(),
+                reason: "outbox_reconciliation".into(),
+                diagnostic: "a terminal settle is holding on the outbox".into(),
+            })
+        })
+        .unwrap();
+
+    // Past every recovery deadline and attempt bound the deferred
+    // Execution is left alone — its settle waits on the outbox.
+    sweep(&store, &config(), NOW + 10_000_000).unwrap();
+    let exec = execution(&store, &e);
+    assert_eq!(
+        exec.state,
+        ExecutionState::Waiting,
+        "the deferred Execution outlives the recovery bound: {exec:?}"
+    );
+    assert_eq!(
+        exec.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the sweep did not settle the deferred Execution: {exec:?}"
+    );
+}
+
+/// The bound keeps pricing a pass that does not end the wait: the
+/// only stored copy is bound to a superseded Invocation — foreign to
+/// the producing writer — so the pass promotes nothing, reports no
+/// verdict at all, and stays bounded recovery, charged after its
+/// reports prove the wait continued. Every later pass that re-finds
+/// the same foreign-only store is charged again — the attempt bound,
+/// not only the deadline, prices the loop.
+#[test]
+fn a_lane_bound_recovery_pass_still_charges_an_attempt() {
     let root = tmp_root("lane-bound-refusal");
     let store = SqliteStore::in_memory(1).unwrap();
     let (w, e, rid) = admit(&store, "v2-lane-bound-refusal", vec![]);
@@ -13859,9 +17407,10 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
     let inv_current = InvocationId("inv-current".into());
     // Two resolved writers share the `artifact.json` requirement, but
     // only the superseded one's request carries the durable v2 body —
-    // the tracked-slot collision rule reads it — so the promoted
-    // foreign manifest is a structural refusal under `inv-stale` and
-    // an opaque foreign file under the producing `inv-current`.
+    // the tracked-slot rule reads it — so the promoted foreign
+    // manifest is superseded shim debris under `inv-stale` (#826
+    // class D) and an opaque foreign file under the producing
+    // `inv-current`.
     insert_writer(&store, &e, "inv-stale", "rid-stale", InvocationState::Done);
     insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
     insert_request(
@@ -13881,8 +17430,10 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
         "the producing writer's missing artifact parked the lane"
     );
 
-    // A tracked slot whose worktree entry is absent, and a foreign
-    // bound manifest the pass promotes onto it.
+    // A tracked slot whose worktree entry is absent, and a store
+    // copy bound to the superseded writer — foreign to the producing
+    // `inv-current`, so the pass promotes nothing: a foreign copy
+    // supersedes nothing and is never written (#826).
     let sup = Supervisor::new(
         PosixProcessControl,
         root.join("workspaces"),
@@ -13913,16 +17464,16 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
     )
     .unwrap();
 
-    // The pass reports the refusal under the superseded Invocation;
-    // the producing writer's record decides nothing, the Execution
-    // stays on the lane, and the attempt is charged after the
-    // reports — in-flight recovery like any other.
+    // The pass reports nothing — a foreign-only store promotes no
+    // copy and manufactures no verdict — the Execution stays on the
+    // lane, and the attempt is charged after the reports: in-flight
+    // recovery like any other.
     sup.run_recovery(&store, NOW + 1).unwrap();
     let exec = execution(&store, &e);
     assert_eq!(
         exec.state,
         ExecutionState::Waiting,
-        "a stale refusal settles nothing for the producing writer: {exec:?}"
+        "a pass with nothing to promote settles nothing: {exec:?}"
     );
     assert_eq!(
         exec.waiting_reason,
@@ -13931,7 +17482,261 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
     );
     assert_eq!(
         exec.recovery_attempts_used, 1,
-        "a refusal that leaves the Execution on the lane is charged: {exec:?}"
+        "a pass that leaves the Execution on the lane is charged: {exec:?}"
+    );
+    assert!(
+        !ws.join("artifact.json").exists(),
+        "the superseded writer's bound copy is foreign to the producing writer — never promoted"
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        state: ArtifactFact::ManifestDebris { .. },
+                        ..
+                    }
+                )
+            }),
+        "no debris verdict is manufactured for a copy that was never promoted"
+    );
+
+    // The stale debris is re-found on every pass; the attempt bound
+    // keeps applying until it — not the deadline — prices the loop
+    // out.
+    sup.run_recovery(&store, NOW + 2).unwrap();
+    assert_eq!(
+        execution(&store, &e).recovery_attempts_used,
+        2,
+        "each lane-bound debris pass keeps consuming the bound"
+    );
+}
+
+/// Superseding root debris is the producing writer's move alone: a
+/// superseded Invocation sharing the required set must never write
+/// the slot — and nobody may copy the root file onto itself (a
+/// self-copy truncates it). Here the root holds foreign debris while
+/// only the stale writer has a bound store copy, so the pass leaves
+/// the file byte-for-byte untouched.
+#[test]
+fn a_superseded_writers_store_copy_never_rewrites_the_slot() {
+    let root = tmp_root("supersede-writer-gate");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, rid) = admit(&store, "v2-supersede-gate", vec![]);
+    let (_src, base, _newer) = git_source(&root);
+    // inv-stale (superseded, v2) owns the store copy; inv-current is
+    // the producing writer and holds nothing in the stores.
+    insert_writer(&store, &e, "inv-stale", "rid-stale", InvocationState::Done);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "rid-stale",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    save_v2_request_body(&store, &w, &e, "rid-stale", "inv-stale", &base);
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    park_waiting(&store, &e);
+    record_artifact_fact(
+        &store,
+        &e,
+        &InvocationId("inv-current".into()),
+        ArtifactFact::Missing,
+        NOW,
+    );
+
+    let sup = Supervisor::new(
+        PosixProcessControl,
+        root.join("workspaces"),
+        vec!["true".into()],
+        config(),
+    );
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    std::fs::write(
+        ws.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": "other-execution:inv:0",
+            "invocation_id": "inv-foreign",
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&ws, &["add", "artifact.json"]);
+    git(&ws, &["commit", "-m", "track foreign manifest"]);
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(
+        store_dir.join("artifact.json"),
+        serde_json::json!({
+            "format_version": "taisan.worker.artifact/1",
+            "worker": "taisan-worker-claude",
+            "request_id": "rid-stale",
+            "invocation_id": "inv-stale",
+            "status": "success",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let before = std::fs::read(ws.join("artifact.json")).unwrap();
+
+    sup.run_recovery(&store, NOW + 1).unwrap();
+
+    assert_eq!(
+        std::fs::read(ws.join("artifact.json")).unwrap(),
+        before,
+        "no invocation may rewrite the slot except the producing writer"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        invocation_id,
+                        state: ArtifactFact::ManifestDebris { .. },
+                        ..
+                    } if invocation_id.0 == "inv-current"
+                )
+            }),
+        "the producing writer still reports the debris verdict"
+    );
+}
+
+/// The supersede rule is the slot's verdict, not the foreign binding
+/// (#826): an untracked opaque `artifact.json` — bytes that are not
+/// this invocation's evidence — reads `Missing` like the absent slot,
+/// so the producing writer's pass promotes its bound store copy over
+/// it rather than letting a non-manifest payload shadow the copy to
+/// exhaustion.
+#[test]
+fn an_untracked_opaque_slot_yields_to_the_producing_writers_bound_copy() {
+    let root = tmp_root("supersede-opaque-slot");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, rid) = admit(&store, "v2-supersede-opaque", vec![]);
+    let (_src, base, _newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    park_waiting(&store, &e);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+
+    let sup = Supervisor::new(
+        PosixProcessControl,
+        root.join("workspaces"),
+        vec!["true".into()],
+        config(),
+    );
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    // The root slot holds untracked non-manifest bytes — worker output
+    // debris, never repository content and never this invocation's
+    // evidence.
+    std::fs::write(ws.join("artifact.json"), "not a manifest\n").unwrap();
+    let bound = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "taisan-worker-claude",
+        "request_id": rid,
+        "invocation_id": "inv-current",
+        "status": "success",
+    })
+    .to_string();
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("artifact.json"), &bound).unwrap();
+
+    sup.run_recovery(&store, NOW + 1).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(ws.join("artifact.json")).unwrap(),
+        bound,
+        "the bound store copy superseded the non-evidence slot bytes"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_execution(&e))
+            .unwrap()
+            .iter()
+            .any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Artifact {
+                        invocation_id,
+                        state: ArtifactFact::Present { .. },
+                        ..
+                    } if invocation_id.0 == "inv-current"
+                )
+            }),
+        "the promoted copy reports its own Present verdict"
+    );
+}
+
+/// The same gate's protected direction (#826): a *tracked* opaque
+/// `artifact.json` is repository content — class E `Unfulfillable` —
+/// so the producing writer's pass reports the refusal but never
+/// writes over it, bound store copy or not.
+#[test]
+fn a_tracked_opaque_slot_is_never_rewritten_by_recovery() {
+    let root = tmp_root("supersede-tracked-opaque");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, rid) = admit(&store, "v2-supersede-tracked", vec![]);
+    let (_src, base, _newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    park_waiting(&store, &e);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+
+    let sup = Supervisor::new(
+        PosixProcessControl,
+        root.join("workspaces"),
+        vec!["true".into()],
+        config(),
+    );
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    std::fs::write(ws.join("artifact.json"), "repository content\n").unwrap();
+    git(&ws, &["add", "artifact.json"]);
+    git(&ws, &["commit", "-m", "track opaque artifact.json"]);
+    let bound = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "taisan-worker-claude",
+        "request_id": rid,
+        "invocation_id": "inv-current",
+        "status": "success",
+    })
+    .to_string();
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("artifact.json"), &bound).unwrap();
+
+    sup.run_recovery(&store, NOW + 1).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(ws.join("artifact.json")).unwrap(),
+        "repository content\n",
+        "tracked repository content is never written over"
     );
     assert!(
         store
@@ -13945,20 +17750,104 @@ fn a_lane_bound_refusal_still_charges_an_attempt() {
                         invocation_id,
                         state: ArtifactFact::Unfulfillable { .. },
                         ..
-                    } if invocation_id.0 == "inv-stale"
+                    } if invocation_id.0 == "inv-current"
                 )
             }),
-        "the refusal was recorded under the superseded Invocation"
+        "the class E refusal was still reported"
     );
+}
 
-    // The stale collision is re-found on every pass; the attempt
-    // bound keeps applying until it — not the deadline — prices the
-    // loop out.
-    sup.run_recovery(&store, NOW + 2).unwrap();
+/// The absent-slot pick never takes directory precedence over the
+/// bound copy (#826): a `.checkpoints` opaque payload sits ahead of
+/// `.artifact-store` in the walk, but promoting it onto the tracked
+/// slot would read `Unfulfillable` — a fast-fail ahead of the bound
+/// copy that exists. The pass promotes the bound copy instead.
+#[test]
+fn an_absent_slot_promotes_the_bound_copy_over_earlier_debris() {
+    let root = tmp_root("absent-slot-bound-pick");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e, rid) = admit(&store, "v2-absent-slot-pick", vec![]);
+    let (_src, base, _newer) = git_source(&root);
+    let inv_current = InvocationId("inv-current".into());
+    // inv-stale (superseded) shares the required set: its earlier
+    // iteration must not land a checkpoint copy ahead of the
+    // producing writer's bound store copy either.
+    insert_writer(&store, &e, "inv-stale", "rid-stale", InvocationState::Done);
+    insert_writer(&store, &e, "inv-current", &rid, InvocationState::Done);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "rid-stale",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    save_v2_request_body(&store, &w, &e, "rid-stale", "inv-stale", &base);
+    save_v2_request_body(&store, &w, &e, &rid, "inv-current", &base);
+    park_waiting(&store, &e);
+    record_artifact_fact(&store, &e, &inv_current, ArtifactFact::Missing, NOW);
+
+    let sup = Supervisor::new(
+        PosixProcessControl,
+        root.join("workspaces"),
+        vec!["true".into()],
+        config(),
+    );
+    let ws = sup.workspace_of(&w);
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["config", "user.email", "t@t"]);
+    git(&ws, &["config", "user.name", "t"]);
+    // The slot is tracked but the worktree entry is absent — the
+    // class D setup — while `.checkpoints` holds an opaque payload
+    // ahead of the bound `.artifact-store` copy in walk order.
+    std::fs::write(ws.join("artifact.json"), "repository content\n").unwrap();
+    git(&ws, &["add", "artifact.json"]);
+    git(&ws, &["commit", "-m", "track artifact.json"]);
+    std::fs::remove_file(ws.join("artifact.json")).unwrap();
+    let checkpoints = ws.join(".checkpoints");
+    std::fs::create_dir_all(&checkpoints).unwrap();
+    std::fs::write(checkpoints.join("artifact.json"), "checkpoint debris\n").unwrap();
+    let bound = serde_json::json!({
+        "format_version": "taisan.worker.artifact/1",
+        "worker": "taisan-worker-claude",
+        "request_id": rid,
+        "invocation_id": "inv-current",
+        "status": "success",
+    })
+    .to_string();
+    let store_dir = ws.join(".artifact-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join("artifact.json"), &bound).unwrap();
+
+    sup.run_recovery(&store, NOW + 1).unwrap();
+
     assert_eq!(
-        execution(&store, &e).recovery_attempts_used,
-        2,
-        "each lane-bound refusal pass keeps consuming the bound"
+        std::fs::read_to_string(ws.join("artifact.json")).unwrap(),
+        bound,
+        "the bound store copy wins over the earlier-precedence checkpoint payload"
+    );
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&e))
+        .unwrap();
+    let facts: Vec<&ArtifactFact> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::Artifact { state, .. } => Some(state),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        facts
+            .iter()
+            .any(|f| matches!(f, ArtifactFact::Present { .. })),
+        "the promoted bound copy reported Present: {facts:?}"
+    );
+    assert!(
+        !facts
+            .iter()
+            .any(|f| matches!(f, ArtifactFact::Unfulfillable { .. })),
+        "no opaque checkpoint payload was promoted into a fast-fail: {facts:?}"
     );
 }
 
@@ -14753,5 +18642,1945 @@ fn a_marker_bound_fail_binds_no_negative_item() {
             .iter()
             .any(|i| matches!(&i.action, HostAction::PushRef { .. })),
         "a marker-bound fail never publishes"
+    );
+}
+
+// ------------------------------------------------------------------
+// #772 — the `invariant_violation` pause's three explicit operator
+// dispositions. A bare `resume` is the repair disposition: it
+// re-drives the bounded fix lane. `--override-invariant` records a
+// durable, attributed discharge scoped to the produced revision the
+// judgment bound, then releases the lane back to the ordinary
+// publish/completion gates once no undischarged item stands —
+// the judged negative evidence is never deleted. `cancel` remains
+// the termination disposition.
+// ------------------------------------------------------------------
+
+const IC_ONE_VIOLATION: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"conforms"}]"#;
+const IC_TWO_VIOLATIONS: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates","refs":[{"id":"ev-2","digest":"cd34"}]}]"#;
+const IC_VIOLATION_AND_INCONCLUSIVE: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#;
+const IC_VIOLATION_AND_UNSUBSTANTIATED: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates"}]"#;
+
+/// The `success` report carrying `items` — member verification makes
+/// a `violates` member the confirmed `negative` class (#660).
+fn violating_rig(tag: &str, items: &str, with_target: bool, cfg: &WorkloopConfig) -> AssessRig {
+    assess_rig_cfg(
+        tag,
+        v2_argv(
+            "clean-exit",
+            &["--report-mode", "success", "--invariant-items", items],
+        ),
+        with_target,
+        cfg,
+    )
+}
+
+/// Drive a violating check to the `invariant_violation` pause and
+/// return the pause detail the operator answers.
+fn pause_on_violation(rig: &AssessRig) {
+    run_assessment_role(rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    if e.state != ExecutionState::Paused {
+        let reports = rig
+            .store
+            .transact(|tx| tx.observations_for_execution(&rig.execution_id))
+            .unwrap()
+            .into_iter()
+            .filter_map(|o| match o.fact {
+                ObservationFact::WorkerReport {
+                    classification,
+                    violated_ids,
+                    ..
+                } => Some(format!("{classification:?} violated={violated_ids:?}")),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let decisions = rig
+            .store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .into_iter()
+            .map(|d| format!("{}:{}", d.classification, d.detail))
+            .collect::<Vec<_>>();
+        let pending = rig
+            .store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .into_iter()
+            .map(|r| format!("{}:{:?}", r.request_id, r.role))
+            .collect::<Vec<_>>();
+        panic!(
+            "the violation paused: {e:?} reports: {reports:?} decisions: {decisions:?} pending: {pending:?}"
+        );
+    }
+    assert!(
+        rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the pause is a recorded invariant_violation"
+    );
+}
+
+/// Issue `resume` against the paused Execution — the Work's live
+/// version read at command time, exactly as the CLI binds it.
+fn resume_answer(
+    rig: &AssessRig,
+    key: &str,
+    override_invariant: Option<String>,
+    rationale: Option<String>,
+) -> CommandDecision {
+    let version = rig
+        .store
+        .transact(|tx| tx.work(&rig.work_id))
+        .unwrap()
+        .expect("work exists")
+        .version;
+    handle_command(
+        &rig.store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: key.into(),
+            body: CommandBody::Resume {
+                override_invariant,
+                rationale,
+                note: None,
+                work_id: rig.work_id.clone(),
+                expected_work_version: version,
+                execution_id: rig.execution_id.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap()
+}
+
+/// Repair disposition: a bare `resume` on an `invariant_violation`
+/// pause answers "fix it" — the Execution requeues with the bounded
+/// fix lane's `next_role`, so the next mint is a Fix request, not a
+/// re-minted Coding pass that would re-produce the same violation.
+#[test]
+fn a_bare_resume_on_a_violation_pause_redrives_the_fix_lane() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-resume-repair", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(&rig, "ic-repair-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Queued,
+        "the repair answer requeues: {e:?}"
+    );
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::Fix),
+        "the violation pause's repair answer routes the bounded fix lane: {e:?}"
+    );
+
+    rig.store
+        .transact(|tx| admit_queued(tx, &cfg, &rig.execution_id, NOW + 1))
+        .unwrap()
+        .expect("the resumed execution re-admits");
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Fix),
+        "the re-driven lane mints a Fix request"
+    );
+}
+
+/// The repair routing is violation-pause-specific: a pause carrying
+/// no `invariant_violation` decision requeues under the default role
+/// — `resume` stays the generic continuation it always was.
+#[test]
+fn a_bare_resume_on_an_unrelated_pause_keeps_the_default_role() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg("ic-resume-plain", ic_argv(IC_CONFORMS), false, &cfg);
+    authorize_push(&rig.store);
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            e.pause_reason = Some("operator hold".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(&rig, "ic-plain-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Queued, "{e:?}");
+    assert_eq!(
+        e.next_role, None,
+        "a non-violation pause never routes into the fix lane: {e:?}"
+    );
+}
+
+/// Override disposition, pre-publication: discharging the only
+/// violated item un-pauses into `waiting|reconciliation`, the publish
+/// gate re-derives the discharge from the durable decision — the
+/// settled negative report itself is never touched — and the pending
+/// revision's PushRef mints. Publication then lets completion record
+/// an honest outcome naming the override.
+#[test]
+fn a_violation_override_releases_the_pending_revision_to_publish() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    // The review lane is orthogonal evidence — this probe exercises
+    // the invariant gate's completion rule alone.
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig("ic-override-pub", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    // The override discharges the judgment, it never rewrites it:
+    // snapshot the violation evidence the ledger already carries so
+    // the completed lane proves every fact survived verbatim.
+    let evidence_facts: Vec<String> = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.fact,
+                ObservationFact::WorkerReport { .. } | ObservationFact::Assessment { .. }
+            )
+        })
+        .map(|o| serde_json::to_string(&o.fact).unwrap())
+        .collect();
+    assert!(
+        !evidence_facts.is_empty(),
+        "the violation pause owns recorded evidence"
+    );
+
+    // Every exit path bills the pause as human-decision waiting —
+    // backdate the recorded open span so the override release's
+    // charge is observable on the usage row.
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.paused_since_unix_seconds = Some(NOW - 120);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-override-answer",
+        Some("no-todo".into()),
+        Some("pre-existing TODOs are out of this work's scope".into()),
+    );
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::InvariantOverridden {
+                invariant_id,
+                uncovered_remaining,
+            },
+        ..
+    } = d
+    else {
+        panic!("the override disposition records its effect: {d:?}");
+    };
+    assert_eq!(invariant_id, "no-todo");
+    assert!(
+        uncovered_remaining.is_empty(),
+        "the only violated item discharged fully"
+    );
+
+    // The discharge is durable and attributed: id + produced scope on
+    // the signature, the operator's rationale verbatim on the detail.
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    let override_decision = decisions
+        .iter()
+        .find(|d| d.classification == "invariant_override")
+        .expect("the override is a recorded recovery decision");
+    let signature = override_decision.signature.clone().unwrap_or_default();
+    assert!(
+        signature.contains("no-todo") && signature.contains(&rig.produced),
+        "the discharge is scoped to the judged produced revision: {signature}"
+    );
+    assert!(
+        override_decision
+            .detail
+            .contains("pre-existing TODOs are out of this work's scope"),
+        "the rationale records verbatim: {}",
+        override_decision.detail
+    );
+
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.waiting_reason, Some(WaitingReason::Reconciliation));
+
+    // The judged violation is never re-raised once discharged: the
+    // publish gate re-evaluates under the discharge and mints the
+    // produced revision's PushRef.
+    for _ in 0..10 {
+        if !work_intents(&rig).is_empty() {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert!(
+        work_intents(&rig).iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == rig.produced
+        )),
+        "the discharged lane publishes the revision the check judged: {:?}",
+        work_intents(&rig)
+    );
+    apply_push_intent(&rig);
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if work_intents(&rig)
+            .iter()
+            .any(|i| matches!(&i.action, HostAction::OpenChangeRequest { .. }))
+        {
+            break;
+        }
+    }
+    // The chained stage effect resolves: the ref is published, the
+    // change opens, the head lands — completion then re-evaluates
+    // under the discharge.
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &rig.head, "main");
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Succeeded {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Succeeded, "{e:?}");
+    let detail = e
+        .outcome
+        .as_ref()
+        .and_then(|o| o.detail.clone())
+        .unwrap_or_default();
+    assert!(
+        detail.contains("under operator override: no-todo"),
+        "the success record names the discharge honestly: {detail}"
+    );
+
+    // Append-only: every evidence fact recorded before the override —
+    // the negative report, the negative assessment — is still recorded
+    // byte-for-byte after the discharged lane succeeded.
+    let after: Vec<String> = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .iter()
+        .filter_map(|o| serde_json::to_string(&o.fact).ok())
+        .collect();
+    for fact in &evidence_facts {
+        assert!(
+            after.contains(fact),
+            "the override never rewrites the violation evidence"
+        );
+    }
+
+    // The released pause span billed as human-decision waiting, the
+    // same accounting every paused exit path applies.
+    let usage = rig
+        .store
+        .transact(|tx| tx.work_usage(&rig.work_id))
+        .unwrap()
+        .expect("the release wrote usage");
+    assert!(
+        usage.human_wait_seconds_total >= 120,
+        "the pause span charged to human wait: {usage:?}"
+    );
+}
+
+/// Override disposition, post-acceptance: the bound assessment's
+/// `Negative` item discharges the same way — the completion gate
+/// counts it satisfied only under the recorded override, and the
+/// lane never re-pauses on the judgment it keeps durably.
+#[test]
+fn a_violation_override_completes_the_bound_assessment_lane() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig("ic-override-head", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-override-head-answer",
+        Some("no-todo".into()),
+        Some("accepted by the reviewer on the ticket".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if !work_intents(&rig).is_empty() {
+            break;
+        }
+    }
+    apply_push_intent(&rig);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        if e.state == ExecutionState::Succeeded {
+            break;
+        }
+        assert_ne!(
+            e.state,
+            ExecutionState::Paused,
+            "the discharged judgment never re-pauses the lane: {e:?}"
+        );
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Succeeded, "{e:?}");
+    let detail = e.outcome.and_then(|o| o.detail.clone()).unwrap_or_default();
+    assert!(
+        detail.contains("under operator override: no-todo"),
+        "the outcome records the discharge, never a clean pass: {detail}"
+    );
+}
+
+/// A partially-covered override records the discharge but keeps the
+/// lane honestly paused: the uncovered item would re-pause on the
+/// next gate pass anyway. Discharging it too releases the lane.
+#[test]
+fn an_uncovered_violation_keeps_the_lane_paused_until_fully_discharged() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-override-partial", IC_TWO_VIOLATIONS, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-partial-answer-1",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::InvariantOverridden {
+                uncovered_remaining,
+                ..
+            },
+        ..
+    } = d
+    else {
+        panic!("the partial discharge records its remainder: {d:?}");
+    };
+    assert_eq!(uncovered_remaining, vec!["tests-pass".to_string()]);
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a standing uncovered violation keeps the hold: {e:?}"
+    );
+
+    // Gate passes never re-drive while uncovered items stand.
+    for _ in 0..5 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the uncovered item holds the pause"
+    );
+
+    let d = resume_answer(
+        &rig,
+        "ic-partial-answer-2",
+        Some("tests-pass".into()),
+        Some("the failing suite is unrelated to this diff".into()),
+    );
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Waiting,
+        "fully discharged, the lane re-evaluates"
+    );
+}
+
+/// The override disposition's refusal matrix — every ineligible or
+/// malformed shape is a typed refusal, never a silent no-op: missing
+/// or unpaired flags, unknown and unviolated ids, a pause that is
+/// not the violation hold, a bound safety invariant, and a repeat
+/// discharge of the same item.
+#[test]
+fn an_override_answer_refuses_ineligible_and_malformed_shapes() {
+    // The stamped set is what makes approved-set membership decidable
+    // at command time — under it an unknown id refuses before the
+    // standing-violation check is even reached. Two standing
+    // violations keep the lane paused after one discharge, so the
+    // repeat-override refusal reaches the discharge check rather than
+    // the generic "not paused" one.
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+        InvariantItem::Id("lint-clean".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_full(
+        "ic-override-refuse",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates","refs":[{"id":"ev-2","digest":"cd34"}]},{"id":"lint-clean","verdict":"conforms"}]"#,
+            ],
+        ),
+        false,
+        &cfg,
+        vec![
+            InvariantItem::Id("no-todo".into()),
+            InvariantItem::Id("tests-pass".into()),
+            InvariantItem::Id("lint-clean".into()),
+        ],
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let rejected = |d: CommandDecision, needle: &str| {
+        let CommandDecision::Rejected {
+            reason, evidence, ..
+        } = d
+        else {
+            panic!("expected a typed refusal: {d:?}");
+        };
+        let evidence = evidence.join("\n");
+        assert!(
+            evidence.contains(needle),
+            "the refusal names {needle:?}: {evidence}"
+        );
+        reason
+    };
+
+    assert_eq!(
+        rejected(
+            resume_answer(&rig, "ic-ref-1", Some("no-todo".into()), None),
+            "requires a rationale"
+        ),
+        RejectionCode::InvalidRequest
+    );
+    assert_eq!(
+        rejected(
+            resume_answer(&rig, "ic-ref-2", None, Some("orphan rationale".into())),
+            "without an invariant"
+        ),
+        RejectionCode::InvalidRequest
+    );
+    // A non-member id is unvalidated operator input: the durable
+    // refusal names its length and digest, never the value itself —
+    // the same never-echo treatment the oversized refusal applies.
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = resume_answer(&rig, "ic-ref-3", Some("bogus".into()), Some("r".into()))
+    else {
+        panic!("a non-member invariant id is a typed refusal");
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("not in the approved invariant set")
+            && evidence.contains("5 bytes")
+            && evidence.contains("sha256:"),
+        "the refusal names the class, length, and digest: {evidence}"
+    );
+    assert!(
+        !evidence.contains("bogus"),
+        "the refusal never echoes the refused value: {evidence}"
+    );
+    assert_eq!(
+        rejected(
+            resume_answer(
+                &rig,
+                "ic-ref-4",
+                Some("lint-clean".into()),
+                Some("r".into())
+            ),
+            "not among the standing violated items"
+        ),
+        RejectionCode::InvalidRequest
+    );
+
+    // The id itself is bounded like every audit field: blank is
+    // malformed, and an oversized value refuses with its length and
+    // digest — never the value itself.
+    assert_eq!(
+        rejected(
+            resume_answer(&rig, "ic-ref-4a", Some("  ".into()), Some("r".into())),
+            "override invariant id is blank"
+        ),
+        RejectionCode::InvalidRequest
+    );
+    let oversized = "x".repeat(2049);
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = resume_answer(&rig, "ic-ref-4b", Some(oversized.clone()), Some("r".into()))
+    else {
+        panic!("an oversized invariant id is a typed refusal");
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("exceeds 2048 bytes") && evidence.contains("sha256:"),
+        "the refusal names the bound and the digest: {evidence}"
+    );
+    assert!(
+        !evidence.contains(&oversized),
+        "the refusal never echoes the refused value"
+    );
+
+    // A pause that is not the violation hold refuses the override
+    // entirely — the disposition answers that pause alone.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w2, e2, _r) = admit(&store, "ic-override-nonviol", vec![]);
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e2)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            e.pause_reason = Some("operator hold".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "ic-ref-nonviol".into(),
+            body: CommandBody::Resume {
+                override_invariant: Some("no-todo".into()),
+                rationale: Some("r".into()),
+                note: None,
+                work_id: w2,
+                expected_work_version: 1,
+                execution_id: e2,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        rejected(d, "not paused on an invariant violation"),
+        RejectionCode::Ineligible
+    );
+
+    // A repeat discharge of the same item refuses — the recorded
+    // override already covers it.
+    let d = resume_answer(
+        &rig,
+        "ic-ref-5",
+        Some("no-todo".into()),
+        Some("pre-existing TODOs".into()),
+    );
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    assert_eq!(
+        rejected(
+            resume_answer(
+                &rig,
+                "ic-ref-6",
+                Some("no-todo".into()),
+                Some("again".into())
+            ),
+            "already discharged"
+        ),
+        RejectionCode::InvalidRequest
+    );
+}
+
+/// A `proof:`-bound item is machine-verified safety evidence — the
+/// operator-override disposition refuses it by name, whatever the
+/// check's member verdict claimed.
+#[test]
+fn a_proof_bound_invariant_refuses_the_override() {
+    // Only a stamped spec carries machine-proof authority — under an
+    // unstamped one `proof:` degrades to a semantic item the approval
+    // never granted (#602 Stage C), so this shape is the only place
+    // the refusal exists.
+    let items = mixed_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_full(
+        "ic-override-bound",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]}]"#,
+            ],
+        ),
+        false,
+        &cfg,
+        items,
+    );
+    // The bound item's machine evidence must resolve before the
+    // checker's semantic verdict can settle the lane — a pending
+    // `proof:` requirement holds every check mint.
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    authorize_push(&rig.store);
+    // The lane mints and dispatches its own check — `run_once`
+    // consumes the pending request the pass minted — so the loop
+    // simply waits out the violation pause.
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the semantic violation paused: {e:?}"
+    );
+
+    let d = resume_answer(
+        &rig,
+        "ic-bound-answer",
+        Some("tests-pass".into()),
+        Some("the suite is flaky".into()),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("a bound invariant refuses the override: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("proof-bound"),
+        "the refusal names why no operator call discharges it: {evidence}"
+    );
+}
+
+/// Fail-closed by construction (#772): an `invariant_violation`
+/// pause whose judged evidence is unenumerable — a check report
+/// recorded before `violated_ids` existed, or pruned since — can
+/// never be discharged: the standing set is empty and the override
+/// refuses instead of releasing on nothing.
+#[test]
+fn a_violation_without_item_evidence_stays_paused() {
+    let items = mixed_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg(
+        "ic-override-unenumerable",
+        v2_argv("clean-exit", &["--report-mode", "success"]),
+        false,
+        &cfg,
+    );
+    // The pause as a legacy hold reads: the recorded decision names
+    // the violation class but no enumerable item evidence stands —
+    // discharge can never be derived from nothing.
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            e.pause_reason = Some("invariant check report classified negative".into());
+            e.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: new_id("rd"),
+                    work_id: rig.work_id.clone(),
+                    execution_id: Some(rig.execution_id.clone()),
+                    classification: "invariant_violation".into(),
+                    signature: None,
+                    prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                    detail: "invariant check report classified negative".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-legacy-answer",
+        Some("no-todo".into()),
+        Some("accept the TODOs".into()),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("an unenumerable violation refuses the override: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::Ineligible);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("no standing invariant violation"),
+        "the refusal names the unenumerable evidence: {evidence}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the unenumerable violation keeps the hold"
+    );
+}
+
+/// Repair end-to-end (#772 review): a report-judged violation records
+/// no failed `VerificationResult` row and no review judgment, so
+/// unless the settled negative items themselves bind as origin
+/// evidence the re-driven Fix request refuses
+/// `request.evidence_missing` and the repair lane stalls on the
+/// dispatch floor instead of running.
+#[test]
+fn a_repair_fix_binds_the_judged_violations_as_origin_evidence() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-repair-evidence", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(&rig, "ic-repair-evidence-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    rig.store
+        .transact(|tx| admit_queued(tx, &cfg, &rig.execution_id, NOW + 1))
+        .unwrap()
+        .expect("the resumed execution re-admits");
+    let fix_request = rig
+        .store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role == InvocationRole::Fix)
+        .expect("the repair answer mints a Fix request");
+
+    rig.sup.run_once(&rig.store, NOW + 2).unwrap();
+
+    let refusals = dispatch_refusals(&rig.store, &rig.work_id);
+    assert!(
+        !refusals
+            .iter()
+            .any(|(code, _)| code == "request.evidence_missing"),
+        "the repair fix binds the judged violation, never refuses evidence_missing: {refusals:?}"
+    );
+    let wire =
+        WorkerRequestV2::parse(&request_body(&rig.store, &fix_request.request_id).canonical_body)
+            .unwrap();
+    let TaskBody::Fix { origin, .. } = &wire.task else {
+        panic!("the repair request is a fix: {:?}", wire.task);
+    };
+    let FixOrigin::Prepublication { failed_evidence } = origin.as_ref() else {
+        panic!("the repair origin is bound evidence: {origin:?}");
+    };
+    assert!(
+        failed_evidence
+            .iter()
+            .any(|e| e.kind == "invariant" && e.evidence_id.contains("no-todo")),
+        "the judged violation binds as invariant evidence: {failed_evidence:?}"
+    );
+}
+
+/// A `violates` + `inconclusive` mixed report (#772 review):
+/// discharging the violated item must not authorize the pending
+/// publish — the sibling `inconclusive` is settled "could not prove"
+/// evidence on the same revision, so the lane settles under the same
+/// `invariant_unproven` terminal every unproven pending revision takes
+/// rather than publishing or parking at `waiting` forever.
+#[test]
+fn an_override_with_a_sibling_inconclusive_settles_the_pending_revision_unproven() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig(
+        "ic-override-mixed",
+        IC_VIOLATION_AND_INCONCLUSIVE,
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-mixed-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state.is_terminal() {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "the settled inconclusive item settles the lane unproven: {e:?}"
+    );
+}
+
+/// The same mixed verdicts on the bound head: the discharged
+/// `Negative` stops pausing the lane, and the remaining
+/// `Inconclusive` item — invisible to `complete` because a settled
+/// violation sealed it false — must still reach the unproven
+/// terminal instead of wedging between the incomplete and satisfied
+/// shapes (#772 review).
+#[test]
+fn an_override_with_a_sibling_inconclusive_settles_the_bound_head_unproven() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig(
+        "ic-override-mixed-head",
+        IC_VIOLATION_AND_INCONCLUSIVE,
+        true,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-mixed-head-answer",
+        Some("no-todo".into()),
+        Some("accepted on the ticket".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        if e.state.is_terminal() {
+            break;
+        }
+        assert_ne!(
+            e.state,
+            ExecutionState::Paused,
+            "the discharged judgment never re-pauses the lane: {e:?}"
+        );
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "{e:?}"
+    );
+}
+
+/// A refs-empty `violates` claim left standing after its substantiated
+/// sibling is discharged is still an unfalsifiable, unsettled judgment
+/// (#793 review): it can never settle the `invariant_unproven`
+/// terminal a genuine `inconclusive` member earns — the lane owes the
+/// pending revision the same bounded recheck an all-unsubstantiated
+/// report takes.
+#[test]
+fn a_discharged_violation_with_an_unsubstantiated_claim_redrives_the_pending_revision() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig(
+        "ic-override-noref",
+        IC_VIOLATION_AND_UNSUBSTANTIATED,
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+    let (violated_ids, inconclusive_ids) = negative_report_sets(&rig);
+    assert_eq!(violated_ids.as_slice(), ["no-todo", "tests-pass"]);
+    assert_eq!(
+        inconclusive_ids.as_slice(),
+        ["tests-pass"],
+        "the refs-empty claim adjudicates inconclusive"
+    );
+
+    let d = resume_answer(
+        &rig,
+        "ic-noref-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the unsubstantiated claim re-drives the lane: {e:?}"
+    );
+    assert!(
+        e.terminal_code.is_none(),
+        "an unfalsifiable claim never settles a terminal: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
+    );
+}
+
+/// The same discharge on the bound head: the remaining refs-empty
+/// claim is unsettled evidence — the lane re-drives the bounded
+/// recheck instead of settling `invariant_unproven` on a claim that
+/// was never judged, or parking `waiting` between the incomplete and
+/// satisfied shapes (#793 review).
+#[test]
+fn a_discharged_violation_with_an_unsubstantiated_claim_redrives_the_bound_head() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig(
+        "ic-override-noref-head",
+        IC_VIOLATION_AND_UNSUBSTANTIATED,
+        true,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-noref-head-answer",
+        Some("no-todo".into()),
+        Some("accepted on the ticket".into()),
+    );
+    assert!(
+        matches!(
+            d,
+            CommandDecision::Accepted {
+                effect: CommandEffect::InvariantOverridden { .. },
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        if e.state != ExecutionState::Waiting {
+            break;
+        }
+        assert_ne!(
+            e.state,
+            ExecutionState::Paused,
+            "the discharged judgment never re-pauses the lane: {e:?}"
+        );
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the unsubstantiated claim re-drives the lane: {e:?}"
+    );
+    assert!(
+        e.terminal_code.is_none(),
+        "an unfalsifiable claim never settles a terminal: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the lane bound"
+    );
+}
+
+/// An unstamped (set-less) approved spec carries no approved member an
+/// override could name — the degraded semantic-only set is mint-side
+/// derivation, not operator-approved authority. The disposition
+/// refuses fail-closed instead of waiving evidence nobody approved
+/// (#772 review).
+#[test]
+fn a_set_less_lane_refuses_the_override() {
+    let mut cfg = config();
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-override-setless", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-setless-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("a set-less lane refuses the override: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::InvalidRequest);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("no invariant set"),
+        "the refusal names the missing approved set: {evidence}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the refused override keeps the hold"
+    );
+    assert!(
+        !rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_override"),
+        "a refused override records no discharge"
+    );
+}
+
+/// An `invariant_violation` pause whose budget bound is already spent
+/// has no live lane an override could discharge: accepting would
+/// settle the Execution terminally while silently dropping the
+/// recorded disposition and its rationale. The answer is a typed
+/// refusal naming the spent bound — the terminal settlement itself
+/// belongs to recovery-intent firing, which carries no operator
+/// answer (#772 review).
+#[test]
+fn an_override_on_a_spent_pause_refuses_instead_of_silently_settling() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-override-spent", IC_ONE_VIOLATION, false, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.invocations_used = e.budget.max_invocations;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-spent-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Rejected {
+        reason, evidence, ..
+    } = d
+    else {
+        panic!("a spent pause refuses the override: {d:?}");
+    };
+    assert_eq!(reason, RejectionCode::Ineligible);
+    let evidence = evidence.join("\n");
+    assert!(
+        evidence.contains("bound is already spent"),
+        "the refusal names the spent bound: {evidence}"
+    );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the refused answer leaves the spent pause to its terminal settlement: {e:?}"
+    );
+    assert!(
+        !rig.store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "invariant_override"),
+        "no discharge lands on a lane the override never reached"
+    );
+}
+
+/// The CLI names no produced revision, so one override answer
+/// discharges the id on every produced scope it currently stands on —
+/// waiving only the newest would leave a scope no later answer could
+/// reach and the pause permanently wedged (#772 review). Each covered
+/// scope gets its own recorded `invariant_override` decision.
+#[test]
+fn an_override_discharges_the_id_on_every_produced_it_stands() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = violating_rig("ic-override-scopes", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+    let check_id = rig
+        .store
+        .transact(|tx| {
+            Ok::<_, StoreError>(
+                tx.invocations_for_execution(&rig.execution_id)?
+                    .into_iter()
+                    .find(|i| i.role == InvocationRole::InvariantCheck)
+                    .expect("the violation check ran")
+                    .id,
+            )
+        })
+        .unwrap();
+
+    // The head moves to a second produced revision and the producing
+    // writer's acknowledged produced moves with it — the new head is
+    // the live subject (`pending == head`), and its bound assessment
+    // judges the same id `Negative`. The first produced's report is
+    // then stale evidence the next gate pass rechecks, never a
+    // discharge price (INV-021): the discharge covers every produced
+    // the id *still* stands on — exactly the live second scope.
+    let produced2 = "f".repeat(40);
+    let head2 = CommitRevision::new(repo(), produced2.clone()).unwrap();
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: head2,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    rehandoff_produced(&rig, "inv-prev/artifact.json", &produced2);
+    let target2 = rig
+        .store
+        .transact(|tx| workloop_core::work::current_target(tx, &rig.work_id))
+        .unwrap()
+        .expect("the second head is the current target");
+    assert_eq!(target2.head.object, produced2);
+    let set_digest = InvariantSetBody::new("invariants-1", 1, items).wire_digest();
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Assessment {
+                        target: target2,
+                        set_digest,
+                        complete: false,
+                        items: vec![workloop_core::observation::AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                        invocation_id: Some(check_id),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-scopes-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate both revisions".into()),
+    );
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::InvariantOverridden {
+                uncovered_remaining,
+                ..
+            },
+        ..
+    } = d
+    else {
+        panic!("the multi-scope discharge records its effect: {d:?}");
+    };
+    assert!(
+        uncovered_remaining.is_empty(),
+        "one answer discharges every produced the id stands on: {uncovered_remaining:?}"
+    );
+
+    let overrides: Vec<_> = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.classification == "invariant_override")
+        .collect();
+    assert_eq!(
+        overrides.len(),
+        1,
+        "each live produced scope the id stands on gets its own recorded decision: {overrides:?}"
+    );
+    assert!(
+        overrides.iter().any(|d| d
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.contains(produced2.as_str()))),
+        "the live produced scope is discharged: {overrides:?}"
+    );
+    assert!(
+        !overrides.iter().any(|d| d
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.contains(rig.produced.as_str()))),
+        "a stale judgment is never part of the discharge price: {overrides:?}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Waiting,
+        "fully discharged on every live scope, the lane re-evaluates"
+    );
+}
+
+/// A standing mechanical `Negative` — a `proof:`-bound item whose
+/// newest bound verification row is `Fail` — keeps a discharged lane
+/// paused the same way a judged one does: the uncovered set is what
+/// the next gate pass would pause on, never only the items the
+/// checker's report named (#772 review).
+#[test]
+fn a_standing_mechanical_negative_keeps_the_discharged_lane_paused() {
+    let items = mixed_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_full(
+        "ic-override-mechneg",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items",
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]}]"#,
+            ],
+        ),
+        false,
+        &cfg,
+        items,
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    authorize_push(&rig.store);
+    for _ in 0..15 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the semantic violation paused"
+    );
+
+    // The bound item's machine evidence turns conclusively negative:
+    // the newest row for `verification_argv[0]` on the produced
+    // revision is `Fail` — a standing mechanical violation the
+    // override's uncovered set must name.
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-mechneg".into(),
+                    artifact_id: rig.artifact_id.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: vec!["cargo".to_string(), "test".to_string()],
+                    produced: rig.produced.clone(),
+                    environment_digest: "env-1".into(),
+                    result: VerificationOutcome::Fail,
+                    output: "test result: FAILED. 1 failed".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(
+        &rig,
+        "ic-mechneg-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::InvariantOverridden {
+                uncovered_remaining,
+                ..
+            },
+        ..
+    } = d
+    else {
+        panic!("the discharge records the machine-judged remainder: {d:?}");
+    };
+    assert_eq!(
+        uncovered_remaining,
+        vec!["tests-pass".to_string()],
+        "the standing mechanical negative is the uncovered remainder"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the lane stays paused on the evidence the next gate pass would hold"
+    );
+}
+
+/// #772 review: a check report whose judged subject the lane has
+/// already left — produced moved on and the accepted head moved with
+/// it, so the subject is stale — is evidence the next gate pass
+/// rechecks, never evidence a pause holds. `standing_violations` must
+/// apply the same `check_subject` rule the gate does: counting the
+/// stale report would let an override discharge a violation that is
+/// no longer the release price, or bind `invariant`-kind repair
+/// evidence for a revision nothing is settling.
+#[test]
+fn a_negative_report_on_a_stale_subject_never_stands_for_the_discharge() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-stale-standing", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    // Both live revisions move past the judged one: the accepted head
+    // advances and the producing writer's acknowledged produced moves
+    // with it — the check's bound subject is now `Stale`.
+    let produced2 = "f".repeat(40);
+    let head2 = CommitRevision::new(repo(), produced2).unwrap();
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: head2,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    rehandoff_produced(&rig, "inv-prev/artifact.json", &rig.base);
+
+    let scopes = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+            workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+        })
+        .unwrap();
+    assert!(
+        scopes.is_empty(),
+        "a judgment on a subject the lane left is not standing evidence: {scopes:?}"
+    );
+
+    let d = resume_answer(
+        &rig,
+        "ic-stale-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    let CommandDecision::Rejected { evidence, .. } = d else {
+        panic!("a stale judgment leaves nothing to discharge: {d:?}");
+    };
+    assert!(
+        evidence
+            .join("\n")
+            .contains("no standing invariant violation"),
+        "the refusal names the empty standing set: {evidence:?}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused,
+        "the refusal keeps the hold rather than releasing on stale evidence"
+    );
+}
+
+/// #772 review: an `invariant`-kind failed-evidence body stamps the
+/// durable artifact that produced the judged revision — never a bare
+/// predecessor id laid over a different `produced`. The binding is
+/// resolved per scope through `lane_artifact_id_for_produced`: here the
+/// live scope is a bound assessment on the accepted head, and the body
+/// it mints names the artifact owning `rig.produced` — the same id a
+/// divergent scope would resolve to, verified per produced below.
+#[test]
+fn an_invariant_evidence_body_stamps_the_artifact_owning_its_produced() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-evidence-owner", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    // A bound `Negative` assessment on the accepted head is the
+    // standing scope the repair evidence binds.
+    let check_id = rig
+        .store
+        .transact(|tx| {
+            Ok::<_, StoreError>(
+                tx.invocations_for_execution(&rig.execution_id)?
+                    .into_iter()
+                    .find(|i| i.role == InvocationRole::InvariantCheck)
+                    .expect("the violation check ran")
+                    .id,
+            )
+        })
+        .unwrap();
+    let target = rig
+        .store
+        .transact(|tx| workloop_core::work::current_target(tx, &rig.work_id))
+        .unwrap()
+        .expect("the accepted head is the current target");
+    assert_eq!(target.head.object, rig.produced);
+    let set_digest = InvariantSetBody::new("invariants-1", 1, items).wire_digest();
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Assessment {
+                        target: target.clone(),
+                        set_digest,
+                        complete: false,
+                        items: vec![workloop_core::observation::AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                        invocation_id: Some(check_id),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(&rig, "ic-owner-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    rig.store
+        .transact(|tx| admit_queued(tx, &cfg, &rig.execution_id, NOW + 1))
+        .unwrap()
+        .expect("the resumed execution re-admits");
+    let fix_request = rig
+        .store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role == InvocationRole::Fix)
+        .expect("the repair answer mints a Fix request");
+    rig.sup.run_once(&rig.store, NOW + 2).unwrap();
+
+    let wire =
+        WorkerRequestV2::parse(&request_body(&rig.store, &fix_request.request_id).canonical_body)
+            .unwrap();
+    let TaskBody::Fix {
+        predecessor,
+        origin,
+        ..
+    } = &wire.task
+    else {
+        panic!("the repair request is a fix: {:?}", wire.task);
+    };
+    assert_eq!(
+        predecessor.artifact_id, rig.artifact_id,
+        "the single producing writer is the predecessor"
+    );
+    let FixOrigin::Prepublication { failed_evidence } = origin.as_ref() else {
+        panic!("the repair origin is bound evidence: {origin:?}");
+    };
+    let entry = failed_evidence
+        .iter()
+        .find(|e| e.kind == "invariant")
+        .expect("the judged head violation binds as invariant evidence");
+    assert_eq!(
+        entry.evidence_id,
+        format!("invariant:{}:no-todo", rig.produced),
+        "the evidence names the head revision it judged"
+    );
+    let resolved = BodyStore::new(rig.state_root.clone())
+        .resolve_at(
+            rig.store.body_catalog(),
+            CAS_CATEGORY,
+            &format!("bodies/failed-evidence/{}", entry.digest),
+        )
+        .unwrap()
+        .expect("the failed-evidence body is retained");
+    let body: serde_json::Value = serde_json::from_slice(&resolved.bytes).unwrap();
+    assert_eq!(
+        body["artifact_id"].as_str(),
+        Some(rig.artifact_id.as_str()),
+        "the body stamps the artifact that produced its judged revision, \
+         not the predecessor's: {body}"
+    );
+    assert_eq!(
+        body["produced"].as_str(),
+        Some(rig.produced.as_str()),
+        "the body's produced agrees with its artifact id: {body}"
+    );
+}
+
+/// The produced→artifact resolution the evidence binding uses (#772
+/// review): each produced revision names the durable artifact that
+/// owns it — the newest acknowledged handoff claiming it — and an
+/// unowned produced resolves to `None` rather than borrowing any
+/// artifact's identity.
+#[test]
+fn a_produced_scope_resolves_to_the_artifact_that_owns_it() {
+    let rig = assess_rig("ic-artifact-resolve", ic_argv(IC_CONFORMS), false);
+    let produced2 = "f".repeat(40);
+    let second = done_writer_named_with_handoff(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        "inv-next",
+        "req-next",
+        &rig.base,
+        &produced2,
+    );
+    let resolve = |produced: &str| {
+        rig.store
+            .transact(|tx| {
+                let work = tx.work(&rig.work_id)?.expect("work exists");
+                workloop_core::work::lane_artifact_id_for_produced(tx, &work, produced)
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        resolve(&rig.produced),
+        Some(rig.artifact_id.clone()),
+        "the first produced resolves to its producing artifact"
+    );
+    assert_eq!(
+        resolve(&produced2),
+        Some(second),
+        "the second produced resolves to its own writer's artifact"
+    );
+    assert_eq!(
+        resolve(&"e".repeat(40)),
+        None,
+        "an unowned produced resolves to nothing rather than borrowing an id"
+    );
+}
+
+/// #772 review: a bound `Negative` assessment on the accepted head is
+/// standing evidence only while the head is the subject the lane
+/// settles. A newer pending produced supersedes it for publication —
+/// once the pending scope's own violations are discharged the pending
+/// gate releases the publish — so the superseded head's items leave
+/// the standing set an override discharge prices.
+#[test]
+fn a_superseded_head_assessment_is_not_standing_discharge_evidence() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-superseded-standing", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+    // The pending produced moves past the judged head — the bound
+    // head assessment stays durable, but the release is priced on the
+    // pending subject alone.
+    rehandoff_produced(&rig, "inv-prev/artifact.json", &rig.base);
+    let scopes = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+            workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+        })
+        .unwrap();
+    assert!(
+        scopes.is_empty(),
+        "a superseded head judgment is not part of the discharge price: {scopes:?}"
+    );
+}
+
+/// #772 review: an `invariant_override` waiver binds the invariant-set
+/// generation it was granted under — the recorded scope carries the
+/// approved set's digest. Re-approving a different set digest re-arms
+/// the discharged item: the stale waiver can never silently discharge
+/// a member the new set now proof-binds or re-judges.
+#[test]
+fn an_override_discharge_expires_with_the_invariant_set_generation() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.allowed_effects.host_write = true;
+    let rig = violating_rig("ic-waiver-gen", IC_ONE_VIOLATION, true, &cfg);
+    authorize_push(&rig.store);
+    pause_on_violation(&rig);
+
+    let d = resume_answer(
+        &rig,
+        "ic-gen-answer",
+        Some("no-todo".into()),
+        Some("the TODOs predate the work".into()),
+    );
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let scopes = |rig: &AssessRig| {
+        rig.store
+            .transact(|tx| {
+                let work = tx.work(&rig.work_id)?.expect("work exists");
+                let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+                workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+            })
+            .unwrap()
+    };
+    assert!(
+        scopes(&rig).is_empty(),
+        "the discharge covers the standing scope"
+    );
+
+    // Re-approve the spec carrying a new set generation — same items,
+    // new set revision/digest. The waiver was scoped to the old
+    // generation and must not discharge the new one.
+    rig.store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let old = tx
+                .spec(&rig.work_id, Some(work.approved_spec))?
+                .expect("approved spec exists");
+            let mut payload = old.payload.clone();
+            let set = payload.invariant_set.as_mut().expect("stamped set");
+            set.revision = 2;
+            set.digest = InvariantSetBody::new("invariants-1", 2, set.items.clone()).wire_digest();
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertSpec {
+                spec: SpecSnapshot {
+                    work_id: rig.work_id.clone(),
+                    revision: old.revision + 1,
+                    digest: "cc".repeat(32),
+                    payload,
+                    approved_by: actor(),
+                    recorded_seq: seq,
+                },
+            })?;
+            let mut next = work.clone();
+            next.approved_spec = old.revision + 1;
+            next.version = work.version + 1;
+            tx.apply(&Effect::UpdateWork {
+                work: next,
+                expected: work.version,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        scopes(&rig),
+        vec![(rig.produced.clone(), "no-todo".to_string())],
+        "the waiver expired with its set generation — the item stands again"
+    );
+}
+
+/// #772 review: a violation pause whose judged evidence is
+/// unenumerable — a pre-item-level Negative `WorkerReport` — cannot
+/// bind a repair Fix (`evidence_missing`) nor an override (empty
+/// standing set): the bare `resume` routes the lane's own recovery
+/// for missing evidence, a recheck that re-judges the live subject
+/// and re-pauses with enumerable ids, or clears the hold.
+#[test]
+fn an_unenumerable_violation_pause_resume_rechecks_the_check() {
+    let mut cfg = stamped_cfg(&[
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ]);
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg(
+        "ic-legacy-violation",
+        v2_argv("clean-exit", &["--report-mode", "success"]),
+        false,
+        &cfg,
+    );
+    authorize_push(&rig.store);
+    // The legacy hold as a pre-#772 fact left it: the recorded
+    // decision names the violation class, and nothing enumerable
+    // stands — the durable report predates `violated_ids`.
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.expect("execution exists");
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.paused_since_unix_seconds = Some(NOW);
+            e.pause_reason = Some("invariant check report classified negative".into());
+            e.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: new_id("rd"),
+                    work_id: rig.work_id.clone(),
+                    execution_id: Some(rig.execution_id.clone()),
+                    classification: "invariant_violation".into(),
+                    signature: None,
+                    prerequisites: vec![RepairPrerequisite::OperatorDecision],
+                    detail: "invariant check report classified negative".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+
+    let d = resume_answer(&rig, "ic-legacy-answer", None, None);
+    assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.next_role,
+        Some(InvocationRole::InvariantCheck),
+        "unenumerable evidence re-judges the lane, never a Fix that refuses evidence_missing: {e:?}"
     );
 }

@@ -788,3 +788,162 @@ fn an_in_flight_intake_leaves_submit_run_and_queries_free() {
     assert_eq!(items[0]["state"], "completed");
     assert_eq!(items[0]["candidates"]["accepted"], 1);
 }
+
+/// #326 — `taisan intake-release --run` is the operator release path
+/// for a wedged single-flight marker: an `open` run whose owner is
+/// proven gone closes `interrupted` under `operator_release`, and
+/// every refusal class is a bounded code — `unknown_run`,
+/// `run_not_active`, `owner_alive`, `owner_unknown`.
+#[test]
+fn intake_release_closes_a_dead_owned_run_and_refuses_the_rest() {
+    let dir = root("release");
+    let argv = selector_fixture(&dir);
+    let profile = write_profile(&dir, &argv);
+    let store = SqliteStore::open(&dir.join("workloop.db"), 10).unwrap();
+    let now = unix_now();
+
+    // A dead owner — a spawned-then-reaped child whose pid is
+    // provably absent from the process table.
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    let dead = PosixProcessControl::identity_of(child.id() as i32).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let insert_run = |run_id: &str, pid: i32, started_at: &str, nonce: &str| {
+        store
+            .transact(|tx| {
+                let recorded_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertIntakeRun {
+                    run: IntakeRun {
+                        run_id: run_id.into(),
+                        trigger: IntakeTrigger::Manual,
+                        selector_id: AdapterId::trusted("test-sel"),
+                        selector_version: 1,
+                        policy_revision: 7,
+                        settings_revision: None,
+                        state: IntakeRunState::Open,
+                        detail_code: None,
+                        request_payload: b"{}".to_vec(),
+                        request_digest: "0".repeat(64),
+                        owner_pid: pid,
+                        owner_started_at: started_at.into(),
+                        owner_nonce: nonce.into(),
+                        created_unix_seconds: now,
+                        finished_unix_seconds: None,
+                        recorded_seq,
+                    },
+                })
+            })
+            .unwrap();
+    };
+    insert_run("intake-wedged", dead.pid, &dead.started_at, "cli-dead");
+
+    // The wedged marker releases: interrupted under the operator's
+    // recorded authority.
+    let env = run_ok(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-wedged"],
+    );
+    assert_eq!(env["status"], "accepted", "{env}");
+    assert_eq!(env["command"]["kind"], "intake_release", "{env}");
+    assert_eq!(env["result"]["run_id"], "intake-wedged", "{env}");
+    assert_eq!(env["result"]["outcome"], "released", "{env}");
+    assert_eq!(env["result"]["final_state"], "interrupted", "{env}");
+    // The durable record carries the bounded reason.
+    let env = run_ok(
+        &dir,
+        Some(&profile),
+        &["intake-detail", "--run", "intake-wedged"],
+    );
+    assert_eq!(env["result"]["run"]["state"], "interrupted", "{env}");
+    assert_eq!(
+        env["result"]["run"]["detail_code"], "operator_release",
+        "{env}"
+    );
+
+    // The freed marker no longer suppresses intake — the next manual
+    // invocation launches instead of refusing `intake_active`.
+    let env = run_ok(&dir, Some(&profile), &["intake"]);
+    assert_eq!(env["status"], "accepted", "{env}");
+    assert_eq!(env["result"]["state"], "completed", "{env}");
+
+    // Unknown ids are a bounded refusal, never a silent no-op.
+    let out = intake_cli(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-nope"],
+    );
+    assert!(!out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "unknown_run", "{env}");
+
+    // Already-terminal markers refuse `run_not_active`.
+    let out = intake_cli(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-wedged"],
+    );
+    assert!(!out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "run_not_active", "{env}");
+
+    // A run whose owner is this live test process refuses
+    // `owner_alive` — a live invocation is never torn down from
+    // outside.
+    let me = PosixProcessControl::identity_of(std::process::id() as i32).unwrap();
+    insert_run("intake-live", me.pid, &me.started_at, "cli-live");
+    let out = intake_cli(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-live"],
+    );
+    assert!(!out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "owner_alive", "{env}");
+    // The live-owned marker is untouched.
+    let env = run_ok(
+        &dir,
+        Some(&profile),
+        &["intake-detail", "--run", "intake-live"],
+    );
+    assert_eq!(env["result"]["run"]["state"], "open", "{env}");
+
+    // Retire the live-owned marker so the single-active backstop
+    // admits the next fixture run — a release under a live owner is
+    // exactly what `owner_alive` refused, so the close is written
+    // directly like a recovery sweep would.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateIntakeRun {
+                run_id: "intake-live".into(),
+                state: IntakeRunState::Interrupted,
+                detail_code: Some("owner_lost".into()),
+                finished_unix_seconds: Some(now),
+                expected_state: IntakeRunState::Open,
+            })
+        })
+        .unwrap();
+
+    // A run whose owner inspection fails — pid `-1` makes `ps` itself
+    // error — refuses `owner_unknown`: an unproven owner is never
+    // released, and the marker stays `open`.
+    insert_run("intake-uninspectable", -1, "bogus-start", "cli-unk");
+    let out = intake_cli(
+        &dir,
+        Some(&profile),
+        &["intake-release", "--run", "intake-uninspectable"],
+    );
+    assert!(!out.status.success());
+    let env = envelope(&out);
+    assert_eq!(env["status"], "rejected", "{env}");
+    assert_eq!(env["reason"]["code"], "owner_unknown", "{env}");
+    let env = run_ok(
+        &dir,
+        Some(&profile),
+        &["intake-detail", "--run", "intake-uninspectable"],
+    );
+    assert_eq!(env["result"]["run"]["state"], "open", "{env}");
+}

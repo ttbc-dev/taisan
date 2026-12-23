@@ -102,6 +102,13 @@ pub fn map_finding(f: &Value) -> Option<Value> {
     if let Some(p) = position {
         member["position"] = json!(p);
     }
+    // The producer's decidability claim passes through verbatim (#787):
+    // the closed member grammar judges its value at report parse — an
+    // out-of-vocabulary claim degrades the member set, never a silent
+    // rewrite.
+    if let Some(d) = f.get("disposition") {
+        member["disposition"] = d.clone();
+    }
     Some(member)
 }
 

@@ -614,6 +614,155 @@ fn a_receipt_attaches_only_to_its_recorded_command() {
     );
 }
 
+/// `ClearExecutorReceipt` un-answers only the resendable transient
+/// `start` answer — a `refused:limit_exceeded` receipt a pre-upgrade
+/// build sealed (#756). Any other stored answer is a recorded verdict
+/// and conflicts; a missing or already-unanswered row replays
+/// idempotently.
+#[test]
+fn a_clear_unanswers_only_the_transient_start_answer() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let request_id = seeded_request(&store, "rcpt-clear");
+    apply_effects(
+        &store,
+        &[Effect::InsertExecutorBinding {
+            binding: binding(&request_id),
+        }],
+    );
+    let cmd = command(&request_id, "op-start", OperationKind::Start);
+    apply_effects(
+        &store,
+        &[Effect::RecordExecutorCommand {
+            operation: ExecutorOperation::new(&cmd).unwrap(),
+        }],
+    );
+    let receipt_for = |result: serde_json::Value| {
+        ExecutorReceiptV1::new(
+            ExecutorIdentity {
+                installation_id: cmd.installation_id.clone(),
+                endpoint_id: cmd.endpoint_id.clone(),
+                endpoint_identity_digest: cmd.endpoint_identity_digest.clone(),
+                bound_incarnation_id: cmd.bound_incarnation_id.clone(),
+                request_id: cmd.request_id.clone(),
+                invocation_id: cmd.invocation_id.clone(),
+                request_digest: cmd.request_digest.clone(),
+            },
+            cmd.bound_incarnation_id.clone(),
+            cmd.operation_id.clone(),
+            cmd.operation_kind,
+            cmd.payload_digest.clone(),
+            cmd.command_digest.clone(),
+            result,
+        )
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap()
+    };
+    let clear = Effect::ClearExecutorReceipt {
+        request_id: request_id.clone(),
+        operation_id: "op-start".into(),
+    };
+
+    // An unanswered row clears idempotently.
+    apply_effects(&store, std::slice::from_ref(&clear));
+
+    // A stored `refused:limit_exceeded` start receipt strips to
+    // unanswered — the resend half of the transient rule.
+    apply_effects(
+        &store,
+        &[Effect::RecordExecutorReceipt {
+            request_id: request_id.clone(),
+            operation_id: "op-start".into(),
+            receipt_body: receipt_for(serde_json::json!({
+                "status": "refused", "reason": "limit_exceeded"
+            })),
+        }],
+    );
+    apply_effects(&store, std::slice::from_ref(&clear));
+    let read = store
+        .transact(|tx| tx.executor_operation(&request_id, "op-start"))
+        .unwrap()
+        .unwrap();
+    assert!(read.receipt_body.is_none());
+    assert!(read.receipt_digest.is_none());
+    assert!(
+        read.verifies(),
+        "the cleared row still seals — the command record is untouched"
+    );
+
+    // The fresh verdict that lands after the resend attaches normally.
+    apply_effects(
+        &store,
+        &[Effect::RecordExecutorReceipt {
+            request_id: request_id.clone(),
+            operation_id: "op-start".into(),
+            receipt_body: started_receipt(&cmd).to_canonical_bytes().unwrap(),
+        }],
+    );
+
+    // A recorded verdict can never be un-answered.
+    let err = store
+        .transact(|tx| tx.apply(&clear))
+        .expect_err("clearing a recorded verdict conflicts");
+    assert!(matches!(err, StoreError::ConstraintConflict { .. }));
+
+    // A non-start `refused:limit_exceeded` answer is not the
+    // resendable class either.
+    let prepare = command(&request_id, "op-prepare", OperationKind::Prepare);
+    apply_effects(
+        &store,
+        &[
+            Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&prepare).unwrap(),
+            },
+            Effect::RecordExecutorReceipt {
+                request_id: request_id.clone(),
+                operation_id: "op-prepare".into(),
+                receipt_body: ExecutorReceiptV1::new(
+                    ExecutorIdentity {
+                        installation_id: prepare.installation_id.clone(),
+                        endpoint_id: prepare.endpoint_id.clone(),
+                        endpoint_identity_digest: prepare.endpoint_identity_digest.clone(),
+                        bound_incarnation_id: prepare.bound_incarnation_id.clone(),
+                        request_id: prepare.request_id.clone(),
+                        invocation_id: prepare.invocation_id.clone(),
+                        request_digest: prepare.request_digest.clone(),
+                    },
+                    prepare.bound_incarnation_id.clone(),
+                    prepare.operation_id.clone(),
+                    prepare.operation_kind,
+                    prepare.payload_digest.clone(),
+                    prepare.command_digest.clone(),
+                    serde_json::json!({"status": "refused", "reason": "limit_exceeded"}),
+                )
+                .unwrap()
+                .to_canonical_bytes()
+                .unwrap(),
+            },
+        ],
+    );
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::ClearExecutorReceipt {
+                request_id: request_id.clone(),
+                operation_id: "op-prepare".into(),
+            })
+        })
+        .expect_err("clearing a non-start answer conflicts");
+    assert!(matches!(err, StoreError::ConstraintConflict { .. }));
+
+    // An unrecorded operation is refused.
+    let err = store
+        .transact(|tx| {
+            tx.apply(&Effect::ClearExecutorReceipt {
+                request_id: request_id.clone(),
+                operation_id: "op-never-sent".into(),
+            })
+        })
+        .expect_err("clearing an unrecorded operation is refused");
+    assert!(matches!(err, StoreError::ConstraintConflict { .. }));
+}
+
 /// A receipt whose echo fields name a different request, incarnation,
 /// operation, or digest is foreign evidence — refused, never recorded.
 #[test]
@@ -881,7 +1030,7 @@ fn a_v13_store_gains_the_executor_tables() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 31, "the upgrade lands on the current format");
+    assert_eq!(version, 41, "the upgrade lands on the current format");
     assert!(
         store
             .transact(|tx| tx.request(&request_id))

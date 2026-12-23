@@ -9,6 +9,7 @@ mod intake;
 mod run_loop;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use run_loop::{
@@ -23,11 +24,11 @@ use workloop_config::{Installation, load_existing, load_or_create};
 use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::{
-    ChangeRequestId, ChangeRequestRef, CommitRevision, IssueId, IssueRef, RepositoryId,
+    ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, IssueId, IssueRef, RepositoryId,
     RepositoryRef, SourceSnapshot, canonical_host_instance,
 };
 use workloop_core::projection::{self, Availability, CommandResultLookup, SourceStatus};
-use workloop_core::store::Store;
+use workloop_core::store::{Store, released_replay_key};
 use workloop_core::work::{WorkloopConfig, handle_command};
 use workloop_evidence_protocol::CommandKind;
 use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
@@ -225,6 +226,54 @@ enum Commands {
         /// Coding/Fix request. Bounded: at most 2048 UTF-8 bytes.
         #[arg(long)]
         note: Option<String>,
+        /// The operator-override disposition (#772): discharge one
+        /// approved-set invariant id whose recorded violation paused
+        /// the lane, durably attributed on the recovery ledger.
+        /// Requires `--rationale`; semantic items only — `proof:`-bound
+        /// safety invariants cannot be overridden.
+        #[arg(long)]
+        override_invariant: Option<String>,
+        /// The human justification recorded verbatim with the
+        /// decision — required and bounded at 2048 UTF-8 bytes when
+        /// `--override-invariant` is given, refused otherwise.
+        #[arg(long)]
+        rationale: Option<String>,
+    },
+    /// Extend a Work's recorded `automatic_time_limit_seconds` — the
+    /// recorded operator answer to an `automatic_time_exhausted` halt
+    /// (#709). Consumed usage stays cumulative; the widened bound lets
+    /// a later `retry` dispatch instead of instantly re-failing, so an
+    /// extension that does not lift the ceiling above consumed
+    /// automatic seconds is `invalid_request` naming that figure.
+    ExtendBudget {
+        #[command(flatten)]
+        target: WorkTarget,
+        /// Seconds added to the recorded limit; must be positive.
+        #[arg(long)]
+        seconds: u64,
+        /// The human justification recorded with the decision (at most
+        /// 2048 UTF-8 bytes).
+        #[arg(long)]
+        rationale: String,
+    },
+    /// Extend a Work's recorded `max_fix_invocations` — the recorded
+    /// operator answer to a `fix_budget_exhausted` pause (#769).
+    /// Consumed usage stays cumulative; the widened bound lets a later
+    /// `resume` dispatch instead of instantly re-pausing on the
+    /// unchanged bound, so an extension that does not lift the bound
+    /// above consumed fix invocations is `invalid_request` naming that
+    /// figure.
+    ExtendFixBudget {
+        #[command(flatten)]
+        target: WorkTarget,
+        /// Fix invocations added to the recorded bound; must be
+        /// positive.
+        #[arg(long)]
+        invocations: u32,
+        /// The human justification recorded with the decision (at most
+        /// 2048 UTF-8 bytes).
+        #[arg(long)]
+        rationale: String,
     },
     Cancel {
         #[command(flatten)]
@@ -319,6 +368,45 @@ enum Commands {
     IntakeDetail {
         #[arg(long)]
         run: String,
+    },
+    /// Operator release of a parked or stalled intake run (#326):
+    /// reconciles its unresolved candidates against the command
+    /// ledger, closes the run `interrupted` with an `operator_release`
+    /// detail — or `completed` when every candidate reconciled, which
+    /// carries no detail code by the terminal field rule — and
+    /// releases the intake lease still naming the run's recorded
+    /// owner. Refused when the run is
+    /// unknown, already terminal, or owned by a provably-live
+    /// process — the explicit release path the recovery sweep cannot
+    /// take on unproven owner liveness.
+    IntakeRelease {
+        #[arg(long)]
+        run: String,
+    },
+    /// Operator release of an intake proposal pin (#789): supersedes
+    /// a `proposal/` replay identity whose recorded Work is terminal
+    /// so the next identical proposal mints fresh Work instead of
+    /// replaying the dead decision forever. The release is an
+    /// append-only record — the saved decision is never deleted —
+    /// that advances the family's effective replay key to
+    /// `<base>#r<N>`; the refusal classes name a pin that is unknown,
+    /// already superseded, or still backed by live work. Exactly one
+    /// of --replay-key, --work, or --list.
+    ReleaseProposal {
+        /// The exact replay identity `proposal/<sel>:<pk>` or its
+        /// current `<base>#r<N>` effective key.
+        #[arg(long)]
+        replay_key: Option<String>,
+        /// Resolve the pin from the Work its saved decision minted.
+        #[arg(long)]
+        work: Option<String>,
+        /// Report the decided proposal pins and their family state
+        /// instead of releasing — the pool-exhaustion view.
+        #[arg(long)]
+        list: bool,
+        /// Maximum pins --list returns.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
     },
     WorkDetail {
         #[arg(long)]
@@ -613,6 +701,80 @@ pub(crate) fn main() {
     }
 }
 
+/// How long a mutating operator command waits on the store writer lock
+/// before `SQLITE_BUSY` surfaces as the typed `store` refusal. The run
+/// loop's per-phase commits hold the writer through most of a ~150 s
+/// pass, so the store's 5 s default made every mutating command racing
+/// a pass fail with `store error: database is locked` (#742). The bound
+/// spans a normal pass; the connection's busy handler retries each
+/// lock acquisition — the open-time housekeeping writes and the
+/// mutation's `BEGIN IMMEDIATE` — on a bounded backoff, so a command
+/// commits once the writer releases. Past the bound the refusal is
+/// unchanged: fail-closed, same `store` reason, no silent success.
+const OPERATOR_BUSY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Whether the command writes to the store. Only mutating operator
+/// commands open with [`OPERATOR_BUSY_TIMEOUT`]. Read-only commands
+/// still contend for the writer lock briefly — `init`'s housekeeping
+/// writes run on every open — but keep the 5s default so they fail
+/// fast with the typed `store` refusal instead of waiting out a pass;
+/// `run` is the loop that holds the lock, so a longer wait there
+/// would just delay store-error latency. The match is exhaustive so
+/// a new command must decide its class.
+fn command_writes(command: &Commands) -> bool {
+    match command {
+        Commands::Submit { .. }
+        | Commands::Adopt { .. }
+        | Commands::Retry { .. }
+        | Commands::Resume { .. }
+        | Commands::ExtendBudget { .. }
+        | Commands::ExtendFixBudget { .. }
+        | Commands::Cancel { .. }
+        | Commands::Acknowledge { .. }
+        | Commands::JudgeFindings { .. }
+        | Commands::ReleaseJudgment { .. }
+        | Commands::ClaimResources { .. }
+        | Commands::ReleaseResources { .. }
+        | Commands::Propose { .. }
+        | Commands::Intake
+        | Commands::IntakeRelease { .. } => true,
+        // --list is a read; a release mutates.
+        Commands::ReleaseProposal { list, .. } => !list,
+        // Nested commands classify explicitly too: a new mutating
+        // Retention variant must decide, not silently fall to the
+        // read-only wait.
+        Commands::Retention { command } => match command {
+            RetentionCommands::Cleanup { execute, .. } => *execute,
+            RetentionCommands::Report => false,
+        },
+        Commands::Run { .. }
+        | Commands::WorkList
+        | Commands::IntakeRuns { .. }
+        | Commands::IntakeDetail { .. }
+        | Commands::WorkDetail { .. }
+        | Commands::Attention { .. }
+        | Commands::Capacity
+        | Commands::Anomalies { .. }
+        | Commands::CommandResult { .. }
+        | Commands::Evidence { .. }
+        | Commands::Init { .. }
+        | Commands::Check { .. }
+        | Commands::SandboxRelay { .. } => false,
+    }
+}
+
+fn open_store(
+    command: &Commands,
+    db: &Path,
+    capacity: u32,
+) -> Result<SqliteStore, workloop_core::store::StoreError> {
+    if command_writes(command) {
+        SqliteStore::open_with_busy_timeout(db, capacity, OPERATOR_BUSY_TIMEOUT)
+    } else {
+        SqliteStore::open(db, capacity)
+    }
+}
+
 fn run(cli: Cli) -> i32 {
     // The in-sandbox CONNECT relay is spawned by the containment
     // wrapper as the sandbox init: it must run before any
@@ -712,7 +874,7 @@ fn run(cli: Cli) -> i32 {
             Some(StoreProbe::Existing) => {}
         }
     }
-    let store = match SqliteStore::open(&db_abs, installation.capacity) {
+    let store = match open_store(&cli.command, &db_abs, installation.capacity) {
         Ok(s) => s,
         Err(e) => return emit(envelope::store_error(&e)),
     };
@@ -888,11 +1050,35 @@ fn run(cli: Cli) -> i32 {
             target,
             execution,
             note,
+            override_invariant,
+            rationale,
         } => mutation(request(CommandBody::Resume {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             execution_id: ExecutionId(execution),
             note,
+            override_invariant,
+            rationale,
+        })),
+        Commands::ExtendBudget {
+            target,
+            seconds,
+            rationale,
+        } => mutation(request(CommandBody::ExtendBudget {
+            work_id: WorkId(target.work),
+            expected_work_version: target.expected_version,
+            additional_seconds: seconds,
+            rationale,
+        })),
+        Commands::ExtendFixBudget {
+            target,
+            invocations,
+            rationale,
+        } => mutation(request(CommandBody::ExtendFixBudget {
+            work_id: WorkId(target.work),
+            expected_work_version: target.expected_version,
+            additional_invocations: invocations,
+            rationale,
         })),
         Commands::Cancel { target, execution } => mutation(request(CommandBody::Cancel {
             work_id: WorkId(target.work),
@@ -1095,6 +1281,11 @@ fn run(cli: Cli) -> i32 {
                 run_loop::TickSchedule::default()
             });
             let mut passes_done = 0u32;
+            // The consecutive-abort streak (#601): one aborted pass
+            // degrades to its own tick and the loop continues; only a
+            // streak reaching the bound — a fault that cannot
+            // self-heal — exits loud with the last abort reason.
+            let mut abort_streak = run_loop::AbortStreak::default();
             loop {
                 if shutdown_requested() {
                     break;
@@ -1123,7 +1314,7 @@ fn run(cli: Cli) -> i32 {
                 // the process boundary either.
                 let join_invocation = |driver: &mut Option<intake::IntakeDriver>| {
                     if let Some(driver) = driver.as_mut() {
-                        driver.finish();
+                        driver.finish(&store, now());
                     }
                 };
                 let payload = match serde_json::to_string(&report) {
@@ -1150,29 +1341,54 @@ fn run(cli: Cli) -> i32 {
                     "taisan: pass {passes_done}: {} phase(s)",
                     report.phases.len()
                 );
-                if let Some(reason) = report.abort_reason() {
-                    // Join a still-running invocation before exiting —
-                    // otherwise its selector child is orphaned past the
-                    // process boundary.
-                    if let Some(driver) = intake_driver.as_mut() {
-                        driver.finish();
-                    }
+                if let Some(reason) = abort_streak.record(&report) {
+                    // A streak at the bound cannot self-heal — exit
+                    // loud with the last abort reason, joining a
+                    // still-running invocation first so its selector
+                    // child is not orphaned past the process boundary.
+                    join_invocation(&mut intake_driver);
                     return emit(envelope::error_envelope(
                         Some(identity()),
                         envelope::ErrorClass::Store,
                         &reason,
                     ));
                 }
-                // A pass that aborted starts no new intake work — the
-                // invocation would only sit under finish()'s join on
-                // the error path. `--once` still evaluates scheduling:
-                // the startup-due intake is part of the one pass the
-                // run documents, joined by finish() before the terminal
-                // envelope.
-                if let Some(driver) = intake_driver.as_mut() {
+                // A bounded run ends on this pass — said once here so
+                // the degraded notice below and the break agree on it.
+                let last_pass = once || (ticks != 0 && passes_done >= ticks);
+                if let Some(reason) =
+                    abort_streak.degraded_notice(&report, !last_pass && !shutdown_requested())
+                {
+                    // The pass aborted below the bound: its report is
+                    // already durable and the failure surfaced once —
+                    // degrade this tick and let the next pass re-enter
+                    // the full phase order (#601). A streak left open
+                    // by an earlier abort must not stamp a pass that
+                    // ran no work — every phase skipped on a shutdown
+                    // boundary — with a reason it did not earn, and a
+                    // run ending here reports the pending reason in
+                    // its terminal envelope rather than claiming it
+                    // continues.
+                    eprintln!("taisan: pass {passes_done} degraded ({reason}); continuing");
+                }
+                // A pass that aborted starts no new intake work — a
+                // selector launched on a faulted pass would only build
+                // on the same failure — and neither does a pass that
+                // ran no phase inside an open streak: scheduling waits
+                // for a clean pass, which the idle gap below enforces
+                // the same way while the streak is open. A shutdown
+                // observed at the boundary stops new work finish()
+                // would only have to join. `--once` still evaluates
+                // scheduling on a clean pass: the startup-due intake is
+                // part of the one pass the run documents, joined by
+                // finish() before the terminal envelope.
+                if !shutdown_requested()
+                    && abort_streak.may_schedule_intake(&report)
+                    && let Some(driver) = intake_driver.as_mut()
+                {
                     driver.maybe_tick(&store, now());
                 }
-                if once || (ticks != 0 && passes_done >= ticks) {
+                if last_pass {
                     break;
                 }
                 // Sleep to the next pass in short slices so a signal
@@ -1194,17 +1410,38 @@ fn run(cli: Cli) -> i32 {
                     // of the pass interval — evaluate it inside the
                     // idle gap so a long interval cannot starve it. A
                     // shutdown observed inside the slice must not spawn
-                    // an invocation finish() then has to join.
-                    if let Some(driver) = intake_driver.as_mut() {
+                    // an invocation finish() then has to join. An open
+                    // abort streak suppresses scheduling here exactly
+                    // as at the pass boundary — the streak only closes
+                    // on a clean pass.
+                    if abort_streak.pending_reason().is_none()
+                        && let Some(driver) = intake_driver.as_mut()
+                    {
                         driver.maybe_tick(&store, now());
                     }
                 }
             }
-            // No hidden child outlives the run: a still-running
-            // invocation is joined here, bounded by the configured
-            // adapter timeout.
+            // A still-running invocation waits out at most its
+            // declared bound here: a finished thread is joined, a
+            // past-bound one detaches rather than gating the exit
+            // path, and its durable leftovers reconcile on the next
+            // start's owner proof.
             if let Some(driver) = intake_driver.as_mut() {
-                driver.finish();
+                driver.finish(&store, now());
+            }
+            // A run that ends inside an open abort streak — a bounded
+            // `--once`/`--ticks` run terminating mid-streak, or a
+            // shutdown that lands there — reports the last abort
+            // reason in the same error-envelope shape the bound exit
+            // carries: a failed pass surfaces once via the loop's own
+            // output and exit status, never hidden behind a clean
+            // `run` result (#601).
+            if let Some(reason) = abort_streak.pending_reason() {
+                return emit(envelope::error_envelope(
+                    Some(identity()),
+                    envelope::ErrorClass::Store,
+                    reason,
+                ));
             }
             // The run's terminal result is exactly one envelope — kind
             // `run`, carrying the final work-list — no matter how many
@@ -1286,12 +1523,53 @@ fn run(cli: Cli) -> i32 {
             let recorded_keys = |decided: &[serde_json::Value]| -> Vec<String> {
                 decided
                     .iter()
-                    .filter(|i| i["status"] != "capacity_deferred")
+                    // A recorded decision always carries its command
+                    // id; a transient refusal recorded nothing, so
+                    // its key is not a recorded decision and stays
+                    // out whatever status word the item used.
+                    .filter(|i| i["command_id"].is_string())
                     .filter_map(|i| i["replay_key"].as_str().map(str::to_string))
                     .collect()
             };
             for proposal in &set.proposals {
-                let req = workloop_selector::admission::submit_command(proposal, actor.clone());
+                // A released family's next proposal submits under its
+                // effective replay key (#789) — the same derivation
+                // the intake coordinator records on its candidate
+                // rows — so `propose` and `intake` never disagree
+                // about replay identity.
+                let base_key = workloop_selector::admission::replay_key(proposal);
+                let effective_key = match store.transact_deferred(|tx| {
+                    let origin = workloop_core::domain::Origin(
+                        workloop_selector::admission::SELECTOR_ORIGIN.into(),
+                    );
+                    Ok(released_replay_key(
+                        &base_key,
+                        tx.pin_releases(&origin, &actor, &base_key)?.len() as u64,
+                    ))
+                }) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        // Same bookkeeping failure surface as the
+                        // final sequence read: earlier proposals are
+                        // recorded; their replay keys ride the
+                        // envelope.
+                        let (mut env, code) = envelope::error_envelope(
+                            Some(identity()),
+                            envelope::ErrorClass::Store,
+                            &format!(
+                                "pin-release read failed ({e}); replay keys for recorded \
+                                 decisions are listed"
+                            ),
+                        );
+                        env.evidence_refs = envelope::bounded_evidence(recorded_keys(&items));
+                        return emit((env, code));
+                    }
+                };
+                let req = workloop_selector::admission::submit_command_with_replay_key(
+                    proposal,
+                    actor.clone(),
+                    effective_key,
+                );
                 let decision = match handle_command(&store, &config, &req, now()) {
                     Ok(d) => d,
                     Err(store_error) => {
@@ -1382,18 +1660,23 @@ fn run(cli: Cli) -> i32 {
                         "work_id": work_id.as_ref().map(|w| w.0.clone()),
                     }),
                     CommandDecision::Rejected {
-                        reason: RejectionCode::CapacityExhausted,
+                        reason,
                         evidence,
+                        transient: true,
                         ..
                     } => serde_json::json!({
-                        // Transient capacity refusal: deferrable, not a
+                        // Transient refusal: deferrable, not a
                         // recorded rejection — no command_id exists and
                         // the replay key resolves to nothing until a
                         // later proposal is decided fresh.
                         "key": proposal.key,
                         "replay_key": req.idempotency_key,
-                        "status": "capacity_deferred",
-                        "reason_code": serde_json::to_value(RejectionCode::CapacityExhausted).ok(),
+                        "status": (if *reason == RejectionCode::CapacityExhausted {
+                            "capacity_deferred"
+                        } else {
+                            "deferred"
+                        }),
+                        "reason_code": serde_json::to_value(reason).ok(),
                         "evidence": evidence,
                     }),
                     CommandDecision::Rejected {
@@ -1654,6 +1937,189 @@ fn run(cli: Cli) -> i32 {
                     envelope::ErrorClass::Store,
                     &e.to_string(),
                 )),
+            }
+        }
+        Commands::IntakeRelease { run } => {
+            // The operator release path for a wedged single-flight
+            // marker (#326): the run row itself is the durable record —
+            // `operator_release` detail on an `interrupted` close, none
+            // on a `completed` one (the store's terminal field rule) —
+            // so the verb reports through the query envelope like
+            // `intake` does.
+            let identity = || {
+                envelope::query_identity("intake_release", &actor, cli.idempotency_key.as_deref())
+            };
+            match workloop_intake::release_intake_run(&store, &actor, &run, now()) {
+                Ok(report) => {
+                    let as_of = store
+                        .transact_deferred(|tx| tx.last_seq())
+                        .unwrap_or_default();
+                    let (outcome, final_state) = match &report.outcome {
+                        workloop_intake::RecoveryOutcome::Recovered { final_state } => {
+                            ("released", Some(format!("{final_state:?}").to_lowercase()))
+                        }
+                        workloop_intake::RecoveryOutcome::Incomplete => ("incomplete", None),
+                        _ => ("none", None),
+                    };
+                    let value = serde_json::json!({
+                        "run_id": report.active_run,
+                        "outcome": outcome,
+                        "final_state": final_state,
+                        "candidates_reconciled": report.candidates_reconciled,
+                    });
+                    emit(envelope::query_envelope(
+                        &workloop_core::projection::QueryResult::Found {
+                            value,
+                            as_of,
+                            sources: vec![],
+                        },
+                        identity(),
+                        None,
+                    ))
+                }
+                Err(e) => {
+                    let code = match &e {
+                        workloop_intake::IntakeReleaseError::UnknownRun { .. } => "unknown_run",
+                        workloop_intake::IntakeReleaseError::NotActive { .. } => "run_not_active",
+                        workloop_intake::IntakeReleaseError::OwnerAlive { .. } => "owner_alive",
+                        workloop_intake::IntakeReleaseError::OwnerUnknown { .. } => "owner_unknown",
+                        workloop_intake::IntakeReleaseError::Store(_) => {
+                            return emit(envelope::error_envelope(
+                                Some(identity()),
+                                envelope::ErrorClass::Store,
+                                &e.to_string(),
+                            ));
+                        }
+                    };
+                    emit(envelope::rejected_envelope(
+                        Some(identity()),
+                        code,
+                        &e.to_string(),
+                    ))
+                }
+            }
+        }
+        Commands::ReleaseProposal {
+            replay_key,
+            work,
+            list,
+            limit,
+        } => {
+            // The operator pin release (#789): an append-only record
+            // supersedes the pin, so the verb reports through the
+            // query envelope like `intake-release` does. `--list` is
+            // the pool-exhaustion view the issue asks operators to
+            // have.
+            let identity = || {
+                envelope::query_identity("release_proposal", &actor, cli.idempotency_key.as_deref())
+            };
+            if list {
+                if replay_key.is_some() || work.is_some() {
+                    return usage(
+                        "release-proposal",
+                        "--list takes no pin target (drop --replay-key/--work)",
+                    );
+                }
+                let limit = limit.clamp(1, 4096) as u32;
+                return match workloop_intake::pin_release::proposal_pins(&store, &actor, limit) {
+                    Ok(pins) => {
+                        let as_of = store
+                            .transact_deferred(|tx| tx.last_seq())
+                            .unwrap_or_default();
+                        let items: Vec<serde_json::Value> = pins
+                            .iter()
+                            .map(|p| {
+                                serde_json::json!({
+                                    "replay_key": p.replay_key,
+                                    "base_key": p.base_key,
+                                    "decision": p.decision,
+                                    "work_id": p.work_id.as_ref().map(|w| w.0.clone()),
+                                    "work_live": p.work_live,
+                                    "effective_key": p.effective_key,
+                                    "superseded": p.replay_key != p.effective_key,
+                                })
+                            })
+                            .collect();
+                        let value = serde_json::json!({ "pins": items });
+                        emit(envelope::query_envelope(
+                            &workloop_core::projection::QueryResult::Found {
+                                value,
+                                as_of,
+                                sources: vec![],
+                            },
+                            identity(),
+                            None,
+                        ))
+                    }
+                    Err(e) => emit(envelope::error_envelope(
+                        Some(identity()),
+                        envelope::ErrorClass::Store,
+                        &e.to_string(),
+                    )),
+                };
+            }
+            let target = match (replay_key, work) {
+                (Some(key), None) => {
+                    workloop_intake::pin_release::PinTarget::ReplayKey(key.clone())
+                }
+                (None, Some(w)) => workloop_intake::pin_release::PinTarget::Work(WorkId(w.clone())),
+                _ => {
+                    return usage(
+                        "release-proposal",
+                        "exactly one of --replay-key or --work (or --list)",
+                    );
+                }
+            };
+            match workloop_intake::pin_release::release_proposal_pin(&store, &actor, target, now())
+            {
+                Ok(report) => {
+                    let as_of = store
+                        .transact_deferred(|tx| tx.last_seq())
+                        .unwrap_or_default();
+                    let r = &report.record;
+                    let value = serde_json::json!({
+                        "release_id": r.release_id,
+                        "base_key": r.base_key,
+                        "released_key": r.released_key,
+                        "generation": r.generation,
+                        "released_command_id": r.released_command_id.0,
+                        "released_work_id": r.released_work_id.as_ref().map(|w| w.0.clone()),
+                        "next_replay_key": report.next_replay_key,
+                        "outcome": "released",
+                    });
+                    emit(envelope::query_envelope(
+                        &workloop_core::projection::QueryResult::Found {
+                            value,
+                            as_of,
+                            sources: vec![],
+                        },
+                        identity(),
+                        None,
+                    ))
+                }
+                Err(e) => {
+                    use workloop_intake::pin_release::PinReleaseError as P;
+                    let code = match &e {
+                        P::NotAProposalPin { .. } => "not_a_proposal_pin",
+                        P::UnknownPin { .. } => "unknown_pin",
+                        P::AlreadyReleased { .. } => "already_released",
+                        P::WorkNotPinned { .. } => "work_not_pinned",
+                        P::WorkLive { .. } => "work_live",
+                        P::Conflict { .. } => "conflict",
+                        P::Store(_) => {
+                            return emit(envelope::error_envelope(
+                                Some(identity()),
+                                envelope::ErrorClass::Store,
+                                &e.to_string(),
+                            ));
+                        }
+                    };
+                    emit(envelope::rejected_envelope(
+                        Some(identity()),
+                        code,
+                        &e.to_string(),
+                    ))
+                }
             }
         }
         Commands::WorkDetail { work } => {
@@ -2263,6 +2729,47 @@ fn run_init(cli: &Cli, args: InitArgs) -> i32 {
     }
 }
 
+/// The `check --probe` backend (#321): one `GithubProbe` per declared
+/// github host, routed by each read's canonical host instance — a role
+/// pinned to a host with no probe backend answers `unknown`, never a
+/// wrong-host result. `None` when the profile does not load (stage 1
+/// reports the parse failure) or no github host is bound.
+fn check_probe_backend(
+    config_path: &Path,
+) -> Option<Box<dyn workloop_core::ports::ProbePort + Send>> {
+    let profile = workloop_config::profile::load_profile(config_path).ok()?;
+    // The support axis is the adapter's implemented surface — the
+    // same declared set `GitHubAdapter::supports`/`implements` gate
+    // on — not the host's operation vocabulary: a capability the host
+    // could perform but the adapter does not implement reports
+    // `unsupported`, the same answer the reviewer launch gate reads.
+    let declared =
+        workloop_github::adapter::GitHubAdapter::<workloop_github::gh_cli::GhCliApi>::declared_capabilities();
+    let mut probes: std::collections::BTreeMap<
+        String,
+        Box<dyn workloop_core::ports::ProbePort + Send>,
+    > = std::collections::BTreeMap::new();
+    for host in profile.hosts.values() {
+        if host.adapter.as_deref() != Some("github") {
+            continue;
+        }
+        let canonical = canonical_host_instance(host.endpoint.as_deref().unwrap_or("github.com"));
+        probes.entry(canonical.clone()).or_insert_with(|| {
+            Box::new(workloop_github::probe::GithubProbe::new(
+                workloop_github::gh_cli::GhCliApi::new().with_hostname(canonical.clone()),
+                Box::new(workloop_github::credential::OsProviders),
+                declared,
+            ))
+        });
+    }
+    if probes.is_empty() {
+        return None;
+    }
+    Some(Box::new(workloop_github::probe::HostRoutingProbe::new(
+        probes,
+    )))
+}
+
 fn run_check(cli: &Cli, probe: bool) -> i32 {
     let paths = match resolve_paths_from_env(cli.config.as_deref(), cli.state_dir.as_deref()) {
         Ok(paths) => paths,
@@ -2275,12 +2782,18 @@ fn run_check(cli: &Cli, probe: bool) -> i32 {
         }
     };
     let mut options = CheckOptions::new(paths.state_root.clone());
-    if probe {
-        // No adapter probe backend is wired into this runtime yet, so
-        // the requested probe stage fails closed (`capability.unknown`)
-        // rather than fabricating a result or silently skipping the
-        // request. The stage runs after (1)–(7), performs no reads and
-        // no writes, and the report carries an empty operation log.
+    // The probe backend answers per bound github host: each declared
+    // host gets a `GithubProbe` over the `gh` transport for its
+    // endpoint, and reads route by their canonical host instance. An
+    // installation binding no github host — or one whose profile does
+    // not parse — keeps the fail-closed `Unavailable`: no probe
+    // fabricates an answer.
+    let mut check_probe = probe
+        .then(|| check_probe_backend(&paths.config_path))
+        .flatten();
+    if let Some(port) = check_probe.as_mut() {
+        options.probe = ProbeMode::Enabled(&mut **port);
+    } else if probe {
         options.probe = ProbeMode::Unavailable;
     }
     // The verification boundary paths live on the JSON installation
@@ -2313,6 +2826,13 @@ fn run_check(cli: &Cli, probe: bool) -> i32 {
             };
             options.verification_toolchain = boundary.toolchain;
             options.verification_cache_paths = boundary.cache_paths;
+            // The record's capability floor is check's runtime
+            // counterpart (#837): stage 1 reconciles it against the
+            // profile's [capabilities.required] and stage 8 asks the
+            // structural floor ∪ both configured floors (equal to the
+            // launch gate's union for a review/discussion role the
+            // record keys, stricter when it does not key the role).
+            options.capabilities_required = Some(installation.capabilities_required.clone());
         }
         Ok(None) => {}
         Err(e) => {
@@ -2534,6 +3054,55 @@ fn build_supervisor(
             scratch_root: workloop_exec::request_v2::invocation_io_root(&workspace_root),
             profile_id: isolation_profile.id.to_string(),
         });
+    // The reviewer permission preflight (#321): a GitHub-bound Work's
+    // Review-role launches prove the dedicated reviewer identity's
+    // permission set on the bound repository before an Invocation
+    // exists. Only the live GitHub transport answers the probe —
+    // fixture and other adapters leave it unwired, and the gate then
+    // fails closed for any Work that binds a reviewer identity.
+    // The configured review capability floor composes with the lane's
+    // structural minimum in the launch gate (#321): the runtime record
+    // carries the deployment's requirement — a misspelled name fails
+    // supervisor construction, never silently drops from the question
+    // set.
+    let supervisor =
+        supervisor.with_review_capability_floor(installation.capability_floor(ActorRole::Review)?);
+    let supervisor = supervisor
+        .with_discussion_capability_floor(installation.capability_floor(ActorRole::Discussion)?);
+    let supervisor = if config.host.adapter.as_str() == "github" {
+        // Routed exactly like `check --probe`: one `GithubProbe`
+        // serving the bound host's canonical instance — github.com or
+        // a GitHub Enterprise endpoint alike — so a read pinned to a
+        // host the probe does not serve answers all-unknown and the
+        // gate refuses rather than borrowing another host's answer.
+        let canonical =
+            workloop_core::identity::canonical_host_instance(config.host.repository.host.as_str());
+        supervisor.with_reviewer_probe(Box::new(workloop_github::probe::HostRoutingProbe::new(
+            [
+                (
+                    canonical.clone(),
+                    Box::new(
+                        workloop_github::probe::GithubProbe::new(
+                            workloop_github::gh_cli::GhCliApi::new().with_hostname(canonical),
+                            Box::new(workloop_github::credential::OsProviders),
+                            // The preflight's support axis is the same
+                            // implemented surface `check --probe` reports —
+                            // an operation the adapter does not implement
+                            // is `unsupported`; the grant axis is what the
+                            // credential's permission bits must prove.
+                            workloop_github::adapter::GitHubAdapter::<
+                                workloop_github::gh_cli::GhCliApi,
+                            >::declared_capabilities(),
+                        ),
+                    ) as Box<dyn workloop_core::ports::ProbePort + Send>,
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        )))
+    } else {
+        supervisor
+    };
     Ok(Some(
         supervisor
             .with_sandbox_mask_roots(vec![state_root.to_path_buf(), workspace_root.clone()])

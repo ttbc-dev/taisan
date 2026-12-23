@@ -251,6 +251,21 @@ impl ExecutionState {
     pub fn is_live(&self) -> bool {
         !self.is_terminal() && !matches!(self, Self::Stopping | Self::Uncertain)
     }
+
+    /// The capacity-accounting rule (docs/lifecycle.md §queue-admission,
+    /// docs/capacity-model-decision.md, #324): the single predicate naming
+    /// which states hold a global capacity slot — exactly the
+    /// writer-serving states. `queued` (provisioned but never admitted),
+    /// `paused` (quarantined for repair), and the terminal states
+    /// provably hold none; `stopping`/`uncertain` hold until a
+    /// writer-stop or fencing proof settles them — a status label alone
+    /// never releases.
+    pub fn holds_capacity(&self) -> bool {
+        matches!(
+            self,
+            Self::Ready | Self::Running | Self::Waiting | Self::Uncertain | Self::Stopping
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,10 +362,15 @@ impl Default for ExecutionBudget {
     }
 }
 
-/// The immutable Work-wide recovery policy recorded at acceptance.
-/// Successor Executions and configuration changes cannot reset these
-/// bounds; limits compose — reaching any applicable limit prohibits
-/// another automatic attempt.
+/// The Work-wide recovery policy recorded at acceptance. Successor
+/// Executions and configuration changes cannot reset these bounds;
+/// limits compose — reaching any applicable limit prohibits another
+/// automatic attempt. The only mutation paths are the explicitly
+/// authorized operator commands `extend-budget` and
+/// `extend-fix-budget`, which widen `automatic_time_limit_seconds`
+/// and `max_fix_invocations` under recorded `budget_extension` /
+/// `fix_budget_extension` decisions (#709/#769;
+/// halt-recovery-policy.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkPolicy {
     /// Bounded host-corrective dispatch: fix Invocations across the
@@ -392,6 +412,14 @@ pub struct WorkPolicy {
     /// bound existed decode to the documented default.
     #[serde(default = "default_unavailable_retries")]
     pub unavailable_retries: u32,
+    /// Bounded re-issue budget for one review-verdict publication
+    /// obligation (#312, `docs/review-publication.md`): each failed or
+    /// dead delivery vehicle the service pass replaces debits this
+    /// count, and exhaustion leaves the row `pending` — queryable —
+    /// with an `exhausted` decision recorded. Rows written before the
+    /// bound existed decode to the documented default.
+    #[serde(default = "default_max_review_publication_attempts")]
+    pub max_review_publication_attempts: u32,
 }
 
 fn default_transport_backoff_seconds() -> Vec<u64> {
@@ -406,6 +434,10 @@ fn default_unavailable_retries() -> u32 {
     3
 }
 
+fn default_max_review_publication_attempts() -> u32 {
+    8
+}
+
 impl Default for WorkPolicy {
     fn default() -> Self {
         Self {
@@ -418,14 +450,15 @@ impl Default for WorkPolicy {
             automatic_time_limit_seconds: 4 * 3600,
             max_review_arms_per_change: default_max_review_arms_per_change(),
             unavailable_retries: default_unavailable_retries(),
+            max_review_publication_attempts: default_max_review_publication_attempts(),
         }
     }
 }
 
 /// The failure classes the recovery policy budgets. Each maps an
 /// observed failure to the documented `recovery.*` budget key on the
-/// Work's frozen `WorkPolicy`; the class is fixed, the configured
-/// limits are per-Work.
+/// Work's `WorkPolicy` recorded at acceptance; the class is fixed,
+/// the configured limits are per-Work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {
     /// A definite no-effect host transport failure — bounded retry
@@ -501,14 +534,17 @@ impl MaterialProgressBasis {
 
 /// The Work's material-progress clock, derived from durable records:
 /// `last_progress_at` is the committed timestamp of the last
-/// material-progress record, or the first dispatch when the Work has
-/// never progressed.
+/// material-progress record, or the latest dispatch when the Work has
+/// no newer progress — a freshly admitted invocation measures its own
+/// `no_progress_seconds` window from its admission, never from a
+/// commit a survived recovery left behind (#748).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialProgress {
     pub work_id: WorkId,
     pub last_progress_at: i64,
     /// The recorded progress basis; `None` when `last_progress_at`
-    /// anchors at first dispatch — no progress commit exists.
+    /// anchors at a dispatch — the anchor is an admission commit, not
+    /// a progress commit.
     pub basis: Option<MaterialProgressBasis>,
 }
 
@@ -528,6 +564,13 @@ pub enum MaterialProgressSignal {
 
 /// Durable Work-wide usage accounting. Survives restarts and successor
 /// Executions; never decremented by progress.
+///
+/// Consumed automatic seconds are never materialized on this record:
+/// the figure every ceiling gate reads is derived at read time from
+/// `first_dispatch_unix_seconds` and `human_wait_seconds_total`
+/// (`automatic_seconds_used` in `work`). The on-disk
+/// `work_usage.automatic_seconds_used` column is a retired slot kept
+/// for store-format compatibility; nothing reads or writes it (#817).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkUsage {
     pub work_id: WorkId,
@@ -538,11 +581,18 @@ pub struct WorkUsage {
     pub equivalent_failure_streak: u32,
     /// The normalized signature of the last counted failure.
     pub equivalent_signature: Option<String>,
-    /// Cumulative automatic seconds excluding human-decision waiting.
-    pub automatic_seconds_used: u64,
     /// The first dispatch across the whole Execution chain; anchors the
     /// automatic-time accounting.
     pub first_dispatch_unix_seconds: Option<i64>,
+    /// The latest invocation-request admission across the whole
+    /// Execution chain; a dispatch commits a fresh attempt, so the
+    /// no-progress clock re-anchors here — recovery and queue waits a
+    /// survived Execution sat out are never measured as the new
+    /// invocation's stall (#748). `None` on rows written before the
+    /// record existed — the derivation then anchors exactly as it did
+    /// before the field existed.
+    #[serde(default)]
+    pub last_dispatch_unix_seconds: Option<i64>,
     /// Wall clock of the last material-progress event.
     pub last_progress_unix_seconds: Option<i64>,
     /// The basis recorded with the last material-progress commit.
@@ -563,6 +613,36 @@ pub struct WorkUsage {
     /// entry simply sorts least-recently-serviced.
     #[serde(default)]
     pub merge_check_services: Vec<MergeCheckService>,
+    /// The "last serviced" record for each declared issue source on
+    /// the Work — one entry per source, updated in place on every
+    /// consumed read slot including a deduped or unavailable read. The
+    /// source-refresh pass orders its queue by it; the bounded-cursor
+    /// rationale is the same as `merge_check_services` (#809). Empty
+    /// on rows written before the record existed — a source with no
+    /// entry simply sorts least-recently-serviced.
+    #[serde(default)]
+    pub source_refresh_services: Vec<SourceRefreshService>,
+    /// The "last serviced" record for each change a Work has ever
+    /// polled — one entry per `(Work, change)`, updated in place on
+    /// every consumed change-poll slot including a deduped, closed or
+    /// unavailable read. The source-refresh pass orders its
+    /// change-pair queue by it; the bounded-cursor rationale is the
+    /// same as `merge_check_services` (#852). Empty on rows written
+    /// before the record existed — a pair with no entry simply sorts
+    /// least-recently-serviced.
+    #[serde(default)]
+    pub change_poll_services: Vec<ChangePollService>,
+    /// The durable arrival position for poll targets the source-refresh
+    /// scheduler has sighted — one entry per target awaiting its first
+    /// service, removed when the service cursor is stamped. A newly
+    /// added target joins the queue at its arrival position instead of
+    /// jumping ahead of every serviced target every pass, so continuous
+    /// target additions cannot permanently block existing targets
+    /// (#852). Service cursors remain the authoritative position once a
+    /// target is serviced; this record only supplies the never-serviced
+    /// tie that would otherwise all be `i64::MIN`.
+    #[serde(default)]
+    pub poll_enqueues: Vec<PollEnqueue>,
 }
 
 /// The durable "last serviced" record for one change on a Work: when
@@ -586,6 +666,64 @@ pub struct MergeCheckService {
     /// the key, so services inside one second still order instead of
     /// freezing on a constant leading set.
     pub serviced_seq: EventSequence,
+}
+
+/// The durable "last serviced" record for one declared issue source on
+/// a Work: when the source-refresh pass last consumed a read slot for
+/// it and the sequence position the service consumed. Unlike the
+/// `Issue` observation — which a deduped read never appends — the
+/// service stamps on every consumed slot, so a stable source cannot
+/// hold the head of the queue and starve the deferred tail (#809).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRefreshService {
+    /// The declared source the service covered.
+    pub issue: IssueRef,
+    /// Wall clock of the servicing pass — the coarse half of the
+    /// least-recently-serviced key.
+    pub observed_unix_seconds: i64,
+    /// The sequence position the service consumed — the fine half of
+    /// the key, so services inside one second still order instead of
+    /// freezing on a constant leading set.
+    pub serviced_seq: EventSequence,
+}
+
+/// The durable "last serviced" record for one `(Work, change)` pair on
+/// a Work: when the source-refresh pass last consumed a change-poll
+/// slot for it and the sequence position the service consumed. A
+/// deduped, closed or unavailable poll appends no observation, so the
+/// service stamps on every consumed slot and the change-pair queue
+/// rotates instead of pinning the same leading set (#852).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangePollService {
+    /// The change the poll covered.
+    pub change: ChangeRequestRef,
+    /// Wall clock of the polling pass — the coarse half of the
+    /// least-recently-serviced key.
+    pub observed_unix_seconds: i64,
+    /// The sequence position the poll consumed — the fine half of the
+    /// key, so polls inside one second still order instead of
+    /// freezing on a constant leading set.
+    pub serviced_seq: EventSequence,
+}
+
+/// One poll target a Work participates in: a declared issue source,
+/// a `(Work, change)` head poll, or the change's merge-check service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PollTarget {
+    Issue(IssueRef),
+    ChangePoll(ChangeRequestRef),
+    MergeCheck(ChangeRequestRef),
+}
+
+/// The durable arrival position of a never-serviced poll target:
+/// first sighting pass wall clock and the shared poll-service sequence
+/// that orders arrivals inside one second.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollEnqueue {
+    pub target: PollTarget,
+    pub observed_unix_seconds: i64,
+    pub enqueued_seq: EventSequence,
 }
 
 impl WorkUsage {
@@ -627,6 +765,121 @@ impl WorkUsage {
         }
     }
 
+    /// The source's least-recently-serviced key
+    /// `(observed, serviced_seq)`, or `None` when the source has never
+    /// been serviced. `None` sorts before every recorded service.
+    pub fn source_refresh_position(&self, issue: &IssueRef) -> Option<(i64, EventSequence)> {
+        self.source_refresh_services
+            .iter()
+            .find(|s| s.issue == *issue)
+            .map(|s| (s.observed_unix_seconds, s.serviced_seq))
+    }
+
+    /// Record one source-refresh service for the source, replacing any
+    /// earlier record — the record is a position, not history.
+    pub fn record_source_refresh_service(
+        &mut self,
+        issue: &IssueRef,
+        observed_unix_seconds: i64,
+        serviced_seq: EventSequence,
+    ) {
+        match self
+            .source_refresh_services
+            .iter_mut()
+            .find(|s| s.issue == *issue)
+        {
+            Some(service) => {
+                service.observed_unix_seconds = observed_unix_seconds;
+                service.serviced_seq = serviced_seq;
+            }
+            None => self.source_refresh_services.push(SourceRefreshService {
+                issue: issue.clone(),
+                observed_unix_seconds,
+                serviced_seq,
+            }),
+        }
+    }
+
+    /// The target's effective least-recently-serviced position: its
+    /// service cursor when serviced, else its durable arrival position
+    /// when first sighted, else `None` (sorts first).
+    pub fn poll_position(&self, target: &PollTarget) -> Option<(i64, EventSequence)> {
+        let serviced = match target {
+            PollTarget::Issue(issue) => self.source_refresh_position(issue),
+            PollTarget::ChangePoll(change) => self.change_poll_position(change),
+            PollTarget::MergeCheck(change) => self.merge_check_position(change),
+        };
+        serviced.or_else(|| self.poll_enqueue_position(target))
+    }
+
+    /// The target's arrival position, or `None` when it has not been
+    /// sighted yet.
+    pub fn poll_enqueue_position(&self, target: &PollTarget) -> Option<(i64, EventSequence)> {
+        self.poll_enqueues
+            .iter()
+            .find(|e| e.target == *target)
+            .map(|e| (e.observed_unix_seconds, e.enqueued_seq))
+    }
+
+    /// Record one target's arrival position, preserving an existing
+    /// record — arrival is immutable.
+    pub fn record_poll_enqueue(
+        &mut self,
+        target: PollTarget,
+        observed_unix_seconds: i64,
+        enqueued_seq: EventSequence,
+    ) {
+        if self.poll_enqueues.iter().any(|e| e.target == target) {
+            return;
+        }
+        self.poll_enqueues.push(PollEnqueue {
+            target,
+            observed_unix_seconds,
+            enqueued_seq,
+        });
+    }
+
+    /// Drop a target's arrival position once its service cursor lands —
+    /// the service cursor is then the authoritative ordering key.
+    pub fn clear_poll_enqueue(&mut self, target: &PollTarget) {
+        self.poll_enqueues.retain(|e| e.target != *target);
+    }
+
+    /// The change pair's least-recently-serviced key
+    /// `(observed, serviced_seq)`, or `None` when the pair has never
+    /// been polled. `None` sorts before every recorded service.
+    pub fn change_poll_position(&self, change: &ChangeRequestRef) -> Option<(i64, EventSequence)> {
+        self.change_poll_services
+            .iter()
+            .find(|s| s.change == *change)
+            .map(|s| (s.observed_unix_seconds, s.serviced_seq))
+    }
+
+    /// Record one change-poll service for the pair, replacing any
+    /// earlier record — the record is a position, not history.
+    pub fn record_change_poll_service(
+        &mut self,
+        change: &ChangeRequestRef,
+        observed_unix_seconds: i64,
+        serviced_seq: EventSequence,
+    ) {
+        match self
+            .change_poll_services
+            .iter_mut()
+            .find(|s| s.change == *change)
+        {
+            Some(service) => {
+                service.observed_unix_seconds = observed_unix_seconds;
+                service.serviced_seq = serviced_seq;
+            }
+            None => self.change_poll_services.push(ChangePollService {
+                change: change.clone(),
+                observed_unix_seconds,
+                serviced_seq,
+            }),
+        }
+    }
+
     pub fn new(work_id: &WorkId) -> Self {
         Self {
             work_id: work_id.clone(),
@@ -634,12 +887,15 @@ impl WorkUsage {
             transport_retries_used: 0,
             equivalent_failure_streak: 0,
             equivalent_signature: None,
-            automatic_seconds_used: 0,
             first_dispatch_unix_seconds: None,
+            last_dispatch_unix_seconds: None,
             last_progress_unix_seconds: None,
             last_progress_basis: None,
             human_wait_seconds_total: 0,
             merge_check_services: Vec::new(),
+            source_refresh_services: Vec::new(),
+            change_poll_services: Vec::new(),
+            poll_enqueues: Vec::new(),
         }
     }
 }
@@ -1028,7 +1284,10 @@ pub struct Work {
     /// The last explicitly approved spec revision.
     pub approved_spec: SpecRevision,
     pub source_gate: SourceGate,
-    /// The immutable recovery policy recorded at acceptance.
+    /// The recovery policy recorded at acceptance; fixed against
+    /// successors and config drift except the recorded `extend-budget`
+    /// widening of `automatic_time_limit_seconds` (#709) and the
+    /// `extend-fix-budget` widening of `max_fix_invocations` (#769).
     pub policy: WorkPolicy,
     /// Whether this Work produces lane changes or carries an adopted
     /// (unowned) change for review evidence. Rows written before
@@ -1114,6 +1373,16 @@ pub struct Execution {
     /// For `stopping`/`uncertain`: what to do once the writer is proven
     /// stopped or prevented.
     pub desired_action: Option<DesiredAction>,
+    /// The typed cause recorded with a `fail` stop intent (#816): the
+    /// reason the stop was requested — `automatic_time_exhausted`,
+    /// `runtime_budget_exhausted` — carried through settlement so the
+    /// terminal code names the cause separately from the writer-stop
+    /// mechanism that proved it safe. Consumed when the intent settles.
+    /// `None` on rows written before the field existed and on intents
+    /// recorded without a named cause: their settle keeps the `stopped`
+    /// code rather than inventing a provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<String>,
     /// Failure/cancellation detail recorded at the terminal transition.
     pub terminal_code: Option<String>,
     /// Why a `paused` Execution stopped, and how it may continue.
@@ -1194,6 +1463,12 @@ impl BudgetLimit {
     }
 }
 
+/// A recorded u64 seconds bound clamped into the i64 wall-clock domain
+/// the deadline arithmetic works in (#709).
+fn bounded_seconds(seconds: u64) -> i64 {
+    seconds.min(i64::MAX as u64) as i64
+}
+
 impl Execution {
     /// The wall-clock instant the active-runtime bound fires under the
     /// pause accounting currently recorded: `started + runtime_limit`
@@ -1204,11 +1479,18 @@ impl Execution {
     /// same active-time bound `over_runtime` enforces — a pause that
     /// spanned the old wall instant must not strand a resumed Execution
     /// at dispatch (#710). `None` while first dispatch has not anchored
-    /// `started`.
+    /// `started`. The terms summed here — the recorded per-Execution
+    /// `runtime_limit_seconds` and `paused_seconds_total` — are u64 and
+    /// can exceed the i64 instant domain, so each is clamped before the
+    /// saturating sum: a bound past i64::MAX reads as "far future",
+    /// never a wrapped or panicking deadline. The Work-wide ceiling
+    /// `extend-budget` widens (#709) is a different field —
+    /// `Work.policy.automatic_time_limit_seconds` — clamped where the
+    /// supervision projection derives it.
     pub fn runtime_deadline_unix_seconds(&self, now_unix_seconds: i64) -> Option<i64> {
         self.started_unix_seconds.map(|s| {
-            s.saturating_add(self.budget.runtime_limit_seconds as i64)
-                .saturating_add(self.paused_seconds_total as i64)
+            s.saturating_add(bounded_seconds(self.budget.runtime_limit_seconds))
+                .saturating_add(bounded_seconds(self.paused_seconds_total))
                 .saturating_add(
                     self.paused_since_unix_seconds
                         .map_or(0, |p| (now_unix_seconds - p).max(0)),
@@ -1852,7 +2134,8 @@ pub struct RecoveryDecision {
     pub execution_id: Option<ExecutionId>,
     /// e.g. `correction_required`, `transport`, `equivalent_failure`,
     /// `capability_repair`, `source_hold`, `budget`, `human_hold`,
-    /// `automatic_time_limit`.
+    /// `automatic_time_limit`, `budget_extension`,
+    /// `fix_budget_extension`.
     pub classification: String,
     pub signature: Option<String>,
     pub prerequisites: Vec<RepairPrerequisite>,
@@ -1881,6 +2164,18 @@ pub struct ReviewRound {
     pub seq: EventSequence,
 }
 
+/// The review producer's own decidability claim on one finding (#787):
+/// `finding` asserts the producer confirmed it actionable — the lane may
+/// disposition it mechanically; `inconclusive` reserves it for human
+/// judgment. An absent claim is neither: an unmarked occurrence always
+/// keeps the human gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingDecidability {
+    Finding,
+    Inconclusive,
+}
+
 /// One finding inside a sealed round. `id` is the install-scoped stable
 /// occurrence id; `source_key` is the source-supplied key. Identity is
 /// never text similarity.
@@ -1896,6 +2191,11 @@ pub struct FindingOccurrence {
     /// The human-readable finding text from the sealed claim.
     #[serde(default)]
     pub summary: Option<String>,
+    /// The producer's recorded decidability claim (#787). Absent on
+    /// occurrences sealed before the claim existed and on sources that
+    /// never carry it — both reserve the occurrence for the human gate.
+    #[serde(default)]
+    pub disposition: Option<FindingDecidability>,
 }
 
 /// An immutable, exact-set judgment over one sealed round.
@@ -1905,8 +2205,32 @@ pub struct RoundJudgment {
     pub work_id: WorkId,
     pub round_id: String,
     pub set_digest: String,
+    /// The resolved decision set — the union of every recorded decision
+    /// at judgment time, machine- and human-recorded alike.
     pub decisions: Vec<crate::command::FindingDecision>,
+    /// Who recorded the judgment: an operator id for a `judge-findings`
+    /// submission, or the machine actor for a judgment the lane recorded
+    /// itself when producer-decidable occurrences covered the set.
     pub actor_id: String,
+    pub seq: EventSequence,
+}
+
+/// One appended disposition record for one occurrence of one sealed
+/// round (#787). Append-only: a re-decision adds a newer row and never
+/// rewrites the old one — the per-occurrence decision log
+/// `docs/evidence/u5.5-review-rounds-and-repair-decisions.md`'s
+/// `FindingDecision` specifies. `actor_id`
+/// attributes the decision: the machine actor for a producer-decidable
+/// auto-disposition, the submitting operator for a `judge-findings`
+/// record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FindingDecisionRecord {
+    pub id: String,
+    pub round_id: String,
+    pub occurrence_id: String,
+    pub choice: crate::command::FindingChoice,
+    pub actor_id: String,
+    pub rationale: Option<String>,
     pub seq: EventSequence,
 }
 

@@ -1280,6 +1280,7 @@ fn primitive_version(
         Ok(ProbeOutcome::Exited {
             stdout,
             success: true,
+            ..
         }) => {
             let version = String::from_utf8_lossy(&stdout)
                 .lines()
@@ -1332,6 +1333,7 @@ fn run_named_probe(
         Ok(ProbeOutcome::Exited {
             success: false,
             stdout,
+            ..
         }) => (
             false,
             format!("exited non-zero{}", {
@@ -1939,6 +1941,9 @@ mod tests {
         port.push_probe(Ok(ProbeOutcome::Exited {
             success: false,
             stdout,
+            exit_code: Some(1),
+            stderr: Vec::new(),
+            stderr_truncated: false,
         }));
         let mut records = Vec::new();
         run_named_probe(
@@ -3197,6 +3202,9 @@ mod tests {
         Ok(ProbeOutcome::Exited {
             stdout: b"bubblewrap 0.9.0\n".to_vec(),
             success: true,
+            exit_code: Some(0),
+            stderr: Vec::new(),
+            stderr_truncated: false,
         })
     }
 
@@ -3289,6 +3297,9 @@ mod tests {
         port.push_probe(Ok(ProbeOutcome::Exited {
             stdout: b"denied".to_vec(),
             success: false,
+            exit_code: Some(1),
+            stderr: Vec::new(),
+            stderr_truncated: false,
         }));
         port.set_default_probe(success_probe());
         let profile = IsolationProfile {

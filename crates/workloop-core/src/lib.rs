@@ -1,4 +1,5 @@
 pub mod arm;
+pub mod capacity;
 pub mod census;
 pub mod command;
 pub mod coverage;
@@ -13,7 +14,9 @@ pub mod policy_conflict;
 pub mod ports;
 pub mod projection;
 pub mod provenance;
+pub mod publication;
 pub mod review;
+pub mod signal;
 pub mod stage;
 pub mod store;
 pub mod work;

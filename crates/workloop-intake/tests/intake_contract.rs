@@ -25,6 +25,7 @@ use workloop_core::store::{
 };
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, set_intake_settings};
 use workloop_exec::supervisor::PosixProcessControl;
+use workloop_intake::pin_release::{self, PinReleaseError, PinTarget};
 use workloop_intake::{IntakeError, IntakeParams, IntakeReport, SelectorBinding, run_intake};
 use workloop_selector::admission;
 use workloop_selector::protocol;
@@ -764,6 +765,64 @@ fn ordinary_rejection_is_recorded_and_later_candidates_continue() {
         report.candidates[0].status_reason.as_deref(),
         Some("idempotency_conflict")
     );
+    assert_eq!(report.candidates[1].status, IntakeCandidateStatus::Accepted);
+    assert!(report.candidates[1].work_id.is_some());
+}
+
+/// A claim that lands between preflight and admission refuses
+/// `ineligible` without a saved decision (#326): nothing exists for
+/// a `rejected` candidate to link, so it records the deferrable
+/// status carrying the refusal code — and only that candidate is
+/// refused; the remainder still decides on its own.
+#[test]
+fn a_transient_claim_refusal_defers_the_candidate_and_continues() {
+    let dir = tmp_root("claimref");
+    let store = SqliteStore::in_memory(4).unwrap();
+
+    let proposals = vec![
+        proposal("issue-1", "racing claim work"),
+        proposal("issue-2", "clean work"),
+    ];
+    let launched = dir.join("launched.marker");
+    let release = dir.join("release.marker");
+    let script = gated_adapter_script(&dir, &success_template(&proposals), &launched, &release);
+    let mut f = fixture(dir.clone(), script);
+    f.store = store;
+
+    let report = std::thread::scope(|s| {
+        let intake = s.spawn(|| run(&f, Duration::from_secs(30)));
+        // The selector holds the exchange open; the manual submit
+        // takes issue-1's claim after preflight read the owned set —
+        // admission then re-decides against the live claim.
+        wait_for(&launched, "selector launch");
+        manual_submit(&f.store, &f.config, "race-winner", vec![issue("issue-1")]);
+        std::fs::write(&release, "").unwrap();
+        intake.join().unwrap()
+    });
+
+    assert_eq!(report.state, IntakeRunState::Completed);
+    assert_eq!(report.candidates.len(), 2);
+    assert_eq!(
+        report.candidates[0].status,
+        IntakeCandidateStatus::CapacityDeferred
+    );
+    assert_eq!(
+        report.candidates[0].status_reason.as_deref(),
+        Some("ineligible")
+    );
+    // The transient refusal saved no decision under the replay key.
+    assert!(
+        f.store
+            .transact_deferred(|tx| tx.stored_decision(
+                &Origin("selector".into()),
+                &f.actor,
+                &admission::replay_key(&proposals[0]),
+            ))
+            .unwrap()
+            .is_none(),
+        "a transient refusal saves no decision"
+    );
+    // The refusal halted nothing: the unclaimed candidate admitted.
     assert_eq!(report.candidates[1].status, IntakeCandidateStatus::Accepted);
     assert!(report.candidates[1].work_id.is_some());
 }
@@ -1830,4 +1889,478 @@ fn a_blocked_exchange_leaves_manual_submit_free() {
     assert_eq!(report.state, IntakeRunState::Completed);
     assert_eq!(report.candidates[0].status, IntakeCandidateStatus::Accepted);
     assert_eq!(works_count(&f.store), 2, "manual + intake Work both exist");
+}
+
+// --- pin releases (#789) ---------------------------------------------------
+
+/// Settle the Work a candidate minted: every Execution terminal and
+/// the issue claims released — the durable shape of finished work a
+/// released family may re-mint over.
+fn settle_work(store: &SqliteStore, work_id: &WorkId) {
+    let ids = store
+        .transact_deferred(|tx| {
+            Ok(tx
+                .executions_for_work(work_id)?
+                .into_iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+    for id in ids {
+        force_execution(store, &id, ExecutionState::Succeeded);
+    }
+    release_claims(store, work_id);
+}
+
+/// A terminal Work's pin releases: the next identical proposal is
+/// decided fresh under `base#r1` and mints new Work, while the
+/// released pin still replays its original decision verbatim.
+#[test]
+fn a_released_terminal_pin_re_mints_under_the_next_generation() {
+    let dir = tmp_root("pin-remint");
+    let proposals = vec![proposal("issue-1", "first work")];
+    let script = adapter_script(
+        &dir,
+        "sel.sh",
+        &success_template(&proposals),
+        &dir.join("req.json"),
+    );
+    let f = fixture(dir.clone(), script);
+    let base_key = admission::replay_key(&proposals[0]);
+    let selector = Origin("selector".into());
+
+    let first = run(&f, Duration::from_secs(10));
+    assert_eq!(first.candidates[0].status, IntakeCandidateStatus::Accepted);
+    assert_eq!(first.candidates[0].replay_key, base_key);
+    let work_id = first.candidates[0].work_id.clone().unwrap();
+    let command_id = first.candidates[0].command_id.clone().unwrap();
+
+    // Settle the Work — claims gone — then an identical run still
+    // only replays the pin: the exhaustion shape the release undoes.
+    settle_work(&f.store, &work_id);
+    let replay = run(&f, Duration::from_secs(10));
+    assert_eq!(replay.candidates[0].status, IntakeCandidateStatus::Replayed);
+    assert_eq!(replay.candidates[0].work_id, Some(work_id.clone()));
+
+    let release = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(base_key.clone()),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(release.record.generation, 1);
+    assert_eq!(release.record.base_key, base_key);
+    assert_eq!(release.record.released_key, base_key);
+    assert_eq!(release.record.released_command_id, command_id);
+    assert_eq!(release.record.released_work_id, Some(work_id.clone()));
+    assert_eq!(release.next_replay_key, format!("{base_key}#r1"));
+
+    // The released pin's decision survives verbatim.
+    let (_, decision) = f
+        .store
+        .transact_deferred(|tx| tx.stored_decision(&selector, &f.actor, &base_key))
+        .unwrap()
+        .expect("released pin still replays");
+    assert!(
+        matches!(
+            decision,
+            CommandDecision::Accepted {
+                command_id: ref c,
+                ..
+            } if *c == command_id
+        ),
+        "{decision:?}"
+    );
+
+    // The next identical proposal submits under `base#r1` and mints
+    // fresh — the re-mint the release recorded.
+    let second = run(&f, Duration::from_secs(10));
+    assert_eq!(second.state, IntakeRunState::Completed);
+    assert_eq!(second.candidates[0].status, IntakeCandidateStatus::Accepted);
+    assert_eq!(
+        second.candidates[0].replay_key,
+        format!("{base_key}#r1"),
+        "the candidate records the released family's effective key"
+    );
+    let reminted = second.candidates[0].work_id.clone().unwrap();
+    assert_ne!(reminted, work_id, "a released pin mints new Work");
+    assert_ne!(second.candidates[0].command_id.clone().unwrap(), command_id);
+
+    // The new generation pins in turn: settle the re-mint so the
+    // source is admissible again, and an identical run replays it.
+    settle_work(&f.store, &reminted);
+    let third = run(&f, Duration::from_secs(10));
+    assert_eq!(third.candidates[0].status, IntakeCandidateStatus::Replayed);
+    assert_eq!(third.candidates[0].work_id, Some(reminted));
+}
+
+/// Re-minting past a release walks generations: a second release
+/// moves the family to `base#r2`, each time needing the prior
+/// generation's pin to be settled first.
+#[test]
+fn a_second_release_walks_the_family_forward() {
+    let dir = tmp_root("pin-remint-2");
+    let proposals = vec![proposal("issue-1", "work")];
+    let script = adapter_script(
+        &dir,
+        "sel.sh",
+        &success_template(&proposals),
+        &dir.join("req.json"),
+    );
+    let f = fixture(dir.clone(), script);
+    let base_key = admission::replay_key(&proposals[0]);
+
+    let first = run(&f, Duration::from_secs(10));
+    let work_id = first.candidates[0].work_id.clone().unwrap();
+    settle_work(&f.store, &work_id);
+    pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(base_key.clone()),
+        NOW,
+    )
+    .unwrap();
+
+    let second = run(&f, Duration::from_secs(10));
+    let reminted = second.candidates[0].work_id.clone().unwrap();
+    settle_work(&f.store, &reminted);
+
+    // Releasing the family's live `#r1` pin names the new generation.
+    let release2 = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(format!("{base_key}#r1")),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(release2.record.generation, 2);
+    assert_eq!(release2.record.released_key, format!("{base_key}#r1"));
+    assert_eq!(release2.next_replay_key, format!("{base_key}#r2"));
+
+    let third = run(&f, Duration::from_secs(10));
+    assert_eq!(third.candidates[0].status, IntakeCandidateStatus::Accepted);
+    assert_eq!(third.candidates[0].replay_key, format!("{base_key}#r2"));
+}
+
+/// Every refusal is typed and bounded: non-proposal keys, conflict
+/// keys, unknown pins, live work, superseded pins, and Works no
+/// selector pin minted.
+#[test]
+fn release_refusals_are_typed() {
+    let dir = tmp_root("pin-refusals");
+    let proposals = vec![proposal("issue-1", "work")];
+    let script = adapter_script(
+        &dir,
+        "sel.sh",
+        &success_template(&proposals),
+        &dir.join("req.json"),
+    );
+    let f = fixture(dir.clone(), script);
+    let base_key = admission::replay_key(&proposals[0]);
+    let first = run(&f, Duration::from_secs(10));
+    let work_id = first.candidates[0].work_id.clone().unwrap();
+
+    // A key outside the proposal namespace is never a pin.
+    let err = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey("manual-key".into()),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, PinReleaseError::NotAProposalPin { .. }),
+        "{err}"
+    );
+
+    // A `#<digest>` idempotency-conflict key is not a family member.
+    let err = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(format!("{base_key}#9f8c7b")),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, PinReleaseError::NotAProposalPin { .. }),
+        "{err}"
+    );
+
+    // A proposal-shaped key no decision was saved under.
+    let err = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey("proposal/test-sel:never-existed".into()),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PinReleaseError::UnknownPin { .. }), "{err}");
+
+    // The pin is real but its Work is still live — release waits.
+    let err = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(base_key.clone()),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, PinReleaseError::WorkLive { work_id: ref w } if *w == work_id),
+        "{err}"
+    );
+
+    // A Work no selector pin minted resolves to nothing.
+    let (manual_work, _) = submit_ids(&f.store, &f.config, "manual-release", vec![]);
+    let err =
+        pin_release::release_proposal_pin(&f.store, &f.actor, PinTarget::Work(manual_work), NOW)
+            .unwrap_err();
+    assert!(
+        matches!(err, PinReleaseError::WorkNotPinned { .. }),
+        "{err}"
+    );
+
+    // Settle and release; a second release of the same pin is refused
+    // as superseded — the family moved to `base#r1`.
+    settle_work(&f.store, &work_id);
+    pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(base_key.clone()),
+        NOW,
+    )
+    .unwrap();
+    let err = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(base_key.clone()),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PinReleaseError::AlreadyReleased { ref effective_key, .. }
+                if *effective_key == format!("{base_key}#r1")
+        ),
+        "{err}"
+    );
+    // And the new generation key pins nothing yet.
+    let err = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(format!("{base_key}#r1")),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PinReleaseError::UnknownPin { .. }), "{err}");
+}
+
+/// `--work` resolves the `proposal/` key whose saved decision minted
+/// the Work — the operator never needs the replay spelling.
+#[test]
+fn release_by_work_resolves_the_selector_pin() {
+    let dir = tmp_root("pin-by-work");
+    let proposals = vec![proposal("issue-1", "work")];
+    let script = adapter_script(
+        &dir,
+        "sel.sh",
+        &success_template(&proposals),
+        &dir.join("req.json"),
+    );
+    let f = fixture(dir.clone(), script);
+    let base_key = admission::replay_key(&proposals[0]);
+
+    let first = run(&f, Duration::from_secs(10));
+    let work_id = first.candidates[0].work_id.clone().unwrap();
+    settle_work(&f.store, &work_id);
+
+    let release = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::Work(work_id.clone()),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(release.record.released_key, base_key);
+    assert_eq!(release.record.released_work_id, Some(work_id));
+    assert_eq!(release.next_replay_key, format!("{base_key}#r1"));
+}
+
+/// A rejection pin minted nothing, so no work gate applies: release
+/// succeeds and the family's next submission decides fresh under
+/// `base#r1` — replaying a fresh identical rejection, not the old row.
+#[test]
+fn a_rejection_pin_releases_without_a_work_gate() {
+    let dir = tmp_root("pin-reject");
+    let store = SqliteStore::in_memory(4).unwrap();
+    let proposals = vec![proposal("issue-1", "rejected work")];
+    let script = adapter_script(
+        &dir,
+        "sel.sh",
+        &success_template(&proposals),
+        &dir.join("req.json"),
+    );
+    let mut f = fixture(dir.clone(), script);
+    f.store = store;
+    f.config = config(false);
+    let base_key = admission::replay_key(&proposals[0]);
+    let selector = Origin("selector".into());
+
+    let first = run(&f, Duration::from_secs(10));
+    assert_eq!(first.candidates[0].status, IntakeCandidateStatus::Rejected);
+    let command_id = first.candidates[0].command_id.clone().unwrap();
+
+    let release = pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(base_key.clone()),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(release.record.released_command_id, command_id);
+    assert_eq!(release.record.released_work_id, None);
+    assert_eq!(release.next_replay_key, format!("{base_key}#r1"));
+
+    // The fresh submission under `base#r1` is decided on its own —
+    // a new rejected decision, not a replay of the released one.
+    let second = run(&f, Duration::from_secs(10));
+    assert_eq!(second.candidates[0].status, IntakeCandidateStatus::Rejected);
+    assert_ne!(second.candidates[0].command_id.clone().unwrap(), command_id);
+    assert!(
+        f.store
+            .transact_deferred(|tx| tx.stored_decision(
+                &selector,
+                &f.actor,
+                &format!("{base_key}#r1")
+            ))
+            .unwrap()
+            .is_some(),
+        "the new generation pin holds its own decision"
+    );
+}
+
+/// `release-proposal --list`'s read: every decided `proposal/` key
+/// with its decision status, work liveness, and the family's current
+/// effective key — `work_live == Some(false)` naming the re-mintable
+/// terminal pins.
+#[test]
+fn proposal_pins_lists_decided_keys_with_liveness() {
+    let dir = tmp_root("pin-list");
+    let proposals = vec![proposal("issue-1", "work")];
+    let script = adapter_script(
+        &dir,
+        "sel.sh",
+        &success_template(&proposals),
+        &dir.join("req.json"),
+    );
+    let f = fixture(dir.clone(), script);
+    let base_key = admission::replay_key(&proposals[0]);
+
+    let first = run(&f, Duration::from_secs(10));
+    let work_id = first.candidates[0].work_id.clone().unwrap();
+
+    let pins = pin_release::proposal_pins(&f.store, &f.actor, 64).unwrap();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].replay_key, base_key);
+    assert_eq!(pins[0].base_key, base_key);
+    assert_eq!(pins[0].decision, "accepted");
+    assert_eq!(pins[0].work_id, Some(work_id.clone()));
+    assert_eq!(pins[0].work_live, Some(true), "live work still runs");
+    assert_eq!(pins[0].effective_key, base_key);
+
+    // Terminal work flips the pin's liveness — the pool-exhaustion
+    // signal the list exists to surface.
+    settle_work(&f.store, &work_id);
+    let pins = pin_release::proposal_pins(&f.store, &f.actor, 64).unwrap();
+    assert_eq!(
+        pins[0].work_live,
+        Some(false),
+        "settled work is re-mintable"
+    );
+
+    pin_release::release_proposal_pin(
+        &f.store,
+        &f.actor,
+        PinTarget::ReplayKey(base_key.clone()),
+        NOW,
+    )
+    .unwrap();
+    let pins = pin_release::proposal_pins(&f.store, &f.actor, 64).unwrap();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(
+        pins[0].effective_key,
+        format!("{base_key}#r1"),
+        "the released pin shows the family moved on"
+    );
+
+    let second = run(&f, Duration::from_secs(10));
+    let reminted = second.candidates[0].work_id.clone().unwrap();
+    let pins = pin_release::proposal_pins(&f.store, &f.actor, 64).unwrap();
+    assert_eq!(pins.len(), 2, "superseded and live pins both listed");
+    assert_eq!(pins[0].replay_key, base_key);
+    assert_eq!(pins[0].effective_key, format!("{base_key}#r1"));
+    assert_eq!(pins[1].replay_key, format!("{base_key}#r1"));
+    assert_eq!(pins[1].work_id, Some(reminted));
+    assert_eq!(pins[1].effective_key, format!("{base_key}#r1"));
+
+    // Manual submits never appear — the view is proposal pins only.
+    assert!(pins.iter().all(|p| p.replay_key.starts_with("proposal/")));
+}
+
+/// A release landing while the exchange is still open is visible to
+/// the batch that follows it: the candidates record `base#r1` and
+/// mint fresh — the effective key is taken at batch time, not at
+/// preflight or launch.
+#[test]
+fn a_release_before_batch_recording_uses_the_new_generation() {
+    let dir = tmp_root("pin-mid-exchange");
+    let proposals = vec![proposal("issue-1", "work")];
+    let base_key = admission::replay_key(&proposals[0]);
+
+    let plain = adapter_script(
+        &dir,
+        "sel.sh",
+        &success_template(&proposals),
+        &dir.join("req.json"),
+    );
+    let mut f = fixture(dir.clone(), plain);
+    let first = run(&f, Duration::from_secs(10));
+    let work_id = first.candidates[0].work_id.clone().unwrap();
+    settle_work(&f.store, &work_id);
+
+    // The second run's adapter holds the exchange open; the release
+    // lands mid-run, before the batch records candidates.
+    let launched = dir.join("launched.marker");
+    let release = dir.join("release.marker");
+    let script = gated_adapter_script(&dir, &success_template(&proposals), &launched, &release);
+    f.binding = SelectorBinding {
+        adapter: "test-sel".into(),
+        selector_version: 1,
+        policy_revision: 7,
+        argv: vec!["/bin/sh".into(), script],
+    };
+
+    let report = std::thread::scope(|s| {
+        let intake = s.spawn(|| run(&f, Duration::from_secs(30)));
+        wait_for(&launched, "selector launch");
+        pin_release::release_proposal_pin(
+            &f.store,
+            &f.actor,
+            PinTarget::ReplayKey(base_key.clone()),
+            NOW,
+        )
+        .unwrap();
+        std::fs::write(&release, "").unwrap();
+        intake.join().unwrap()
+    });
+
+    assert_eq!(report.state, IntakeRunState::Completed);
+    assert_eq!(report.candidates[0].status, IntakeCandidateStatus::Accepted);
+    assert_eq!(report.candidates[0].replay_key, format!("{base_key}#r1"));
+    assert_ne!(
+        report.candidates[0].work_id.clone().unwrap(),
+        work_id,
+        "the mid-run release re-minted"
+    );
 }

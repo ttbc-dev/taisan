@@ -141,7 +141,12 @@ is right.
   (`crates/workloop-executor/src/service.rs`).
 - Identity before effect: operation records commit before dispatch, start
   intent before spawn, stop intent before signal, acknowledgement tombstone
-  before body reclaim.
+  before body reclaim. The single tombstone-less exit is the deadline
+  sweep's bounded retention on a `collected` record (#667): once
+  `collected_at` plus the retention bound has passed on the endpoint's own
+  clock it reclaims the staged bodies without fabricating a tombstone, the
+  record stays `collected`, and a late `op_acknowledge` still commits its
+  tombstone and answers `acknowledged`.
 - The staged runtime credential is written mode-0600 from creation
   (private tmp + rename), bound to `launch_config_digest`, at most 4096
   bytes, only while the record is `prepared`; the start gate refuses
