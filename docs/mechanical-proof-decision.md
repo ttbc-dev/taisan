@@ -181,8 +181,9 @@ fences.
 - Terminal finality is a store-enforced write constraint (Stage B, D-5):
   every `InsertVerificationResult` site writes through one guarded
   in-transaction helper that re-reads the recorded row. The rule: a
-  recorded terminal `Pass`/`Fail` for the same argv and produced commit
-  is never overwritten — an identical re-delivery is idempotent
+  recorded terminal `Pass`/`Fail`/`Insufficient`/`InfrastructureError`
+  (the #854 typed classes are terminal too, §8m) for the same argv and
+  produced commit is never overwritten — an identical re-delivery is idempotent
   (skipped), a non-terminal retry row against a terminal is skipped,
   and a *different* terminal for the same identity **contests the
   slot** (Stage C, §8f — superseding the Stage B `ConstraintConflict`
@@ -211,14 +212,18 @@ fences.
 ## 6. Precedence when conditions coincide
 
 `Negative(mechanical) > Positive(all-resolved) > Pending(hold) >
-nonpositive-blocking(Unproven/Unavailable/Unsupported) > Semantic
+nonpositive-blocking(Unproven/Unavailable/InfrastructureError/
+Insufficient/Unsupported) > Semantic
 (checker path)`. A mechanical `Fail` outranks a sibling's pending —
 the gate waits for no further evidence once conclusive negative
 exists. Within the checker path, `unjudged > violation > unproven >
 incomplete > positive` — unchanged. A mechanical `Fail`/`Pass` cannot
 be read both ways because terminal rows are write-protected and
 newest-seq decides; a contradicting model claim is rejected coverage,
-never a second verdict.
+never a second verdict. Among the nonpositive classes the precedence
+is the §8m order `Contested > Unavailable > InfrastructureError >
+Insufficient > Unsupported > Unproven`; the typed classes are
+repair-owed pauses, never a violation and never proof.
 
 ## 7. Test-to-contract matrix
 
@@ -377,14 +382,18 @@ settle identically in either order, as do `Unproven` and `Contested`.
 | Any unresolved requirement `Pending` | `pending` — the lane holds |
 | No pending; an unresolved `Contested` exists | `invariant_verification_conflict` repair |
 | No pending, no contested; an `Unavailable` exists | `invariant_verification_unavailable` repair |
-| No pending/contested/unavailable; an `Unsupported` exists | `invariant_verification_unsupported` repair |
+| No pending/contested/unavailable; an `InfrastructureError` exists | `invariant_verification_infrastructure_error` repair (#854) |
+| No pending/contested/unavailable/infrastructure_error; an `Insufficient` exists | `invariant_verification_insufficient` repair (#854) |
+| No pending or earlier repair-owed class; an `Unsupported` exists | `invariant_verification_unsupported` repair |
 | No pending or repair-owed class; all unresolved are `Unproven` | `invariant_unproven` terminal |
 
-**Precedence.** `Contested > Unavailable > Unsupported > Unproven` —
+**Precedence.** `Contested > Unavailable > InfrastructureError >
+Insufficient > Unsupported > Unproven` —
 recorded-evidence contradiction outranks environment/custody repair,
 which outranks a missing path; the honest-exhaustion terminal settles
 only when *nothing* unresolved is repair-owed. `Contested`,
-`Unavailable`, and `Unsupported` all settle the same
+`Unavailable`, `InfrastructureError`, `Insufficient`, and `Unsupported`
+all settle the same
 `pause_for_repair` + `OperatorDecision` shape, so precedence between
 them names only the recorded reason; the *effect* is always the
 repair path. Across items the set's `blocked` class is the
@@ -421,7 +430,7 @@ the drive and the gate, never aliased through an exit code.
 | Enforcement resolved, then: spawn failure, worktree/git failure, containment refusal, egress-relay infrastructure failure (`TAISAN-RELAY-STATUS:*`) | `Inconclusive` under `bound-marker-v1:operational:` | `Unavailable` |
 | Remote: endpoint per-command `outcome:"unavailable"` | `Inconclusive` under `bound-marker-v1:operational:` | `Unavailable` |
 | Remote: run `refused`/`lost` | marker rows (existing) | `Unavailable` after exhaustion |
-| Remote: exhausted-by-acknowledgement | row read — same as local | marker → `Unavailable`; conflict → `Contested`; real-env → `Unproven` |
+| Remote: exhausted-by-acknowledgement | row read — same as local | marker → `Unavailable`; conflict → `Contested`; real-env terminal `Insufficient`/`InfrastructureError` → their repair pauses (#854); other real-env rows → `Unproven` |
 
 The egress relay keeps its exit codes but precedes them with a typed
 `TAISAN-RELAY-STATUS:<class>` stderr line; settle readers scan the
@@ -457,7 +466,8 @@ accepts everything an older endpoint emits.
 
 ### 8f. Conflicting terminal verdicts under one binding (M11)
 
-**Invariant.** Two terminal verdicts (`Pass`/`Fail`) under one
+**Invariant.** Two terminal verdicts (`Pass`/`Fail`/`Insufficient`/
+`InfrastructureError`, #854 included, §8m) under one
 `(artifact_id, requirement, argv, produced)` binding never reconcile
 silently, and a contested slot is never usable as positive evidence —
 in either direction — while the contradiction stands.
