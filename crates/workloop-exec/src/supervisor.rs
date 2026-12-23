@@ -231,17 +231,108 @@ fn group_members_from_table(pgid: i32, table: &str) -> std::io::Result<Vec<Proce
 }
 
 /// One bounded retry layer covers both a failed `ps` read and a
-/// malformed table row: the closure is the only retried unit, so a
-/// persistent failure stays at `PS_RETRIES + 1` attempts rather than
-/// multiplying an outer retry over an inner one.
-fn group_members_reading(
-    pgid: i32,
+/// malformed table row: the read and its parse run inside the single
+/// retried closure, so a persistent failure stays at `PS_RETRIES + 1`
+/// attempts rather than multiplying an outer retry over an inner one.
+/// Callers pass a one-shot reader (`ps_output_once`), never the
+/// retrying `ps_output`, so the two layers cannot nest.
+fn reading_table<T>(
     mut read_table: impl FnMut() -> std::io::Result<String>,
-) -> std::io::Result<Vec<ProcessIdentity>> {
+    mut parse: impl FnMut(&str) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     retry_transient(|| {
         let table = read_table()?;
-        group_members_from_table(pgid, &table)
+        parse(&table)
     })
+}
+
+fn group_members_reading(
+    pgid: i32,
+    read_table: impl FnMut() -> std::io::Result<String>,
+) -> std::io::Result<Vec<ProcessIdentity>> {
+    reading_table(read_table, |table| group_members_from_table(pgid, table))
+}
+
+fn descendants_from_table(leader_pid: i32, table: &str) -> std::io::Result<Vec<ProcessIdentity>> {
+    // pid, ppid, pgid, lstart(5 fields). Collected while the leader is
+    // still alive — after it exits, orphans reparent and leave the tree.
+    let mut by_ppid: HashMap<i32, Vec<(i32, i32, String)>> = HashMap::new();
+    let mut all = HashMap::new();
+    for line in table.lines() {
+        // Numeric prefix fields, then the locale-dependent lstart
+        // string — its token count varies (e.g. ja_JP pads days
+        // <10 with a space), so it is never field-counted.
+        let Some(([pid, ppid, pgid], lstart)) =
+            parse_table_row::<3>(line).map_err(std::io::Error::other)?
+        else {
+            continue;
+        };
+        by_ppid
+            .entry(ppid)
+            .or_default()
+            .push((pid, pgid, lstart.clone()));
+        all.insert(pid, (pgid, lstart));
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![leader_pid];
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some((pgid, lstart)) = all.get(&pid) {
+            out.push(ProcessIdentity {
+                pid,
+                started_at: lstart.clone(),
+                pgid: Some(*pgid).filter(|g| *g != 0),
+            });
+        }
+        if let Some(children) = by_ppid.get(&pid) {
+            stack.extend(children.iter().map(|(c, _, _)| *c));
+        }
+    }
+    Ok(out)
+}
+
+fn command_table_rows(table: &str) -> std::io::Result<Vec<(i32, String)>> {
+    let mut rows = Vec::new();
+    for line in table.lines() {
+        let Some(([pid], actual)) = parse_table_row::<1>(line).map_err(std::io::Error::other)?
+        else {
+            continue;
+        };
+        rows.push((pid, actual));
+    }
+    Ok(rows)
+}
+
+fn same_user_pids_from_table(euid: u32, table: &str) -> std::io::Result<Vec<i32>> {
+    let mut pids = Vec::new();
+    for line in table.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(pid), Some(uid)) = (it.next(), it.next()) else {
+            return Err(std::io::Error::other(format!(
+                "incomplete process-table row: {line}"
+            )));
+        };
+        let pid: i32 = pid
+            .parse()
+            .map_err(|_| std::io::Error::other(format!("invalid process-table row: {line}")))?;
+        // `ps` prints some kernel/nobody uids as negatives on macOS
+        // (nobody is -2); a signed parse keeps those legitimate
+        // rows and they can never equal the non-negative euid, so
+        // the comparison stays fail-closed.
+        let uid: i64 = uid
+            .parse()
+            .map_err(|_| std::io::Error::other(format!("invalid process-table row: {line}")))?;
+        if uid == euid as i64 {
+            pids.push(pid);
+        }
+    }
+    Ok(pids)
 }
 
 /// One `ps`-based lstart lookup, keeping "the process is gone" separate
@@ -845,31 +936,11 @@ fn directory_occupants(
     // cannot be this supervisor's spawn and stays the documented
     // residual.
     let euid = unsafe { libc::geteuid() };
-    let table =
-        ps_output(&["-ewwo", "pid=,uid="]).map_err(|e| format!("process scan failed: {e}"))?;
-    let mut same_user_pids = Vec::new();
-    for line in table.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut it = line.split_whitespace();
-        let (Some(pid), Some(uid)) = (it.next(), it.next()) else {
-            return Err(format!("incomplete process-table row: {line}"));
-        };
-        let pid: i32 = pid
-            .parse()
-            .map_err(|_| format!("invalid process-table row: {line}"))?;
-        // `ps` prints some kernel/nobody uids as negatives on macOS
-        // (nobody is -2); a signed parse keeps those legitimate
-        // rows and they can never equal the non-negative euid, so
-        // the comparison stays fail-closed.
-        let uid: i64 = uid
-            .parse()
-            .map_err(|_| format!("invalid process-table row: {line}"))?;
-        if uid == euid as i64 {
-            same_user_pids.push(pid);
-        }
-    }
+    let same_user_pids = reading_table(
+        || ps_output_once(&["-ewwo", "pid=,uid="]),
+        |table| same_user_pids_from_table(euid, table),
+    )
+    .map_err(|e| format!("process scan failed: {e}"))?;
     // One pass maps every inspectable pid to its working directory
     // — per-pid lookups would not scale to a system-wide absence
     // proof. `lsof` is the primary mechanism and `/proc` the Linux
@@ -1034,42 +1105,13 @@ impl ProcessControlPort for PosixProcessControl {
     fn snapshot_descendants(&self, leader_pid: i32) -> Result<Vec<ProcessIdentity>, String> {
         // pid, ppid, pgid, lstart(5 fields). Collected while the leader is
         // still alive — after it exits, orphans reparent and leave the tree.
-        let table = ps_output(&["-Ao", "pid=,ppid=,pgid=,lstart="])
-            .map_err(|e| format!("descendant snapshot failed: {e}"))?;
-        let mut by_ppid: HashMap<i32, Vec<(i32, i32, String)>> = HashMap::new();
-        let mut all = HashMap::new();
-        for line in table.lines() {
-            // Numeric prefix fields, then the locale-dependent lstart
-            // string — its token count varies (e.g. ja_JP pads days
-            // <10 with a space), so it is never field-counted.
-            let Some(([pid, ppid, pgid], lstart)) = parse_table_row::<3>(line)? else {
-                continue;
-            };
-            by_ppid
-                .entry(ppid)
-                .or_default()
-                .push((pid, pgid, lstart.clone()));
-            all.insert(pid, (pgid, lstart));
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut stack = vec![leader_pid];
-        while let Some(pid) = stack.pop() {
-            if !seen.insert(pid) {
-                continue;
-            }
-            if let Some((pgid, lstart)) = all.get(&pid) {
-                out.push(ProcessIdentity {
-                    pid,
-                    started_at: lstart.clone(),
-                    pgid: Some(*pgid).filter(|g| *g != 0),
-                });
-            }
-            if let Some(children) = by_ppid.get(&pid) {
-                stack.extend(children.iter().map(|(c, _, _)| *c));
-            }
-        }
-        Ok(out)
+        // A malformed row from a vanished process rides the same single
+        // bounded retry layer as `group_members`.
+        reading_table(
+            || ps_output_once(&["-Ao", "pid=,ppid=,pgid=,lstart="]),
+            |table| descendants_from_table(leader_pid, table),
+        )
+        .map_err(|e| format!("descendant snapshot failed: {e}"))
     }
 
     fn group_members(&self, pgid: i32) -> Result<Vec<ProcessIdentity>, String> {
@@ -1092,13 +1134,15 @@ impl ProcessControlPort for PosixProcessControl {
         // to this process's children: a supervisor restart reparents an
         // orphaned writer, and only the launch signature still finds it.
         let expected = normalize_signature(command);
-        let table = ps_output(&["-ewwo", "pid=,command="])
-            .map_err(|e| format!("process scan failed: {e}"))?;
+        // Parse inside the retry layer too: one truncated row from a
+        // vanished process must be re-read, not abort the scan.
+        let rows = reading_table(
+            || ps_output_once(&["-ewwo", "pid=,command="]),
+            command_table_rows,
+        )
+        .map_err(|e| format!("process scan failed: {e}"))?;
         let mut out = Vec::new();
-        for line in table.lines() {
-            let Some(([pid], actual)) = parse_table_row::<1>(line)? else {
-                continue;
-            };
+        for (pid, actual) in rows {
             if normalize_signature(&actual) != expected {
                 continue;
             }
@@ -7801,6 +7845,123 @@ mod tests {
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].pid, 42);
         assert_eq!(members[0].pgid, Some(7));
+    }
+
+    #[test]
+    fn every_table_reader_retries_malformed_rows_in_one_bounded_layer() {
+        // snapshot_descendants: a transient truncated row is re-read, and
+        // the eventual table yields the leader's descendants.
+        let mut attempts = 0;
+        let descendants = reading_table(
+            || {
+                attempts += 1;
+                if attempts <= PS_RETRIES {
+                    Ok("not-a-pid 10 10 Sat Oct 4 06:14:00 2026".to_string())
+                } else {
+                    Ok("11 10 10 Sat Oct 4 06:14:00 2026".to_string())
+                }
+            },
+            |table| descendants_from_table(10, table),
+        )
+        .expect("a transient malformed descendant row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(descendants.len(), 1);
+        assert_eq!(descendants[0].pid, 11);
+
+        // group_members: the group table parse rides the same layer.
+        let mut attempts = 0;
+        let members = group_members_reading(7, || {
+            attempts += 1;
+            if attempts <= PS_RETRIES {
+                Ok("not-a-pid 7 Sat Oct 4 06:14:00 2026".to_string())
+            } else {
+                Ok("42 7 Sat Oct 4 06:14:00 2026".to_string())
+            }
+        })
+        .expect("a transient malformed group row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].pid, 42);
+
+        // matching_processes: the command table parse rides the same layer.
+        let mut attempts = 0;
+        let rows = reading_table(
+            || {
+                attempts += 1;
+                if attempts <= PS_RETRIES {
+                    Ok("x sleep 60".to_string())
+                } else {
+                    Ok("42 sleep 60".to_string())
+                }
+            },
+            command_table_rows,
+        )
+        .expect("a transient malformed command row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(rows, vec![(42, "sleep 60".to_string())]);
+
+        // directory_occupants: the same-user uid table parse is covered.
+        let mut attempts = 0;
+        let pids = reading_table(
+            || {
+                attempts += 1;
+                if attempts <= PS_RETRIES {
+                    Ok("42".to_string())
+                } else {
+                    Ok("42 1000".to_string())
+                }
+            },
+            |table| same_user_pids_from_table(1000, table),
+        )
+        .expect("a transient truncated uid row resolves inside the retry bound");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert_eq!(pids, vec![42]);
+
+        // Persistent malformation still fails closed after the bounded burst.
+        let mut attempts = 0;
+        let error = reading_table(
+            || {
+                attempts += 1;
+                Ok("not-a-pid 10 10 Sat Oct 4 06:14:00 2026".to_string())
+            },
+            |table| descendants_from_table(10, table),
+        )
+        .expect_err("persistent malformed rows surface, never an empty table");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert!(error.to_string().contains("invalid process-table row"));
+
+        let mut attempts = 0;
+        let error = group_members_reading(7, || {
+            attempts += 1;
+            Ok("not-a-pid 7 Sat Oct 4 06:14:00 2026".to_string())
+        })
+        .expect_err("persistent malformed group rows surface");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert!(error.to_string().contains("invalid process-table row"));
+
+        let mut attempts = 0;
+        let error = reading_table(
+            || {
+                attempts += 1;
+                Ok("x sleep 60".to_string())
+            },
+            command_table_rows,
+        )
+        .expect_err("persistent malformed command rows surface");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert!(error.to_string().contains("invalid process-table row"));
+
+        let mut attempts = 0;
+        let error = reading_table(
+            || {
+                attempts += 1;
+                Ok("42".to_string())
+            },
+            |table| same_user_pids_from_table(1000, table),
+        )
+        .expect_err("persistent truncated uid rows surface");
+        assert_eq!(attempts, PS_RETRIES + 1);
+        assert!(error.to_string().contains("incomplete process-table row"));
     }
 
     #[test]
