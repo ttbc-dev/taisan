@@ -15,12 +15,15 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
+use crate::domain::{
+    EventSequence, Execution, FindingOccurrence, Work, WorkId, canonical_json, sha256_hex,
+};
 use crate::identity::{
     ActorRole, ChangeRequestRef, CommitRevision, DiffTarget, HostCapability, RepositoryRef,
 };
 use crate::observation::{HostActionStatus, ObservationFact};
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
+use crate::text::forges_line_shape;
 use crate::work::WorkloopConfig;
 
 /// The verdict class an obligation publishes. The stored tag is the
@@ -182,9 +185,174 @@ fn publication_id(
     )
 }
 
+/// Bounds on the findings block the artifact carries (#845): at most
+/// 20 findings listed, each rendered field truncated to 200 chars, and
+/// the whole block capped at 4000 bytes.
+const MAX_LISTED_FINDINGS: usize = 20;
+const MAX_FINDING_FIELD_CHARS: usize = 200;
+const MAX_FINDINGS_BLOCK_BYTES: usize = 4000;
+
+/// Render one finding field as a single plain-text line: control and
+/// format characters (newlines, bidi/invisible controls included)
+/// collapse to spaces; `&`, `<`, `>` are entity-escaped so field text
+/// can emit neither HTML entities nor elements — `<br>` and friends
+/// cannot fabricate rendered line breaks and `<!--`/`-->` cannot spoof
+/// the artifact's own `<!-- wl-review-verdict-... -->` marker envelope;
+/// and the ASCII punctuation GFM turns into inline constructs
+/// (emphasis, code spans, links, images, strikethrough, escape
+/// sequences) is backslash-escaped so markup displays literally instead
+/// of formatting the line.
+///
+/// GitHub's autolinks and mentions match on the *rendered* text, which
+/// escapes cannot defeat — a zero-width space at each trigger point
+/// (`@`+alnum, `#`+digit, `:`+`//`, `www.`/`GH-`+digit case-insensitive)
+/// keeps the
+/// visible text while breaking the pattern, so field text can neither
+/// link to arbitrary URLs/issues nor mention-notify users through the
+/// posted comment.
+fn sanitize_finding_field(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut cleaned = String::with_capacity(value.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if forges_line_shape(ch) {
+            cleaned.push(' ');
+            continue;
+        }
+        match ch {
+            '&' => cleaned.push_str("&amp;"),
+            '<' => cleaned.push_str("&lt;"),
+            '>' => cleaned.push_str("&gt;"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '~' => {
+                cleaned.push('\\');
+                cleaned.push(ch);
+            }
+            '@' if chars.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric()) => {
+                cleaned.push('@');
+                cleaned.push('\u{200B}');
+            }
+            '#' if chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) => {
+                cleaned.push('#');
+                cleaned.push('\u{200B}');
+            }
+            '-' if cleaned
+                .get(cleaned.len().saturating_sub(2)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("gh"))
+                && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                cleaned.push('-');
+                cleaned.push('\u{200B}');
+            }
+            ':' if chars.get(i + 1) == Some(&'/') && chars.get(i + 2) == Some(&'/') => {
+                cleaned.push(':');
+                cleaned.push('\u{200B}');
+            }
+            '.' if cleaned
+                .get(cleaned.len().saturating_sub(3)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("www")) =>
+            {
+                cleaned.push('\u{200B}');
+                cleaned.push('.');
+            }
+            _ => cleaned.push(ch),
+        }
+    }
+    // Collapsed edge characters would leave stray whitespace on the
+    // line — the field contract is a single clean plain-text run.
+    cleaned.trim().to_string()
+}
+
+/// Truncate one field to the per-field char bound, keeping the
+/// ellipsis inside the bound and never splitting a UTF-8 scalar.
+fn truncate_finding_field(value: &str) -> String {
+    let sanitized = sanitize_finding_field(value.trim());
+    if sanitized.chars().count() <= MAX_FINDING_FIELD_CHARS {
+        return sanitized;
+    }
+    let mut out: String = sanitized
+        .chars()
+        .take(MAX_FINDING_FIELD_CHARS - 1)
+        .collect();
+    out.push('…');
+    out
+}
+
+/// One finding line: `- [severity] position: summary`, with explicit
+/// placeholders when a field records no renderable content.
+fn render_finding_line(finding: &FindingOccurrence) -> String {
+    // The placeholder applies to the effective field value — a field
+    // that sanitizes to nothing recorded no renderable content.
+    let field = |value: Option<&str>, placeholder: &str| {
+        value
+            .map(truncate_finding_field)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| placeholder.to_string())
+    };
+    let severity = field(finding.severity.as_deref(), "unspecified");
+    let position = field(finding.position.as_deref(), "(no position)");
+    let summary = field(finding.summary.as_deref(), "(no summary)");
+    // A zero-width space immediately inside the fixed `- [ ]` wrapper
+    // keeps the visible `[severity]` text while guaranteeing no field
+    // value — lone `x`/`X`, `x] foo`, or any other shape — can compose
+    // a GFM task-list marker with the wrapper brackets. A second ZWSP
+    // immediately after the closing `]` keeps `]` separated from the
+    // field-supplied position, so no line can parse as a GFM link
+    // reference definition (`[label]: destination`) or compose a
+    // reference link from the wrapper label.
+    format!("- [\u{200B}{severity}]\u{200B} {position}: {summary}")
+}
+
+fn omission_note(omitted: usize) -> String {
+    format!("\n… and {omitted} more finding(s) (see taisan store)")
+}
+
+/// The bounded findings block for a `findings` verdict: one line per
+/// occurrence in recorded order, deterministically truncated to the
+/// count/char/byte bounds, with an explicit note naming how many
+/// findings the body omits. `None` when there is nothing to list.
+fn findings_block(findings: &[FindingOccurrence]) -> Option<String> {
+    if findings.is_empty() {
+        return None;
+    }
+    let total = findings.len();
+    let mut block = String::from("\nfindings:");
+    let mut listed = 0usize;
+    for finding in findings.iter().take(MAX_LISTED_FINDINGS) {
+        let line = format!("\n{}", render_finding_line(finding));
+        // Reserve the note for every finding still omitted if this
+        // line lands, so the cap holds for the final block including
+        // the note line.
+        let remaining_if_listed = total - (listed + 1);
+        let note_len = if remaining_if_listed > 0 {
+            omission_note(remaining_if_listed).len()
+        } else {
+            0
+        };
+        if block.len() + line.len() + note_len > MAX_FINDINGS_BLOCK_BYTES {
+            break;
+        }
+        block.push_str(&line);
+        listed += 1;
+    }
+    let omitted = total - listed;
+    if omitted > 0 {
+        let note = omission_note(omitted);
+        // The loop's per-line reservation is the exact note length for
+        // the final listed count (remaining_if_listed == total - listed
+        // on the last accepted line), and a break on the first line
+        // leaves only the 11-byte header, so the note always fits under
+        // the current bounds. Keep the listed findings unconditionally:
+        // never discard them to make room for the note.
+        debug_assert!(block.len() + note.len() <= MAX_FINDINGS_BLOCK_BYTES);
+        block.push_str(&note);
+    }
+    Some(block)
+}
+
 /// The artifact body the vehicle posts: head SHA, verdict, and run
-/// identity per the acceptance criteria.
-fn artifact_body(publication: &ReviewPublication) -> String {
+/// identity per the acceptance criteria, plus the bounded findings
+/// block for `findings` verdicts (#845). `pass` and `inconclusive`
+/// bodies carry no findings block.
+fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
     let mut body = format!(
         "review verdict: {}\nhead: {}\nrun: {}\nwork: {}",
         publication.verdict.rendered(publication.findings_count),
@@ -194,6 +362,11 @@ fn artifact_body(publication: &ReviewPublication) -> String {
     );
     if let Some(round_id) = &publication.round_id {
         body.push_str(&format!("\nround: {round_id}"));
+    }
+    if publication.verdict == PublicationVerdict::Findings
+        && let Some(block) = findings_block(findings)
+    {
+        body.push_str(&block);
     }
     body
 }
@@ -298,6 +471,7 @@ pub(crate) fn commit_publication(
     target: &DiffTarget,
     verdict: PublicationVerdict,
     findings_count: u32,
+    findings: &[FindingOccurrence],
     run_id: &str,
     round_id: Option<&str>,
     execution: Option<&Execution>,
@@ -373,7 +547,7 @@ pub(crate) fn commit_publication(
         recorded_seq: 0,
         delivered_seq: None,
     };
-    publication.body = artifact_body(&publication);
+    publication.body = artifact_body(&publication, findings);
     upsert_publication(tx, &mut publication, 0)?;
     record_decision(tx, &publication_id, "committed", None)?;
     // #334 (docs/review-signals.md §2): the terminal verdict settling
@@ -817,5 +991,394 @@ fn service_one(
             }
             Ok(ServiceOutcome::Unchanged)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{
+        ChangeRequestId, ChangeRequestRef, CommitRevision, HostInstanceId, RepositoryId,
+        RepositoryRef,
+    };
+
+    fn occurrence(
+        severity: Option<&str>,
+        position: Option<&str>,
+        summary: Option<&str>,
+    ) -> FindingOccurrence {
+        FindingOccurrence {
+            id: "occ-1".into(),
+            round_id: "round-1".into(),
+            source_key: "f-1".into(),
+            content_digest: None,
+            severity: severity.map(str::to_string),
+            position: position.map(str::to_string),
+            thread_id: None,
+            summary: summary.map(str::to_string),
+            disposition: None,
+        }
+    }
+
+    fn publication(verdict: PublicationVerdict, findings_count: u32) -> ReviewPublication {
+        let repo = RepositoryRef::new(
+            HostInstanceId::trusted("test-host"),
+            RepositoryId::trusted("local-repo"),
+        );
+        let change = ChangeRequestRef {
+            repository: repo.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        ReviewPublication {
+            publication_id: "pub-test".into(),
+            work_id: WorkId("work-1".into()),
+            repository: repo.clone(),
+            change_request: "cr-1".into(),
+            change,
+            head: CommitRevision::new(repo, "head-1").unwrap(),
+            verdict,
+            findings_count,
+            run_id: "run-1".into(),
+            round_id: Some("round-1".into()),
+            marker: "wl-review-verdict-pub-test".into(),
+            body: String::new(),
+            action_id: None,
+            state: PublicationState::Pending,
+            attempts: 0,
+            last_failure: None,
+            recorded_seq: 0,
+            delivered_seq: None,
+        }
+    }
+
+    #[test]
+    fn findings_block_lists_multiple_severities_in_recorded_order() {
+        let p = publication(PublicationVerdict::Findings, 3);
+        let findings = vec![
+            occurrence(Some("high"), Some("src/a.rs:10"), Some("first issue")),
+            occurrence(Some("low"), None, Some("second issue")),
+            occurrence(None, Some("src/c.rs:3"), None),
+        ];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("findings: 3"));
+        let lines: Vec<&str> = body.lines().collect();
+        let start = lines.iter().position(|l| *l == "findings:").unwrap();
+        assert_eq!(
+            &lines[start + 1..],
+            &[
+                "- [\u{200B}high]\u{200B} src/a.rs:10: first issue",
+                "- [\u{200B}low]\u{200B} (no position): second issue",
+                "- [\u{200B}unspecified]\u{200B} src/c.rs:3: (no summary)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_summary_truncates_to_200_chars() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let long = "x".repeat(500);
+        let findings = vec![occurrence(Some("high"), Some("p"), Some(&long))];
+        let body = artifact_body(&p, &findings);
+        let line = body.lines().last().unwrap();
+        let summary = line.split_once(": ").unwrap().1;
+        assert_eq!(summary.chars().count(), 200);
+        assert!(summary.ends_with('…'));
+        assert!(!body.contains(&"x".repeat(201)));
+    }
+
+    #[test]
+    fn more_than_twenty_findings_lists_twenty_and_names_the_omitted_count() {
+        let p = publication(PublicationVerdict::Findings, 25);
+        let findings: Vec<_> = (0..25)
+            .map(|i| {
+                occurrence(
+                    Some("low"),
+                    Some(&format!("file:{i}")),
+                    Some(&format!("issue {i}")),
+                )
+            })
+            .collect();
+        let body = artifact_body(&p, &findings);
+        let lines: Vec<&str> = body.lines().collect();
+        let start = lines.iter().position(|l| *l == "findings:").unwrap();
+        let listed = lines[start + 1..]
+            .iter()
+            .filter(|l| l.starts_with("- "))
+            .count();
+        assert_eq!(listed, 20);
+        assert!(body.ends_with("\n… and 5 more finding(s) (see taisan store)"));
+        assert!(body.contains("- [\u{200B}low]\u{200B} file:19: issue 19"));
+        assert!(!body.contains("file:20"));
+    }
+
+    #[test]
+    fn findings_block_is_bounded_and_deterministic() {
+        let p = publication(PublicationVerdict::Findings, 20);
+        let multibyte = "あ".repeat(300);
+        let huge_severity = "S".repeat(1000);
+        let huge_position = "P".repeat(300);
+        let findings: Vec<_> = (0..20)
+            .map(|_| occurrence(Some(&huge_severity), Some(&huge_position), Some(&multibyte)))
+            .collect();
+        let body = artifact_body(&p, &findings);
+        let block = body.split_once("\nfindings:").unwrap().1;
+        assert!("\nfindings:".len() + block.len() <= MAX_FINDINGS_BLOCK_BYTES);
+        assert_eq!(body, artifact_body(&p, &findings));
+        let line = body.lines().find(|l| l.starts_with("- [")).unwrap();
+        // Every field is truncated to 200 chars including the ellipsis,
+        // and a multibyte summary is never split.
+        assert!(line.contains(&format!("{}…", "S".repeat(199))));
+        assert!(line.contains(&format!("{}…", "P".repeat(199))));
+        assert!(line.contains(&format!("{}…", "あ".repeat(199))));
+        assert!(!body.contains(&"S".repeat(201)));
+        assert!(!body.contains(&"P".repeat(201)));
+        assert!(!body.contains(&"あ".repeat(201)));
+        // The byte cap omitted findings: the note names the exact
+        // number of findings not listed.
+        let listed = body.lines().filter(|l| l.starts_with("- [")).count();
+        assert!(listed < 20, "the byte cap must omit findings here");
+        let expected_note = format!("\n… and {} more finding(s) (see taisan store)", 20 - listed);
+        assert!(body.ends_with(&expected_note), "{body}");
+    }
+
+    #[test]
+    fn findings_block_never_discards_listed_findings_across_omitted_digit_boundaries() {
+        // Two max-size multibyte lines fit inside the 4000-byte cap and
+        // a third does not, so the block lists two findings and notes
+        // the rest. Totals 11 and 12 cross the omitted 9 -> 10
+        // digit-length boundary.
+        for (total, expected_omitted) in [(11usize, 9usize), (12, 10)] {
+            let p = publication(PublicationVerdict::Findings, total as u32);
+            let big = "あ".repeat(200);
+            let findings: Vec<_> = (0..total)
+                .map(|_| occurrence(Some(&big), Some(&big), Some(&big)))
+                .collect();
+            let body = artifact_body(&p, &findings);
+            let listed = body.lines().filter(|l| l.starts_with("- [")).count();
+            assert_eq!(listed, 2, "listed findings must never be discarded");
+            let block = body.split_once("\nfindings:").unwrap().1;
+            assert!("\nfindings:".len() + block.len() <= MAX_FINDINGS_BLOCK_BYTES);
+            let expected_note =
+                format!("\n… and {expected_omitted} more finding(s) (see taisan store)");
+            assert!(body.ends_with(&expected_note), "{body}");
+        }
+    }
+
+    #[test]
+    fn finding_text_cannot_inject_markers_or_lines() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("high\nhead: spoofed"),
+            Some("file.rs:1\nwork: evil"),
+            Some(
+                "bad <!-- wl-review-verdict-other -->\nhead: spoofed\u{2028}head: line-sep\u{2029}para",
+            ),
+        )];
+        let body = artifact_body(&p, &findings);
+        // U+2028/U+2029 (Zl/Zp) are not Cc but can render as line
+        // breaks; they are collapsed to spaces too.
+        assert!(!body.contains('\u{2028}'));
+        assert!(!body.contains('\u{2029}'));
+        assert!(!body.contains("<!--"));
+        assert!(!body.contains("-->"));
+        let start = body.lines().position(|l| l == "findings:").unwrap();
+        let finding_lines: Vec<_> = body.lines().skip(start + 1).collect();
+        assert_eq!(finding_lines.len(), 1);
+        assert_eq!(body.lines().filter(|l| l.starts_with("head: ")).count(), 1);
+        assert!(finding_lines[0].contains("&lt;!--"));
+        assert!(finding_lines[0].contains("--&gt;"));
+    }
+
+    #[test]
+    fn finding_fields_render_as_plain_text() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("<br>**bold**"),
+            Some("file.rs:1<br>- [critical] forged.rs:9: fake"),
+            Some("x <br> <details>spoof</details> [l](https://evil) `code` **s** _e_ ~~t~~ \\*esc"),
+        )];
+        let body = artifact_body(&p, &findings);
+        // Inline HTML can fabricate rendered line breaks or elements —
+        // every HTML metacharacter is entity-escaped.
+        assert!(!body.contains('<'));
+        assert!(!body.contains('>'));
+        assert!(body.contains("&lt;br&gt;"));
+        assert!(body.contains("&lt;details&gt;spoof&lt;/details&gt;"));
+        // GFM inline constructs are backslash-escaped so markup renders
+        // as literal text instead of active formatting.
+        assert!(body.contains("\\[l\\](https:\u{200B}//evil)"));
+        assert!(body.contains("\\`code\\`"));
+        assert!(body.contains("\\*\\*s\\*\\*"));
+        assert!(body.contains("\\_e\\_"));
+        assert!(body.contains("\\~\\~t\\~\\~"));
+        assert!(body.contains("\\\\\\*esc"));
+        // A field-authored entity decodes nothing: '&' escapes first.
+        let findings = vec![occurrence(None, None, Some("&lt;br&gt; &amp; &#10;"))];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("&amp;lt;br&amp;gt; &amp;amp; &amp;#\u{200B}10;"));
+        // Bidi overrides and invisible format characters can reorder or
+        // hide rendered text; they collapse to spaces like Cc — the
+        // Khmer inherent vowels U+17B4/U+17B5 are Cf too (Unicode 16).
+        let findings = vec![occurrence(
+            None,
+            None,
+            Some(
+                "safe\u{202E}forged\u{202C}text\u{200B}hid\u{FEFF}den\u{00AD}kh\u{17B4}m\u{17B5}er",
+            ),
+        )];
+        let body = artifact_body(&p, &findings);
+        let start = body.lines().position(|l| l == "findings:").unwrap();
+        assert_eq!(
+            body.lines().nth(start + 1).unwrap(),
+            "- [\u{200B}unspecified]\u{200B} (no position): safe forged text hid den kh m er"
+        );
+    }
+
+    #[test]
+    fn finding_text_cannot_autolink_or_mention() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("high"),
+            Some("see https://evil.example/x and www.evil.example"),
+            Some(
+                "ping @victim and a@b.com; ref #123 GH-45 gh-89 Gh-12 x/y#67 WWW.evil.example; also 10.0.0.1 x:y",
+            ),
+        )];
+        let body = artifact_body(&p, &findings);
+        // GitHub resolves autolinks/mentions on the rendered text, so
+        // escapes are useless against them; a zero-width space at the
+        // trigger point keeps the visible text while breaking the match.
+        assert!(!body.contains("://"));
+        assert!(!body.contains("www."));
+        assert!(!body.contains("@victim"));
+        assert!(!body.contains("a@b"));
+        assert!(!body.contains("#123"));
+        assert!(!body.contains("GH-45"));
+        assert!(!body.contains("gh-89"));
+        assert!(!body.contains("Gh-12"));
+        assert!(!body.contains("WWW."));
+        assert!(!body.contains("#67"));
+        assert!(body.contains("https:\u{200B}//evil.example/x"));
+        assert!(body.contains("www\u{200B}.evil.example"));
+        assert!(body.contains("@\u{200B}victim"));
+        assert!(body.contains("a@\u{200B}b.com"));
+        assert!(body.contains("#\u{200B}123"));
+        assert!(body.contains("GH-\u{200B}45"));
+        assert!(body.contains("gh-\u{200B}89"));
+        assert!(body.contains("Gh-\u{200B}12"));
+        assert!(body.contains("WWW\u{200B}.evil.example"));
+        assert!(body.contains("x/y#\u{200B}67"));
+        // Non-trigger uses stay literal: no ZWSP inserted where no
+        // autolink/mention pattern can form.
+        assert!(body.contains("10.0.0.1 x:y"));
+    }
+
+    #[test]
+    fn fields_that_sanitize_to_empty_fall_back_to_placeholders() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        // Fields holding only control/format characters carry no
+        // renderable content, so the documented placeholders apply.
+        let findings = vec![occurrence(
+            Some("\u{202E}\u{200B}"),
+            Some("\u{0007}"),
+            Some("\u{FEFF}\u{00AD}"),
+        )];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("- [\u{200B}unspecified]\u{200B} (no position): (no summary)"));
+        assert!(!body.contains("- [] "));
+        assert!(!body.contains(": \n") && !body.ends_with(": "));
+    }
+
+    #[test]
+    fn an_x_severity_does_not_form_a_task_list_item() {
+        let p = publication(PublicationVerdict::Findings, 2);
+        let findings = vec![
+            occurrence(Some("x"), Some("a.rs:1"), Some("lower severity")),
+            occurrence(Some("X"), Some("b.rs:2"), Some("upper severity")),
+        ];
+        let body = artifact_body(&p, &findings);
+        // A zero-width space immediately inside the fixed `- [ ]`
+        // wrapper keeps the visible `[x]`/`[X]` while breaking the
+        // GFM task-list marker for every severity shape.
+        assert!(!body.contains("[x]"));
+        assert!(!body.contains("[X]"));
+        assert!(!body.contains("[ ]"));
+        assert!(body.contains("- [\u{200B}x]\u{200B} a.rs:1: lower severity"));
+        assert!(body.contains("- [\u{200B}X]\u{200B} b.rs:2: upper severity"));
+
+        // Wrapper-composed shapes (`x] foo`, `x]`, `x] `) cannot form a
+        // task-list marker either: the wrapper ZWSP sits before any
+        // field-supplied bracket, and field brackets stay escaped.
+        for severity in ["x] foo", "x]", "x] ", "X] foo"] {
+            let p = publication(PublicationVerdict::Findings, 1);
+            let findings = vec![occurrence(Some(severity), Some("a.rs:1"), Some("s"))];
+            let body = artifact_body(&p, &findings);
+            assert!(!body.contains("[x]"), "{body}");
+            assert!(!body.contains("[X]"), "{body}");
+            assert!(!body.contains("[ ]"), "{body}");
+        }
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(Some("x] foo"), Some("a.rs:1"), Some("s"))];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("- [\u{200B}x\\] foo]\u{200B} a.rs:1: s"));
+    }
+
+    #[test]
+    fn a_colon_leading_position_cannot_form_a_link_reference_definition() {
+        let unescaped = |body: &str, needle: &str| {
+            body.match_indices(needle)
+                .any(|(i, _)| !body[..i].ends_with('\\'))
+        };
+        let p = publication(PublicationVerdict::Findings, 2);
+        let findings = vec![
+            occurrence(Some("high"), Some(": evil.example"), None),
+            occurrence(Some("high"), Some("a.rs:1"), Some("real finding")),
+        ];
+        let body = artifact_body(&p, &findings);
+        // No wrapper close bracket is adjacent to a colon (with or
+        // without whitespace), so no finding line can parse as a GFM
+        // link reference definition `[label]: destination "title"` and
+        // the wrapper label can never resolve as a reference link.
+        assert!(!unescaped(&body, "]:"), "{body}");
+        assert!(!unescaped(&body, "] :"), "{body}");
+        assert!(
+            body.contains("- [\u{200B}high]\u{200B} : evil.example: (no summary)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("- [\u{200B}high]\u{200B} a.rs:1: real finding"),
+            "{body}"
+        );
+
+        // A field bracket stays backslash-escaped, so even a literal
+        // `\]:` in the source cannot form a definition — only an
+        // unescaped `]` adjacent to `:` would be syntax.
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(Some("high"), Some("end]"), Some("x]: y"))];
+        let body = artifact_body(&p, &findings);
+        assert!(
+            body.contains("- [\u{200B}high]\u{200B} end\\]: x\\]: y"),
+            "{body}"
+        );
+        assert!(!unescaped(&body, "]:"), "{body}");
+        assert!(!unescaped(&body, "] :"), "{body}");
+    }
+
+    #[test]
+    fn pass_and_inconclusive_bodies_are_unchanged() {
+        let pass = publication(PublicationVerdict::Pass, 0);
+        let expected_pass = "review verdict: pass (no findings)\nhead: test-host/local-repo@head-1\nrun: run-1\nwork: work-1\nround: round-1";
+        assert_eq!(artifact_body(&pass, &[]), expected_pass);
+        // Even if findings were handed in, a pass verdict carries no block.
+        assert_eq!(
+            artifact_body(&pass, &[occurrence(Some("high"), Some("p"), Some("s"))]),
+            expected_pass
+        );
+        let inconclusive = publication(PublicationVerdict::Inconclusive, 0);
+        assert_eq!(
+            artifact_body(&inconclusive, &[]),
+            "review verdict: inconclusive\nhead: test-host/local-repo@head-1\nrun: run-1\nwork: work-1\nround: round-1"
+        );
     }
 }
