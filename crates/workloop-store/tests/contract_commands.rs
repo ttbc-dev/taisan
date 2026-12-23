@@ -6410,6 +6410,204 @@ fn fail_stop_settles_and_retires_an_unattemptable_pending_intent() {
         "the failed settle releases the Work's issue claims"
     );
 }
+
+/// #864 fixture: a submitted Work (no request minted) with one
+/// writerless `stopping` Execution holding its slot, both reservations
+/// and one issue claim.
+fn writerless_stopping_fixture(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(store, &config(), &submit(key), NOW).unwrap());
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    let mut effects = vec![Effect::ClaimSlot {
+        execution_id: e1.clone(),
+    }];
+    for resource in workloop_core::work::work_resources(&work) {
+        effects.push(Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: resource.key(),
+                resource,
+                holder: ReservationHolder::Execution {
+                    execution_id: e1.clone(),
+                },
+                expires_at_unix_seconds: None,
+            },
+        });
+    }
+    effects.push(Effect::InsertIssueClaims {
+        work_id: work_id.clone(),
+        issues: vec![issue(864)],
+    });
+    let mut parked = read_execution(store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    effects.push(Effect::UpdateExecution {
+        execution: parked,
+        expected_state: from,
+    });
+    apply_effects(store, &effects);
+    (work_id, e1)
+}
+
+/// #864: the sweep is the level-triggered owner of the writerless stop:
+/// a `stopping` Execution with no request or Invocation row settles
+/// `failed` under its recorded stop_cause, releases its slot,
+/// reservations and claim, and a following sweep finds no stopping row.
+#[test]
+fn writerless_stopping_execution_settles_on_sweep_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) = writerless_stopping_fixture(&store, "wl864");
+    assert!(
+        store
+            .transact(|tx| tx.requests_for_execution(&e1))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&e1))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    assert_eq!(store.transact(|tx| tx.reservations()).unwrap().len(), 2);
+    assert!(
+        store
+            .transact(|tx| tx.issue_claim(&issue(864)))
+            .unwrap()
+            .is_some()
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.terminal_failures, 1, "{report:?}");
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        e.outcome.as_ref().and_then(|o| o.code.as_deref()),
+        Some("automatic_time_exhausted")
+    );
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+    assert!(store.transact(|tx| tx.reservations()).unwrap().is_empty());
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue(864))).unwrap(),
+        None
+    );
+
+    let next = sweep(&store, &config(), NOW + 1).unwrap();
+    assert_eq!(
+        next.examined, 0,
+        "the terminal row is no longer listed: {next:?}"
+    );
+    assert_eq!(next.terminal_failures, 0);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Failed);
+    assert!(store.transact(|tx| tx.slot_holders()).unwrap().is_empty());
+}
+
+/// #864/INV-003: the writerless settle still defers on a blocking outbox
+/// obligation — an `unknown` host action keeps a zero-row stopping
+/// Execution in `stopping` with its slot, reservations and claim held.
+#[test]
+fn writerless_stopping_settles_defer_on_blocking_outbox_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = writerless_stopping_fixture(&store, "wl864out");
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-wl864-unknown".into(),
+                work_id,
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: "work/wl864".into(),
+                    produced: rev("produced-wl864"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Unknown {
+                    reason: "transport lost".into(),
+                },
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Stopping);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+    assert_eq!(store.transact(|tx| tx.reservations()).unwrap().len(), 2);
+    assert!(
+        store
+            .transact(|tx| tx.issue_claim(&issue(864)))
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// #864 guard: an Invocation row — even with no request row — is a
+/// writer record, so the writerless sweep settle must skip it and keep
+/// the stopping Execution and its slot held.
+#[test]
+fn stopping_with_unresolved_writer_is_not_settled_by_sweep_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("wl864inv"), NOW).unwrap(),
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::ClaimSlot {
+                execution_id: e1.clone(),
+            })
+        })
+        .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: recorded_invocation(&e1, "inv-wl864"),
+        }],
+    );
+    let mut parked = read_execution(&store, &e1);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: parked,
+            expected_state: from,
+        }],
+    );
+    assert!(
+        store
+            .transact(|tx| tx.requests_for_execution(&e1))
+            .unwrap()
+            .is_empty(),
+        "the fixture has no request row"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&e1))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(report.terminal_failures, 0, "{report:?}");
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Stopping);
+    assert_eq!(store.transact(|tx| tx.slot_holders()).unwrap().len(), 1);
+}
+
 /// #816: a `fail` stop intent recorded without a cause — a row
 /// predating `stop_cause`, or a `stopping` record that never named one
 /// — still settles `failed`, but the terminal code keeps `stopped`,

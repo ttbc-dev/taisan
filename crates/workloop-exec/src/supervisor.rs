@@ -6696,6 +6696,19 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         },
                         now_unix_seconds,
                     )?;
+                } else {
+                    // #864: no request row survived to carry a settle
+                    // fact. With no Invocation row either, no writer
+                    // ever existed — the empty writer set is the proof,
+                    // settled through the same writer-gone seam
+                    // directly. The helper re-checks both empty sets
+                    // inside its transaction (the sweep does too).
+                    workloop_core::work::settle_writerless_stop(
+                        store,
+                        &self.config,
+                        &execution.id,
+                        now_unix_seconds,
+                    )?;
                 }
                 continue;
             }
