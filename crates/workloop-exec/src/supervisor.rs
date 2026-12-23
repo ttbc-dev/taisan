@@ -82,12 +82,48 @@ enum Clearance {
 /// signal so a reused pid is never signaled.
 pub struct PosixProcessControl;
 
+/// A process-table read is effect-free but can lose a transient race
+/// with the OS (`fork`/`exec` pressure, a process leaving mid-table):
+/// retry a bounded number of times before declaring the read
+/// unverifiable. A persistent failure still surfaces as `Unknown`
+/// (never stop proof), so the fail-closed liveness contract is
+/// unchanged while one transient `ps` fault cannot park a healthy
+/// writer `uncertain`.
+const PS_READ_ATTEMPTS: usize = 3;
+const PS_READ_RETRY_DELAY: Duration = Duration::from_millis(5);
+
 pub(crate) fn ps_output(args: &[&str]) -> std::io::Result<String> {
     // The row/lstart parsers below are written for the C locale's ctime
     // format; a localized `ps` renders different field text (e.g. a CJK
     // weekday), which must not read back as an incomplete table row.
-    let out = Command::new("ps").args(args).env("LC_ALL", "C").output()?;
-    checked_ps_output(out, args.contains(&"-p"))
+    let allows_absence = args.contains(&"-p");
+    retry_ps_read(
+        || {
+            let out = Command::new("ps").args(args).env("LC_ALL", "C").output()?;
+            checked_ps_output(out, allows_absence)
+        },
+        PS_READ_ATTEMPTS,
+        PS_READ_RETRY_DELAY,
+    )
+}
+
+fn retry_ps_read<T>(
+    mut read: impl FnMut() -> std::io::Result<T>,
+    attempts: usize,
+    delay: Duration,
+) -> std::io::Result<T> {
+    let attempts = attempts.max(1);
+    let mut last = None;
+    for attempt in 0..attempts {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(error) => last = Some(error),
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(delay);
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("ps read attempted zero times")))
 }
 
 fn checked_ps_output(out: Output, allows_absence: bool) -> std::io::Result<String> {
@@ -221,6 +257,85 @@ fn stat_of(pid: i32) -> Option<String> {
         None
     } else {
         Some(s.to_string())
+    }
+}
+
+/// Classify one recorded process identity from the two process-table
+/// reads. The lstart read verifies the pid still names the recorded
+/// start; the stat read then proves alive/zombie/gone. A pid that
+/// disappears between those two reads (the normal exit race for an
+/// unrelated process, or a transiently unreadable stat) must be
+/// re-verified before reporting `Unknown`: when the second lstart read
+/// shows the pid is absent or names a different start, the recorded
+/// process is stopped; only a still-matching pid whose state stays
+/// unreadable remains `Unknown`.
+fn inspect_process<L, S, E>(
+    identity: &ProcessIdentity,
+    mut lstart_of: L,
+    mut stat_of: S,
+    mut peek_exit_status: E,
+) -> ProcessEvidence
+where
+    L: FnMut(i32) -> LstartLookup,
+    S: FnMut(i32) -> Option<String>,
+    E: FnMut(i32) -> Option<i32>,
+{
+    let lstart = match lstart_of(identity.pid) {
+        // The pid is gone from the process table. If this identity
+        // is still our unreaped child the table read raced its exit;
+        // `waitid(WNOWAIT)` either proves the status non-destructively
+        // or reports nothing — it can never invent one.
+        LstartLookup::Absent => {
+            return ProcessEvidence::Stopped {
+                identity: identity.clone(),
+                exit_code: peek_exit_status(identity.pid),
+            };
+        }
+        // The lookup itself failed: an incomplete process-table read
+        // is never stop proof — the port contract requires Unknown.
+        LstartLookup::Failed(reason) => return ProcessEvidence::Unknown { reason },
+        LstartLookup::Present(lstart) => lstart,
+    };
+    if normalize_lstart(&lstart) != normalize_lstart(&identity.started_at) {
+        // Reused pid: the recorded process is gone. Its status is
+        // never peeked — the pid may now name a different child of
+        // this supervisor, whose exit must not be attributed here.
+        return ProcessEvidence::Stopped {
+            identity: identity.clone(),
+            exit_code: None,
+        };
+    }
+    match stat_of(identity.pid) {
+        None => match lstart_of(identity.pid) {
+            // The pid left the table between the two reads, or was
+            // replaced before the stat read: the recorded process is
+            // gone, not an unverifiable live writer.
+            LstartLookup::Absent => ProcessEvidence::Stopped {
+                identity: identity.clone(),
+                exit_code: peek_exit_status(identity.pid),
+            },
+            LstartLookup::Present(now)
+                if normalize_lstart(&now) != normalize_lstart(&identity.started_at) =>
+            {
+                ProcessEvidence::Stopped {
+                    identity: identity.clone(),
+                    exit_code: None,
+                }
+            }
+            LstartLookup::Failed(reason) => ProcessEvidence::Unknown { reason },
+            LstartLookup::Present(_) => ProcessEvidence::Unknown {
+                reason: format!("pid {} present at lstart but stat unread", identity.pid),
+            },
+        },
+        // A zombie still carries the recorded start time, so the
+        // non-destructive peek reports this exact process's exit.
+        Some(stat) if stat.contains('Z') => ProcessEvidence::Stopped {
+            identity: identity.clone(),
+            exit_code: peek_exit_status(identity.pid),
+        },
+        Some(_) => ProcessEvidence::Alive {
+            identity: identity.clone(),
+        },
     }
 }
 
@@ -1093,45 +1208,7 @@ impl ProcessControlPort for PosixProcessControl {
     }
 
     fn inspect(&self, identity: &ProcessIdentity) -> ProcessEvidence {
-        let lstart = match lstart_of(identity.pid) {
-            // The pid is gone from the process table. If this identity
-            // is still our unreaped child the table read raced its exit;
-            // `waitid(WNOWAIT)` either proves the status non-destructively
-            // or reports nothing — it can never invent one.
-            LstartLookup::Absent => {
-                return ProcessEvidence::Stopped {
-                    identity: identity.clone(),
-                    exit_code: peek_exit_status(identity.pid),
-                };
-            }
-            // The lookup itself failed: an incomplete process-table read
-            // is never stop proof — the port contract requires Unknown.
-            LstartLookup::Failed(reason) => return ProcessEvidence::Unknown { reason },
-            LstartLookup::Present(lstart) => lstart,
-        };
-        if normalize_lstart(&lstart) != normalize_lstart(&identity.started_at) {
-            // Reused pid: the recorded process is gone. Its status is
-            // never peeked — the pid may now name a different child of
-            // this supervisor, whose exit must not be attributed here.
-            return ProcessEvidence::Stopped {
-                identity: identity.clone(),
-                exit_code: None,
-            };
-        }
-        match stat_of(identity.pid) {
-            None => ProcessEvidence::Unknown {
-                reason: format!("pid {} present at lstart but stat unread", identity.pid),
-            },
-            // A zombie still carries the recorded start time, so the
-            // non-destructive peek reports this exact process's exit.
-            Some(stat) if stat.contains('Z') => ProcessEvidence::Stopped {
-                identity: identity.clone(),
-                exit_code: peek_exit_status(identity.pid),
-            },
-            Some(_) => ProcessEvidence::Alive {
-                identity: identity.clone(),
-            },
-        }
+        inspect_process(identity, lstart_of, stat_of, peek_exit_status)
     }
 
     fn signal_verified(&self, identity: &ProcessIdentity, signal: i32) -> SignalOutcome {
@@ -8803,6 +8880,141 @@ mod tests {
             .unwrap()
             .expect("signalling without an intent is the bug this test guards");
         assert!(intent.identities.contains(&straggler));
+    }
+
+    #[test]
+    fn ps_read_retries_a_transient_fault_and_bounds_persistent_failures() {
+        let mut calls = 0;
+        let value = retry_ps_read(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(std::io::Error::other("transient process-table fault"))
+                } else {
+                    Ok("recovered")
+                }
+            },
+            3,
+            Duration::ZERO,
+        )
+        .expect("the third bounded attempt succeeds");
+        assert_eq!(value, "recovered");
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let error = retry_ps_read::<()>(
+            || {
+                calls += 1;
+                Err(std::io::Error::other("persistent process-table fault"))
+            },
+            3,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("persistent"));
+        assert_eq!(
+            calls, 3,
+            "a persistent failure is still reported after the bound"
+        );
+    }
+
+    #[test]
+    fn inspect_rechecks_a_pid_lost_between_lstart_and_stat() {
+        let identity = ProcessIdentity {
+            pid: 4242,
+            started_at: "Sat Oct 4 06:14:00 2026".into(),
+            pgid: Some(4242),
+        };
+        // A pid that leaves the table between the two reads is stopped
+        // (its unreaped status is still peeked), never an unverifiable
+        // Unknown that would park a healthy writer uncertain.
+        let mut lstart_calls = 0;
+        let stopped = inspect_process(
+            &identity,
+            |_| {
+                lstart_calls += 1;
+                if lstart_calls == 1 {
+                    LstartLookup::Present("Sat Oct  4 06:14:00 2026".into())
+                } else {
+                    LstartLookup::Absent
+                }
+            },
+            |_| None,
+            |_| Some(0),
+        );
+        assert_eq!(
+            stopped,
+            ProcessEvidence::Stopped {
+                identity: identity.clone(),
+                exit_code: Some(0),
+            }
+        );
+        assert_eq!(lstart_calls, 2);
+
+        // A second read naming a different start time proves pid reuse:
+        // stopped without peeking a status that could belong to another
+        // process.
+        let mut lstart_calls = 0;
+        let reused = inspect_process(
+            &identity,
+            |_| {
+                lstart_calls += 1;
+                LstartLookup::Present(if lstart_calls == 1 {
+                    "Sat Oct  4 06:14:00 2026".into()
+                } else {
+                    "Sat Oct  4 06:15:00 2026".into()
+                })
+            },
+            |_| None,
+            |_| panic!("a reused pid's exit status must not be attributed"),
+        );
+        assert_eq!(
+            reused,
+            ProcessEvidence::Stopped {
+                identity: identity.clone(),
+                exit_code: None,
+            }
+        );
+
+        // The pid still carries the recorded start but its state stays
+        // unreadable: this remains Unknown rather than inventing a stop.
+        let unknown = inspect_process(
+            &identity,
+            |_| LstartLookup::Present("Sat Oct  4 06:14:00 2026".into()),
+            |_| None,
+            |_| Some(0),
+        );
+        assert!(
+            matches!(unknown, ProcessEvidence::Unknown { .. }),
+            "a still-matching pid with no readable state is Unknown: {unknown:?}"
+        );
+
+        // Ordinary readable states keep their classification.
+        let alive = inspect_process(
+            &identity,
+            |_| LstartLookup::Present("Sat Oct  4 06:14:00 2026".into()),
+            |_| Some("S".into()),
+            |_| Some(0),
+        );
+        assert_eq!(
+            alive,
+            ProcessEvidence::Alive {
+                identity: identity.clone(),
+            }
+        );
+        let zombie = inspect_process(
+            &identity,
+            |_| LstartLookup::Present("Sat Oct  4 06:14:00 2026".into()),
+            |_| Some("Z+".into()),
+            |_| Some(7),
+        );
+        assert_eq!(
+            zombie,
+            ProcessEvidence::Stopped {
+                identity,
+                exit_code: Some(7),
+            }
+        );
     }
 
     #[test]
