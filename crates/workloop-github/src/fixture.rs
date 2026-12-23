@@ -2659,8 +2659,24 @@ impl FixtureGithub {
                     .unwrap_or((i64::MIN, 0));
             }
         }
-        tasks.sort_by_key(|task| (task.position, task.kind));
-        let ordered = tasks;
+        let (mut live_tasks, mut dead_tasks): (Vec<FixturePollTask>, Vec<FixturePollTask>) =
+            tasks.into_iter().partition(|task| task.live);
+        live_tasks.sort_by_key(|task| (task.position, task.kind));
+        dead_tasks.sort_by_key(|task| (task.position, task.kind));
+        let mut live_iter = live_tasks.into_iter();
+        let mut dead_iter = dead_tasks.into_iter();
+        let mut ordered: Vec<FixturePollTask> = Vec::new();
+        loop {
+            match (live_iter.next(), dead_iter.next()) {
+                (Some(live), Some(dead)) => {
+                    ordered.push(live);
+                    ordered.push(dead);
+                }
+                (Some(live), None) => ordered.push(live),
+                (None, Some(dead)) => ordered.push(dead),
+                (None, None) => break,
+            }
+        }
         let mut merge_state = FixtureMergeState {
             scanned_targets: BTreeMap::new(),
             merge_scans: 0,

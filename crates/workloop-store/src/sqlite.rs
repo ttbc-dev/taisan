@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `40` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `39`
+//! `PRAGMA user_version` is the format gate: `41` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `40`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -1136,12 +1136,15 @@ impl SqliteStore {
                     .iter()
                     .filter(|t| !V39_ADDED_TABLES.contains(t) && !V40_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
-            } else {
+            } else if version < 40 {
                 // A v39 file lacks only v40's signal ledger.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| !V40_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
+            } else {
+                // A v40 file holds every table — v41 adds columns only.
+                EXPECTED_TABLES.iter().all(|t| present.contains(*t))
             };
             if !required_complete {
                 return Err(StoreError::UnsupportedFormat {
@@ -1164,6 +1167,7 @@ impl SqliteStore {
             // work_usage.last_dispatch_unix_seconds,
             // finding_occurrences.disposition,
             // work_usage.source_refresh_services,
+            // work_usage.change_poll_services, work_usage.poll_enqueues,
             // executions.stop_cause, and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each

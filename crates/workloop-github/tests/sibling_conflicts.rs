@@ -2862,3 +2862,88 @@ fn a_merge_detected_but_deferred_scan_stamps_its_cursor_and_rotates() {
         "the stamped merged pair rotated behind instead of re-reading"
     );
 }
+
+/// #852/#794: terminal-Work merge maintenance with older service cursors
+/// must not starve a newly bound live Work's head poll. The live lane
+/// interleaves first, so a one-slot window still reaches the live head
+/// instead of spending the window on the older dead backlog.
+#[test]
+fn older_dead_merge_targets_do_not_starve_a_live_head_poll() {
+    let store = SqliteStore::in_memory(16).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "main", "main-base");
+    let dead = unmerged_works(&store, &config, &mut api, "older-dead", 2);
+    let mut adapter = GitHubAdapter::new(api);
+    // Pass 1 services the dead backlog, leaving older service cursors.
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+    let dead_positions: Vec<_> = dead
+        .iter()
+        .map(|work| merge_check_positions(&store, work))
+        .collect();
+    assert!(dead_positions.iter().all(|positions| !positions.is_empty()));
+
+    // A live Work appears later with a newer head.
+    let key = "older-dead-live";
+    let work = submit(&store, &config, key);
+    let branch = format!("work/{key}");
+    let head = "older-dead-live-head";
+    let moved = "older-dead-live-moved";
+    adapter.client_mut().seed_branch(&repo(), &branch, head);
+    let pull = adapter
+        .client_mut()
+        .open_pull(&repo(), &branch, "main", key, "")
+        .unwrap();
+    let change = change(&pull.id);
+    record_change(&store, &work, &change);
+    ingest_head(&store, &config, &work, &change, head);
+    adapter.client_mut().set_pull_head(&repo(), &pull.id, moved);
+
+    // One-slot window: the live head poll leads and consumes the slot;
+    // the older dead backlog defers behind it.
+    let mut calls = 0i64;
+    let report = adapter
+        .refresh_sources(
+            &store,
+            &config,
+            &mut || {
+                calls += 1;
+                NOW + 10 + calls
+            },
+            Some(NOW + 13),
+            None,
+        )
+        .unwrap();
+    let heads: Vec<String> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&work)?
+                .iter()
+                .filter_map(|o| match &o.fact {
+                    ObservationFact::ChangeHead { head, .. } => Some(head.object.clone()),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+    assert!(
+        heads.iter().any(|observed| observed == moved),
+        "the live head was polled ahead of older dead maintenance: {heads:?}, report={report:?}"
+    );
+    for (index, work) in dead.iter().enumerate() {
+        assert_eq!(
+            merge_check_positions(&store, work),
+            dead_positions[index],
+            "dead target {index} was deferred behind the live lane"
+        );
+    }
+    assert!(
+        report
+            .deferred
+            .iter()
+            .any(|key| key.starts_with("merge-check:")),
+        "the dead merge-check remainder is deferred: {report:?}"
+    );
+}

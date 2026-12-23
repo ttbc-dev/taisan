@@ -1573,3 +1573,16 @@ fn fair_refresh_rotates_mixed_issue_change_and_merge_targets() {
         "the change poll ingested the moved head"
     );
 }
+
+/// #852: the ChangePoll service envelope carries a change reference and
+/// exposes it through the same `change()` slot mapping as its
+/// `change_poll` kind tag.
+#[test]
+fn a_change_poll_fact_exposes_its_change_reference() {
+    let change = change_ref("cr-change-poll");
+    let fact = ObservationFact::ChangePoll {
+        change: change.clone(),
+    };
+    assert_eq!(fact.kind_tag(), "change_poll");
+    assert_eq!(fact.change(), Some(&change));
+}

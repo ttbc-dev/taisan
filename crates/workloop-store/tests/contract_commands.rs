@@ -20416,3 +20416,33 @@ fn a_v40_store_gains_the_fair_refresh_cursors_preserving_rows() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// #852: a v40-stamped file missing its v40 review_signals tables is
+/// incomplete/foreign, not a legitimate earlier release — open refuses
+/// it instead of silently repairing the tables during migration.
+#[test]
+fn a_v40_store_missing_its_tables_is_refused() {
+    let root = temp_root("v40-missing-tables");
+    let db = root.join("store.db");
+    drop(SqliteStore::open(&db, 1).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE review_signal_decisions;
+             DROP TABLE review_signals;
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    match SqliteStore::open(&db, 1) {
+        Err(StoreError::UnsupportedFormat { detail }) => {
+            assert!(
+                detail.contains("recognized schema"),
+                "the refusal names the incomplete schema: {detail}"
+            );
+        }
+        Err(e) => panic!("expected UnsupportedFormat, got {e:?}"),
+        Ok(_) => panic!("expected UnsupportedFormat, got an open store"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

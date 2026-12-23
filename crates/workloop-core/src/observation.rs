@@ -489,8 +489,8 @@ impl ObservationFact {
 
     /// The change-request identity the fact carries at whichever
     /// recorded slot the serialized form exposes: `$.change`
-    /// (`change_head`, `check`, `merge_check`, `change_merged`,
-    /// `change_closed`), `$.target.change` (`mergeability`, `review`,
+    /// (`change_head`, `check`, `merge_check`, `change_poll`,
+    /// `change_merged`, `change_closed`), `$.target.change` (`mergeability`, `review`,
     /// `assessment`), or `$.subject.change` (a `host_read` of a
     /// change-scoped subject). Facts with no change slot return `None`.
     /// The store's change-scoped read keys on this identity's
@@ -503,6 +503,7 @@ impl ObservationFact {
             Self::ChangeHead { change, .. }
             | Self::Check { change, .. }
             | Self::MergeCheck { change, .. }
+            | Self::ChangePoll { change }
             | Self::ChangeMerged { change, .. }
             | Self::ChangeClosed { change } => Some(change),
             Self::Mergeability { target, .. }

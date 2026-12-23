@@ -2041,13 +2041,30 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 }
             }
         }
-        // One durable least-recently-serviced order across every
-        // polled kind and liveness class (#852): a deferred target's
-        // older cursor reaches the front on a later pass, and a newly
-        // added target joins at its durable arrival position instead of
-        // jumping ahead of serviced targets forever.
-        tasks.sort_by_key(|task| (task.position, task.kind));
-        let ordered = tasks;
+        // Within each liveness class, order every polled kind by the
+        // same durable least-recently-serviced key (#852); the live
+        // lane leads and the two lanes interleave so a terminal-Work
+        // backlog can never push a live target past the pass bound,
+        // while dead maintenance still advances instead of starving
+        // (#794).
+        let (mut live_tasks, mut dead_tasks): (Vec<PollTask>, Vec<PollTask>) =
+            tasks.into_iter().partition(|task| task.live);
+        live_tasks.sort_by_key(|task| (task.position, task.kind));
+        dead_tasks.sort_by_key(|task| (task.position, task.kind));
+        let mut live_iter = live_tasks.into_iter();
+        let mut dead_iter = dead_tasks.into_iter();
+        let mut ordered: Vec<PollTask> = Vec::new();
+        loop {
+            match (live_iter.next(), dead_iter.next()) {
+                (Some(live), Some(dead)) => {
+                    ordered.push(live);
+                    ordered.push(dead);
+                }
+                (Some(live), None) => ordered.push(live),
+                (None, Some(dead)) => ordered.push(dead),
+                (None, None) => break,
+            }
+        }
         let mut merge_state = MergeRecheckState {
             scanned_targets: HashMap::new(),
             merge_scans: 0,
