@@ -2219,6 +2219,38 @@ fn a_live_wal_store_is_classified_from_its_committed_frames() {
     let _ = std::fs::remove_dir_all(&setup.dir);
 }
 
+/// #862 FIND-005: the worker runtime `--version` preflight probe uses
+/// the shared shim probe budget, so a shim/runtime cold start just over
+/// the old 5 s preflight command bound still observes the version.
+#[cfg(unix)]
+#[test]
+fn version_preflight_covers_a_slow_shim_over_the_old_five_second_bound() {
+    use std::os::unix::fs::PermissionsExt;
+    let setup = clean_setup("runtime-slow-version", 1_763_000_000);
+    let script = setup.dir.join("slow-version.sh");
+    let tmp = setup.dir.join("slow-version.sh.tmp");
+    // Write-then-rename avoids ETXTBSY on Linux when executing a fresh script.
+    std::fs::write(&tmp, "#!/bin/sh\nsleep 5.2\necho 9.9.9\n").unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, &script).unwrap();
+    let mut text = std::fs::read_to_string(&setup.config).unwrap();
+    text.push_str(&format!(
+        "\n[worker]\nargv = [\"{}\"]\nruntime_version = \">=9.0.0\"\nisolation_profile = \"fixture-worker-v0.1\"\n",
+        script.display()
+    ));
+    std::fs::write(&setup.config, &text).unwrap();
+    let report = {
+        let mut options = CheckOptions::new(&setup.state);
+        options.env_lookup = &env_present;
+        check(&setup.config, &mut options)
+    };
+    assert!(
+        report.success,
+        "a >5 s worker shim version probe passes inside the shared bound: {report:?}"
+    );
+    let _ = std::fs::remove_dir_all(&setup.dir);
+}
+
 /// Stage (5): a `--version` command that prints a satisfying version
 /// but exits non-zero cannot satisfy the pin — the failed probe is
 /// `runtime.version_unknown`, never a pass.

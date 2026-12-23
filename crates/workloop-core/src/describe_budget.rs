@@ -42,10 +42,16 @@ pub const DESCRIBE_PROBE_ATTEMPTS: usize = 3;
 /// bounded-retry shape (named count, named delay).
 pub const DESCRIBE_PROBE_RETRY_DELAY_MILLIS: u64 = 200;
 
+/// Scheduling slack for the bounded retry attempts — timer overshoot
+/// and per-attempt overhead so the exact outer-bound accounting is not
+/// tripped by a few milliseconds of drift.
+pub const DESCRIBE_RETRY_SCHEDULING_SLACK_MILLIS: u64 = 500;
+
 /// The retry budget reserved inside the outer bound: the pauses between
-/// the bounded attempts.
-pub const DESCRIBE_RETRY_BUDGET_MILLIS: u64 =
-    (DESCRIBE_PROBE_ATTEMPTS as u64 - 1) * DESCRIBE_PROBE_RETRY_DELAY_MILLIS;
+/// the bounded attempts plus the scheduling slack.
+pub const DESCRIBE_RETRY_BUDGET_MILLIS: u64 = (DESCRIBE_PROBE_ATTEMPTS as u64 - 1)
+    * DESCRIBE_PROBE_RETRY_DELAY_MILLIS
+    + DESCRIBE_RETRY_SCHEDULING_SLACK_MILLIS;
 
 /// Grace between SIGTERM and SIGKILL on a shim's child process group —
 /// the same grace the shims apply to any child (`procutil` `KILL_GRACE`
@@ -106,6 +112,12 @@ pub const DESCRIBE_TEARDOWN_BUDGET: Duration =
 pub const DESCRIBE_ATTEMPT_WORST_BOUND: Duration =
     Duration::from_millis(DESCRIBE_ATTEMPT_WORST_BOUND_MILLIS);
 
+/// Minimum remaining outer budget (after the retry delay) required to
+/// start another describe attempt: a full worst-case shim attempt plus
+/// the endpoint-side overhead margin.
+pub const DESCRIBE_RETRY_MIN_REMAINING: Duration =
+    Duration::from_millis(DESCRIBE_ATTEMPT_WORST_BOUND_MILLIS + DESCRIBE_OUTER_MARGIN_MILLIS);
+
 /// The endpoint's outer `describe` probe bound.
 pub const DESCRIBE_PROBE_TIMEOUT: Duration = Duration::from_millis(DESCRIBE_PROBE_TIMEOUT_MILLIS);
 
@@ -130,6 +142,7 @@ mod tests {
         assert_eq!(
             DESCRIBE_RETRY_BUDGET,
             DESCRIBE_PROBE_RETRY_DELAY * (DESCRIBE_PROBE_ATTEMPTS as u32 - 1)
+                + Duration::from_millis(DESCRIBE_RETRY_SCHEDULING_SLACK_MILLIS)
         );
         // The old 5 s outer bound was smaller than the inner budget;
         // the single source keeps both on the same side of that line.

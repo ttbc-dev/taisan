@@ -20,8 +20,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use workloop_core::describe_budget::{
-    DESCRIBE_ATTEMPT_WORST_BOUND, DESCRIBE_PROBE_ATTEMPTS, DESCRIBE_PROBE_RETRY_DELAY,
-    DESCRIBE_PROBE_TIMEOUT,
+    DESCRIBE_PROBE_ATTEMPTS, DESCRIBE_PROBE_RETRY_DELAY, DESCRIBE_PROBE_TIMEOUT,
+    DESCRIBE_RETRY_MIN_REMAINING,
 };
 use workloop_core::domain::{WorkerAdapterBinding, canonical_json, sha256_hex};
 use workloop_core::identity::AdapterId;
@@ -202,12 +202,12 @@ const DESCRIBE_STDERR_DETAIL_BYTES: usize = 200;
 /// question with whatever budget is left, never a replenished one
 /// (the v0.3 contract's "no bound is replenished by a retry"). A
 /// retry only starts while the remainder after the retry delay still
-/// covers a full worst-case shim attempt (`DESCRIBE_ATTEMPT_WORST_BOUND`
-/// — inner sub-probe budget plus bounded teardown), so a fresh shim is
-/// never launched with more inner budget than the endpoint will let it
-/// report and then killed as an opaque whole-describe timeout (#862
-/// FIND-004); a slow failing attempt exhausts as its own specific
-/// failure. An attempt that elapsed the bound leaves nothing for a
+/// covers a full worst-case shim attempt plus the endpoint-side spawn
+/// margin (`DESCRIBE_RETRY_MIN_REMAINING` = inner sub-probe budget +
+/// bounded teardown + margin), so a fresh shim is never launched with
+/// more inner budget than the endpoint will let it report and then
+/// killed as an opaque whole-describe timeout (#862 FIND-004/FIND-006);
+/// a slow failing attempt exhausts as its own specific failure. An attempt that elapsed the bound leaves nothing for a
 /// retry to spend, so aggregate probe runtime stays `timeout` — plus
 /// at most the port's one bounded post-signal reap
 /// (`PROBE_BOUND_REAP_GRACE`, the `Bounded` arm's teardown) — and a
@@ -257,7 +257,7 @@ fn run_probe_argv(
         // budget the endpoint then kills opaque (#862 FIND-004).
         let remaining = deadline.saturating_duration_since(Instant::now());
         let retry_fits = remaining > DESCRIBE_PROBE_RETRY_DELAY
-            && remaining - DESCRIBE_PROBE_RETRY_DELAY >= DESCRIBE_ATTEMPT_WORST_BOUND;
+            && remaining - DESCRIBE_PROBE_RETRY_DELAY >= DESCRIBE_RETRY_MIN_REMAINING;
         if attempt >= DESCRIBE_PROBE_ATTEMPTS || !retry_fits {
             return Err(describe_attempts_exhausted(&failures));
         }
@@ -1127,6 +1127,32 @@ mod tests {
             "the slow failure stays inside the outer bound: {:?}",
             started.elapsed()
         );
+    }
+
+    /// #862 FIND-006: the retry guard must reserve the endpoint-side
+    /// spawn margin too — remaining budget that covers only the shim's
+    /// worst attempt (without the margin) could still let the endpoint
+    /// kill the retry as an opaque timeout.
+    #[test]
+    fn retry_requires_a_full_attempt_budget_including_spawn_margin() {
+        let port = Sequenced::new(vec![exited_failure(1, "cold start"), exited_decl()]);
+        let timeout =
+            DESCRIBE_PROBE_RETRY_DELAY + DESCRIBE_RETRY_MIN_REMAINING - Duration::from_millis(100);
+        let why = observe_worker_declaration_within(
+            &port,
+            &["worker".into()],
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+            timeout,
+        )
+        .expect_err("remaining budget short of the margin must not retry");
+        assert_eq!(
+            port.calls.get(),
+            1,
+            "a retry without the full attempt + margin budget must not start"
+        );
+        assert!(why.contains("describe exited non-zero (exit 1)"), "{why}");
+        assert!(!why.contains("did not answer within"), "{why}");
     }
 
     /// #580: a probe that does not answer on the first attempt is
