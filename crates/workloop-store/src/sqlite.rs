@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `40` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `39`
+//! `PRAGMA user_version` is the format gate: `41` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `40`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -154,9 +154,12 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// (`docs/review-publication.md`, #312). `40` adds the
 /// `review_signals` head-signal ledger and the
 /// `review_signal_decisions` append-only log
-/// (`docs/review-signals.md`, #334).
+/// (`docs/review-signals.md`, #334). `41` adds
+/// `work_usage.change_poll_services` and `work_usage.poll_enqueues`,
+/// the bounded per-pair change-poll service cursor and never-serviced
+/// arrival positions the source-refresh scheduler reads (#852).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 40;
+pub(crate) const FORMAT_VERSION: i64 = 41;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -1133,12 +1136,15 @@ impl SqliteStore {
                     .iter()
                     .filter(|t| !V39_ADDED_TABLES.contains(t) && !V40_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
-            } else {
+            } else if version < 40 {
                 // A v39 file lacks only v40's signal ledger.
                 EXPECTED_TABLES
                     .iter()
                     .filter(|t| !V40_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
+            } else {
+                // A v40 file holds every table — v41 adds columns only.
+                EXPECTED_TABLES.iter().all(|t| present.contains(*t))
             };
             if !required_complete {
                 return Err(StoreError::UnsupportedFormat {
@@ -1161,6 +1167,7 @@ impl SqliteStore {
             // work_usage.last_dispatch_unix_seconds,
             // finding_occurrences.disposition,
             // work_usage.source_refresh_services,
+            // work_usage.change_poll_services, work_usage.poll_enqueues,
             // executions.stop_cause, and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
@@ -1397,6 +1404,30 @@ impl SqliteStore {
                 .map_err(internal)?;
             if !has_source_refresh_services {
                 tx.execute_batch("ALTER TABLE work_usage ADD COLUMN source_refresh_services TEXT")
+                    .map_err(internal)?;
+            }
+            let has_change_poll_services: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='change_poll_services')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_change_poll_services {
+                tx.execute_batch("ALTER TABLE work_usage ADD COLUMN change_poll_services TEXT")
+                    .map_err(internal)?;
+            }
+            let has_poll_enqueues: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='poll_enqueues')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_poll_enqueues {
+                tx.execute_batch("ALTER TABLE work_usage ADD COLUMN poll_enqueues TEXT")
                     .map_err(internal)?;
             }
             // v37 → v38: the typed cause recorded with a `fail` stop
@@ -3458,6 +3489,18 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
+        // Same NULL decode: a pair on a migrated row sorts
+        // least-recently-serviced until its first poll lands (#852).
+        change_poll_services: row
+            .get::<_, Option<String>>(12)?
+            .map(|s| de_row(&s))
+            .transpose()?
+            .unwrap_or_default(),
+        poll_enqueues: row
+            .get::<_, Option<String>>(13)?
+            .map(|s| de_row(&s))
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 
@@ -3466,7 +3509,7 @@ const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used,
     first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
     last_progress_unix_seconds, \
     human_wait_seconds_total, last_progress_basis, merge_check_services, \
-    source_refresh_services";
+    source_refresh_services, change_poll_services, poll_enqueues";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
     tx.exec(
@@ -5564,6 +5607,30 @@ impl TxView for Tx<'_> {
         Ok(())
     }
 
+    fn write_change_poll_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[ChangePollService],
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "UPDATE work_usage SET change_poll_services=?2 WHERE work_id=?1",
+            params![work_id.0, json(&services.to_vec())?],
+        )?;
+        Ok(())
+    }
+
+    fn write_poll_enqueues(
+        &mut self,
+        work_id: &WorkId,
+        enqueues: &[PollEnqueue],
+    ) -> Result<(), StoreError> {
+        self.exec(
+            "UPDATE work_usage SET poll_enqueues=?2 WHERE work_id=?1",
+            params![work_id.0, json(&enqueues.to_vec())?],
+        )?;
+        Ok(())
+    }
+
     fn write_review_repository_service(
         &mut self,
         repository: &RepositoryRef,
@@ -5692,8 +5759,9 @@ impl TxView for Tx<'_> {
                      first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
                      last_progress_unix_seconds, \
                      human_wait_seconds_total, last_progress_basis, \
-                     merge_check_services, source_refresh_services) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                     merge_check_services, source_refresh_services, \
+                     change_poll_services, poll_enqueues) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
@@ -5707,6 +5775,8 @@ impl TxView for Tx<'_> {
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
+                        json(&usage.change_poll_services)?,
+                        json(&usage.poll_enqueues)?,
                     ],
                 )?;
             }
@@ -6985,7 +7055,8 @@ impl TxView for Tx<'_> {
                      last_dispatch_unix_seconds=?7, \
                      last_progress_unix_seconds=?8, \
                      human_wait_seconds_total=?9, last_progress_basis=?10, \
-                     merge_check_services=?11, source_refresh_services=?12 \
+                     merge_check_services=?11, source_refresh_services=?12, \
+                     change_poll_services=?13, poll_enqueues=?14 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -7000,6 +7071,8 @@ impl TxView for Tx<'_> {
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
+                        json(&usage.change_poll_services)?,
+                        json(&usage.poll_enqueues)?,
                     ],
                 )?;
             }
