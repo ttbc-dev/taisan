@@ -290,15 +290,15 @@ fn render_finding_line(finding: &FindingOccurrence) -> String {
     let severity = field(finding.severity.as_deref(), "unspecified");
     let position = field(finding.position.as_deref(), "(no position)");
     let summary = field(finding.summary.as_deref(), "(no summary)");
-    // A lone `x`/`X` severity inside the fixed `- [ ]` wrapper would
-    // render as a GFM task-list checkbox and hide the literal field;
-    // a zero-width space inside the brackets keeps the visible text
-    // while breaking the marker.
-    let severity = match severity.as_str() {
-        "x" | "X" => format!("{severity}\u{200B}"),
-        _ => severity,
-    };
-    format!("- [{severity}] {position}: {summary}")
+    // A zero-width space immediately inside the fixed `- [ ]` wrapper
+    // keeps the visible `[severity]` text while guaranteeing no field
+    // value — lone `x`/`X`, `x] foo`, or any other shape — can compose
+    // a GFM task-list marker with the wrapper brackets. A second ZWSP
+    // immediately after the closing `]` keeps `]` separated from the
+    // field-supplied position, so no line can parse as a GFM link
+    // reference definition (`[label]: destination`) or compose a
+    // reference link from the wrapper label.
+    format!("- [\u{200B}{severity}]\u{200B} {position}: {summary}")
 }
 
 fn omission_note(omitted: usize) -> String {
@@ -1067,9 +1067,9 @@ mod tests {
         assert_eq!(
             &lines[start + 1..],
             &[
-                "- [high] src/a.rs:10: first issue",
-                "- [low] (no position): second issue",
-                "- [unspecified] src/c.rs:3: (no summary)",
+                "- [\u{200B}high]\u{200B} src/a.rs:10: first issue",
+                "- [\u{200B}low]\u{200B} (no position): second issue",
+                "- [\u{200B}unspecified]\u{200B} src/c.rs:3: (no summary)",
             ]
         );
     }
@@ -1108,7 +1108,7 @@ mod tests {
             .count();
         assert_eq!(listed, 20);
         assert!(body.ends_with("\n… and 5 more finding(s) (see taisan store)"));
-        assert!(body.contains("- [low] file:19: issue 19"));
+        assert!(body.contains("- [\u{200B}low]\u{200B} file:19: issue 19"));
         assert!(!body.contains("file:20"));
     }
 
@@ -1231,7 +1231,7 @@ mod tests {
         let start = body.lines().position(|l| l == "findings:").unwrap();
         assert_eq!(
             body.lines().nth(start + 1).unwrap(),
-            "- [unspecified] (no position): safe forged text hid den kh m er"
+            "- [\u{200B}unspecified]\u{200B} (no position): safe forged text hid den kh m er"
         );
     }
 
@@ -1285,7 +1285,7 @@ mod tests {
             Some("\u{FEFF}\u{00AD}"),
         )];
         let body = artifact_body(&p, &findings);
-        assert!(body.contains("- [unspecified] (no position): (no summary)"));
+        assert!(body.contains("- [\u{200B}unspecified]\u{200B} (no position): (no summary)"));
         assert!(!body.contains("- [] "));
         assert!(!body.contains(": \n") && !body.ends_with(": "));
     }
@@ -1298,25 +1298,71 @@ mod tests {
             occurrence(Some("X"), Some("b.rs:2"), Some("upper severity")),
         ];
         let body = artifact_body(&p, &findings);
-        // `- [x] ` renders as a GFM task-list checkbox and hides the
-        // literal severity; a zero-width space inside the brackets
-        // keeps the visible `[x]` while breaking the marker.
-        assert!(!body.contains("- [x] "));
-        assert!(!body.contains("- [X] "));
-        assert!(body.contains("- [x\u{200B}] a.rs:1: lower severity"));
-        assert!(body.contains("- [X\u{200B}] b.rs:2: upper severity"));
-
-        // A `]` in the field escapes, so `x] foo` renders as literal
-        // `[x] foo]` text — no literal `[x]`/`[X]`/`[ ]` marker can
-        // survive in the source either (the task-list scanner matches
-        // the raw line before escape resolution).
-        let p = publication(PublicationVerdict::Findings, 1);
-        let findings = vec![occurrence(Some("x] foo"), Some("a.rs:1"), Some("s"))];
-        let body = artifact_body(&p, &findings);
+        // A zero-width space immediately inside the fixed `- [ ]`
+        // wrapper keeps the visible `[x]`/`[X]` while breaking the
+        // GFM task-list marker for every severity shape.
         assert!(!body.contains("[x]"));
         assert!(!body.contains("[X]"));
         assert!(!body.contains("[ ]"));
-        assert!(body.contains("- [x\\] foo] a.rs:1: s"));
+        assert!(body.contains("- [\u{200B}x]\u{200B} a.rs:1: lower severity"));
+        assert!(body.contains("- [\u{200B}X]\u{200B} b.rs:2: upper severity"));
+
+        // Wrapper-composed shapes (`x] foo`, `x]`, `x] `) cannot form a
+        // task-list marker either: the wrapper ZWSP sits before any
+        // field-supplied bracket, and field brackets stay escaped.
+        for severity in ["x] foo", "x]", "x] ", "X] foo"] {
+            let p = publication(PublicationVerdict::Findings, 1);
+            let findings = vec![occurrence(Some(severity), Some("a.rs:1"), Some("s"))];
+            let body = artifact_body(&p, &findings);
+            assert!(!body.contains("[x]"), "{body}");
+            assert!(!body.contains("[X]"), "{body}");
+            assert!(!body.contains("[ ]"), "{body}");
+        }
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(Some("x] foo"), Some("a.rs:1"), Some("s"))];
+        let body = artifact_body(&p, &findings);
+        assert!(body.contains("- [\u{200B}x\\] foo]\u{200B} a.rs:1: s"));
+    }
+
+    #[test]
+    fn a_colon_leading_position_cannot_form_a_link_reference_definition() {
+        let unescaped = |body: &str, needle: &str| {
+            body.match_indices(needle)
+                .any(|(i, _)| !body[..i].ends_with('\\'))
+        };
+        let p = publication(PublicationVerdict::Findings, 2);
+        let findings = vec![
+            occurrence(Some("high"), Some(": evil.example"), None),
+            occurrence(Some("high"), Some("a.rs:1"), Some("real finding")),
+        ];
+        let body = artifact_body(&p, &findings);
+        // No wrapper close bracket is adjacent to a colon (with or
+        // without whitespace), so no finding line can parse as a GFM
+        // link reference definition `[label]: destination "title"` and
+        // the wrapper label can never resolve as a reference link.
+        assert!(!unescaped(&body, "]:"), "{body}");
+        assert!(!unescaped(&body, "] :"), "{body}");
+        assert!(
+            body.contains("- [\u{200B}high]\u{200B} : evil.example: (no summary)"),
+            "{body}"
+        );
+        assert!(
+            body.contains("- [\u{200B}high]\u{200B} a.rs:1: real finding"),
+            "{body}"
+        );
+
+        // A field bracket stays backslash-escaped, so even a literal
+        // `\]:` in the source cannot form a definition — only an
+        // unescaped `]` adjacent to `:` would be syntax.
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(Some("high"), Some("end]"), Some("x]: y"))];
+        let body = artifact_body(&p, &findings);
+        assert!(
+            body.contains("- [\u{200B}high]\u{200B} end\\]: x\\]: y"),
+            "{body}"
+        );
+        assert!(!unescaped(&body, "]:"), "{body}");
+        assert!(!unescaped(&body, "] :"), "{body}");
     }
 
     #[test]

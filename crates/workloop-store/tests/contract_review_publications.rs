@@ -487,8 +487,14 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     assert_eq!(row.verdict, PublicationVerdict::Findings);
     assert_eq!(row.findings_count, 3);
     assert!(row.body.contains("findings: 3"));
-    assert!(row.body.contains("- [high] crates/a.rs:12: first finding"));
-    assert!(row.body.contains("- [low] (no position): forged"));
+    assert!(
+        row.body
+            .contains("- [\u{200B}high]\u{200B} crates/a.rs:12: first finding")
+    );
+    assert!(
+        row.body
+            .contains("- [\u{200B}low]\u{200B} (no position): forged")
+    );
     // Finding text is plain text: no comment delimiter from it can
     // spoof the artifact's own marker envelope, and no raw HTML
     // metacharacter can render an element or line break in the posted
@@ -531,10 +537,26 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     // space inside the brackets keeps the visible text while breaking
     // the marker. Fields that sanitize to nothing fall back to the
     // documented placeholders instead of rendering blank.
-    assert!(!row.body.contains("- [x] "), "{}", row.body);
+    assert!(!row.body.contains("[x]"), "{}", row.body);
+    assert!(!row.body.contains("[X]"), "{}", row.body);
+    assert!(!row.body.contains("[ ]"), "{}", row.body);
     assert!(
         row.body
-            .contains("- [x\u{200B}] (no position): (no summary)"),
+            .contains("- [\u{200B}x]\u{200B} (no position): (no summary)"),
+        "{}",
+        row.body
+    );
+    assert!(
+        !row.body
+            .match_indices("]:")
+            .any(|(i, _)| !row.body[..i].ends_with('\\')),
+        "{}",
+        row.body
+    );
+    assert!(
+        !row.body
+            .match_indices("] :")
+            .any(|(i, _)| !row.body[..i].ends_with('\\')),
         "{}",
         row.body
     );

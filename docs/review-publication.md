@@ -115,10 +115,12 @@ verdict the body also carries a **bounded findings block** (#845):
   case-insensitively) — keeping the visible text while
   breaking the pattern, so field text can neither link to arbitrary
   URLs or issues nor mention-notify users through the posted comment.
-  A lone `x`/`X` severity inside the fixed `- [ ]` wrapper would render
-  as a GFM task-list checkbox and hide the literal field, so a
-  zero-width space is inserted inside the brackets for that value as
-  well. Each field falls back to its placeholder
+  The fixed `- [ ]` wrapper carries a zero-width space immediately
+  after both its opening `[` and its closing `]`, so no severity value
+  — a lone `x`/`X`, `x] foo`, or any other shape — can compose a GFM
+  task-list checkbox, and no position value — including one beginning
+  with `:` — can compose a GFM link reference definition or reference
+  link with the wrapper brackets. Each field falls back to its placeholder
   (`unspecified` / `(no position)` / `(no summary)`) when it carries no
   renderable content after sanitization — a field containing only
   control or format characters does not render blank.
