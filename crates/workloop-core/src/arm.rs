@@ -1645,7 +1645,7 @@ fn head_covered(
 /// or a `next_role = Review` still carried by a live Execution with no
 /// newer round for this head.
 pub(crate) fn armed_review_outstanding(
-    tx: &mut dyn TxView,
+    tx: &dyn ReadView,
     arm: &ReviewArm,
     head: &CommitRevision,
 ) -> Result<bool, StoreError> {

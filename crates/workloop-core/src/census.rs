@@ -37,8 +37,8 @@
 use serde::Serialize;
 
 use crate::domain::{
-    EventSequence, Execution, ExecutionId, ExecutionState, FindingOccurrence, InvocationRole,
-    ReviewRound, RoundJudgment, WaitingReason, Work, WorkId,
+    EventSequence, Execution, ExecutionId, ExecutionState, FindingOccurrence, ReviewRound,
+    RoundJudgment, WaitingReason, Work, WorkId,
 };
 use crate::identity::{
     ChangeRequestRef, CommitRevision, HostInstanceId, RepositoryRef, SourceGate,
@@ -456,11 +456,12 @@ fn classify_ownership(
 
 /// Whether any review arm for the Work or its bound change still holds
 /// a live dispatch vehicle: an open ledger row, or an `armed` row whose
-/// request/vehicle has not terminated. Terminal `armed` rows bound to
-/// older executions cover nothing and are the #860 wedge's signature;
-/// a resolved request whose vehicle carries no `next_role = Review`
-/// continuation covers nothing either (the #860 review's false-negative
-/// case — mirroring `armed_review_outstanding`).
+/// review is still outstanding. The `armed` question is delegated to
+/// `armed_review_outstanding` — the same predicate coverage uses — so
+/// the census never suppresses the #860 wedge on a looser notion of
+/// liveness than coverage's (terminal/missing vehicle, orphaned
+/// consumed request, or a resolved arm with no `next_role = Review`
+/// continuation).
 fn live_arm_present(
     tx: &dyn ReadView,
     work_id: &WorkId,
@@ -472,16 +473,6 @@ fn live_arm_present(
             arms.push(arm);
         }
     }
-    let round_supersedes_arm = |arm: &crate::arm::ReviewArm| -> Result<bool, StoreError> {
-        let head = arm.resolved_head.as_ref().unwrap_or(&arm.event_head);
-        let (Some(work_id), Some(armed_seq)) = (&arm.bound_work_id, arm.armed_seq) else {
-            return Ok(false);
-        };
-        Ok(tx
-            .rounds_for_work(work_id)?
-            .iter()
-            .any(|round| round.target.head == *head && round.seq > armed_seq))
-    };
     for arm in &arms {
         if arm.state.is_open() {
             return Ok(true);
@@ -489,52 +480,9 @@ fn live_arm_present(
         if arm.state != crate::arm::ArmState::Armed {
             continue;
         }
-        match &arm.armed_request_id {
-            Some(request_id) => {
-                if tx
-                    .pending_requests()?
-                    .iter()
-                    .any(|r| &r.request_id == request_id)
-                {
-                    return Ok(true);
-                }
-                if tx
-                    .invocation_for_request(request_id)?
-                    .is_some_and(|i| i.state.is_unresolved_writer())
-                {
-                    return Ok(true);
-                }
-                // The request resolved: the arm owns the head only while
-                // the vehicle carries a live Review continuation — a
-                // resolved refusal/round with no `next_role = Review`
-                // covers nothing. A still-waiting Execution without that
-                // marker must not hide the #860 wedge.
-                let continuation = match &arm.armed_execution_id {
-                    Some(execution_id) => tx.execution(execution_id)?.is_some_and(|e| {
-                        !e.state.is_terminal() && e.next_role == Some(InvocationRole::Review)
-                    }),
-                    None => false,
-                };
-                if !continuation || round_supersedes_arm(arm)? {
-                    continue;
-                }
-                return Ok(true);
-            }
-            None => {
-                let Some(execution_id) = &arm.armed_execution_id else {
-                    continue;
-                };
-                let Some(execution) = tx.execution(execution_id)? else {
-                    continue;
-                };
-                if execution.state.is_terminal()
-                    || execution.next_role != Some(InvocationRole::Review)
-                    || round_supersedes_arm(arm)?
-                {
-                    continue;
-                }
-                return Ok(true);
-            }
+        let head = arm.resolved_head.as_ref().unwrap_or(&arm.event_head);
+        if crate::arm::armed_review_outstanding(tx, arm, head)? {
+            return Ok(true);
         }
     }
     Ok(false)
