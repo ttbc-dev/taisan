@@ -984,6 +984,48 @@ fn a_namespaced_branch_with_a_foreign_suffix_adopts_instead_of_proof_pending() {
     }
 }
 
+/// #470 (shadow review round 10, arm.rs `work_id_shape`): the store
+/// mints `w-<n>` from an i64 counter starting at 1 — canonical
+/// positive decimal, no leading zeros, bounded by the counter range.
+/// `w-0`, leading-zero spellings, and digit strings beyond the i64
+/// counter are never minted, so a branch carrying one copies the
+/// namespace without naming a Work: positively unowned, adoption
+/// path — never a `binding_unresolvable` proof-pending deferral.
+#[test]
+fn a_namespaced_branch_with_a_non_minted_work_id_adopts_instead_of_proof_pending() {
+    for suffix in [
+        "w-0",
+        "w-00",
+        "w-01",
+        "w-0000000000000000000001",
+        "w-99999999999999999999",
+    ] {
+        let store = store();
+        let mut req = request(Some(&own_work_branch(&store, suffix)), "aaa");
+        req.base = Some(rev("base-0"));
+        req.target_revision = Some(rev("main-tip"));
+
+        let outcome = arm_review(&store, &config(), &req, NOW).unwrap();
+        assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+        service(&store, NOW + DEBOUNCE as i64);
+
+        let arm = arms_for_change(&store).into_iter().last().unwrap();
+        assert_eq!(
+            arm.state,
+            ArmState::Armed,
+            "a namespace-copied branch with non-minted work id {suffix:?} is \
+             adopted, not deferred: {arm:?}"
+        );
+        assert!(
+            decisions(&store, &arm.arm_id)
+                .iter()
+                .all(|d| d.reason.as_deref() != Some("binding_unresolvable")),
+            "a non-minted work id {suffix:?} must never record a lane \
+             proof-pending deferral"
+        );
+    }
+}
+
 // --- #599: adopt re-binds change_bindings to the live Work ----------------
 
 /// A 40-hex object spelling — `adopt` pins exact commit objects, so

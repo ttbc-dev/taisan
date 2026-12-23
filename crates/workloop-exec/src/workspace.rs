@@ -1014,7 +1014,21 @@ fn gates(
             }
             None => false,
         };
-        if !held {
+        // The #470 migration shape: the mint moved off the legacy
+        // claim this Execution still holds (a dead push burned the
+        // legacy ref), and the publish chain retargets the claim in
+        // the transaction that records the republish intent — the
+        // still-held legacy claim covers the launch, because the ref
+        // actually written is covered at write time (#470).
+        let covered = held
+            || workloop_core::work::legacy_hold_covers(
+                &*tx,
+                &work,
+                &execution.id,
+                &res,
+                now_unix_seconds,
+            )?;
+        if !covered {
             return Err(PreparationError::ReservationConflict {
                 detail: format!("{} is not held by this execution", res.key()),
             });

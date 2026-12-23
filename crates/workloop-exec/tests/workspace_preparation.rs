@@ -2409,6 +2409,134 @@ fn preparation_honors_the_held_publish_ref_reservation() {
     assert_eq!(prepared.path, ws_path(&root, &w));
 }
 
+/// #470 (shadow review round 10, work.rs `mint_publish_branch` vs
+/// the preparation gate): a pre-namespace in-flight Execution whose
+/// only push history is dead holds the legacy `work/<work-id>` claim
+/// — the dead push burned that ref, so the mint derives the
+/// namespaced `work/<install-id>/<work-id>` key. The saved request's
+/// preparation must accept the still-held legacy claim as covering:
+/// the publish chain retargets the claim in the transaction that
+/// records the republish intent, so the ref actually written is
+/// covered at write time. Demanding the namespaced key at launch
+/// would bounce the upgraded in-flight Execution into an
+/// operator-repair pause no pre-publish seam could repair.
+#[test]
+fn preparation_accepts_the_namespaced_ref_under_a_still_held_legacy_claim() {
+    let root = tmp_root("burned-ref");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _n) = git_source(&root);
+    let (w, e, rid, _r) = coding_fixture(&store, "p-burn", &base, coding_task(vec![]));
+    let (sup, _layout) = supervisor(&root);
+
+    // Prior history: the pre-namespace publish failed on the legacy
+    // ref — dead history that burns it — and the Execution's claim
+    // covers only the legacy `work/<work-id>` ref it was admitted
+    // with, not the namespaced derivation the mint now targets.
+    let install = store.transact(|tx| tx.store_id()).unwrap();
+    let namespaced = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}/{}", install.as_str(), w.0),
+    };
+    let legacy = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}", w.0),
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-dead-push".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: HostActorRef {
+                        host: host(),
+                        actor: HostActorId::trusted("pub-agent"),
+                    },
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: CommitRevision::new(repo(), "produced-legacy").unwrap(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "stale_head".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })?;
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![namespaced.key()],
+                holder: ReservationHolder::Execution {
+                    execution_id: e.clone(),
+                },
+            })?;
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: legacy.key(),
+                    resource: legacy.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            })
+        })
+        .unwrap();
+
+    // The still-held legacy claim covers the moved namespaced demand.
+    let prepared = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap();
+    assert_eq!(prepared.path, ws_path(&root, &w));
+
+    // The leniency is scoped to the legacy claim this Execution
+    // actually holds: once it is gone, the gate refuses again.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![legacy.key()],
+                holder: ReservationHolder::Execution {
+                    execution_id: e.clone(),
+                },
+            })
+        })
+        .unwrap();
+    let err = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert!(
+        matches!(err, PreparationError::ReservationConflict { .. }),
+        "{err:?}"
+    );
+
+    // An expired legacy claim forfeits coverage the same way.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: legacy.key(),
+                    resource: legacy.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e.clone(),
+                    },
+                    expires_at_unix_seconds: Some(NOW - 1),
+                },
+            })
+        })
+        .unwrap();
+    let err = sup
+        .prepare_workspace(&store, &rid, &source(&root, &src), NOW)
+        .unwrap_err();
+    assert!(
+        matches!(err, PreparationError::ReservationConflict { .. }),
+        "{err:?}"
+    );
+}
+
 #[test]
 fn a_cancelled_execution_fails_closed() {
     let root = tmp_root("cancelled");

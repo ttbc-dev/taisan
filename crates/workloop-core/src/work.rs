@@ -764,6 +764,61 @@ fn retarget_publish_reservation(
     Ok(PublishClaim::Covered)
 }
 
+/// Whether the launch gate's demand on `resource` is covered by the
+/// legacy claim the Execution still holds — the #470 migration shape.
+/// A pre-namespace in-flight Execution was admitted reserving
+/// `work/<work-id>`; a dead `push_ref` on that ref burned it, and the
+/// mint now derives the namespaced `work/<install-id>/<work-id>` ref.
+/// The claim moves in the transaction that records the republish
+/// intent ([`retarget_publish_reservation`]) — the ref actually
+/// written is covered at write time — so a launch-time gate must
+/// accept the still-held legacy claim as covering the namespaced
+/// demand instead of demanding a key no seam before the publish
+/// chain could ever reserve: a saved request's preparation runs
+/// before any republish mint, and refusing there would strand the
+/// upgraded in-flight Execution in an operator-repair pause (#470).
+/// True only for the Work's own legacy ref, held unexpired by this
+/// Execution on the bound repository, when the demanded branch is
+/// exactly the namespaced derivation the mint moved to — every other
+/// shape fails closed as before.
+pub fn legacy_hold_covers(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution_id: &ExecutionId,
+    resource: &WriteResource,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    let WriteResource::Branch {
+        repository,
+        branch: demanded,
+    } = resource
+    else {
+        return Ok(false);
+    };
+    if repository != &work.binding.repository || work.change_binding.is_some() {
+        return Ok(false);
+    }
+    let legacy = format!("work/{}", work.id.0);
+    if demanded == &legacy || demanded != &publish_branch(work, &tx.store_id()?) {
+        return Ok(false);
+    }
+    let legacy_resource = WriteResource::Branch {
+        repository: work.binding.repository.clone(),
+        branch: legacy,
+    };
+    Ok(match tx.reservation(&legacy_resource.key())? {
+        Some(r) => {
+            matches!(
+                &r.holder,
+                ReservationHolder::Execution { execution_id: holder } if holder == execution_id
+            ) && !r
+                .expires_at_unix_seconds
+                .is_some_and(|e| e <= now_unix_seconds)
+        }
+        None => false,
+    })
+}
+
 /// The branch the next publish-chain intent targets: the adopted
 /// binding's source branch, else the ref the newest live recorded
 /// `push_ref` intent already targets, else — before any publish was

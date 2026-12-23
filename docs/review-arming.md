@@ -101,7 +101,11 @@ Arming evaluates the gate at dispatch decision time:
   `work/<install-id>/<work-id>` under the durable store identity
   (#470), or an outstanding `open_change_request` intent naming the
   branch; another installation's `work/` branch in a shared repository
-  is a foreign change and takes the adoption path. A deferral for this
+  is a foreign change and takes the adoption path. The `<work-id>`
+  component must be the store's canonical `w-<n>` mint — a positive
+  decimal counter, no leading zeros, within the counter range; a
+  namespace-copied branch naming anything else (`feature`, `w-0`,
+  `w-01`) is foreign the same way. A deferral for this
   reason is re-resolved when the binding ledger records the change, or
   on a bounded revisit — whichever is first. It is never a terminal
   hold, never silent. A deferral still unresolved past the revisit

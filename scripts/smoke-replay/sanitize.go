@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -255,17 +256,26 @@ func publishRefShape(head string) bool {
 }
 
 // workIDShape reports whether s is a Work id — the store's
-// `alloc_id("w")` mint, `w-` followed by a decimal counter. A foreign
-// `w-*` name is not a publish ref.
+// alloc_id("w") mint, `w-` followed by a decimal counter. The
+// counter starts at 1 and formats an i64, so a minted id is
+// canonical positive decimal: `w-0`, leading-zero spellings like
+// `w-01`, and digit strings beyond the i64 counter range are never
+// minted and are foreign. A foreign `w-*` name is not a publish ref.
 func workIDShape(s string) bool {
 	rest, ok := strings.CutPrefix(s, "w-")
 	if !ok || rest == "" {
+		return false
+	}
+	if rest[0] == '0' {
 		return false
 	}
 	for i := 0; i < len(rest); i++ {
 		if rest[i] < '0' || rest[i] > '9' {
 			return false
 		}
+	}
+	if _, err := strconv.ParseInt(rest, 10, 64); err != nil {
+		return false
 	}
 	return true
 }

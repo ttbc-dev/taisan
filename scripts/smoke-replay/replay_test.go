@@ -818,6 +818,7 @@ func TestPublishRefShapeAcceptedShapes(t *testing.T) {
 	for _, head := range []string{
 		"work/w-1",
 		"work/w-145",
+		"work/w-9223372036854775807",
 		"work/store-abc123/w-1",
 		"work/store.abc_1/w-42",
 		"work/A0/w-7",
@@ -928,6 +929,15 @@ func TestSanitizeNonPublishWorkPrefixedHeadRefused(t *testing.T) {
 		// a foreign `w-*` work id — the store mints `w-<digits>` only.
 		"work/w-any",
 		"work/store-abc123/w-1x",
+		// non-minted work-id spellings: the store's alloc_id("w")
+		// counter starts at 1 and formats an i64, so `w-0`, leading
+		// zeros, and digits beyond the counter range are never minted.
+		"work/w-0",
+		"work/w-00",
+		"work/w-01",
+		"work/store-abc123/w-01",
+		"work/w-0000000000000000000001",
+		"work/store-abc123/w-99999999999999999999",
 		"work/w-",
 	} {
 		raw := recording{
