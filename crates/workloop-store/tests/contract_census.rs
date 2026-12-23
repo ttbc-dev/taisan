@@ -1452,6 +1452,200 @@ fn waiting_review_lane_wedge_survives_corrupt_records() {
     }
 }
 
+/// #860 review: a corrupt record read by the review-lane wedge check
+/// (occurrences, judgment, invocations) is reported once — the initial
+/// Work scan already collected it, so the wedge check must reuse the
+/// scanned state rather than re-reading the family and duplicating the
+/// `UnreadableRecord`.
+#[test]
+fn waiting_review_lane_wedge_corrupt_record_reported_once() {
+    for kind in ["finding_occurrences", "round_judgments", "invocations"] {
+        let unique = format!(
+            "taisan-census-wedge-once-{kind}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("store.db");
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, eid) = submit(&store, "once");
+        open_change(&store, &work_id, "sha-a", NOW);
+        seal_review(&store, &work_id, "sha-a", &["f-1"], Some(&eid), NOW);
+        let round_id = store
+            .transact(|tx| Ok(tx.rounds_for_work(&work_id)?.pop().unwrap().id))
+            .unwrap();
+        record_done_invocation(&store, &eid);
+        set_waiting(&store, &eid, WaitingReason::Ci);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            match kind {
+                "finding_occurrences" => {
+                    conn.execute(
+                        "UPDATE finding_occurrences SET source_key = X'FFFE' WHERE round_id = ?1",
+                        rusqlite::params![round_id],
+                    )
+                    .unwrap();
+                }
+                "round_judgments" => {
+                    conn.execute(
+                        "INSERT INTO round_judgments (id, work_id, round_id, set_digest, \
+                         decisions, actor_id, seq) VALUES ('judg-bad', ?1, ?2, 'd', \
+                         'not-json', 'op', 999999)",
+                        rusqlite::params![work_id.0, round_id],
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    conn.execute(
+                        "UPDATE invocations SET role = X'FFFE' WHERE execution_id = ?1",
+                        rusqlite::params![eid.0],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let c = census(&store);
+        let unreadable: Vec<&JudgmentWaitItem> = c
+            .judgment_waits
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    JudgmentWaitItem::UnreadableRecord { .. }
+                        | JudgmentWaitItem::UnreadableCommand { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            unreadable.len(),
+            1,
+            "{kind}: the corrupt record must be reported exactly once: {c:?}"
+        );
+        assert!(
+            matches!(
+                unreadable[0],
+                JudgmentWaitItem::UnreadableRecord { record, .. } if record == kind
+            ),
+            "{kind}: wrong unreadable record: {c:?}"
+        );
+        assert!(
+            !c.judgment_waits.items.iter().any(|i| matches!(
+                i,
+                JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+            )),
+            "{kind}: an unreadable target round must skip the wedge item: {c:?}"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// #860 review: an `UnreadableRecord` discovered by the review-lane
+/// wedge check must lead `judgment_waits` ahead of ordinary detector
+/// items so `item_limit` cannot truncate it away.
+#[test]
+fn waiting_review_lane_wedge_unreadable_leads_under_item_cap() {
+    for kind in ["specs", "observations", "review_arms", "invocations"] {
+        let unique = format!(
+            "taisan-census-wedge-cap-{kind}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("store.db");
+        let store = SqliteStore::open(&db, 1).unwrap();
+        // An earlier Work contributes an ordinary detector item that
+        // would fill a one-item cap if unreadable records trailed it.
+        let (filler_work, _filler_eid) = submit(&store, "fill");
+        seal_round_raw(&store, &filler_work, "sha-fill", "complete", &["f-1"]);
+        // The wedge Work: waiting Execution, review enabled, clean stale
+        // target round, no live arm.
+        let (work_id, eid) = seed_review_lane_wedge(&store, "wcap");
+        match kind {
+            "review_arms" => {
+                insert_review_arm(
+                    &store,
+                    &work_id,
+                    ArmState::Armed,
+                    None,
+                    Some(&eid),
+                    Some(i64::MAX),
+                );
+            }
+            "invocations" => record_done_invocation(&store, &eid),
+            _ => {}
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            match kind {
+                "specs" => {
+                    conn.execute(
+                        "UPDATE specs SET payload = X'FFFE' WHERE work_id = ?1",
+                        rusqlite::params![work_id.0],
+                    )
+                    .unwrap();
+                }
+                "observations" => {
+                    // Valid JSON keeps the `$.kind` index writable; an
+                    // unknown fact kind still fails typed decoding.
+                    conn.execute(
+                        "UPDATE observations SET fact = '{\"kind\":\"corrupt\"}' \
+                         WHERE subject_work_id = ?1",
+                        rusqlite::params![work_id.0],
+                    )
+                    .unwrap();
+                }
+                "review_arms" => {
+                    conn.execute(
+                        "UPDATE review_arms SET repository = X'FFFE' WHERE bound_work_id = ?1",
+                        rusqlite::params![work_id.0],
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    conn.execute(
+                        "UPDATE invocations SET role = X'FFFE' WHERE execution_id = ?1",
+                        rusqlite::params![eid.0],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let bounds = CensusBounds {
+            item_limit: 1,
+            deferral_age_events: 256,
+        };
+        let c = census_with(&store, &bounds);
+        assert_eq!(
+            c.judgment_waits.items.len(),
+            1,
+            "{kind}: cap must keep the unreadable record: {c:?}"
+        );
+        assert!(
+            matches!(
+                &c.judgment_waits.items[0],
+                JudgmentWaitItem::UnreadableRecord { record, .. } if record == kind
+            ),
+            "{kind}: unreadable record must lead the section under the cap: {c:?}"
+        );
+        assert!(
+            c.judgment_waits.truncated,
+            "{kind}: the cap bit reports the tail honestly: {c:?}"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// #860: an unresolved writer or a live arm suppresses the wedge item.
 /// #860 review: a request-less armed arm (`paused` dispatch, whose
 /// arming records `next_role = Review`) follows coverage's shared

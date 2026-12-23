@@ -12133,7 +12133,7 @@ fn review_limit_exceeded(
 /// The review lane's completion rule for one target: the current
 /// sealed complete round has zero occurrences, or every occurrence
 /// is dispositioned accept/dismiss in a judgment on that round.
-pub(crate) fn review_lane_satisfied(
+fn review_lane_satisfied(
     tx: &dyn ReadView,
     work_id: &WorkId,
     target: &DiffTarget,
