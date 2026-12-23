@@ -1692,7 +1692,9 @@ fn hold(store: &SqliteStore, execution_id: &ExecutionId) {
 }
 
 /// Fail a `waiting` Execution terminally — evidence that must retire
-/// any recovery intent scheduled for it.
+/// any recovery intent scheduled for it. The terminal commit also
+/// releases the Execution's reservations, matching the settle a real
+/// failure drives after writer-stop evidence.
 fn fail_execution(store: &SqliteStore, execution_id: &ExecutionId) {
     store
         .transact(|tx| {
@@ -1709,7 +1711,27 @@ fn fail_execution(store: &SqliteStore, execution_id: &ExecutionId) {
             tx.apply(&Effect::UpdateExecution {
                 execution: e,
                 expected_state: ExecutionState::Waiting,
-            })
+            })?;
+            let held: Vec<String> = tx
+                .reservations()?
+                .into_iter()
+                .filter(|r| {
+                    matches!(
+                        &r.holder,
+                        ReservationHolder::Execution { execution_id: id } if *id == *execution_id
+                    )
+                })
+                .map(|r| r.resource_key)
+                .collect();
+            if !held.is_empty() {
+                tx.apply(&Effect::DeleteReservations {
+                    resource_keys: held,
+                    holder: ReservationHolder::Execution {
+                        execution_id: execution_id.clone(),
+                    },
+                })?;
+            }
+            Ok(())
         })
         .unwrap();
 }

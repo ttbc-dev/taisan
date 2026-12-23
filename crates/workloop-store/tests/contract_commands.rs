@@ -17350,6 +17350,273 @@ fn a_republish_retargets_the_held_reservation_to_the_minted_ref() {
     );
 }
 
+/// The retarget is all-or-nothing (#470): a live claim the Execution
+/// does not own on the minted ref holds the republish — no `push_ref`
+/// records over a ref the held reservation never covered, and the
+/// Execution's own claim is not dropped under it. Once the foreign
+/// claim releases, the same mint retargets and records.
+#[test]
+fn a_claimed_minted_ref_blocks_the_republish_without_moving_claims() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("rt2"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "rt3", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "rt2-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    // Pre-namespace durable state plus a live external claim on the
+    // namespaced ref the mint escapes to.
+    let legacy = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}", w.0),
+    };
+    let minted = WriteResource::Branch {
+        repository: repo(),
+        branch: publish_ref(&store, &w),
+    };
+    let foreign = ReservationHolder::External {
+        actor_id: "manual".into(),
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: legacy.key(),
+                    resource: legacy.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e1.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            },
+            Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: minted.key(),
+                    resource: minted.clone(),
+                    holder: foreign.clone(),
+                    expires_at_unix_seconds: Some(NOW + 3600),
+                },
+            },
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-rt2-push".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p1"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "stale_head".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the claimed minted ref blocks the mint");
+
+    let (intents, reservations, deferrals) = store
+        .transact(|tx| Ok((tx.action_intents()?, tx.reservations()?, tx.deferrals()?)))
+        .unwrap();
+    assert!(
+        !intents.iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == "p2"
+        )),
+        "no push records over a ref the held claim does not cover"
+    );
+    assert!(
+        reservations.iter().any(|r| r.resource_key == legacy.key()
+            && r.holder
+                == ReservationHolder::Execution {
+                    execution_id: e1.clone()
+                }),
+        "the Execution's held claim is not dropped under the conflict"
+    );
+    assert!(
+        reservations
+            .iter()
+            .any(|r| r.resource_key == minted.key() && r.holder == foreign),
+        "the foreign claim is its owner's record — untouched"
+    );
+    let deferral = deferrals
+        .iter()
+        .find(|d| d.execution_id == e1)
+        .expect("the blocked mint leaves a diagnostic");
+    assert_eq!(deferral.reason, "resource_conflict");
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Queued,
+        "the hold stays queued on its diagnostic — never parked on the \
+         capability prerequisite"
+    );
+
+    // Once the claim releases, the same mint retargets and records.
+    apply_effects(
+        &store,
+        &[Effect::DeleteReservations {
+            resource_keys: vec![minted.key()],
+            holder: foreign,
+        }],
+    );
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint parks on the recorded effect");
+    let (intents, reservations) = store
+        .transact(|tx| Ok((tx.action_intents()?, tx.reservations()?)))
+        .unwrap();
+    assert!(
+        intents.iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == "p2"
+        )),
+        "the republish intent records once the claim frees"
+    );
+    assert!(
+        reservations.iter().all(|r| r.resource_key != legacy.key()),
+        "the burned claim releases on the retarget"
+    );
+    assert!(
+        reservations.iter().any(|r| r.resource_key == minted.key()
+            && r.holder
+                == ReservationHolder::Execution {
+                    execution_id: e1.clone()
+                }),
+        "the minted ref is covered by the driving Execution"
+    );
+}
+
+/// An expired claim on the minted ref forfeits exclusion (#470): the
+/// retarget removes it under its own holder and the republish mint
+/// proceeds — the same forfeiture the dispatch recheck applies.
+#[test]
+fn an_expired_claim_on_the_minted_ref_forfeits_to_the_republish() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("rt4"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "rt5", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "rt4-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+
+    let legacy = WriteResource::Branch {
+        repository: repo(),
+        branch: format!("work/{}", w.0),
+    };
+    let minted = WriteResource::Branch {
+        repository: repo(),
+        branch: publish_ref(&store, &w),
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: legacy.key(),
+                    resource: legacy.clone(),
+                    holder: ReservationHolder::Execution {
+                        execution_id: e1.clone(),
+                    },
+                    expires_at_unix_seconds: None,
+                },
+            },
+            Effect::InsertReservation {
+                reservation: ResourceReservation {
+                    resource_key: minted.key(),
+                    resource: minted.clone(),
+                    holder: ReservationHolder::External {
+                        actor_id: "manual".into(),
+                    },
+                    expires_at_unix_seconds: Some(NOW - 1),
+                },
+            },
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-rt4-push".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p1"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "stale_head".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+        ],
+    );
+
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint parks on the recorded effect");
+
+    let (intents, reservations) = store
+        .transact(|tx| Ok((tx.action_intents()?, tx.reservations()?)))
+        .unwrap();
+    assert!(
+        intents.iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == "p2"
+        )),
+        "the republish intent records over the forfeited claim"
+    );
+    assert!(
+        reservations.iter().all(|r| r.resource_key != legacy.key()),
+        "the burned claim releases on the retarget"
+    );
+    let covering = reservations
+        .iter()
+        .find(|r| r.resource_key == minted.key())
+        .expect("the minted ref is covered");
+    assert_eq!(
+        covering.holder,
+        ReservationHolder::Execution {
+            execution_id: e1.clone()
+        },
+        "the expired foreign claim forfeits to the driving Execution"
+    );
+}
+
 // ---- #709: extend-budget — the recorded operator answer to automatic_time_exhausted ----
 
 fn extend_budget(
