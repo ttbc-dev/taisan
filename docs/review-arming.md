@@ -96,11 +96,16 @@ Arming evaluates the gate at dispatch decision time:
 - **Binding unresolvable** → *proof-pending deferral*: the publish →
   bind → event ordering race is inherent (a `pull_request.opened` event
   can arrive seconds before the lane's own `open_change_request`
-  receipt commits the binding). A deferral for this reason is
-  re-resolved when the binding ledger records the change, or on a
-  bounded revisit — whichever is first. It is never a terminal hold,
-  never silent. A deferral still unresolved past the revisit bound is
-  `dropped{reason}` plus an Attention record (D4).
+  receipt commits the binding). Lane ownership is proven only by this
+  installation's namespaced publish convention — source branch
+  `work/<install-id>/<work-id>` under the durable store identity
+  (#470), or an outstanding `open_change_request` intent naming the
+  branch; another installation's `work/` branch in a shared repository
+  is a foreign change and takes the adoption path. A deferral for this
+  reason is re-resolved when the binding ledger records the change, or
+  on a bounded revisit — whichever is first. It is never a terminal
+  hold, never silent. A deferral still unresolved past the revisit
+  bound is `dropped{reason}` plus an Attention record (D4).
 - The gate fails closed on *uncertain* producer state (an `uncertain`
   Execution retains a possibly-live writer), never on unresolvable
   evidence — and every decision records `decision + reason + source`.

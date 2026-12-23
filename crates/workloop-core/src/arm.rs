@@ -1400,17 +1400,27 @@ fn resolve_bound_work(
 }
 
 /// Whether the change could still be the lane's own, awaiting the open
-/// receipt that commits its binding: its source branch names the lane
-/// convention, or an `open_change_request` intent for that branch is
-/// still outstanding. Anything else in a managed repository is
-/// positively unowned — the adopted-Work path.
+/// receipt that commits its binding: its source branch names this
+/// installation's namespaced lane convention, or an
+/// `open_change_request` intent for that branch is still outstanding.
+/// Anything else in a managed repository is positively unowned — the
+/// adopted-Work path. After #470 a lane publish is namespaced as
+/// `work/<install-id>/<work-id>` by the store's durable identity, so
+/// another installation's `work/` branch in a shared repository is
+/// foreign, never proof-pending for this installation.
 fn lane_publish_plausible(tx: &mut dyn TxView, arm: &ReviewArm) -> Result<bool, StoreError> {
     let Some(branch) = &arm.source_branch else {
         // No branch evidence: a lane-produced change cannot be ruled
         // out — proof-pending, never a premature adoption.
         return Ok(true);
     };
-    if branch.starts_with("work/") {
+    let install = tx.store_id()?;
+    if let Some(rest) = branch.strip_prefix("work/")
+        && let Some((namespace, work_id)) = rest.split_once('/')
+        && namespace == install.as_str()
+        && !work_id.is_empty()
+        && !work_id.contains('/')
+    {
         return Ok(true);
     }
     for intent in tx.action_intents()? {

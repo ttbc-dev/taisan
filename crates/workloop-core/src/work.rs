@@ -643,6 +643,28 @@ fn minted_claim_conflict(
     })
 }
 
+/// Drop a stale `resource_conflict` deferral once the republish mint
+/// finds no live foreign claim on its minted ref (#470 review). The
+/// waiting-lane conflict path records the deferral as a diagnostic;
+/// once the blocking claim releases or forfeits, that diagnostic must
+/// not outlive the condition it explained. Other deferral reasons stay
+/// untouched.
+fn clear_resource_conflict_deferral(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+) -> Result<(), StoreError> {
+    let stale = tx
+        .deferrals()?
+        .iter()
+        .any(|d| d.execution_id == execution.id && d.reason == "resource_conflict");
+    if stale {
+        tx.apply(&Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        })?;
+    }
+    Ok(())
+}
+
 /// Move the Work's held publish-lane claim to `minted` when the mint
 /// has moved off it — all-or-nothing. A pre-namespace in-flight
 /// Execution holds the legacy `work/<work-id>` reservation in the
@@ -5755,6 +5777,14 @@ fn pause_for_repair_continuation(
                 execution: next,
                 expected_state: execution.state.clone(),
             })?;
+            // A pause supersedes an earlier wait explanation (e.g. a
+            // waiting-lane resource conflict): leaving it on the row
+            // would surface a stale deferral through the capacity Query
+            // while the recorded pause reason owns the stall (#470
+            // review).
+            tx.apply(&Effect::ClearDeferral {
+                execution_id: execution.id.clone(),
+            })?;
         }
         ExecutionState::Uncertain => {
             let mut next = execution.clone();
@@ -5767,6 +5797,9 @@ fn pause_for_repair_continuation(
             tx.apply(&Effect::UpdateExecution {
                 execution: next,
                 expected_state: ExecutionState::Uncertain,
+            })?;
+            tx.apply(&Effect::ClearDeferral {
+                execution_id: execution.id.clone(),
             })?;
         }
         // Stopping with another recorded desire, paused, and terminal
@@ -8156,6 +8189,12 @@ fn settle_after_writer_gone(
     tx.apply(&Effect::UpdateExecution {
         execution: next,
         expected_state: execution.state.clone(),
+    })?;
+    // A settled `paused` or terminal Execution owns no waiting-lane
+    // deferral: a stale resource-conflict explanation must not outlive
+    // the stop that superseded it (#470 review).
+    tx.apply(&Effect::ClearDeferral {
+        execution_id: execution.id.clone(),
     })?;
     tx.apply(&Effect::ReleaseSlot {
         execution_id: execution.id.clone(),
@@ -10801,6 +10840,11 @@ fn record_intent(
         execution: next,
         expected_state: execution.state.clone(),
     })?;
+    // Recording the stage intent supersedes any wait diagnostic an
+    // earlier conflict/backoff pass left on the Execution (#470 review).
+    tx.apply(&Effect::ClearDeferral {
+        execution_id: execution.id.clone(),
+    })?;
     Ok(Some(action_id))
 }
 
@@ -10842,6 +10886,11 @@ fn mint_republish_push(
     if let Some(existing) = minted_claim_conflict(tx, work, execution, &branch, now_unix_seconds)? {
         return Ok(RepublishMint::ClaimConflict(existing));
     }
+    // No live foreign claim blocks the mint now: drop an earlier
+    // waiting-lane `resource_conflict` deferral so the capacity Query
+    // never reports the resolved conflict after the claim frees (#470
+    // review). The retarget below still requires authorization.
+    clear_resource_conflict_deferral(tx, execution)?;
     // The retarget accompanies the recorded republish intent, never a
     // capability-refused mint: a queued Execution parking on the
     // Capability prerequisite must not acquire (or move/delete) a

@@ -17508,6 +17508,244 @@ fn a_claimed_minted_ref_blocks_the_republish_without_moving_claims() {
     );
 }
 
+/// A Waiting Execution whose produced commit never reached the
+/// accepted head, with the push_ref capability authorized and a
+/// `Present` artifact covering its required slot — the state
+/// `maybe_publish`'s stage-1 republish mint acts on.
+fn waiting_unpublished_produced_setup(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    key: &str,
+    produced: &str,
+) -> (WorkId, ExecutionId) {
+    let (w, e1) =
+        accepted_with_execution(&handle_command(store, config, &submit(key), NOW).unwrap());
+    seed_change(store, &w, "h1", NOW);
+    let invocation_id = format!("{key}-fix");
+    acknowledge_unpublished_produced(store, &w, &e1, &invocation_id, produced);
+    apply_effects(
+        store,
+        &[Effect::InsertObservation {
+            observation: Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::Artifact {
+                    invocation_id: InvocationId(invocation_id),
+                    required_artifact: "artifact.json".into(),
+                    state: ArtifactFact::Present {
+                        digest: "artifact-digest".into(),
+                    },
+                },
+                observed_unix_seconds: NOW,
+            },
+        }],
+    );
+    // Authorize before entering `waiting`: the capability report
+    // re-drives waiting publish chains, and this setup wants the first
+    // republish attempt to be the test's own (over its foreign claim).
+    authorize_push_ref(store, &w, &e1);
+    force_state(store, &e1, ExecutionState::Waiting);
+    (w, e1)
+}
+
+fn branch_reservation(store: &SqliteStore, work_id: &WorkId) -> WriteResource {
+    WriteResource::Branch {
+        repository: repo(),
+        branch: publish_ref(store, work_id),
+    }
+}
+
+fn insert_foreign_claim(
+    store: &SqliteStore,
+    resource: WriteResource,
+    holder: &ReservationHolder,
+    expires_at_unix_seconds: i64,
+) {
+    apply_effects(
+        store,
+        &[Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: resource.key(),
+                resource,
+                holder: holder.clone(),
+                expires_at_unix_seconds: Some(expires_at_unix_seconds),
+            },
+        }],
+    );
+}
+
+fn only_deferral(store: &SqliteStore, execution_id: &ExecutionId) -> Option<Deferral> {
+    store
+        .transact(|tx| tx.deferrals())
+        .unwrap()
+        .into_iter()
+        .find(|d| d.execution_id == *execution_id)
+}
+
+/// #470 review: a waiting-lane republish mint records a
+/// `resource_conflict` diagnostic while a live foreign claim holds the
+/// minted ref. Once the claim releases, the mint records the push
+/// intent — and the stale conflict deferral is cleared so the capacity
+/// Query never reports a resolved conflict.
+#[test]
+fn a_waiting_republish_conflict_deferral_clears_when_the_claim_frees() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        lanes: LanePolicy {
+            invariant_check: false,
+            ..LanePolicy::default()
+        },
+        ..config()
+    };
+    let (w, e1) = waiting_unpublished_produced_setup(&store, &config, "wd1", "p2");
+    let minted = branch_reservation(&store, &w);
+    let foreign = ReservationHolder::External {
+        actor_id: "manual".into(),
+    };
+    insert_foreign_claim(&store, minted.clone(), &foreign, NOW + 3600);
+
+    sweep(&store, &config, NOW).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the blocked waiting lane stays waiting"
+    );
+    let deferral = only_deferral(&store, &e1).expect("the blocked mint leaves a diagnostic");
+    assert_eq!(deferral.reason, "resource_conflict");
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    assert!(
+        intents.iter().all(|i| !matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == "p2"
+        )),
+        "no push intent records over the live foreign claim"
+    );
+
+    apply_effects(
+        &store,
+        &[Effect::DeleteReservations {
+            resource_keys: vec![minted.key()],
+            holder: foreign,
+        }],
+    );
+    sweep(&store, &config, NOW + 10).unwrap();
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    assert!(
+        intents.iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == "p2"
+        )),
+        "the push intent records once the claim frees"
+    );
+    assert!(
+        only_deferral(&store, &e1).is_none(),
+        "the resolved resource_conflict deferral must be cleared"
+    );
+}
+
+/// #470 review: the Waiting-Review path through
+/// `unpublished_produced_hold` records the same `resource_conflict`
+/// diagnostic. Once the claim frees, the rebind records the push
+/// intent, parks the Execution, and clears the stale deferral.
+#[test]
+fn a_waiting_review_republish_conflict_deferral_clears_on_park() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) = waiting_unpublished_produced_setup(&store, &config, "wd2", "p2");
+    let minted = branch_reservation(&store, &w);
+    let foreign = ReservationHolder::External {
+        actor_id: "manual".into(),
+    };
+    insert_foreign_claim(&store, minted.clone(), &foreign, NOW + 3600);
+
+    assert!(
+        try_admit_judged_role(&store, &config, &e1, InvocationRole::Review).is_none(),
+        "the live foreign claim holds the Waiting-Review republish mint"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the conflict hold leaves the Execution waiting, not parked"
+    );
+    let deferral = only_deferral(&store, &e1).expect("the blocked mint leaves a diagnostic");
+    assert_eq!(deferral.reason, "resource_conflict");
+
+    apply_effects(
+        &store,
+        &[Effect::DeleteReservations {
+            resource_keys: vec![minted.key()],
+            holder: foreign,
+        }],
+    );
+    assert!(
+        try_admit_judged_role(&store, &config, &e1, InvocationRole::Review).is_none(),
+        "the republish rebind parks on the recorded effect"
+    );
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    assert!(
+        intents.iter().any(|i| matches!(
+            &i.action,
+            HostAction::PushRef { produced, .. } if produced.object == "p2"
+        )),
+        "the republish push intent records once the claim frees"
+    );
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the rebind parks on the republish effect"
+    );
+    assert!(
+        only_deferral(&store, &e1).is_none(),
+        "the resolved conflict deferral must not linger on the paused Execution"
+    );
+}
+
+/// #470 review: a Waiting Execution carrying a
+/// `resource_conflict` diagnostic that later pauses for human
+/// disposition must clear the deferral — a paused Execution owns no
+/// stale waiting-lane conflict explanation.
+#[test]
+fn a_waiting_conflict_deferral_clears_when_the_execution_pauses() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        lanes: LanePolicy {
+            invariant_check: false,
+            ..LanePolicy::default()
+        },
+        ..config()
+    };
+    let (w, e1) = waiting_unpublished_produced_setup(&store, &config, "wd3", "p2");
+    let minted = branch_reservation(&store, &w);
+    let foreign = ReservationHolder::External {
+        actor_id: "manual".into(),
+    };
+    insert_foreign_claim(&store, minted, &foreign, NOW + 3600);
+
+    sweep(&store, &config, NOW).unwrap();
+    assert_eq!(
+        only_deferral(&store, &e1)
+            .expect("the blocked mint leaves a diagnostic")
+            .reason,
+        "resource_conflict"
+    );
+
+    // Seal a complete round with undispositioned findings while the
+    // claim still holds: the next pass pauses the waiting Execution on
+    // the findings gate before it can re-mint.
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    sweep(&store, &config, NOW + 10).unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Paused,
+        "the findings gate parks the waiting Execution"
+    );
+    assert!(
+        only_deferral(&store, &e1).is_none(),
+        "the paused Execution must not keep the stale resource_conflict deferral"
+    );
+}
+
 /// An expired claim on the minted ref forfeits exclusion (#470): the
 /// retarget removes it under its own holder and the republish mint
 /// proceeds — the same forfeiture the dispatch recheck applies.
