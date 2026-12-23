@@ -24,8 +24,9 @@ binding stay on the model-assessment path byte-for-byte.
 `VerificationResult` row — written solely by `Effect::InsertVerificationResult`
 from `handoff.rs`/`remote_verify.rs` — is the only proof source. Only a
 `Pass` row satisfies a binding; the typed exit-contract classes
-`Insufficient` and `InfrastructureError` (#854) are terminal non-verdicts
-that are neither proof nor a violation. Worker
+`Insufficient` and `InfrastructureError` (#854) are non-verdicts
+that are neither proof nor a violation and hold no finality over their
+binding. Worker
 self-report, log text, model verdicts, bare exit codes, and CI statuses are
 not mechanical proof. The bound dimensions are work, spec, invariant-set
 digest, artifact, produced commit, requirement, and argv.
@@ -104,9 +105,10 @@ each named requirement that carries no `Pass`/`Fail`:
 | Local `Inconclusive` row with the deadline bound marker | **Unproven** — the run bound spent before verification started |
 | Local `Inconclusive` row with the recomputed refused-enforcement digest | **Unavailable** — enforcement refused; toolchain/egress repair owed |
 | Local `Inconclusive` row under a real resolved environment | **Unproven** — the command concluded inconclusively |
-| Any placement, newest bound row is `Insufficient` (typed exit code 2) under a resolved environment | **Insufficient** — repair owed (`invariant_verification_insufficient`), never a violation and never unproven |
-| Any placement, newest bound row is `InfrastructureError` (typed exit code 3) under a resolved environment | **InfrastructureError** — repair owed (`invariant_verification_infrastructure_error`), never a violation |
-| Any placement, newest bound row is a terminal verdict (`Pass`/`Fail`/`Insufficient`/`InfrastructureError`) | Settled — no retry is owed even when remote attempts remain; the row class stands (a `Pass` resolves the item, `Fail` is negative, typed non-verdicts map to their repair class) |
+| Any placement, newest bound row is `Insufficient` (typed exit code 2) under a resolved environment | **Insufficient** — repair owed (`invariant_verification_insufficient`), never a violation and never unproven; the row stays re-runnable so the post-repair re-verification supersedes it |
+| Any placement, newest bound row is `InfrastructureError` (typed exit code 3) under a resolved environment | **InfrastructureError** — repair owed (`invariant_verification_infrastructure_error`), never a violation; the row stays re-runnable so the post-repair re-verification supersedes it |
+| Any placement, newest bound row is a typed non-verdict (`Insufficient`/`InfrastructureError`) under a resolved environment | Repair-owed **now** — never pending until remote attempt exhaustion; the row class stands until a later verdict under the same binding supersedes it (the drives re-run the slot) |
+| Any placement, newest bound row is a terminal verdict (`Pass`/`Fail`) | Settled — a `Pass` resolves the item, `Fail` is negative; no retry is owed |
 | Requirement index absent from `spec.verification_argv`, or the slot's argv is empty | **Unsupported** — no verification path can ever satisfy it |
 | The assessed artifact is an adopted-head row (`adopted:`) | **Classified like a handoff** (#664 supersedes D-2): the supervisor's adopted sweep establishes custody, pins placement on the provenance row, and writes results/runs keyed on the adopted artifact id — every row above applies unchanged |
 
@@ -181,8 +183,7 @@ fences.
 - Terminal finality is a store-enforced write constraint (Stage B, D-5):
   every `InsertVerificationResult` site writes through one guarded
   in-transaction helper that re-reads the recorded row. The rule: a
-  recorded terminal `Pass`/`Fail`/`Insufficient`/`InfrastructureError`
-  (the #854 typed classes are terminal too, §8m) for the same argv and
+  recorded terminal **verdict** (`Pass`/`Fail`) for the same argv and
   produced commit is never overwritten — an identical re-delivery is idempotent
   (skipped), a non-terminal retry row against a terminal is skipped,
   and a *different* terminal for the same identity **contests the
@@ -192,7 +193,8 @@ fences.
   surfaced, and nothing under that binding writes again until a new
   binding (different argv or produced commit) resets the slot.
   Non-terminal rows
-  (markers/inconclusive) remain upsertable: a bound-marker row yields
+  (markers/inconclusive, and the #854 typed non-verdicts
+  `Insufficient`/`InfrastructureError` — §8m) remain upsertable: a bound-marker row yields
   to the real row that lands over it — same slot, newer `recorded_seq`.
   Rows keyed under a different requirement, argv, or produced commit
   are different evidence slots and unconstrained. The producer-side
@@ -430,7 +432,7 @@ the drive and the gate, never aliased through an exit code.
 | Enforcement resolved, then: spawn failure, worktree/git failure, containment refusal, egress-relay infrastructure failure (`TAISAN-RELAY-STATUS:*`) | `Inconclusive` under `bound-marker-v1:operational:` | `Unavailable` |
 | Remote: endpoint per-command `outcome:"unavailable"` | `Inconclusive` under `bound-marker-v1:operational:` | `Unavailable` |
 | Remote: run `refused`/`lost` | marker rows (existing) | `Unavailable` after exhaustion |
-| Remote: exhausted-by-acknowledgement | row read — same as local | marker → `Unavailable`; conflict → `Contested`; real-env terminal `Insufficient`/`InfrastructureError` → their repair pauses (#854); other real-env rows → `Unproven` |
+| Remote: exhausted-by-acknowledgement | row read — same as local | marker → `Unavailable`; conflict → `Contested`; real-env typed `Insufficient`/`InfrastructureError` → their repair pauses (#854); other real-env rows → `Unproven` |
 
 The egress relay keeps its exit codes but precedes them with a typed
 `TAISAN-RELAY-STATUS:<class>` stderr line; settle readers scan the
@@ -466,11 +468,13 @@ accepts everything an older endpoint emits.
 
 ### 8f. Conflicting terminal verdicts under one binding (M11)
 
-**Invariant.** Two terminal verdicts (`Pass`/`Fail`/`Insufficient`/
-`InfrastructureError`, #854 included, §8m) under one
+**Invariant.** Two terminal verdicts (`Pass`/`Fail`) under one
 `(artifact_id, requirement, argv, produced)` binding never reconcile
 silently, and a contested slot is never usable as positive evidence —
-in either direction — while the contradiction stands.
+in either direction — while the contradiction stands. The #854 typed
+classes are non-verdicts (§8m): a later verdict supersedes them under
+the same binding (repair → re-verification), and an incoming typed
+non-verdict never contests a recorded verdict.
 
 | Recorded slot + incoming | Guard outcome | Written row |
 | --- | --- | --- |
@@ -711,11 +715,11 @@ level-triggered; wedge-free upgrade needs only the ordering rule.
 ### 8m. Typed exit-code contract (#854)
 
 **Invariant.** A verifier's own input/target insufficiency (exit 2) and
-its verification-infrastructure failure (exit 3) are distinct terminal
-classes from an invariant violation (exit 1), from a requested-signal/
-timeout/spawn/refusal `Inconclusive`, and from `Pass` (exit 0). Only
-`Pass` satisfies `proof.mechanical`; neither new class is ever a
-violation or an auto-pass.
+its verification-infrastructure failure (exit 3) are distinct
+non-verdict classes from an invariant violation (exit 1), from a
+requested-signal/timeout/spawn/refusal `Inconclusive`, and from `Pass`
+(exit 0). Only `Pass` satisfies `proof.mechanical`; neither new class
+is ever a violation or an auto-pass.
 
 **Opt-in grammar.** A declared verification argv opts in iff its exact
 first element is `taisan-verify-exit-contract=v1`. The element is
@@ -735,11 +739,18 @@ direct local call records `Inconclusive`.
 | Typed v1 (leading marker) | `Pass` | `Fail` | `Insufficient` | `InfrastructureError` | `Inconclusive` | `Inconclusive` |
 
 **Storage/wire.** `VerificationOutcome` adds `Insufficient` and
-`InfrastructureError` (snake_case `insufficient` / `infrastructure_error`),
-which are terminal for the guarded `record_verification_result` write
-path: a same-binding contradiction among any terminal verdicts contests
-the slot, terminal rows are not retried/overwritten by `Inconclusive`
-or bound markers, and `sequence`/binding checks are unchanged. The
+`InfrastructureError` (snake_case `insufficient` / `infrastructure_error`).
+They are *non-verdicts* and hold no terminal finality over their
+`(artifact_id, requirement, argv, produced)` binding: the guarded
+`record_verification_result` write treats only `Pass`/`Fail` as
+terminal verdicts, so an incoming typed non-verdict never dislodges a
+recorded verdict (`Preserved`), a recorded typed row is superseded by
+a later verdict under the same binding (the operator repairs, the
+re-verification lands), and a same-binding contradiction among
+verdicts still contests the slot (`sequence`/binding checks
+unchanged). The drives' settled checks (`requirement_settled`,
+remote `settled_row`) likewise settle only verdicts and conflict
+markers, so a typed slot is re-run rather than stranded. The
 endpoint `VerifyCommandEvidence.outcome` closed set adds the same two
 tokens; the collector maps them to the enum under the resolved
 `environment_digest` (`unavailable` still maps to `Inconclusive` under
@@ -753,10 +764,14 @@ verdicts (`Degraded`) and records `known_base_failures` only for `Fail`.
 unresolved requirement lifecycle classifies newest-row
 `Insufficient` → `Insufficient` → `invariant_verification_insufficient`
 repair pause and `InfrastructureError` → `InfrastructureError` →
-`invariant_verification_infrastructure_error` repair pause; a recorded
-resolved-environment terminal row is settled even when remote attempts
-remain or a live run awaits its acknowledge (a terminal row under a
-bound marker stays non-evidence and follows the marker lifecycle). Precedence:
+`invariant_verification_infrastructure_error` repair pause —
+repair-owed **immediately**, even when remote attempts remain or a
+live run awaits its acknowledge (a row under a bound marker stays
+non-evidence and follows the marker lifecycle). Because the row is
+not final, the repair pause is recoverable: the operator repairs and
+resumes, the drive re-runs the same binding, and a later `Pass`/`Fail`
+supersedes the typed row (a recorded verdict stands over an incoming
+non-verdict). Precedence:
 `Contested > Unavailable > InfrastructureError > Insufficient >
 Unsupported > Unproven`.
 
@@ -785,8 +800,10 @@ separate issue.
 `only_a_pass_satisfies_mechanical_proof_and_new_classes_never_violate`;
 `insufficient_and_infrastructure_outcomes_settle_distinct_repairs_without_violation`;
 `a_taisan_generated_request_carries_the_typed_contract_to_the_recorded_result`;
-`insufficient_terminal_row_contests_a_conflicting_pass_and_resists_inconclusive_overwrite`;
-`insufficient_collector_row_resists_inconclusive_overwrite_and_contests_pass`.
+`typed_non_verdict_rows_stay_re_runnable_and_never_contest_a_verdict`;
+`a_repaired_typed_verification_re_drives_and_lands_the_verdict`;
+`a_typed_remote_row_pauses_for_repair_with_attempts_remaining_and_converges_after_pass`;
+`typed_collector_rows_are_superseded_by_a_verdict_and_contest_pass_vs_fail`.
 
 ## 9. Open dispositions and bounds
 

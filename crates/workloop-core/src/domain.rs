@@ -1659,7 +1659,9 @@ pub struct ArtifactHandoff {
 /// are the typed exit-contract classes (#854): a verifier whose own
 /// input/target was insufficient (exit 2) or whose verification
 /// infrastructure failed (exit 3) is neither an invariant violation
-/// (`Fail`) nor a retried `Inconclusive`, and never satisfies proof.
+/// (`Fail`) nor a retried `Inconclusive`, never satisfies proof, and
+/// holds no finality over its binding — the slot stays re-runnable
+/// so a post-repair re-verification can land a verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationOutcome {
@@ -1671,15 +1673,28 @@ pub enum VerificationOutcome {
 }
 
 impl VerificationOutcome {
-    /// A settled verdict row: final under its binding (a contradicting
-    /// terminal contests), never retried like `Inconclusive`. Only
-    /// `Pass` is proof; `Fail` is a violation; the two typed exit
-    /// classes are non-proof, non-violation terminal classes.
+    /// A settled **verdict** row: `Pass`/`Fail` are final under their
+    /// binding (a contradicting verdict contests the slot) and never
+    /// retried. Only `Pass` is proof and `Fail` a violation, so a
+    /// verdict asserts something about the artifact and no later
+    /// delivery may silently rewrite it (#602 Stage B, D-5). The
+    /// typed exit classes are *not* verdicts — see
+    /// [`Self::is_typed_non_verdict`].
     pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Pass | Self::Fail | Self::Insufficient | Self::InfrastructureError
-        )
+        matches!(self, Self::Pass | Self::Fail)
+    }
+
+    /// The typed exit-contract non-verdict classes (#854): the
+    /// verifier reported its own input/target insufficiency (exit 2)
+    /// or its infrastructure failure (exit 3). They assert nothing
+    /// about the artifact — never proof, never a violation — so they
+    /// hold no terminal finality over their binding: the drives
+    /// re-run the slot and a later verdict under the same binding
+    /// legitimately supersedes them (the operator repairs, the
+    /// re-verification lands). A *recorded* verdict still stands over
+    /// an incoming non-verdict.
+    pub fn is_typed_non_verdict(&self) -> bool {
+        matches!(self, Self::Insufficient | Self::InfrastructureError)
     }
 
     /// The only outcome that satisfies `proof.mechanical`.

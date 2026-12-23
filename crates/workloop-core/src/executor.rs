@@ -1648,7 +1648,9 @@ pub struct VerifyCommandEvidence {
     /// set. `insufficient`/`infrastructure_error` are the typed
     /// exit-code contract classes (#854: exit 2/3 of a command that
     /// opted in via the reserved leading argv element); they are
-    /// terminal non-verdicts, never a violation and never proof.
+    /// non-verdicts — never a violation and never proof — that hold
+    /// no finality over their binding, so a post-repair
+    /// re-verification's verdict supersedes them.
     /// `unavailable` names an operational failure on the endpoint:
     /// the machinery could not run the command (spawn failure, typed
     /// pre-launch refusal, or relay-reported infrastructure fault). It

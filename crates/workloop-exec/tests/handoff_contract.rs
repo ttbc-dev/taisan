@@ -816,6 +816,43 @@ fn verification_runs_on_the_handed_off_commit() {
 /// inherited failures.
 #[test]
 fn typed_non_verdict_outcomes_degrade_the_base_baseline() {
+    // Arm 1 — a work slot holding a typed non-verdict is not settled
+    // evidence, so the baseline defers to a drive where every declared
+    // slot has a verdict (it shares the deadline with those re-runs).
+    {
+        let root = tmp_root("typed-exit-deferred");
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (w, e) = admit(&store, "h-typed-deferred");
+        let (layout, ws_dir) = layout(&root, &w);
+        let (base, _produced) = git_workspace(&ws_dir, &w);
+        let invocation = done_invocation(&e, "inv-typed-deferred");
+        insert_invocation(&store, &invocation);
+        let aid = artifact_id(&invocation);
+        let mut s = seed(&invocation, &w, &base);
+        s.verification_argv = vec![vec![
+            VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "exit 2".to_string(),
+        ]];
+        handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+        let results = store.transact(|tx| tx.verification_results(&aid)).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].result, VerificationOutcome::Insufficient);
+        let baselines = store
+            .transact(|tx| tx.verification_baselines("fixture/repo", &base))
+            .unwrap();
+        assert!(
+            baselines.is_empty(),
+            "a re-runnable typed slot defers the baseline: {baselines:?}"
+        );
+    }
+
+    // Arm 2 — every work slot settles a verdict; the base run of the
+    // same declared argv yields the typed outcomes. Typed 2/3 leave
+    // the base verdict unknown (legacy exit 3 is a conclusive Fail),
+    // so the baseline degrades rather than classifying inherited
+    // failures.
     let root = tmp_root("typed-exit-local");
     let store = SqliteStore::in_memory(1).unwrap();
     let (w, e) = admit(&store, "h-typed");
@@ -825,21 +862,22 @@ fn typed_non_verdict_outcomes_degrade_the_base_baseline() {
     insert_invocation(&store, &invocation);
     let aid = artifact_id(&invocation);
     let mut s = seed(&invocation, &w, &base);
-    let typed = |code: &str| {
-        vec![
-            VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+    // The produced tree carries `artifact.json`, the base tree does
+    // not — so each command settles a verdict on the work tree while
+    // the base run lands its typed outcome.
+    let on_work = |typed: bool, code: &str| {
+        let mut argv = Vec::new();
+        if typed {
+            argv.push(VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string());
+        }
+        argv.extend([
             "sh".to_string(),
             "-c".to_string(),
-            format!("exit {code}"),
-        ]
+            format!("test -f artifact.json && exit 0; exit {code}"),
+        ]);
+        argv
     };
-    let declared = vec![
-        typed("0"),
-        typed("1"),
-        typed("2"),
-        typed("3"),
-        vec!["sh".to_string(), "-c".to_string(), "exit 3".to_string()],
-    ];
+    let declared = vec![on_work(true, "2"), on_work(true, "3"), on_work(false, "3")];
     s.verification_argv = declared.clone();
 
     let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
@@ -850,18 +888,9 @@ fn typed_non_verdict_outcomes_degrade_the_base_baseline() {
         .iter()
         .map(|r| (r.requirement.as_str(), r))
         .collect();
-    for (i, expected) in [
-        VerificationOutcome::Pass,
-        VerificationOutcome::Fail,
-        VerificationOutcome::Insufficient,
-        VerificationOutcome::InfrastructureError,
-        VerificationOutcome::Fail,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for i in 0..declared.len() {
         let r = by_req[format!("verification_argv[{i}]").as_str()];
-        assert_eq!(r.result, expected, "slot {i}: {r:?}");
+        assert_eq!(r.result, VerificationOutcome::Pass, "slot {i}: {r:?}");
         assert_eq!(r.produced, produced);
         assert_eq!(
             r.argv, declared[i],
@@ -872,14 +901,17 @@ fn typed_non_verdict_outcomes_degrade_the_base_baseline() {
             "a real command resolution binds a resolved environment: {r:?}"
         );
     }
-    // Typed 2/3 leave the base verdict unknown (legacy exit 3 is a
-    // conclusive Fail), so the baseline degrades rather than
-    // classifying inherited failures.
     let baselines = store
         .transact(|tx| tx.verification_baselines("fixture/repo", &base))
         .unwrap();
     assert_eq!(baselines.len(), 1);
     assert_eq!(baselines[0].state, VerificationBaselineState::Degraded);
+    assert_eq!(
+        baselines[0].known_base_failures,
+        vec!["verification_argv[2]".to_string()],
+        "only the legacy Fail is a known base failure: {:?}",
+        baselines[0]
+    );
     assert!(
         baselines[0]
             .detail
@@ -888,6 +920,70 @@ fn typed_non_verdict_outcomes_degrade_the_base_baseline() {
             .contains("baseline_inconclusive"),
         "{:?}",
         baselines[0]
+    );
+}
+
+/// #854 (shadow review round 2): a typed non-verdict row holds no
+/// finality over its binding — after the operator repairs the
+/// verifier's input/infrastructure, the next drive pass re-runs the
+/// same binding and the landed verdict supersedes the typed row
+/// (never a skipped slot, never a contest).
+#[test]
+fn a_repaired_typed_verification_re_drives_and_lands_the_verdict() {
+    let root = tmp_root("typed-exit-redrive");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-typed-redrive");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-typed-redrive");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let mut s = seed(&invocation, &w, &base);
+    // The verifier reports insufficient input on its first run (exit
+    // 2). The operator's repair is modelled by the marker file the
+    // hygiene runner's HOME keeps across drives: the re-run of the
+    // exact same binding then reports Pass (exit 0).
+    let declared = vec![
+        VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        "test -e \"$HOME/repaired\" && exit 0; touch \"$HOME/repaired\"; exit 2".to_string(),
+    ];
+    s.verification_argv = vec![declared.clone()];
+
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(h.state, HandoffState::Acknowledged);
+    let first = store.transact(|tx| tx.verification_results(&aid)).unwrap();
+    assert_eq!(first.len(), 1, "one row per slot: {first:?}");
+    assert_eq!(
+        first[0].result,
+        VerificationOutcome::Insufficient,
+        "the verifier's own insufficiency is recorded distinctly: {first:?}"
+    );
+    assert_eq!(first[0].produced, produced);
+    assert_eq!(first[0].argv, declared, "the declared argv stays verbatim");
+
+    // Second drive pass over the same artifact and binding: the typed
+    // row is not settled evidence, so the slot re-runs and the
+    // post-repair verdict supersedes it.
+    let h = handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+    assert_eq!(h.state, HandoffState::Acknowledged);
+    let second = store.transact(|tx| tx.verification_results(&aid)).unwrap();
+    assert_eq!(
+        second.len(),
+        1,
+        "one row per (artifact, requirement): {second:?}"
+    );
+    assert_eq!(
+        second[0].result,
+        VerificationOutcome::Pass,
+        "the repaired re-run lands its verdict over the typed row: {second:?}"
+    );
+    assert_eq!(second[0].produced, produced);
+    assert_eq!(second[0].argv, declared);
+    assert!(
+        !is_bound_marker(&second[0].environment_digest),
+        "a real command resolution binds a resolved environment: {second:?}"
     );
 }
 

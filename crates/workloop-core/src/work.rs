@@ -9522,6 +9522,13 @@ pub enum VerificationRecordOutcome {
 /// unconstrained — those are different slots. Returns the row that
 /// stands in the slot afterwards (the inserted row, or the recorded
 /// row the write preserved/deduplicated against).
+///
+/// Terminal means a verdict (`Pass`/`Fail`) — the only outcomes that
+/// assert something about the artifact (#854: the typed exit classes
+/// `Insufficient`/`InfrastructureError` are non-verdicts, so they are
+/// non-terminal here; after the operator repairs the verifier's
+/// input or infrastructure, the re-run's verdict legitimately
+/// supersedes the typed row under the same binding).
 pub fn record_verification_result(
     store: &impl Store,
     mut result: crate::domain::VerificationResult,
@@ -9560,7 +9567,13 @@ pub fn record_verification_result(
                 && !crate::domain::is_bound_marker(&recorded.environment_digest);
             if recorded_terminal && same_binding {
                 match result.result {
-                    VerificationOutcome::Inconclusive => {
+                    // A non-verdict delivery never dislodges a recorded
+                    // verdict: `Inconclusive` and the typed exit-contract
+                    // non-verdicts assert nothing about the artifact, so
+                    // the standing `Pass`/`Fail` is preserved.
+                    VerificationOutcome::Inconclusive
+                    | VerificationOutcome::Insufficient
+                    | VerificationOutcome::InfrastructureError => {
                         return Ok((VerificationRecordOutcome::Preserved, recorded));
                     }
                     outcome if outcome == recorded.result => {
@@ -9925,12 +9938,14 @@ fn mechanical_requirement_lifecycle(
         {
             return RequirementLifecycle::Contested;
         }
-        // A recorded terminal verdict under this binding is settled —
-        // no retry is owed and the row's own class stands (#854: a
-        // typed Insufficient/InfrastructureError row is repair-owed,
-        // never pending until attempt exhaustion).
+        // A recorded typed exit-contract non-verdict under this
+        // binding is repair-owed now — never pending until attempt
+        // exhaustion (#854). The row itself is not final: the drives
+        // re-run the slot, so once the operator repairs, a fresh
+        // verdict under the same binding supersedes it (a recorded
+        // verdict still stands over an incoming non-verdict).
         if let Some(r) = newest_result_for(results, requirement, argv, &artifact.produced)
-            && r.result.is_terminal()
+            && r.result.is_typed_non_verdict()
             && !is_bound_marker(&r.environment_digest)
         {
             return requirement_row_lifecycle(r, argv, artifact);
@@ -10074,13 +10089,16 @@ fn verification_evidence_pending(tx: &dyn ReadView, work: &Work) -> Result<bool,
         let requirement = format!("verification_argv[{index}]");
         // A verdict under a resolved environment — or a contested
         // slot — is evidence the run owes nothing further (#602
-        // Stage C, M11). A bound-marker row carries no proof
+        // Stage C, M11). A typed non-verdict row is repair-owed (its
+        // lifecycle class is not `Pending`), so it holds no unproven
+        // terminal either. A bound-marker row carries no proof
         // authority even when its outcome field reads a verdict
         // (D-7): it falls through to the lifecycle, which reads the
         // live run behind it.
         if newest_result_for(&results, &requirement, argv, &artifact.produced).is_some_and(|r| {
             crate::domain::is_conflict_bound_marker(&r.environment_digest)
-                || (r.result.is_terminal() && !is_bound_marker(&r.environment_digest))
+                || ((r.result.is_terminal() || r.result.is_typed_non_verdict())
+                    && !is_bound_marker(&r.environment_digest))
         }) {
             continue;
         }

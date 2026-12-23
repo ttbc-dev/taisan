@@ -3697,12 +3697,14 @@ fn typed_exit_contract_outcomes_record_distinct_rows_on_the_collector() {
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
 
-/// #854 (review FIND-001): the collector's guarded write keeps the
-/// new terminal outcomes final too — an incoming Inconclusive for the
-/// same binding is preserved, and a contradicting Pass contests the
-/// slot under the conflict marker.
+/// #854 (shadow review round 2): the typed exit-contract outcomes are
+/// non-verdicts — the collector records them under the resolved
+/// environment but holds no finality over the binding: the slot stays
+/// re-runnable, a post-repair verdict supersedes the typed row, a
+/// recorded verdict stands over an incoming non-verdict, and only a
+/// contradicting verdict (Pass vs Fail) contests the slot.
 #[test]
-fn insufficient_collector_row_resists_inconclusive_overwrite_and_contests_pass() {
+fn typed_collector_rows_are_superseded_by_a_verdict_and_contest_pass_vs_fail() {
     let argv = vec![
         vec![
             workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.into(),
@@ -3735,11 +3737,8 @@ fn insufficient_collector_row_resists_inconclusive_overwrite_and_contests_pass()
         &format!("verify/{aid}"),
         ["insufficient", "inconclusive", "inconclusive"],
     );
-    let second = produce(
-        &format!("verify/{aid}/1"),
-        ["inconclusive", "pass", "inconclusive"],
-    );
-    let third = produce(&format!("verify/{aid}/2"), ["pass", "pass", "pass"]);
+    let second = produce(&format!("verify/{aid}/1"), ["pass", "pass", "inconclusive"]);
+    let third = produce(&format!("verify/{aid}/2"), ["fail", "pass", "pass"]);
     let (driver, factory) = ScriptedFactory::up(vec![
         prepared(),
         started(),
@@ -3754,6 +3753,8 @@ fn insufficient_collector_row_resists_inconclusive_overwrite_and_contests_pass()
         VerificationOutcome::Insufficient
     );
 
+    // The typed row is not settled: the drive re-runs the slot and the
+    // post-repair verdict supersedes it under the same binding.
     factory.feed(vec![
         prepared(),
         started(),
@@ -3762,16 +3763,23 @@ fn insufficient_collector_row_resists_inconclusive_overwrite_and_contests_pass()
         acknowledged(),
     ]);
     drive(&fixture, &remote);
+    let repaired = result_for(&fixture, "verification_argv[0]").unwrap();
     assert_eq!(
-        result_for(&fixture, "verification_argv[0]").unwrap().result,
-        VerificationOutcome::Insufficient,
-        "an incoming Inconclusive never overwrites the recorded terminal class"
+        repaired.result,
+        VerificationOutcome::Pass,
+        "a post-repair Pass supersedes the typed non-verdict: {repaired:?}"
+    );
+    assert!(
+        !is_conflict_bound_marker(&repaired.environment_digest),
+        "the repair is never a contest: {repaired:?}"
     );
     assert_eq!(
         result_for(&fixture, "verification_argv[1]").unwrap().result,
         VerificationOutcome::Pass
     );
 
+    // Verdict-vs-verdict contradiction still contests: the recorded
+    // Pass against an incoming Fail writes the conflict marker.
     factory.feed(vec![
         prepared(),
         started(),
@@ -3784,7 +3792,16 @@ fn insufficient_collector_row_resists_inconclusive_overwrite_and_contests_pass()
     assert_eq!(contested.result, VerificationOutcome::Inconclusive);
     assert!(
         is_conflict_bound_marker(&contested.environment_digest),
-        "a contradicting Pass contests the slot: {contested:?}"
+        "a contradicting Fail contests the recorded Pass: {contested:?}"
+    );
+    assert_eq!(
+        result_for(&fixture, "verification_argv[1]").unwrap().result,
+        VerificationOutcome::Pass,
+        "a same-verdict re-delivery leaves the recorded Pass standing"
+    );
+    assert_eq!(
+        result_for(&fixture, "verification_argv[2]").unwrap().result,
+        VerificationOutcome::Pass
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }

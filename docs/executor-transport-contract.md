@@ -613,9 +613,10 @@ are verdicts the command's own exit code earned. `insufficient` and
 `infrastructure_error` are the typed exit-code contract classes (#854:
 exit 2 and exit 3 of a command whose declared argv opted in via the
 exact reserved leading element `taisan-verify-exit-contract=v1`):
-terminal non-verdicts — never a violation and never proof — which the
+non-verdicts — never a violation and never proof — which the
 collector records under the parsed resolved `environment_digest` (never
-the operational marker). The opt-in element is stripped before any
+the operational marker) and which hold no finality over their binding
+(a post-repair re-verification's verdict supersedes them). The opt-in element is stripped before any
 execution wrapping on the endpoint, while the declared argv (marker
 included) stays verbatim in the task, the argv and command-set digests,
 and the recorded evidence; a marker with no following command is a

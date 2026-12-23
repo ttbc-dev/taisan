@@ -2466,7 +2466,7 @@ fn run_one_check(
             if contract == VerificationExitContract::TypedV1
                 && !matches!(s.code(), Some(0) | Some(1))
             {
-                // #854: typed exits 2/3 are terminal non-verdicts and
+                // #854: typed exits 2/3 are non-verdicts and
                 // any other exit is outside the contract — the closed
                 // claimed-check vocabulary (`passed`/`failed`) has no
                 // honest spelling for them, so no claim is recorded;
@@ -2643,7 +2643,7 @@ mod tests {
         assert_eq!(check["exit_code"], json!(1));
         assert_eq!(check["status"], json!("failed"));
 
-        // Typed exits 2/3 are terminal non-verdicts and any other
+        // Typed exits 2/3 are non-verdicts and any other
         // nonzero exit is out of contract — no claimed-check entry.
         for code in [2, 3, 4, 255] {
             let declared = argv(&[
