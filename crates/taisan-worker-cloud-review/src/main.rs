@@ -55,6 +55,7 @@ use std::{
 };
 
 use serde_json::json;
+use workloop_core::describe_budget::DESCRIBE_INNER_BUDGET;
 use workloop_core::worker_v2::{
     TaskBody, WORKER_DECLARATION_V1_FORMAT, WORKER_REPORT_V2_FORMAT, WORKER_REQUEST_V2_FORMAT,
     WorkerRequestV2,
@@ -81,8 +82,6 @@ const SANDBOX_PROVIDER_CONFIG: &str = "/taisan/provider-config";
 /// Bytes the request body itself may occupy — requests are small; a
 /// corrupt giant file fails fast instead of being parsed.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
-/// Tool `--version`/`describe` probe deadline.
-const PROBE_SECONDS: u64 = 10;
 
 const USAGE: &str = "taisan-worker-cloud-review [--runtime-auth <path>] \
 [--provider-config <path>] [--cwctl <argv0>] [--coding-worker <argv0>] \
@@ -173,15 +172,21 @@ fn main() {
 
 /// The cloud lane's declared runtime version — `cwctl --version`
 /// (clap prints `<name> <semver>`; the tail is the version triple the
-/// preflight reads).
-fn probe_cwctl_version(cfg: &Config) -> Result<String, String> {
-    let out = procutil::run(
+/// preflight reads). Bounded by the caller's shared inner describe
+/// deadline, so a slow probe is reported as a specific cwctl failure
+/// before the endpoint's outer bound can cut off the whole process.
+fn probe_cwctl_version(cfg: &Config, deadline: Instant) -> Result<String, String> {
+    let budget = deadline.saturating_duration_since(Instant::now());
+    let out = procutil::run_with_env_deadline(
         std::slice::from_ref(&cfg.cwctl),
         &["--version".to_string()],
         &[],
-        Duration::from_secs(PROBE_SECONDS),
+        Some(deadline),
         8 * 1024,
     )?;
+    if out.timed_out {
+        return Err(format!("cwctl --version did not answer within {budget:?}"));
+    }
     if !out.success {
         return Err(format!("cwctl --version exited {}", out.status_text()));
     }
@@ -199,7 +204,7 @@ fn probe_cwctl_version(cfg: &Config) -> Result<String, String> {
 }
 
 fn cmd_version(cfg: &Config) -> i32 {
-    match probe_cwctl_version(cfg) {
+    match probe_cwctl_version(cfg, Instant::now() + DESCRIBE_INNER_BUDGET) {
         Ok(v) => {
             println!("{v}");
             0
@@ -215,16 +220,19 @@ fn cmd_version(cfg: &Config) -> i32 {
 /// set is unioned into ours so the endpoint keeps serving non-review
 /// roles through delegation. A failed probe degrades to a review-only
 /// declaration: the launch's binding check then fails closed on other
-/// roles anyway, which is the honest capability claim.
-fn probe_delegate_declaration(cfg: &Config) -> Option<serde_json::Value> {
+/// roles anyway, which is the honest capability claim. The probe draws
+/// its bound from the same shared inner describe deadline that bounds
+/// the cwctl probe, so the two sub-probes can never outrun the
+/// endpoint's outer bound (#862).
+fn probe_delegate_declaration(cfg: &Config, deadline: Instant) -> Option<serde_json::Value> {
     if cfg.delegate.is_empty() {
         return None;
     }
-    let out = procutil::run(
+    let out = procutil::run_with_env_deadline(
         &cfg.delegate,
         &["describe".to_string()],
         &[],
-        Duration::from_secs(PROBE_SECONDS),
+        Some(deadline),
         64 * 1024,
     )
     .ok()?;
@@ -235,8 +243,12 @@ fn probe_delegate_declaration(cfg: &Config) -> Option<serde_json::Value> {
 }
 
 fn build_declaration(cfg: &Config) -> Result<serde_json::Value, String> {
-    let version =
-        probe_cwctl_version(cfg).map_err(|e| format!("adapter.declaration_unavailable: {e}"))?;
+    build_declaration_within(cfg, Instant::now() + DESCRIBE_INNER_BUDGET)
+}
+
+fn build_declaration_within(cfg: &Config, deadline: Instant) -> Result<serde_json::Value, String> {
+    let version = probe_cwctl_version(cfg, deadline)
+        .map_err(|e| format!("adapter.declaration_unavailable: {e}"))?;
 
     let mut roles: Vec<String> = vec!["review".into()];
     let mut capabilities: Vec<String> = [
@@ -252,7 +264,7 @@ fn build_declaration(cfg: &Config) -> Result<serde_json::Value, String> {
         WORKER_REQUEST_V2_FORMAT.into(),
         WORKER_REPORT_V2_FORMAT.into(),
     ];
-    if let Some(delegate) = probe_delegate_declaration(cfg) {
+    if let Some(delegate) = probe_delegate_declaration(cfg, deadline) {
         let merge = |member: &str, into: &mut Vec<String>| {
             if let Some(arr) = delegate.get(member).and_then(|v| v.as_array()) {
                 for v in arr.iter().filter_map(|v| v.as_str()) {
@@ -911,6 +923,162 @@ mod tests {
         // A complete, well-bound report/2 body stands.
         report::write_typed(&req, &out, "failed", "unsupported_role", None).unwrap();
         assert!(delegate_report_present(&out, &req));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #862: a describe process that overruns the inner sub-probe
+    /// budget but finishes inside the outer bound reports the specific
+    /// sub-probe failure (cwctl) or a degraded review-only success
+    /// (delegate) — never an opaque whole-describe timeout.
+    #[cfg(unix)]
+    #[test]
+    fn describe_subprobe_timeout_is_specific_not_opaque() {
+        let tmp = env::temp_dir().join(format!("cr-subprobe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let slow = make("slow.sh", "#!/bin/sh\nexec sleep 10\n");
+        // A pre-existing binary answers the cwctl probe without a shell
+        // startup racing the small test budget; its first non-empty line
+        // is a syntactically valid version string.
+        let cwctl = PathBuf::from("/bin/echo");
+        // Generous enough for process startup under parallel test load,
+        // small enough that the slow fixture never answers.
+        let budget = Duration::from_millis(2000);
+
+        // cwctl overruns the inner budget → the specific cwctl sub-probe
+        // failure, named before any outer timeout.
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = slow.to_string_lossy().into();
+        let started = Instant::now();
+        let why = build_declaration_within(&cfg, Instant::now() + budget)
+            .expect_err("a timed-out cwctl sub-probe has no declaration");
+        assert!(why.contains("adapter.declaration_unavailable"), "{why}");
+        assert!(why.contains("cwctl --version"), "{why}");
+        assert!(why.contains("did not answer within"), "{why}");
+        assert!(
+            started.elapsed() < DESCRIBE_INNER_BUDGET,
+            "the sub-probe failed inside the inner budget: {:?}",
+            started.elapsed()
+        );
+
+        // The delegate overruns the remaining inner budget → a degraded
+        // review-only declaration still succeeds, never an opaque kill.
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec!["/bin/sh".into(), slow.to_string_lossy().into()];
+        let started = Instant::now();
+        let decl = build_declaration_within(&cfg, Instant::now() + budget)
+            .expect("a delegate timeout degrades to review-only");
+        assert_eq!(decl["roles"], json!(["review"]));
+        assert!(
+            started.elapsed() < DESCRIBE_INNER_BUDGET,
+            "the degraded declaration answered inside the inner budget: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #862 FIND-001: a SIGTERM-resistant sub-probe cannot push the
+    /// shim past the endpoint's outer bound — that bound accounts for
+    /// the shim's SIGTERM→SIGKILL grace and drain, so the specific
+    /// cwctl sub-probe failure still reaches the endpoint inside it.
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_resistant_subprobe_reports_specific_failure_inside_outer_bound() {
+        let tmp = env::temp_dir().join(format!("cr-subprobe-term-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let stubborn = tmp.join("stubborn.sh");
+        // The shell ignores SIGTERM and keeps working even after its
+        // sleep child dies in the same process-group signal.
+        fs::write(&stubborn, "#!/bin/sh\ntrap '' TERM\nwhile :; do :; done\n").unwrap();
+        fs::set_permissions(&stubborn, fs::Permissions::from_mode(0o755)).unwrap();
+        // Give the script ample time to install the TERM trap before the
+        // deadline fires, even under parallel test load.
+        let budget = Duration::from_millis(3000);
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = stubborn.to_string_lossy().into();
+        let started = Instant::now();
+        let why = build_declaration_within(&cfg, Instant::now() + budget)
+            .expect_err("a timed-out cwctl sub-probe has no declaration");
+        assert!(
+            why.contains("cwctl --version did not answer within"),
+            "{why}"
+        );
+        // The sub-probe failure returns only after the bounded teardown
+        // (SIGTERM grace elapsed, then SIGKILL) and still inside the
+        // endpoint's single-source outer bound.
+        // Surviving SIGTERM costs the full inner budget plus the kill
+        // grace; an immediate TERM death would return at ~budget only.
+        assert!(
+            started.elapsed()
+                >= budget + workloop_core::describe_budget::DESCRIBE_SUBPROBE_KILL_GRACE
+                    - Duration::from_millis(200),
+            "the fixture must survive SIGTERM and use the kill grace after the full budget: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed()
+                < budget
+                    + workloop_core::describe_budget::DESCRIBE_TEARDOWN_BUDGET
+                    + Duration::from_millis(500),
+            "teardown stayed bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < workloop_core::describe_budget::DESCRIBE_PROBE_TIMEOUT,
+            "the specific failure is reported inside the outer bound: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #862: a delegate/Node cold start just over the old 5 s outer
+    /// bound still declares within the shared inner budget and the
+    /// endpoint's outer bound — dispatch is not refused by a bound
+    /// mismatch.
+    #[cfg(unix)]
+    #[test]
+    fn slow_delegate_over_five_seconds_still_declares_within_outer_bound() {
+        let tmp = env::temp_dir().join(format!("cr-slow-delegate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let slow_delegate = make(
+            "slow-delegate.sh",
+            "#!/bin/sh\nsleep 5.2\necho '{\"roles\":[\"review\",\"coding\"],\"capabilities\":[\"report_json\"],\"protocol_versions\":[\"taisan.worker.request/2\"]}'\n",
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec!["/bin/sh".into(), slow_delegate.to_string_lossy().into()];
+        let started = Instant::now();
+        let decl = build_declaration(&cfg).expect("a slow delegate must not refuse describe");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed > Duration::from_secs(5),
+            "the fixture must exceed the old 5 s outer bound: {elapsed:?}"
+        );
+        assert!(
+            elapsed < workloop_core::describe_budget::DESCRIBE_PROBE_TIMEOUT,
+            "the declaration must land inside the endpoint outer bound: {elapsed:?}"
+        );
+        let roles = decl["roles"].as_array().unwrap();
+        assert!(roles.iter().any(|v| v == "coding"), "{roles:?}");
+        assert_eq!(decl["runtime"]["version"], "cwctl 1.2.3");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

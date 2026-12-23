@@ -267,13 +267,16 @@ needs local state — `--state-root` defaults under `/tmp`.
 
 ## describe
 
-`describe` probes `cwctl --version` under a 10 s bound (fail-closed —
-no fabricated declaration), then, when `--delegate` is configured,
-unions the delegate's declared `roles`/`capabilities`/
-`protocol_versions` into its own so the endpoint keeps serving
-non-review roles. A failed delegate probe degrades to a review-only
-declaration; launches for other roles then fail closed at the binding
-check.
+`describe` probes `cwctl --version` (fail-closed — no fabricated
+declaration), then, when `--delegate` is configured, unions the
+delegate's declared `roles`/`capabilities`/`protocol_versions` into its
+own so the endpoint keeps serving non-review roles. Both sub-probes
+draw from one shared inner describe budget (`workloop-core`
+`describe_budget`), and the endpoint's outer bound is sized to cover
+that budget plus the retry budget (#862), so a slow cold-start delegate
+probe is reported by the shim instead of killing the whole `describe`.
+A failed delegate probe degrades to a review-only declaration; launches
+for other roles then fail closed at the binding check.
 
 ## Local development / testing
 

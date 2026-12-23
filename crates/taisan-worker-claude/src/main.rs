@@ -61,6 +61,9 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use workloop_core::describe_budget::{
+    DESCRIBE_INNER_BUDGET, DESCRIBE_SUBPROBE_DRAIN_GRACE, DESCRIBE_SUBPROBE_KILL_GRACE,
+};
 use workloop_core::{
     domain::{VerificationExitContract, canonical_json, sha256_hex, verification_outcome_contract},
     executor::{HandoffArtifact, HandoffRepository, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
@@ -93,8 +96,6 @@ const MAX_PROVIDER_FIELD_CHARS: usize = 1024;
 /// Bytes the request body itself may occupy — requests are small;
 /// a corrupt giant file fails fast instead of being parsed.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
-/// Runtime `--version` probe deadline for `describe`/preflight.
-const VERSION_PROBE_SECONDS: u64 = 10;
 /// Cap on the captured `--version` output before it is read.
 const VERSION_OUTPUT_CAP: usize = 8 * 1024;
 /// A single stdout line larger than this is logged (truncated)
@@ -111,8 +112,9 @@ const MAX_STREAM_LINE: usize = 2
 /// Per-verification-command output capture bound (each claimed check
 /// reports only the digest of this capture).
 const CHECK_OUTPUT_CAP: usize = 1024 * 1024;
-/// Grace between SIGTERM and SIGKILL on the runtime process group.
-const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Grace between SIGTERM and SIGKILL on the runtime process group —
+/// single-sourced with the describe outer-bound accounting (#862).
+const KILL_GRACE: Duration = DESCRIBE_SUBPROBE_KILL_GRACE;
 /// Poll interval while the runtime runs.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -329,7 +331,7 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
     } else {
         drop(tx);
     }
-    let deadline = Instant::now() + Duration::from_secs(VERSION_PROBE_SECONDS);
+    let deadline = Instant::now() + DESCRIBE_INNER_BUDGET;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
             if !status.success() {
@@ -342,7 +344,7 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
             // contract's "first non-empty stdout line" may still be in
             // flight behind it.
             let mut out = Vec::new();
-            let collect_until = Instant::now() + Duration::from_millis(500);
+            let collect_until = Instant::now() + DESCRIBE_SUBPROBE_DRAIN_GRACE;
             while Instant::now() < collect_until && !has_non_empty_line(&out) {
                 match rx.try_recv() {
                     Ok(b) => out.extend_from_slice(&b),

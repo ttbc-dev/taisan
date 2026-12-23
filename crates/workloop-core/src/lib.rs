@@ -4,6 +4,7 @@ pub mod census;
 pub mod command;
 pub mod coverage;
 pub mod credential;
+pub mod describe_budget;
 pub mod domain;
 pub mod executor;
 pub mod identity;

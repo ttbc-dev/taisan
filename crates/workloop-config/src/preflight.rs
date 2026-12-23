@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use workloop_core::credential::CredentialProvider;
+use workloop_core::describe_budget::DESCRIBE_PROBE_TIMEOUT;
 use workloop_core::identity::{
     ActorRole, HostCapability, REVIEW_LANE_STRUCTURAL_FLOOR, canonical_host_instance,
 };
@@ -57,11 +58,17 @@ const KNOWN_STORE_FORMAT_MAX: i64 = 41;
 /// is not a store at all.
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
-/// Bound for every child process `check` starts (credential `command:`
-/// existence, observed runtime version). A wedged binary can never
-/// hang the preflight: the child is killed when the bound elapses and
-/// the stage reports the bounded failure.
+/// Bound for credential `command:` existence probes. A wedged binary
+/// can never hang the preflight: the child is killed when the bound
+/// elapses and the stage reports the bounded failure.
 const PREFLIGHT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bound for the worker runtime `--version` probe. The configured
+/// `worker_argv` may be a shim whose `--version` runs its own bounded
+/// inner probe (#862), so this outer bound is the shared describe
+/// probe timeout — preflight must not kill the shim opaquely before it
+/// reports its version (#862 FIND-005).
+const PREFLIGHT_VERSION_PROBE_TIMEOUT: Duration = DESCRIBE_PROBE_TIMEOUT;
 
 /// The ordered preflight stages (`docs/installation-config.md` setup
 /// contract). The issue's shorthand — config parse → credential-ref
@@ -1399,7 +1406,11 @@ fn stage_worker_runtime(profile: &Profile, options: &CheckOptions) -> Vec<Diagno
     let mut version_argv = vec![resolved.to_string_lossy().into_owned()];
     version_argv.extend(profile.worker.argv.iter().skip(1).cloned());
     version_argv.push("--version".into());
-    let stdout = match run_bounded(&version_argv, PREFLIGHT_COMMAND_TIMEOUT, ChildEnv::Scrubbed) {
+    let stdout = match run_bounded(
+        &version_argv,
+        PREFLIGHT_VERSION_PROBE_TIMEOUT,
+        ChildEnv::Scrubbed,
+    ) {
         BoundedRun::Exited {
             success: true,
             stdout,
@@ -1416,8 +1427,8 @@ fn stage_worker_runtime(profile: &Profile, options: &CheckOptions) -> Vec<Diagno
                 "runtime.version_unknown",
                 "worker.runtime_version",
                 format!(
-                    "the runtime did not answer --version within the {}s preflight bound",
-                    PREFLIGHT_COMMAND_TIMEOUT.as_secs()
+                    "the runtime did not answer --version within the {:?} preflight bound",
+                    PREFLIGHT_VERSION_PROBE_TIMEOUT
                 ),
             )];
         }

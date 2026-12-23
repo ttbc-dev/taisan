@@ -150,7 +150,9 @@ taisan-worker-claude [flags] run --request <path> --out <dir>
 ```
 
 `describe` is effect-free and bounded: it probes the runtime's
-`--version` under a short deadline and prints one
+`--version` under the shared inner describe budget
+(`workloop-core` `describe_budget`, covered by the endpoint's outer
+probe bound plus retry budget, #862) and prints one
 `taisan.worker.declaration/1` body. `run` reads one immutable
 `taisan.worker.request/2` body, spawns the runtime once inside the
 granted workspace, captures a bounded `runtime.log`, and writes one

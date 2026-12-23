@@ -19,6 +19,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use workloop_core::describe_budget::{
+    DESCRIBE_PROBE_ATTEMPTS, DESCRIBE_PROBE_RETRY_DELAY, DESCRIBE_PROBE_TIMEOUT,
+    DESCRIBE_RETRY_MIN_REMAINING,
+};
 use workloop_core::domain::{WorkerAdapterBinding, canonical_json, sha256_hex};
 use workloop_core::identity::AdapterId;
 use workloop_core::ports::{ProbeOutcome, ProcessControlPort, SpawnError, WorkerEnv};
@@ -160,7 +164,7 @@ pub fn observe_worker_declaration(
     cwd: &Path,
     env: &WorkerEnv,
 ) -> Result<WorkerDeclaration, String> {
-    observe_worker_declaration_within(port, argv, cwd, env, Duration::from_secs(5))
+    observe_worker_declaration_within(port, argv, cwd, env, DESCRIBE_PROBE_TIMEOUT)
 }
 
 /// The argv a `describe` probe runs for a worker argv: the argv plus
@@ -173,22 +177,11 @@ pub fn describe_argv(argv: &[String]) -> Vec<String> {
     probe_argv
 }
 
-/// Total describe-probe attempts before a launch may refuse on an
-/// unanswered probe (#580). `describe` is effect-free, so a bounded
-/// retry rides out transient failures — a loaded host crossing the
-/// per-attempt bound, a systemd-context cold start — and a single
-/// timed-out or non-zero probe must not pause a work. The bound
-/// counts attempts, not retries: `3` is the first probe plus two
-/// retries, keeping the convention that a flake clears in place while
-/// a genuinely broken adapter still surfaces once the budget is
-/// spent.
-const DESCRIBE_PROBE_ATTEMPTS: usize = 3;
-
-/// The fixed pause between describe-probe attempts — the crate's
-/// bounded-retry shape (named count, named delay): a scheduling or
-/// mount-namespace stall clears in well under a second, so a short
-/// fixed delay is all the budget a transient needs.
-const DESCRIBE_PROBE_RETRY_DELAY: Duration = Duration::from_millis(200);
+// The describe-probe attempt count, retry delay, and outer bound are
+// single-sourced in `workloop_core::describe_budget` (#862): the outer
+// bound covers the shims' declared inner sub-probe budget plus the
+// retry budget, so a slow sub-probe is reported by the shim instead of
+// killing the whole `describe` as an opaque timeout.
 
 /// The byte bound on the stderr excerpt a refusal reason carries —
 /// the 200-byte probe-detail convention `run_named_probe` already
@@ -207,10 +200,16 @@ const DESCRIBE_STDERR_DETAIL_BYTES: usize = 200;
 /// times with `DESCRIBE_PROBE_RETRY_DELAY` between attempts, all
 /// inside the caller's single bound: a retry re-asks the effect-free
 /// question with whatever budget is left, never a replenished one
-/// (the v0.3 contract's "no bound is replenished by a retry"). An
-/// attempt that elapsed the bound leaves nothing for a retry to
-/// spend, so aggregate probe runtime stays `timeout` — plus at most
-/// the port's one bounded post-signal reap
+/// (the v0.3 contract's "no bound is replenished by a retry"). A
+/// retry only starts while the remainder after the retry delay still
+/// covers a full worst-case shim attempt plus the endpoint-side spawn
+/// margin (`DESCRIBE_RETRY_MIN_REMAINING` = inner sub-probe budget +
+/// bounded teardown + margin), so a fresh shim is never launched with
+/// more inner budget than the endpoint will let it report and then
+/// killed as an opaque whole-describe timeout (#862 FIND-004/FIND-006);
+/// a slow failing attempt exhausts as its own specific failure. An attempt that elapsed the bound leaves nothing for a
+/// retry to spend, so aggregate probe runtime stays `timeout` — plus
+/// at most the port's one bounded post-signal reap
 /// (`PROBE_BOUND_REAP_GRACE`, the `Bounded` arm's teardown) — and a
 /// wedged worker can never hold a dispatch pass open past that. A
 /// probe that answers is never retried — what it declared (or
@@ -253,11 +252,13 @@ fn run_probe_argv(
         };
         failures.push(failure);
         // A retry is worthwhile only while the bound still has room
-        // for the delay plus some of a probe — otherwise the bound is
-        // spent and the verdict is the failures already seen.
-        let spent =
-            deadline.saturating_duration_since(Instant::now()) <= DESCRIBE_PROBE_RETRY_DELAY;
-        if attempt >= DESCRIBE_PROBE_ATTEMPTS || spent {
+        // for the delay plus a full worst-case shim attempt — a retry
+        // starting with less would launch a shim whose own inner
+        // budget the endpoint then kills opaque (#862 FIND-004).
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let retry_fits = remaining > DESCRIBE_PROBE_RETRY_DELAY
+            && remaining - DESCRIBE_PROBE_RETRY_DELAY >= DESCRIBE_RETRY_MIN_REMAINING;
+        if attempt >= DESCRIBE_PROBE_ATTEMPTS || !retry_fits {
             return Err(describe_attempts_exhausted(&failures));
         }
         std::thread::sleep(DESCRIBE_PROBE_RETRY_DELAY);
@@ -405,7 +406,7 @@ pub fn observe_worker_declaration_v2(
     ),
     String,
 > {
-    observe_worker_declaration_v2_within(port, argv, cwd, env, Duration::from_secs(5))
+    observe_worker_declaration_v2_within(port, argv, cwd, env, DESCRIBE_PROBE_TIMEOUT)
 }
 
 /// `describe` over a *complete* probe argv — the containment path's
@@ -424,7 +425,7 @@ pub fn observe_worker_declaration_v2_with_argv(
     ),
     String,
 > {
-    observe_worker_declaration_v2_with_argv_within(port, argv, cwd, env, Duration::from_secs(5))
+    observe_worker_declaration_v2_with_argv_within(port, argv, cwd, env, DESCRIBE_PROBE_TIMEOUT)
 }
 
 fn observe_worker_declaration_v2_within(
@@ -515,7 +516,7 @@ pub fn observe_worker_declaration_with_argv(
     cwd: &Path,
     env: &WorkerEnv,
 ) -> Result<WorkerDeclaration, String> {
-    observe_worker_declaration_with_argv_within(port, argv, cwd, env, Duration::from_secs(5))
+    observe_worker_declaration_with_argv_within(port, argv, cwd, env, DESCRIBE_PROBE_TIMEOUT)
 }
 
 fn observe_worker_declaration_within(
@@ -947,6 +948,54 @@ mod tests {
         }
     }
 
+    /// A port whose probe consumes `delay` and then reports a
+    /// non-zero exit — the slow-failure shape that must not be
+    /// retried into an opaque timeout (#862 FIND-004).
+    struct SlowFailure {
+        calls: std::cell::Cell<usize>,
+        delay: Duration,
+    }
+
+    impl ProcessControlPort for SlowFailure {
+        fn spawn(
+            &self,
+            _: &[String],
+            _: &Path,
+            _: &WorkerEnv,
+        ) -> Result<ProcessIdentity, SpawnError> {
+            unimplemented!()
+        }
+        fn snapshot_descendants(&self, _: i32) -> Result<Vec<ProcessIdentity>, String> {
+            unimplemented!()
+        }
+        fn group_members(&self, _: i32) -> Result<Vec<ProcessIdentity>, String> {
+            unimplemented!()
+        }
+        fn inspect(&self, _: &ProcessIdentity) -> ProcessEvidence {
+            unimplemented!()
+        }
+        fn signal_verified(&self, _: &ProcessIdentity, _: i32) -> SignalOutcome {
+            unimplemented!()
+        }
+        fn signal_group(&self, _: i32, _: i32) -> SignalOutcome {
+            unimplemented!()
+        }
+        fn reap(&self, _: i32) -> Option<i32> {
+            None
+        }
+        fn run_probe(
+            &self,
+            _: &[String],
+            _: &Path,
+            _: &WorkerEnv,
+            _: Duration,
+        ) -> Result<ProbeOutcome, SpawnError> {
+            self.calls.set(self.calls.get() + 1);
+            std::thread::sleep(self.delay);
+            exited_failure(7, "slow transient failure")
+        }
+    }
+
     const DECL_BODY: &str = r#"{"adapter":"adapter-a","adapter_version":"1.0.0",
         "runtime_version":"1.0.0","capabilities":["workspace_write"]}"#;
 
@@ -968,6 +1017,142 @@ mod tests {
             stderr: stderr.as_bytes().to_vec(),
             stderr_truncated: false,
         })
+    }
+
+    /// #862: every public describe observer bounds the probe with the
+    /// single-source outer bound — no stale local default remains.
+    #[test]
+    fn public_describe_observers_use_the_shared_outer_bound() {
+        fn first_attempt_bound(run: impl FnOnce(&Sequenced)) -> Duration {
+            let port = Sequenced::new(vec![
+                exited_failure(1, "cold start"),
+                exited_failure(1, "cold start"),
+                exited_failure(1, "cold start"),
+            ]);
+            run(&port);
+            let timeouts = port.timeouts.borrow();
+            assert_eq!(timeouts.len(), DESCRIBE_PROBE_ATTEMPTS);
+            timeouts[0]
+        }
+
+        let argv = vec!["worker".to_string()];
+        let env = WorkerEnv::default();
+        for bound in [
+            first_attempt_bound(|port| {
+                let _ = observe_worker_declaration(port, &argv, Path::new("/tmp"), &env);
+            }),
+            first_attempt_bound(|port| {
+                let _ = observe_worker_declaration_with_argv(port, &argv, Path::new("/tmp"), &env);
+            }),
+            first_attempt_bound(|port| {
+                let _ = observe_worker_declaration_v2(port, &argv, Path::new("/tmp"), &env);
+            }),
+            first_attempt_bound(|port| {
+                let _ =
+                    observe_worker_declaration_v2_with_argv(port, &argv, Path::new("/tmp"), &env);
+            }),
+        ] {
+            assert!(
+                bound <= DESCRIBE_PROBE_TIMEOUT
+                    && bound > DESCRIBE_PROBE_TIMEOUT - Duration::from_millis(100),
+                "observer bound {bound:?} is not the shared outer bound {DESCRIBE_PROBE_TIMEOUT:?}"
+            );
+        }
+    }
+
+    /// #862: a describe fixture whose cold start takes just over the
+    /// old 5 s outer bound still answers inside the single-source outer
+    /// bound — dispatch is not refused by a bound mismatch.
+    #[cfg(unix)]
+    #[test]
+    fn issue_862_slow_describe_over_five_seconds_is_not_refused() {
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("sleep 5.2; printf '%s' '{DECL_BODY}'"),
+        ];
+        let started = Instant::now();
+        let observed = observe_worker_declaration(
+            &crate::supervisor::PosixProcessControl,
+            &argv,
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+        )
+        .expect("a >5 s cold start inside the shared outer bound must declare");
+        assert_eq!(observed.adapter.as_str(), "adapter-a");
+        assert!(
+            started.elapsed() > Duration::from_secs(5),
+            "the fixture must exceed the old 5 s outer bound: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < DESCRIBE_PROBE_TIMEOUT,
+            "the declaration must land inside the shared outer bound: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #862 FIND-004: a retry only starts while the remaining outer
+    /// budget covers a full worst-case shim attempt (inner + teardown).
+    /// A slow first failure therefore exhausts as its own specific
+    /// failure instead of launching a fresh shim whose 10 s inner
+    /// deadline the endpoint then kills as an opaque timeout.
+    #[test]
+    fn a_slow_failure_is_not_retried_into_an_opaque_timeout() {
+        let port = SlowFailure {
+            calls: std::cell::Cell::new(0),
+            delay: Duration::from_secs(3),
+        };
+        let started = Instant::now();
+        let why = observe_worker_declaration(
+            &port,
+            &["worker".into()],
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+        )
+        .expect_err("a slow failing probe is not selectable");
+        assert_eq!(
+            port.calls.get(),
+            1,
+            "a retry without room for a full shim attempt must not start"
+        );
+        assert!(
+            why.contains("describe exited non-zero (exit 7)"),
+            "the specific first failure is reported: {why}"
+        );
+        assert!(!why.contains("did not answer within"), "{why}");
+        assert!(!why.contains("attempts exhausted"), "{why}");
+        assert!(
+            started.elapsed() < DESCRIBE_PROBE_TIMEOUT,
+            "the slow failure stays inside the outer bound: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #862 FIND-006: the retry guard must reserve the endpoint-side
+    /// spawn margin too — remaining budget that covers only the shim's
+    /// worst attempt (without the margin) could still let the endpoint
+    /// kill the retry as an opaque timeout.
+    #[test]
+    fn retry_requires_a_full_attempt_budget_including_spawn_margin() {
+        let port = Sequenced::new(vec![exited_failure(1, "cold start"), exited_decl()]);
+        let timeout =
+            DESCRIBE_PROBE_RETRY_DELAY + DESCRIBE_RETRY_MIN_REMAINING - Duration::from_millis(100);
+        let why = observe_worker_declaration_within(
+            &port,
+            &["worker".into()],
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+            timeout,
+        )
+        .expect_err("remaining budget short of the margin must not retry");
+        assert_eq!(
+            port.calls.get(),
+            1,
+            "a retry without the full attempt + margin budget must not start"
+        );
+        assert!(why.contains("describe exited non-zero (exit 1)"), "{why}");
+        assert!(!why.contains("did not answer within"), "{why}");
     }
 
     /// #580: a probe that does not answer on the first attempt is
