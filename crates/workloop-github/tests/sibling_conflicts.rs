@@ -2582,3 +2582,180 @@ fn the_fixture_never_starves_a_live_works_head_read() {
         "the live work's head is observed inside the window: {heads:?}"
     );
 }
+
+/// #852: the production adapter schedules issue sources, change pairs
+/// and merge checks by one durable least-recently-serviced ordering.
+/// A deterministic window admitting one poll slot per pass rotates
+/// the change-pair queue and reaches merge checks instead of starving
+/// the tail Work or the merge targets behind it.
+#[test]
+fn source_refresh_fair_scheduler_rotates_change_pairs_and_merge_checks() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "main", "main-base");
+    let mut works = Vec::new();
+    let mut changes = Vec::new();
+    let mut moved_heads = Vec::new();
+    for i in 0..3 {
+        let key = format!("fair-work-{i}");
+        let work = submit(&store, &config, &key);
+        let branch = format!("work/{key}");
+        let head = format!("fair-head-{i}");
+        api.seed_branch(&repo(), &branch, &head);
+        let pull = api.open_pull(&repo(), &branch, "main", &key, "").unwrap();
+        let change = change(&pull.id);
+        record_change(&store, &work, &change);
+        ingest_head(&store, &config, &work, &change, &head);
+        works.push(work);
+        changes.push(change);
+        let moved = format!("fair-moved-{i}");
+        api.set_pull_head(&repo(), &pull.id, &moved);
+        moved_heads.push(moved);
+    }
+
+    let mut adapter = GitHubAdapter::new(api);
+    // Each pass resets its clock script: the opening read is NOW+1 and
+    // each per-task check advances one second; deadline NOW+3 admits
+    // exactly one consumed slot before deferring the remainder.
+    for pass in 0..6 {
+        let mut calls = 0i64;
+        let report = adapter
+            .refresh_sources(
+                &store,
+                &config,
+                &mut || {
+                    calls += 1;
+                    NOW + calls
+                },
+                Some(NOW + 3),
+                None,
+            )
+            .unwrap();
+        assert!(
+            !report.deferred.is_empty(),
+            "pass {pass} admitted one target and deferred the tail: {report:?}"
+        );
+    }
+    assert_eq!(
+        adapter.client().pull_reads(),
+        6,
+        "six passes consumed six poll slots across change pairs and merge checks"
+    );
+    for (i, work) in works.iter().enumerate() {
+        let usage = store.transact(|tx| tx.work_usage(work)).unwrap().unwrap();
+        assert_eq!(
+            usage.change_poll_services.len(),
+            1,
+            "work {i} change pair was polled within the rotation"
+        );
+        assert!(
+            !usage.merge_check_services.is_empty(),
+            "work {i} merge-check target was reached without reverse starvation"
+        );
+        let heads: Vec<String> = store
+            .transact(|tx| {
+                Ok(tx
+                    .observations_for_work(work)?
+                    .iter()
+                    .filter_map(|o| match &o.fact {
+                        ObservationFact::ChangeHead { head, .. } => Some(head.object.clone()),
+                        _ => None,
+                    })
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(
+            heads.last().map(String::as_str),
+            Some(moved_heads[i].as_str()),
+            "work {i} polled its current head: {heads:?}"
+        );
+    }
+}
+
+/// #852: a failing change poll still stamps its durable service cursor
+/// so the next window reaches the following pair instead of re-reading
+/// the failing pair at the head of the queue forever.
+#[test]
+fn a_failing_change_poll_stamps_its_cursor_and_rotates() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let config = config();
+    let mut api = InMemoryGitHub::new();
+    api.seed_branch(&repo(), "main", "main-base");
+    let mut works = Vec::new();
+    let mut changes = Vec::new();
+    for i in 0..2 {
+        let key = format!("fail-work-{i}");
+        let work = submit(&store, &config, &key);
+        let branch = format!("work/{key}");
+        let head = format!("fail-head-{i}");
+        api.seed_branch(&repo(), &branch, &head);
+        let pull = api.open_pull(&repo(), &branch, "main", &key, "").unwrap();
+        let change = change(&pull.id);
+        record_change(&store, &work, &change);
+        works.push(work);
+        changes.push(change);
+    }
+    // The first pair's pull read fails once; the consumed slot must
+    // still stamp its cursor so the second pair is reached next.
+    api.lose_response("read_pull");
+    let mut adapter = GitHubAdapter::new(api);
+    let mut calls = 0i64;
+    let first = adapter
+        .refresh_sources(
+            &store,
+            &config,
+            &mut || {
+                calls += 1;
+                NOW + calls
+            },
+            Some(NOW + 3),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        first.deferred.len(),
+        1,
+        "one pair consumed the slot and one deferred: {first:?}"
+    );
+    let stamped: Vec<bool> = works
+        .iter()
+        .map(|work| {
+            store
+                .transact(|tx| tx.work_usage(work))
+                .unwrap()
+                .is_some_and(|usage| !usage.change_poll_services.is_empty())
+        })
+        .collect();
+    assert_eq!(
+        stamped.iter().filter(|stamped| **stamped).count(),
+        1,
+        "the failed poll consumed and stamped one cursor: {stamped:?}"
+    );
+
+    // Second window: the unserved pair holds the never-serviced
+    // minimum key, so it leads and its head lands despite pass 1's
+    // failure.
+    let second = adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, None)
+        .unwrap();
+    assert!(second.deferred.is_empty());
+    let observed = works
+        .iter()
+        .map(|work| {
+            store
+                .transact(|tx| {
+                    Ok(tx
+                        .observations_for_work(work)?
+                        .iter()
+                        .any(|o| matches!(o.fact, ObservationFact::ChangeHead { .. })))
+                })
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        observed.iter().filter(|observed| **observed).count(),
+        2,
+        "both pairs were polled within two windows: {observed:?}"
+    );
+}

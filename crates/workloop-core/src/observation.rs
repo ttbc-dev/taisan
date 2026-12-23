@@ -346,6 +346,18 @@ pub enum ObservationFact {
     /// evidence of the service itself, never of source content: it
     /// does not drive the source gate.
     SourceRefresh { issue: IssueRef },
+    /// A change-pair poll slot ran for the `(Work, change)` pair — the
+    /// "last serviced" signal the source-refresh pass orders its
+    /// change-pair queue by, so a pair deferred by the pass deadline
+    /// is reached on a later pass instead of the same leading set
+    /// re-reading every pass (#852). A consumed slot stamps the record
+    /// even when the poll lands unchanged, closed or unavailable —
+    /// cases that append no `ChangeHead` fact — so a stable or failing
+    /// pair cannot pin the queue's head. The fact is a delivery
+    /// envelope for the service record, not history: ingest overwrites
+    /// the pair's durable cursor on the Work's usage row and never
+    /// appends an observation row.
+    ChangePoll { change: ChangeRequestRef },
     /// The host's mergeability verdict for one exact `(head, base)`
     /// pair. A `Conflicting` verdict carries the paths the host could
     /// report; a verdict the host could not establish is `Unknown` with
@@ -464,6 +476,7 @@ impl ObservationFact {
             Self::ChangeClosed { .. } => "change_closed",
             Self::MergeCheck { .. } => "merge_check",
             Self::SourceRefresh { .. } => "source_refresh",
+            Self::ChangePoll { .. } => "change_poll",
             Self::Mergeability { .. } => "mergeability",
             Self::Check { .. } => "check",
             Self::Review { .. } => "review",

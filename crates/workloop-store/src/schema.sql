@@ -1,6 +1,6 @@
--- workloop v40 store: current-state tables enforcing structural
+-- workloop v41 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 40` marks the format; a stamped older file with
+-- `PRAGMA user_version = 41` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -80,7 +80,10 @@
 -- the review_publication_decisions append-only log (#312,
 -- docs/review-publication.md); v40 adds the review_signals durable
 -- head-signal ledger and the review_signal_decisions append-only log
--- (#334, docs/review-signals.md).
+-- (#334, docs/review-signals.md); v41 adds
+-- work_usage.change_poll_services and work_usage.poll_enqueues, the
+-- bounded per-pair change-poll service cursor and never-serviced
+-- arrival positions (#852).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -174,7 +177,12 @@ CREATE TABLE IF NOT EXISTS work_usage (
     -- Bounded per-source "last serviced" records ordering the
     -- source-refresh queue least-recently-serviced (#809) — the same
     -- shape merge_check_services gives the merge-detection queues.
-    source_refresh_services TEXT
+    source_refresh_services TEXT,
+    -- Bounded per-pair "last serviced" records ordering the
+    -- change-pair queue least-recently-serviced (#852).
+    change_poll_services TEXT,
+    -- Arrival positions for never-serviced poll targets (#852).
+    poll_enqueues TEXT
 );
 
 CREATE TABLE IF NOT EXISTS executions (

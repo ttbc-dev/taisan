@@ -6338,7 +6338,7 @@ pub fn handle_observation(
                     change,
                     head,
                     obs.observed_unix_seconds,
-                    tx.next_counter("merge-check")?,
+                    tx.next_counter("poll-service")?,
                 );
                 tx.write_merge_check_services(work_id, &usage.merge_check_services)?;
             }
@@ -6364,9 +6364,34 @@ pub fn handle_observation(
                 usage.record_source_refresh_service(
                     issue,
                     obs.observed_unix_seconds,
-                    tx.next_counter("source-refresh")?,
+                    tx.next_counter("poll-service")?,
                 );
                 tx.write_source_refresh_services(work_id, &usage.source_refresh_services)?;
+            }
+            Ok(IngestReceipt::Recorded)
+        });
+    }
+    // The change-poll service record is the same kind of position: each
+    // consumed poll slot overwrites the `(Work, change)` pair's durable
+    // least-recently-serviced key on the Work's usage row so the fair
+    // scheduler rotates the deferred tail instead of re-reading the
+    // same leading pairs every pass (#852). The fact is a delivery
+    // envelope only: ingest writes the cursor and never enters the
+    // observation log or the event log.
+    if let ObservationFact::ChangePoll { change } = &obs.fact {
+        let Some(work_id) = &obs.subject_work_id else {
+            return Ok(IngestReceipt::Rejected(
+                "change-poll service record carries no work subject".into(),
+            ));
+        };
+        return store.transact(|tx| {
+            if let Some(mut usage) = tx.work_usage(work_id)? {
+                usage.record_change_poll_service(
+                    change,
+                    obs.observed_unix_seconds,
+                    tx.next_counter("poll-service")?,
+                );
+                tx.write_change_poll_services(work_id, &usage.change_poll_services)?;
             }
             Ok(IngestReceipt::Recorded)
         });
