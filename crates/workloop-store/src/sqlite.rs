@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `41` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `40`
+//! `PRAGMA user_version` is the format gate: `42` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `41`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -158,8 +158,15 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `work_usage.change_poll_services` and `work_usage.poll_enqueues`,
 /// the bounded per-pair change-poll service cursor and never-serviced
 /// arrival positions the source-refresh scheduler reads (#852).
+/// `42` adds `work_usage.human_wait_open_since_unix_seconds`, the
+/// open anchor of the execution-less wait — a Work whose last
+/// nonterminal Execution settled with no open arm able to mint a
+/// successor waits on a human Command, and the derivation charges
+/// that span as human-decision waiting, not automatic usage — and
+/// `work_usage.human_wait_seconds_at_first_dispatch`, the recorded
+/// human-wait baseline at the first-dispatch anchor (#831).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 41;
+pub(crate) const FORMAT_VERSION: i64 = 42;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -1143,7 +1150,8 @@ impl SqliteStore {
                     .filter(|t| !V40_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             } else {
-                // A v40 file holds every table — v41 adds columns only.
+                // A v40+ file holds the full table set — v41 and v42
+                // add columns, not tables.
                 EXPECTED_TABLES.iter().all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1168,12 +1176,14 @@ impl SqliteStore {
             // finding_occurrences.disposition,
             // work_usage.source_refresh_services,
             // work_usage.change_poll_services, work_usage.poll_enqueues,
+            // work_usage.human_wait_open_since_unix_seconds,
+            // work_usage.human_wait_seconds_at_first_dispatch,
             // executions.stop_cause, and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
             // guarded by NOT EXISTS).
-            let tx = conn.unchecked_transaction().map_err(internal)?;
+            let mut tx = conn.unchecked_transaction().map_err(internal)?;
             // v21's `review_arms` predates the producer-liveness gate
             // ledger shape (#310 ingest slice vs #311's gate record). A
             // table carrying the v21-only `host` column is moved aside
@@ -1406,6 +1416,8 @@ impl SqliteStore {
                 tx.execute_batch("ALTER TABLE work_usage ADD COLUMN source_refresh_services TEXT")
                     .map_err(internal)?;
             }
+            // v40 → v41: the fair change-poll queue's service cursor
+            // and never-serviced arrival positions (#852).
             let has_change_poll_services: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
@@ -1499,6 +1511,25 @@ impl SqliteStore {
                 tx.execute_batch(
                     "ALTER TABLE works ADD COLUMN provenance TEXT NOT NULL DEFAULT 'lane' \
                      CHECK (provenance IN ('lane','adopted'))",
+                )
+                .map_err(internal)?;
+            }
+            // v41 → v42: the open execution-less wait anchor (#831).
+            // Rows written before the column existed decode to NULL —
+            // the marker simply reads unset, exactly as before the
+            // field existed: their dead span was never recorded, and
+            // no retroactive correction is owed.
+            let has_wait_baseline: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='human_wait_seconds_at_first_dispatch')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_wait_baseline {
+                tx.execute_batch(
+                    "ALTER TABLE work_usage ADD COLUMN human_wait_seconds_at_first_dispatch INTEGER",
                 )
                 .map_err(internal)?;
             }
@@ -1918,6 +1949,100 @@ impl SqliteStore {
                     params![command_id],
                 )
                 .map_err(internal)?;
+            }
+            // v41 → v42: the open execution-less wait anchor (#831).
+            // The column + backfill sit at the end of the upgrade
+            // block: the predicate reads `review_arms` and
+            // `change_bindings` through their CURRENT names, and both
+            // are populated by the copy-backs above (review_arms_v21,
+            // change_bindings_v32) — before them the tables exist but
+            // hold nothing for stores upgraded from pre-v25/pre-v33
+            // formats, and open arms would be invisible to the
+            // predicate. `works.change_binding` is likewise only
+            // present once the v23 ALTER above has run.
+            let has_open_wait: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='human_wait_open_since_unix_seconds')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_open_wait {
+                tx.execute_batch(
+                    "ALTER TABLE work_usage ADD COLUMN human_wait_open_since_unix_seconds INTEGER",
+                )
+                .map_err(internal)?;
+                // The forward-looking half: a Work already holding no
+                // nonterminal Execution — and no open arm able to mint
+                // one — is mid-wait on a human Command right now, so
+                // the marker anchors at the upgrade instant rather
+                // than letting the pre-existing drain continue. The
+                // span before it stays unrecorded — no retroactive
+                // correction. The predicate is the runtime's own
+                // `execution_less_wait_opens` evaluated over this
+                // transaction's reads — a SQL mirror drifts each time
+                // a staleness rule lands (the live-binding currency
+                // rules of #831 had already left it holding stale
+                // linkage as proof of work).
+                let view = Tx { tx };
+                // One anchor instant for every row the backfill opens —
+                // the marker anchors at the upgrade instant.
+                let anchor: i64 = view
+                    .tx
+                    .query_row("SELECT CAST(strftime('%s','now') AS INTEGER)", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(internal)?;
+                let mut work_ids: Vec<String> = Vec::new();
+                {
+                    // Pre-filter to genuinely dead Works — the
+                    // predicate's first check rejects nonterminal
+                    // Executions anyway, so the cheap NOT EXISTS keeps
+                    // live Works out of the per-work evaluation.
+                    let mut stmt = view
+                        .tx
+                        .prepare(
+                            "SELECT work_id FROM work_usage \
+                             WHERE human_wait_open_since_unix_seconds IS NULL \
+                             AND NOT EXISTS ( \
+                                 SELECT 1 FROM executions e \
+                                 WHERE e.work_id = work_usage.work_id \
+                                 AND e.state NOT IN ('succeeded','failed','cancelled'))",
+                        )
+                        .map_err(internal)?;
+                    let rows = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(internal)?;
+                    for row in rows {
+                        work_ids.push(row.map_err(internal)?);
+                    }
+                }
+                for work_id in work_ids {
+                    // A Work whose linkage data the predicate cannot
+                    // read keeps its marker off — the conservative
+                    // direction for the spend bound, and it must never
+                    // block the upgrade for every other Work (#831).
+                    if matches!(
+                        workloop_core::work::execution_less_wait_opens(
+                            &view,
+                            &WorkId(work_id.clone()),
+                            None,
+                        ),
+                        Ok(true)
+                    ) {
+                        view.tx
+                            .execute(
+                                "UPDATE work_usage \
+                                 SET human_wait_open_since_unix_seconds = ?2 \
+                                 WHERE work_id=?1 \
+                                 AND human_wait_open_since_unix_seconds IS NULL",
+                                params![work_id, anchor],
+                            )
+                            .map_err(internal)?;
+                    }
+                }
+                tx = view.tx;
             }
             tx.pragma_update(None, "user_version", FORMAT_VERSION)
                 .map_err(internal)?;
@@ -2485,6 +2610,20 @@ impl Tx<'_> {
         rows.collect::<Result<Vec<_>, _>>().map_err(map_err)
     }
 
+    /// Collect rows, dropping the `None`s a gating row decoder returns.
+    /// The decoder decides which rows are skippable — only the
+    /// pre-unification malformed-repository class (see
+    /// `repository_decodes`); every other decode failure is corruption
+    /// and propagates.
+    fn query_some<T>(
+        &self,
+        sql: &str,
+        p: impl rusqlite::Params,
+        f: impl FnMut(&rusqlite::Row<'_>) -> Result<Option<T>, rusqlite::Error>,
+    ) -> Result<Vec<T>, StoreError> {
+        Ok(self.query_all(sql, p, f)?.into_iter().flatten().collect())
+    }
+
     /// The decision a candidate may link: the command row must belong
     /// to the candidate's own replay identity, so a candidate can never
     /// borrow an unrelated proposal's accepted command or Work. An
@@ -2932,6 +3071,44 @@ fn arm_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewArm, rusqlite::Error> {
     })
 }
 
+/// Whether a stored `repository` JSON value deserializes to a
+/// `RepositoryRef`. A row whose repository reference fails to decode is
+/// the pre-unification malformed-legacy class — it can never attribute
+/// to a canonical ref, so no lookup could ever return it; that is the
+/// only row the review-linkage reads may skip. Any other decode failure
+/// on an attributable row is store corruption and propagates.
+fn repository_decodes(raw: &str) -> bool {
+    de_row::<workloop_core::identity::RepositoryRef>(raw).is_ok()
+}
+
+fn work_from_row_or_skip(row: &rusqlite::Row<'_>) -> Result<Option<Work>, rusqlite::Error> {
+    // `works.change_binding` (column 9) is the repository-bearing
+    // field — a stored adoption record that fails to deserialize can
+    // never attribute the Work to a change.
+    if let Some(raw) = row.get::<_, Option<String>>(9)?
+        && de_row::<Box<workloop_core::domain::ChangeBinding>>(&raw).is_err()
+    {
+        return Ok(None);
+    }
+    work_from_row(row).map(Some)
+}
+
+fn binding_from_row_or_skip(
+    row: &rusqlite::Row<'_>,
+) -> Result<Option<ChangeBinding>, rusqlite::Error> {
+    if !repository_decodes(&row.get::<_, String>(0)?) {
+        return Ok(None);
+    }
+    binding_from_row(row).map(Some)
+}
+
+fn arm_from_row_or_skip(row: &rusqlite::Row<'_>) -> Result<Option<ReviewArm>, rusqlite::Error> {
+    if !repository_decodes(&row.get::<_, String>(1)?) {
+        return Ok(None);
+    }
+    arm_from_row(row).map(Some)
+}
+
 fn arm_decision_from_row(row: &rusqlite::Row<'_>) -> Result<ArmDecision, rusqlite::Error> {
     Ok(ArmDecision {
         arm_id: row.get(0)?,
@@ -3241,21 +3418,78 @@ fn upsert_change_binding(
         ],
     )?;
     if n > 0 {
+        delete_shadow_binding_rows(tx, binding)?;
         return Ok(());
     }
-    let exists: bool = tx
-        .tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM change_bindings \
-             WHERE repository=?1 AND change_request=?2)",
-            params![repo, binding.change_request],
-            |r| r.get(0),
-        )
-        .map_err(map_err)?;
-    if exists {
-        return Err(StoreError::ConstraintConflict {
-            detail: "change_binding recorded_seq conflict".into(),
-        });
+    // Pre-unification rows may carry a raw host spelling in the stored
+    // RepositoryRef JSON that the exact key cannot match; resolve the
+    // row host-insensitively the way `change_binding` does (newest
+    // recorded_seq among canonically-equal rows) and repair it in place
+    // — inserting the canonical key would shadow it with a second row
+    // and leave the stale row's Work linkage live
+    // (`change_bindings_for_work`, #831).
+    let legacy = tx
+        .query_some(
+            &format!(
+                "SELECT {BINDING_COLS} FROM change_bindings \
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?1 \
+                   AND change_request=?2 \
+                 ORDER BY recorded_seq DESC"
+            ),
+            params![
+                binding.repository.repository.as_str(),
+                binding.change_request
+            ],
+            binding_from_row_or_skip,
+        )?
+        .into_iter()
+        .find(|b| b.repository == binding.repository && b.change_request == binding.change_request);
+    if let Some(legacy) = legacy {
+        if legacy.recorded_seq != expected_seq {
+            return Err(StoreError::ConstraintConflict {
+                detail: "change_binding recorded_seq conflict".into(),
+            });
+        }
+        // The stored repository text converges to the canonical
+        // spelling — the row's PK text — so the ledger keeps one row
+        // per change. An older canonical-text row is stale residue
+        // that would collide on that key once the live raw row
+        // converges, so it is superseded first.
+        tx.exec(
+            "DELETE FROM change_bindings \
+             WHERE repository=?1 AND change_request=?2 AND recorded_seq < ?3",
+            params![repo, binding.change_request, expected_seq],
+        )?;
+        let n = tx.exec(
+            &format!(
+                "UPDATE change_bindings SET repository=?1, work_id=?3, provenance=?4, \
+                 target_branch=COALESCE(?5, target_branch), \
+                 {revision_columns}, recorded_seq=?8 \
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?10 \
+                   AND change_request=?2 AND recorded_seq=?9"
+            ),
+            params![
+                repo,
+                binding.change_request,
+                binding.work_id.0,
+                tag(&binding.provenance),
+                binding.target_branch,
+                binding.base.as_ref().map(json).transpose()?,
+                binding.target_revision.as_ref().map(json).transpose()?,
+                binding.recorded_seq,
+                expected_seq,
+                binding.repository.repository.as_str(),
+            ],
+        )?;
+        return if n > 0 {
+            delete_shadow_binding_rows(tx, binding)
+        } else {
+            Err(StoreError::ConstraintConflict {
+                detail: "change_binding recorded_seq conflict".into(),
+            })
+        };
     }
     tx.exec(
         "INSERT INTO change_bindings (repository, change_request, work_id, \
@@ -3275,10 +3509,116 @@ fn upsert_change_binding(
     Ok(())
 }
 
+/// Delete rows that canonically name the same `(repository,
+/// change_request)` under a non-canonical spelling — shadow residue
+/// from before repository unification. A successful write owns the
+/// logical row, so the ledger converges to one row per change; the
+/// shadow's fields are superseded residue (#831).
+fn delete_shadow_binding_rows(tx: &Tx<'_>, binding: &ChangeBinding) -> Result<(), StoreError> {
+    let canonical = json(&binding.repository)?;
+    // Only the repository column is decoded: a row whose stored
+    // spelling canonicalizes to this binding's ref is residue of the
+    // same logical row whatever its other columns hold — a
+    // corrupt-non-repository sibling converges instead of surviving
+    // or failing this write. A row whose repository itself cannot
+    // decode is unattributable and kept (skip). The canonical
+    // post-filter is what keeps a different host's same-repo-id row —
+    // the narrowing predicate alone cannot distinguish them.
+    let shadows = tx.query_some(
+        "SELECT repository, recorded_seq FROM change_bindings \
+         WHERE json_extract(CASE WHEN json_valid(repository) \
+             THEN repository END, '$.repository')=?1 \
+           AND change_request=?2 AND repository != ?3",
+        params![
+            binding.repository.repository.as_str(),
+            binding.change_request,
+            canonical,
+        ],
+        |row| {
+            let raw: String = row.get(0)?;
+            let same = de_row::<workloop_core::identity::RepositoryRef>(&raw)
+                .ok()
+                .is_some_and(|r| r == binding.repository);
+            let seq: Option<i64> = row.get::<_, Option<i64>>(1).ok().flatten();
+            Ok(same.then_some((raw, seq)))
+        },
+    )?;
+    for (raw, seq) in shadows {
+        // Defence in depth: a shadow newer than this write — or one
+        // whose recorded_seq cannot even be read — is unproven
+        // residue; keep it rather than discard possibly-live linkage.
+        // Unreachable under a monotonic recorded_seq, since every
+        // write carries a fresh global seq.
+        if seq.is_some_and(|seq| seq <= binding.recorded_seq) {
+            tx.exec(
+                "DELETE FROM change_bindings WHERE repository=?1 AND change_request=?2",
+                params![raw, binding.change_request],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Close every other open arm row canonically naming the same change —
+/// the residue of pre-unification spellings coexisting with a
+/// canonical row, which the textual `one_open_arm_per_change` index
+/// permits. The incoming open write is the live arm and converges its
+/// stored `repository` text to the canonical spelling; leaving a
+/// canonical-equivalent sibling open would make that UPDATE collide
+/// with the unique index and wedge the arm. The sibling is history
+/// (superseded), so its original spelling stays in place and no
+/// foreign-key-referenced row is deleted (#831).
+///
+/// No wait re-evaluation runs for the closed sibling: the incoming
+/// write keeps the same logical change open (a newer arm row), so a
+/// Work held through the shared binding or adoption linkage stays
+/// held, while a Work linked only through a stale `bound_work_id` was
+/// already settled at the re-bind seam (INV-012) and is excluded by
+/// the predicate's live-binding currency rule — closing the sibling
+/// cannot change any Work's wait outcome.
+fn close_shadow_open_arms(tx: &Tx<'_>, arm: &ReviewArm) -> Result<(), StoreError> {
+    if !arm.state.is_open() {
+        return Ok(());
+    }
+    let shadows = tx.query_some(
+        "SELECT arm_id, repository FROM review_arms \
+         WHERE json_extract(CASE WHEN json_valid(repository) \
+             THEN repository END, '$.repository')=?1 \
+           AND change_request=?2 AND state IN ('pending','deferred') \
+           AND arm_id != ?3",
+        params![
+            arm.change.repository.repository.as_str(),
+            arm.change.change_request.as_str(),
+            arm.arm_id,
+        ],
+        |row| {
+            let arm_id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            let same = de_row::<workloop_core::identity::RepositoryRef>(&raw)
+                .ok()
+                .is_some_and(|r| r == arm.change.repository);
+            Ok(same.then_some(arm_id))
+        },
+    )?;
+    for arm_id in shadows {
+        tx.exec(
+            "UPDATE review_arms SET state='superseded', \
+             closed_reason='duplicate_spelling' \
+             WHERE arm_id=?1 AND state IN ('pending','deferred')",
+            params![arm_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Version-guarded upsert of one deferred-arm ledger row: absent inserts,
 /// existing updates only against the `recorded_seq` the caller read.
 fn upsert_review_arm(tx: &Tx<'_>, arm: &ReviewArm, expected_seq: i64) -> Result<(), StoreError> {
     let repo = json(&arm.change.repository)?;
+    // Converge canonical-equivalent open spellings before the write so
+    // the canonical `repository` text never collides with a sibling
+    // under the textual partial unique index (#831).
+    close_shadow_open_arms(tx, arm)?;
     let exists: bool = tx
         .tx
         .query_row(
@@ -3489,15 +3829,25 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
+        // NULL on rows migrated from a pre-#831 store — the open
+        // execution-less wait simply reads unset, as before the field
+        // existed.
+        human_wait_open_since_unix_seconds: row.get(12)?,
+        // NULL on rows migrated from a pre-#831 store: a pre-dispatch
+        // pause span (#710) may already sit in human_wait_seconds_total,
+        // but the baseline cannot be reconstructed for an already-
+        // dispatched row — it reads as 0, preserving the pre-#831
+        // derivation (no retroactive usage correction).
+        human_wait_seconds_at_first_dispatch: row.get::<_, Option<i64>>(13)?.map(|v| v as u64),
         // Same NULL decode: a pair on a migrated row sorts
         // least-recently-serviced until its first poll lands (#852).
         change_poll_services: row
-            .get::<_, Option<String>>(12)?
+            .get::<_, Option<String>>(14)?
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
         poll_enqueues: row
-            .get::<_, Option<String>>(13)?
+            .get::<_, Option<String>>(15)?
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
@@ -3509,7 +3859,8 @@ const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used,
     first_dispatch_unix_seconds, last_dispatch_unix_seconds, \
     last_progress_unix_seconds, \
     human_wait_seconds_total, last_progress_basis, merge_check_services, \
-    source_refresh_services, change_poll_services, poll_enqueues";
+    source_refresh_services, human_wait_open_since_unix_seconds, \
+    human_wait_seconds_at_first_dispatch, change_poll_services, poll_enqueues";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
     tx.exec(
@@ -4209,6 +4560,32 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn works_bound_to_change(
+        &self,
+        repository: &workloop_core::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<Work>, StoreError> {
+        // The predicate narrows on the host-insensitive repository id:
+        // the stored adoption record may carry a pre-unification host
+        // spelling that deserializes to the canonical ref, so the whole
+        // `$.change.repository` JSON text must not be compared — the
+        // caller confirms the exact (canonicalized) change equality.
+        // A malformed legacy adoption record is skipped rather than
+        // aborting the arm's wait-linkage re-check.
+        self.query_some(
+            &format!(
+                "SELECT {WORK_COLS} FROM works \
+                      WHERE json_extract(CASE WHEN json_valid(change_binding) \
+                          THEN change_binding END, '$.change.repository.repository') = ?1 \
+                        AND json_extract(CASE WHEN json_valid(change_binding) \
+                          THEN change_binding END, '$.change.change_request') = ?2 \
+                      ORDER BY created_seq"
+            ),
+            params![repository.repository.as_str(), change_request],
+            work_from_row_or_skip,
+        )
+    }
+
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError> {
         self.query_all(
             &format!(
@@ -4842,27 +5219,54 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<ChangeBinding>, StoreError> {
-        self.query_opt(
+        // Pre-unification rows may carry a raw host spelling in the
+        // stored RepositoryRef JSON; narrow on the host-insensitive
+        // repository id and confirm the canonical ref after
+        // deserialization, matching works_bound_to_change. `json_valid`
+        // only proves syntax, so structurally malformed rows are skipped
+        // rather than failing the lookup. Every matching spelling —
+        // canonical or raw — competes on recorded_seq: the newest write
+        // is the live row, the same latest-wins read
+        // `change_binding_for_work` already applies (#831).
+        let candidates = self.query_some(
             &format!(
                 "SELECT {BINDING_COLS} FROM change_bindings \
-                 WHERE repository=?1 AND change_request=?2"
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?1 \
+                   AND change_request=?2 \
+                 ORDER BY recorded_seq DESC"
             ),
-            params![json(repository)?, change_request],
-            binding_from_row,
-        )
+            params![repository.repository.as_str(), change_request],
+            binding_from_row_or_skip,
+        )?;
+        Ok(candidates
+            .into_iter()
+            .find(|b| b.repository == *repository && b.change_request == change_request))
     }
 
     fn change_binding_for_work(
         &self,
         work_id: &WorkId,
     ) -> Result<Option<ChangeBinding>, StoreError> {
-        self.query_opt(
+        let mut bindings = self.query_some(
             &format!(
                 "SELECT {BINDING_COLS} FROM change_bindings \
-                 WHERE work_id=?1 ORDER BY recorded_seq DESC LIMIT 1"
+                 WHERE work_id=?1 ORDER BY recorded_seq DESC"
             ),
             params![work_id.0],
-            binding_from_row,
+            binding_from_row_or_skip,
+        )?;
+        Ok(bindings.drain(..).next())
+    }
+
+    fn change_bindings_for_work(&self, work_id: &WorkId) -> Result<Vec<ChangeBinding>, StoreError> {
+        self.query_some(
+            &format!(
+                "SELECT {BINDING_COLS} FROM change_bindings \
+                 WHERE work_id=?1 ORDER BY recorded_seq"
+            ),
+            params![work_id.0],
+            binding_from_row_or_skip,
         )
     }
 
@@ -4871,15 +5275,33 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<ReviewArm>, StoreError> {
-        self.query_opt(
+        // Pre-unification rows may carry a raw host spelling in the
+        // stored RepositoryRef JSON; narrow on the host-insensitive
+        // repository id and confirm the canonical ref after
+        // deserialization. `json_valid` only proves syntax, so
+        // structurally malformed rows are skipped rather than failing
+        // the lookup. Every matching spelling — canonical or raw —
+        // competes on recorded_seq; multiple open arms surviving under
+        // different spellings resolve to the newest, the live arm
+        // (#831). `pending` and `deferred` are both open and callers
+        // never distinguish them (ingest supersession re-targets whichever
+        // row this lookup returns, so the newest mint stays the live
+        // arm regardless of the state it holds).
+        let candidates = self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
-                 WHERE repository=?1 AND change_request=?2 \
-                 AND state IN ('pending','deferred')"
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?1 \
+                   AND change_request=?2 \
+                   AND state IN ('pending','deferred') \
+                 ORDER BY recorded_seq DESC"
             ),
-            params![json(repository)?, change_request],
-            arm_from_row,
-        )
+            params![repository.repository.as_str(), change_request],
+            arm_from_row_or_skip,
+        )?;
+        Ok(candidates.into_iter().find(|a| {
+            a.change.repository == *repository && a.change.change_request.as_str() == change_request
+        }))
     }
 
     fn arms_for_change(
@@ -4887,46 +5309,62 @@ impl ReadView for Tx<'_> {
         repository: &workloop_core::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all(
+        // The same host-insensitive narrowing `open_arm` carries:
+        // pre-unification rows may store a raw host spelling in the
+        // RepositoryRef JSON, so the D7 bound count and coverage
+        // classification narrow on the repository id and confirm the
+        // canonical ref after deserialization — a raw-host row must
+        // not be invisible here.
+        let candidates = self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
-                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+                 WHERE json_extract(CASE WHEN json_valid(repository) \
+                     THEN repository END, '$.repository')=?1 \
+                   AND change_request=?2 \
+                 ORDER BY recorded_seq"
             ),
-            params![json(repository)?, change_request],
-            arm_from_row,
-        )
+            params![repository.repository.as_str(), change_request],
+            arm_from_row_or_skip,
+        )?;
+        Ok(candidates
+            .into_iter()
+            .filter(|a| {
+                a.change.repository == *repository
+                    && a.change.change_request.as_str() == change_request
+            })
+            .collect())
     }
 
     fn open_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all(
+        self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE state IN ('pending','deferred') ORDER BY recorded_seq"
             ),
             [],
-            arm_from_row,
+            arm_from_row_or_skip,
         )
     }
 
     fn arms_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all(
+        self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE bound_work_id=?1 ORDER BY recorded_seq"
             ),
             params![work_id.0],
-            arm_from_row,
+            arm_from_row_or_skip,
         )
     }
 
     fn dropped_arms(&self) -> Result<Vec<ReviewArm>, StoreError> {
-        self.query_all(
+        self.query_some(
             &format!(
                 "SELECT {ARM_COLS} FROM review_arms \
                  WHERE state='dropped' ORDER BY recorded_seq"
             ),
             [],
-            arm_from_row,
+            arm_from_row_or_skip,
         )
     }
 
@@ -5760,8 +6198,10 @@ impl TxView for Tx<'_> {
                      last_progress_unix_seconds, \
                      human_wait_seconds_total, last_progress_basis, \
                      merge_check_services, source_refresh_services, \
+                     human_wait_open_since_unix_seconds, \
+                     human_wait_seconds_at_first_dispatch, \
                      change_poll_services, poll_enqueues) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
@@ -5775,6 +6215,8 @@ impl TxView for Tx<'_> {
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
+                        usage.human_wait_open_since_unix_seconds,
+                        usage.human_wait_seconds_at_first_dispatch.map(|v| v as i64),
                         json(&usage.change_poll_services)?,
                         json(&usage.poll_enqueues)?,
                     ],
@@ -7056,7 +7498,9 @@ impl TxView for Tx<'_> {
                      last_progress_unix_seconds=?8, \
                      human_wait_seconds_total=?9, last_progress_basis=?10, \
                      merge_check_services=?11, source_refresh_services=?12, \
-                     change_poll_services=?13, poll_enqueues=?14 \
+                     human_wait_open_since_unix_seconds=?13, \
+                     human_wait_seconds_at_first_dispatch=?14, \
+                     change_poll_services=?15, poll_enqueues=?16 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -7071,6 +7515,8 @@ impl TxView for Tx<'_> {
                         usage.last_progress_basis.map(|b| b.as_str()),
                         json(&usage.merge_check_services)?,
                         json(&usage.source_refresh_services)?,
+                        usage.human_wait_open_since_unix_seconds,
+                        usage.human_wait_seconds_at_first_dispatch.map(|v| v as i64),
                         json(&usage.change_poll_services)?,
                         json(&usage.poll_enqueues)?,
                     ],

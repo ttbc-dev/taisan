@@ -361,7 +361,22 @@ fn decide_attempts(
             },
             Err(e) => {
                 tx.revert_attempt()?;
-                return Err(e);
+                // A conflict raised inside decide (a decide_* helper
+                // applying its own writes, e.g. adopt's binding
+                // re-bind) converges the same way an apply-phase
+                // conflict does — retry, then judge once.
+                match conflict_rejection(tx, req, &e)? {
+                    Some(rejection) => return Ok(rejection),
+                    None if attempts < 3 => continue,
+                    None => {
+                        return Ok(rejected_now(
+                            tx,
+                            RejectionCode::Ineligible,
+                            req.body.work_id().cloned(),
+                            vec![e.to_string()],
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1202,6 +1217,7 @@ fn decide(
             verification_writable_paths,
             invariant_set.as_deref(),
             binding,
+            now_unix_seconds,
         ),
         CommandBody::ClaimResources {
             resources,
@@ -1269,7 +1285,13 @@ fn decide(
             work_id,
             expected_work_version,
             execution_id,
-        } => decide_cancel(tx, work_id, *expected_work_version, execution_id.as_ref()),
+        } => decide_cancel(
+            tx,
+            work_id,
+            *expected_work_version,
+            execution_id.as_ref(),
+            now_unix_seconds,
+        ),
         CommandBody::Acknowledge {
             work_id,
             expected_work_version,
@@ -1511,6 +1533,7 @@ fn decide_adopt(
     verification_writable_paths: &[String],
     invariant_set: Option<&str>,
     adopt: &AdoptBinding,
+    now_unix_seconds: i64,
 ) -> Verdict {
     let AdoptBinding {
         change,
@@ -1934,7 +1957,15 @@ fn decide_adopt(
             .iter()
             .rev()
             .find_map(|arm| arm.target_revision.clone());
-        effects.push(Effect::UpsertChangeBinding {
+        // The binding write and the superseded Work's wait re-check
+        // must observe the admitted Work's row, so they apply inside
+        // the attempt rather than returning with the pending effects —
+        // the row's `work_id` is a foreign key into the `works` row
+        // the admission effects land.
+        apply_all(tx, &effects)?;
+        effects.clear();
+        let superseded = bound_row.as_ref().map(|b| b.work_id.clone());
+        tx.apply(&Effect::UpsertChangeBinding {
             binding: crate::arm::ChangeBinding {
                 repository: change.repository.clone(),
                 change_request: change.change_request.as_str().to_string(),
@@ -1945,8 +1976,16 @@ fn decide_adopt(
                 provenance: crate::arm::BindingProvenance::CliAdopted,
                 recorded_seq: *seq,
             },
-            expected_seq: bound_row.map(|b| b.recorded_seq).unwrap_or(0),
-        });
+            expected_seq: bound_row.as_ref().map(|b| b.recorded_seq).unwrap_or(0),
+        })?;
+        // The re-bound row no longer names the superseded Work, and
+        // every embedded adoption record naming the change but a
+        // different Work is stale linkage from this commit: with no
+        // linkage left their execution-less waits are human-decision
+        // waiting — re-check them now so the markers anchor here
+        // instead of leaking automatic time until an unrelated
+        // transition (#831).
+        settle_stale_change_links(tx, change, work_id, superseded, now_unix_seconds)?;
     }
     Ok((decision, effects))
 }
@@ -2381,9 +2420,10 @@ fn decide_retry(
     // than the dispatch seam's `>`: at `used == limit` zero automatic
     // seconds remain and the successor could never dispatch. The
     // source Execution is terminal, so no open pause needs charging
-    // into human-decision waiting here — the recorded usage row is
-    // exact. The repair is a widened bound (extend-budget) or new
-    // Work; the refusal names both.
+    // into human-decision waiting here; the execution-less wait the
+    // settle opened is already part of the derived figure (#831). The
+    // repair is a widened bound (extend-budget) or new Work; the
+    // refusal names both.
     let usage = tx
         .work_usage(work_id)?
         .unwrap_or_else(|| WorkUsage::new(work_id));
@@ -2490,6 +2530,10 @@ fn decide_retry(
         },
     ];
     effects.extend(retire_pending_intent_effects(tx, work_id)?);
+    // The minted successor closes the execution-less wait the settle
+    // opened — the recorded span joins `human_wait_seconds_total` in
+    // the same commit (#831).
+    effects.extend(close_wait_effects(tx, work_id, None, now_unix_seconds)?);
     Ok((
         CommandDecision::Accepted {
             command_id,
@@ -3426,7 +3470,12 @@ fn decide_resume_override(
         next.pause_reason = None;
         next.repair_prerequisites = vec![];
         next.close_pause_span(now_unix_seconds);
-        effects.extend(close_pause_effects(tx, work, execution, now_unix_seconds)?);
+        effects.extend(close_wait_effects(
+            tx,
+            &work.id,
+            execution.paused_since_unix_seconds,
+            now_unix_seconds,
+        )?);
         effects.push(Effect::UpdateExecution {
             execution: next,
             expected_state: ExecutionState::Paused,
@@ -3517,7 +3566,17 @@ fn paused_limit_effects(
     // The pause is over: the terminal row records the complete span
     // rather than leaving an open `paused_since` on a dead Execution.
     next.close_pause_span(now_unix_seconds);
-    let mut effects = close_pause_effects(tx, work, execution, now_unix_seconds)?;
+    // This settle also asks whether the Work's execution-less wait
+    // opens — the span from the last nonterminal Execution's terminal
+    // commit to the operator's next Command is human-decision waiting
+    // (#831), charged the same way the closing pause span is.
+    let mut effects = settle_wait_effects(
+        tx,
+        &work.id,
+        Some(&execution.id),
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     let mut next_work = work.clone();
     next_work.version += 1;
     let next_version = next_work.version;
@@ -3749,7 +3808,12 @@ fn paused_requeue_effects(
     let mut next_work = work.clone();
     next_work.version += 1;
     let next_version = next_work.version;
-    let mut effects = close_pause_effects(tx, work, execution, now_unix_seconds)?;
+    let mut effects = close_wait_effects(
+        tx,
+        &work.id,
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     effects.push(Effect::UpdateWork {
         work: next_work,
         expected: work.version,
@@ -3770,22 +3834,299 @@ fn paused_requeue_effects(
     Ok((effects, seq, next_version))
 }
 
-/// Usage-accounting effects for leaving `paused`: the elapsed pause
-/// counts as human-decision waiting, not automatic usage.
-fn close_pause_effects(
+/// Usage-accounting effects for a commit that closes human-decision
+/// waiting without settling the Work: `paused_since` is the open pause
+/// span of an Execution leaving `paused`, and the Work's open
+/// execution-less wait marker — if somehow set — folds and clears. At
+/// most one `UpdateWorkUsage`.
+fn close_wait_effects(
     tx: &dyn ReadView,
-    work: &Work,
-    execution: &Execution,
+    work_id: &WorkId,
+    paused_since: Option<i64>,
     now_unix_seconds: i64,
 ) -> Result<Vec<Effect>, StoreError> {
-    if let Some(paused_since) = execution.paused_since_unix_seconds {
-        let mut usage = tx
-            .work_usage(&work.id)?
-            .unwrap_or_else(|| WorkUsage::new(&work.id));
-        usage.human_wait_seconds_total += (now_unix_seconds - paused_since).max(0) as u64;
+    wait_ledger_effects(tx, work_id, paused_since, None, now_unix_seconds)
+}
+
+/// Usage-accounting effects for a commit that settles `settling`
+/// terminal: every closing wait folds, and when the Work then holds no
+/// other nonterminal Execution and no open arm that could still mint a
+/// successor, the execution-less wait marker opens — from there the
+/// Work advances only on a human Command or a fresh external event, so
+/// the wait is human-decision waiting, not automatic usage (#831).
+/// `settling` names the Execution going terminal in this commit; on
+/// effect-building paths it still reads nonterminal, so the liveness
+/// check excludes it. `None` re-checks the marker with nothing
+/// settling — the seam the last open arm's death owes.
+fn settle_wait_effects(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    settling: Option<&ExecutionId>,
+    paused_since: Option<i64>,
+    now_unix_seconds: i64,
+) -> Result<Vec<Effect>, StoreError> {
+    wait_ledger_effects(tx, work_id, paused_since, Some(settling), now_unix_seconds)
+}
+
+/// The wait-ledger writes for one commit, at most one
+/// `UpdateWorkUsage`: the closing pause span folds into
+/// `human_wait_seconds_total`, the open execution-less wait marker
+/// folds and clears, and — when `settling` is given — the marker
+/// re-opens if the Work now holds no nonterminal Execution and no open
+/// arm could still mint one. `dead_wait` is `None` on mint and
+/// pause-exit paths where the marker must not (re)open: a successor is
+/// arriving or a live Execution holds its own accounting.
+fn wait_ledger_effects(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    paused_since: Option<i64>,
+    dead_wait: Option<Option<&ExecutionId>>,
+    now_unix_seconds: i64,
+) -> Result<Vec<Effect>, StoreError> {
+    let mut usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    let mut touched = false;
+    // The closing pause span — human-decision waiting recorded while
+    // the Execution sat `paused` — joins the ledger (#710).
+    if let Some(since) = paused_since {
+        usage.human_wait_seconds_total = usage
+            .human_wait_seconds_total
+            .saturating_add((now_unix_seconds - since).max(0) as u64);
+        touched = true;
+    }
+    // The open execution-less wait folds into the same total and
+    // clears (#831): a successor is being minted, a pause exit
+    // re-entered a live Execution, or the re-check ran under a Work
+    // that already holds one.
+    let previous_open = usage.human_wait_open_since_unix_seconds.take();
+    if let Some(since) = previous_open {
+        usage.human_wait_seconds_total = usage
+            .human_wait_seconds_total
+            .saturating_add((now_unix_seconds - since).max(0) as u64);
+        touched = true;
+    }
+    if let Some(settling) = dead_wait
+        && usage.human_wait_open_since_unix_seconds.is_none()
+        && execution_less_wait_opens(tx, work_id, settling)?
+    {
+        // A re-check carrying an older caller timestamp must never
+        // move an existing anchor backwards; keep the prior anchor.
+        usage.human_wait_open_since_unix_seconds =
+            Some(previous_open.map_or(now_unix_seconds, |since| since.max(now_unix_seconds)));
+        touched = true;
+    }
+    if touched {
         return Ok(vec![Effect::UpdateWorkUsage { usage }]);
     }
     Ok(vec![])
+}
+
+/// Whether the Work's execution-less wait marker opens with this
+/// commit: no nonterminal Execution remains besides `settling` (the
+/// one going terminal now — still nonterminal in pre-commit reads), and
+/// no open (`pending`/`deferred`) arm is bound or bindable to the Work.
+/// An open arm's deferral is the machinery's wait, not the operator's;
+/// a live or `paused` Execution keeps its own accounting honest. Every
+/// `change_bindings` row for the Work is consulted — a Work linked to
+/// several changes must not lose an older binding's open arm to the
+/// newest row's shadow (#831). `pub` so the store's upgrade backfill
+/// can anchor markers by the identical predicate instead of a SQL
+/// mirror that drifts each time a staleness rule lands (#831).
+pub fn execution_less_wait_opens(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    settling: Option<&ExecutionId>,
+) -> Result<bool, StoreError> {
+    if tx
+        .executions_for_work(work_id)?
+        .iter()
+        .any(|e| !e.state.is_terminal() && Some(&e.id) != settling)
+    {
+        return Ok(false);
+    }
+    for arm in tx.arms_for_work(work_id)? {
+        if !arm.state.is_open() {
+            continue;
+        }
+        // A `bound_work_id` naming this Work is stale linkage when the
+        // arm's change has re-bound to a different Work — the gate
+        // re-resolves the column on the arm's next eval, but until
+        // then the row still reads as bound here (#831).
+        if tx
+            .change_binding(&arm.change.repository, arm.change.change_request.as_str())?
+            .is_some_and(|live| live.work_id != *work_id)
+        {
+            continue;
+        }
+        return Ok(false);
+    }
+    if let Some(work) = tx.work(work_id)?
+        && let Some(binding) = &work.change_binding
+    {
+        // The embedded adoption record is stale when the change's live
+        // binding row names a different Work — the arm continues that
+        // Work, not this one.
+        let live = tx.change_binding(
+            &binding.change.repository,
+            binding.change.change_request.as_str(),
+        )?;
+        if !live.is_some_and(|b| b.work_id != *work_id)
+            && tx
+                .open_arm(
+                    &binding.change.repository,
+                    binding.change.change_request.as_str(),
+                )?
+                .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    for binding in tx.change_bindings_for_work(work_id)? {
+        // A row shadowed by the change's live binding (a superseding
+        // write landed under a different repository spelling) is stale
+        // history — it can no longer hold this Work's wait closed.
+        if tx
+            .change_binding(&binding.repository, &binding.change_request)?
+            .is_some_and(|live| {
+                live.recorded_seq != binding.recorded_seq || live.work_id != binding.work_id
+            })
+        {
+            continue;
+        }
+        if tx
+            .open_arm(&binding.repository, &binding.change_request)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Works whose embedded `works.change_binding` adoption record still
+/// names `change` — the host-insensitive store-side narrowing plus the
+/// canonical change confirmation shared by `wait_linked_works`
+/// (collects the non-stale set an arm transition settles) and
+/// `settle_stale_change_links` (collects the complementary stale set a
+/// binding write settles). Single-sourced so a future staleness or
+/// narrowing rule cannot drift the two sets; the complement holds
+/// because every caller settles right after its binding write —
+/// `settle_stale_change_links` compares against the `live_work_id`
+/// the write just stored, which is the row `wait_linked_works` reads
+/// back as the live binding (#831).
+pub(crate) fn adoption_record_works(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Vec<WorkId>, StoreError> {
+    Ok(tx
+        .works_bound_to_change(&change.repository, change.change_request.as_str())?
+        .into_iter()
+        .filter(|w| {
+            w.change_binding
+                .as_ref()
+                .is_some_and(|b| b.change == *change)
+        })
+        .map(|w| w.id)
+        .collect())
+}
+
+/// A binding write that re-points the change's live row at
+/// `live_work_id` stales every other linkage the change still carries:
+/// the superseded row's `prior_work_id`, any Work whose embedded
+/// `works.change_binding` adoption record still names the change, and
+/// any open arm whose `bound_work_id` no longer matches the live row.
+/// `wait_linked_works` excludes stale-linked Works from an arm
+/// transition's settle set by the same currency rule, so every
+/// binding-write seam re-checks their waits — a Work whose linkage a
+/// write just made stale never keeps a closed marker (#831). A fresh
+/// bind (`expected_seq: 0`, `prior_work_id: None`) normally cannot
+/// stale an embedded record — the record is written with its row —
+/// but a record surviving a store-format backfill could exist without
+/// one, so the call is unconditional at every seam.
+///
+/// Sibling `change_bindings` rows — non-canonical spellings the
+/// upsert's `delete_shadow_binding_rows` sweep deletes — are
+/// deliberately not walked here: their Works are healed by three
+/// other mechanisms. The v42 upgrade backfill re-anchors every
+/// unsettled marker through the same predicate (a closed marker is a
+/// NULL anchor and a backfill target), `wait_linked_works` never
+/// collects shadow-linked Works (sibling rows surface in none of its
+/// three directions), and INV-004's convergence keeps new pairs from
+/// forming.
+pub(crate) fn settle_stale_change_links(
+    tx: &mut dyn TxView,
+    change: &ChangeRequestRef,
+    live_work_id: &WorkId,
+    prior_work_id: Option<WorkId>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let mut stale: Vec<WorkId> = Vec::new();
+    if let Some(id) = prior_work_id.filter(|id| id != live_work_id) {
+        stale.push(id);
+    }
+    // The adoption-record direction shares `wait_linked_works`'s
+    // narrowing via `adoption_record_works` — on this direction the
+    // stale set here is the exact complement of the live set arm
+    // transitions collect.
+    for work_id in adoption_record_works(tx, change)? {
+        if work_id != *live_work_id && !stale.contains(&work_id) {
+            stale.push(work_id);
+        }
+    }
+    // The arm-bound direction: an open arm's `bound_work_id` is the
+    // gate's copy of the live row's work_id at bind time, and a rebind
+    // stales it by the same currency rule `wait_linked_works` applies
+    // (its first leg collects the bound Work only while the live row
+    // still names it). A Work linked only through a stale bound arm —
+    // linkage left by a store written before the settle coverage
+    // existed — is rechecked here in the same commit (#831).
+    for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
+        if !arm.state.is_open() {
+            continue;
+        }
+        if let Some(work_id) = arm.bound_work_id
+            && work_id != *live_work_id
+            && !stale.contains(&work_id)
+        {
+            stale.push(work_id);
+        }
+    }
+    for work_id in stale {
+        settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
+    }
+    Ok(())
+}
+
+/// The `settle_wait_effects` writes applied in the same transaction —
+/// the twin for seams that settle directly instead of building an
+/// effect vec.
+pub(crate) fn settle_wait(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    settling: Option<&ExecutionId>,
+    paused_since: Option<i64>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    for effect in settle_wait_effects(tx, work_id, settling, paused_since, now_unix_seconds)? {
+        tx.apply(&effect)?;
+    }
+    Ok(())
+}
+
+/// The `close_wait_effects` writes applied in the same transaction —
+/// the twin for mint seams that fold the open execution-less wait a
+/// fresh nonterminal Execution closes.
+pub(crate) fn close_wait(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    paused_since: Option<i64>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    for effect in close_wait_effects(tx, work_id, paused_since, now_unix_seconds)? {
+        tx.apply(&effect)?;
+    }
+    Ok(())
 }
 
 /// The retirements a terminal decision owes the Work's `pending` host
@@ -3940,6 +4281,7 @@ fn decide_cancel(
     work_id: &WorkId,
     expected_version: WorkVersion,
     execution_id: Option<&ExecutionId>,
+    now_unix_seconds: i64,
 ) -> Verdict {
     let work = match check_work(tx, work_id, expected_version)? {
         Ok(w) => w,
@@ -4045,6 +4387,15 @@ fn decide_cancel(
                 },
             ];
             effects.extend(retire);
+            // The settle may leave the Work with nothing able to act —
+            // the execution-less wait opens in the same commit (#831).
+            effects.extend(settle_wait_effects(
+                tx,
+                work_id,
+                Some(&execution.id),
+                None,
+                now_unix_seconds,
+            )?);
             Ok(accept(effects, next_work.version))
         }
         ExecutionState::Paused => {
@@ -4085,6 +4436,16 @@ fn decide_cancel(
                 },
             ];
             effects.extend(retire);
+            // The open pause span folds here — the span was human-
+            // decision waiting, and `cancelled` closes it — and the
+            // execution-less wait opens if nothing else can act (#831).
+            effects.extend(settle_wait_effects(
+                tx,
+                work_id,
+                Some(&execution.id),
+                execution.paused_since_unix_seconds,
+                now_unix_seconds,
+            )?);
             Ok(accept(effects, next_work.version))
         }
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
@@ -4253,7 +4614,7 @@ fn decide_extend_budget(
     // the documented outcome needs the new limit strictly above it. The
     // refusal names the consumed figure so the operator can size the
     // next delta. The consumed figure charges the Work's still-open
-    // pause as human-decision waiting — what `close_pause_effects` will
+    // pause as human-decision waiting — what `close_wait_effects` will
     // persist when it closes — so a paused Work's extension is sized
     // against the figure the gates will actually read. `usage` itself
     // stays the recorded row for the ledger's `usage_after`.
@@ -4972,7 +5333,12 @@ fn decide_release_judgment(
     }
     let mut next_work = work.clone();
     next_work.version += 1;
-    let mut effects = close_pause_effects(tx, &work, &execution, now_unix_seconds)?;
+    let mut effects = close_wait_effects(
+        tx,
+        &work.id,
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     effects.push(Effect::UpdateWork {
         work: next_work.clone(),
         expected: work.version,
@@ -5264,7 +5630,13 @@ pub fn admit_queued_role(
             {
                 return Ok(None);
             }
-            fail_terminal(tx, &execution, limit.terminal_code(), &limit.detail())?;
+            fail_terminal(
+                tx,
+                &execution,
+                limit.terminal_code(),
+                &limit.detail(),
+                now_unix_seconds,
+            )?;
             tx.apply(&Effect::ClearDeferral {
                 execution_id: execution.id.clone(),
             })?;
@@ -5284,7 +5656,13 @@ pub fn admit_queued_role(
         if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
             return Ok(None);
         }
-        fail_terminal(tx, &execution, limit.terminal_code(), &limit.detail())?;
+        fail_terminal(
+            tx,
+            &execution,
+            limit.terminal_code(),
+            &limit.detail(),
+            now_unix_seconds,
+        )?;
         tx.apply(&Effect::ClearDeferral {
             execution_id: execution.id.clone(),
         })?;
@@ -5317,6 +5695,7 @@ pub fn admit_queued_role(
                 &execution,
                 "automatic_time_exhausted",
                 "Work-wide automatic time limit reached",
+                now_unix_seconds,
             )?;
             return Ok(None);
         }
@@ -5678,6 +6057,18 @@ pub fn admit_queued_role(
         .unwrap_or_else(|| WorkUsage::new(&work.id));
     if usage.first_dispatch_unix_seconds.is_none() {
         usage.first_dispatch_unix_seconds = Some(now_unix_seconds);
+        // The automatic window starts at this dispatch — waiting
+        // recorded before it (an execution-less wait folded on the
+        // mint that led here, #831) must not be subtracted from it,
+        // so the baseline is the recorded total plus any still-open
+        // span.
+        usage.human_wait_seconds_at_first_dispatch = Some(
+            usage.human_wait_seconds_total.saturating_add(
+                usage
+                    .human_wait_open_since_unix_seconds
+                    .map_or(0, |since| (now_unix_seconds - since).max(0) as u64),
+            ),
+        );
     }
     usage.last_dispatch_unix_seconds = Some(now_unix_seconds);
     if role == InvocationRole::Fix {
@@ -6116,6 +6507,12 @@ fn pause_for_repair(
     )
 }
 
+/// The human-wait anchor for a pause transition: never move an
+/// existing anchor backwards when a caller supplies an older time.
+fn pause_anchor(previous: Option<i64>, now_unix_seconds: i64) -> Option<i64> {
+    Some(previous.map_or(now_unix_seconds, |since| since.max(now_unix_seconds)))
+}
+
 /// The continuation a `pause_for_repair` authorizes beyond the hold
 /// itself: `role` records the role the pause's authorized requeue
 /// admits — the same `next_role` an arm or a judgment records on the
@@ -6146,7 +6543,8 @@ fn pause_for_repair_continuation(
             next.state = ExecutionState::Paused;
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
-            next.paused_since_unix_seconds = Some(now_unix_seconds);
+            next.paused_since_unix_seconds =
+                pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
             if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
@@ -6304,6 +6702,10 @@ pub enum IngestReceipt {
 /// the required stage effects applied (ref published, change request
 /// opened), and check + review + lane evidence covering the same current
 /// target produce `succeeded`.
+/// `now_unix_seconds` is the authoritative processing time for state
+/// transitions and human-wait accounting; `obs.observed_unix_seconds`
+/// ranks evidence and must not be substituted for it — a delayed event
+/// processed now cannot backdate a wait or pause anchor.
 pub fn handle_observation(
     store: &impl Store,
     config: &WorkloopConfig,
@@ -6673,7 +7075,8 @@ fn assess(
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some("repair: launch refused before spawn".into());
                 next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-                next.paused_since_unix_seconds = Some(now_unix_seconds);
+                next.paused_since_unix_seconds =
+                    pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
                 tx.apply(&Effect::UpdateExecution {
                     execution: next,
                     expected_state: ExecutionState::Ready,
@@ -6821,7 +7224,8 @@ fn assess(
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
                 next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-                next.paused_since_unix_seconds = Some(now_unix_seconds);
+                next.paused_since_unix_seconds =
+                    pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
                 tx.apply(&Effect::UpdateExecution {
                     execution: next,
                     expected_state: ExecutionState::Ready,
@@ -7482,6 +7886,10 @@ fn trigger_conflict_repair(
     tx.apply(&Effect::InsertExecution {
         execution: successor.clone(),
     })?;
+    // The minted successor closes the execution-less wait — the span
+    // since the last Execution settled joins `human_wait_seconds_total`
+    // (#831).
+    close_wait(tx, work_id, None, now_unix_seconds)?;
     if !issue_refs.is_empty() {
         tx.apply(&Effect::InsertIssueClaims {
             work_id: work_id.clone(),
@@ -7591,13 +7999,18 @@ fn escalate_conflict(
     paused.state = ExecutionState::Paused;
     paused.pause_reason = Some(reason.clone());
     paused.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-    paused.paused_since_unix_seconds = Some(now_unix_seconds);
+    paused.paused_since_unix_seconds =
+        pause_anchor(paused.paused_since_unix_seconds, now_unix_seconds);
     // A successor inherits nothing from the dead lineage: a `pending`
     // intent that outlived its owning Execution is tombstoned with this
     // commit, never fired under the new Execution's identity (#576).
     retire_pending_intents(tx, work_id)?;
     let paused_id = paused.id.clone();
     tx.apply(&Effect::InsertExecution { execution: paused })?;
+    // The paused successor still closes the execution-less wait — its
+    // own `paused_since` takes over as the open human-decision span
+    // (#831).
+    close_wait(tx, work_id, None, now_unix_seconds)?;
     // The blocked obligation lands on the decision ledger like every
     // other escalation path — its `signature` is what `resume`
     // re-evaluates — while `detail == pause_reason` keeps the row off
@@ -7714,7 +8127,7 @@ fn reconcile_intent(
     authenticated_actor: Option<HostActorRef>,
     status: HostActionStatus,
     effects: Vec<NormalizedEffectFact>,
-    _now: i64,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let Some(intent) = tx
         .action_intents()?
@@ -7823,6 +8236,7 @@ fn reconcile_intent(
     // change binding exists (review-arming.md §4 `change_binding`):
     // deferred arms gated on binding proof re-resolve on this write.
     if applied && matches!(intent.action, HostAction::OpenChangeRequest { .. }) {
+        let mut wrote_binding = false;
         for e in &effects {
             if let NormalizedEffectFact::ChangeOpened {
                 change,
@@ -7833,7 +8247,8 @@ fn reconcile_intent(
             {
                 let existing =
                     tx.change_binding(&change.repository, change.change_request.as_str())?;
-                let expected = existing.map(|b| b.recorded_seq).unwrap_or(0);
+                let superseded = existing.as_ref().map(|b| b.work_id.clone());
+                let expected = existing.as_ref().map(|b| b.recorded_seq).unwrap_or(0);
                 let seq = tx.alloc_seq()?;
                 tx.apply(&Effect::UpsertChangeBinding {
                     binding: crate::arm::ChangeBinding {
@@ -7848,7 +8263,29 @@ fn reconcile_intent(
                     },
                     expected_seq: expected,
                 })?;
+                // The re-bound row no longer names the superseded
+                // Work, and every embedded adoption record naming the
+                // change but a different Work is stale linkage from
+                // this commit: re-check their execution-less waits now
+                // so the markers anchor at this receipt rather than
+                // leaking automatic time until an unrelated transition
+                // (#831).
+                settle_stale_change_links(
+                    tx,
+                    change,
+                    &intent.work_id,
+                    superseded,
+                    now_unix_seconds,
+                )?;
+                wrote_binding = true;
             }
+        }
+        if wrote_binding {
+            // The fresh binding can link an already-open review arm to
+            // the Work: re-evaluate the execution-less wait so a marker
+            // opened at terminal settle closes (and folds) now that the
+            // arm is a durable machinery continuation (#831).
+            settle_wait(tx, &intent.work_id, None, None, now_unix_seconds)?;
         }
     }
     Ok(())
@@ -8897,7 +9334,8 @@ fn settle_after_writer_gone(
             next.state = ExecutionState::Paused;
             next.pause_reason = Some("recoverable_stop".into());
             next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-            next.paused_since_unix_seconds = Some(now_unix_seconds);
+            next.paused_since_unix_seconds =
+                pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
             false
         }
         DesiredAction::Pause => {
@@ -8911,7 +9349,8 @@ fn settle_after_writer_gone(
             if next.repair_prerequisites.is_empty() {
                 next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
             }
-            next.paused_since_unix_seconds = Some(now_unix_seconds);
+            next.paused_since_unix_seconds =
+                pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
             false
         }
     };
@@ -8944,6 +9383,15 @@ fn settle_after_writer_gone(
         tx.apply(&Effect::ReleaseIssueClaims {
             work_id: execution.work_id.clone(),
         })?;
+        // A terminal settle here may leave the Work with nothing able
+        // to act — the execution-less wait opens (#831).
+        settle_wait(
+            tx,
+            &execution.work_id,
+            Some(&execution.id),
+            execution.paused_since_unix_seconds,
+            now_unix_seconds,
+        )?;
     }
     let _ = config;
     Ok(())
@@ -10688,6 +11136,7 @@ fn mechanical_lane_settle(
                         "mechanical proof exhausted; bound item {item_id} \
                          could not be proven within its verification bounds"
                     ),
+                    now_unix_seconds,
                 )?;
             }
             // The verification path exists but the environment or
@@ -10901,6 +11350,7 @@ fn invariant_lane_gate(
                     "collection_limit_exceeded",
                     "invariant check report exceeded the deliverable bound; \
                      a bound change plus retry mints new limits",
+                    now_unix_seconds,
                 )?;
                 return Ok(false);
             }
@@ -11008,6 +11458,7 @@ fn invariant_lane_gate(
                                 execution,
                                 "invariant_unproven",
                                 "invariant check completed but unproven on the pending revision",
+                                now_unix_seconds,
                             )?;
                             return Ok(false);
                         }
@@ -11082,6 +11533,7 @@ fn invariant_lane_gate(
                                             "invariant check completed but unproven on the pending revision; inconclusive items: {}",
                                             unproven_members.join(", ")
                                         ),
+                                        now_unix_seconds,
                                     )?;
                                     return Ok(false);
                                 }
@@ -11220,6 +11672,7 @@ fn invariant_lane_gate(
                 "invariant assessment complete but unproven; inconclusive items: {}",
                 unproven.join(", ")
             ),
+            now_unix_seconds,
         )?;
         return Ok(false);
     }
@@ -12580,7 +13033,7 @@ fn settle_terminal_report(
             if defer_terminal_while_outstanding(tx, &execution.work_id, &execution.id, code)? {
                 return Ok(true);
             }
-            fail_terminal(tx, execution, code, &detail)?;
+            fail_terminal(tx, execution, code, &detail, now_unix_seconds)?;
             Ok(true)
         }
         Some(TerminalReport::RepairPause {
@@ -13096,7 +13549,13 @@ fn assess_completion(
             )? {
                 return Ok(());
             }
-            return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
+            return fail_terminal(
+                tx,
+                execution,
+                "artifact_unfulfillable",
+                &reason,
+                now_unix_seconds,
+            );
         }
     }
     if pause_for_undispositioned_findings(tx, config, execution, now_unix_seconds)? {
@@ -13216,6 +13675,7 @@ fn assess_completion(
             "collection_limit_exceeded",
             "review collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
+            now_unix_seconds,
         );
     }
     // The #320 reviewer/judge failure taxonomy: the newest `Done`
@@ -13560,6 +14020,15 @@ fn assess_completion(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     })?;
+    // A succeeded last Execution may leave the Work with nothing able
+    // to act — the execution-less wait opens (#831).
+    settle_wait(
+        tx,
+        &work.id,
+        Some(&execution.id),
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     Ok(())
 }
 
@@ -13648,6 +14117,7 @@ fn assess_review_arm_discharge(
             "collection_limit_exceeded",
             "review arm collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
+            now_unix_seconds,
         );
     }
     // The #320 taxonomy the producing lane's settle applies, under
@@ -13784,6 +14254,15 @@ fn assess_review_arm_discharge(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     })?;
+    // The discharged review vehicle may be the Work's last nonterminal
+    // Execution — the execution-less wait opens (#831).
+    settle_wait(
+        tx,
+        &work.id,
+        Some(&execution.id),
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     Ok(())
 }
 
@@ -14009,27 +14488,50 @@ fn is_item_conflict(e: &StoreError) -> bool {
 }
 
 /// Cumulative automatic seconds charged against the Work-wide ceiling:
-/// elapsed since first dispatch minus recorded human-decision waiting.
-/// `None` when the Work never dispatched.
+/// elapsed since first dispatch minus human-decision waiting — the
+/// recorded total plus the still-open execution-less wait
+/// (`human_wait_open_since_unix_seconds`, #831): a Work whose last
+/// Execution settled with nothing left to act waits on a human
+/// Command, and that wait is not automatic usage either. `None` when
+/// the Work never dispatched.
 pub(crate) fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -> Option<u64> {
     let first = usage.first_dispatch_unix_seconds?;
     let elapsed = (now_unix_seconds - first).max(0) as u64;
-    Some(elapsed - usage.human_wait_seconds_total.min(elapsed))
+    let open_wait = usage
+        .human_wait_open_since_unix_seconds
+        .map_or(0, |since| (now_unix_seconds - since).max(0) as u64);
+    // Only waiting recorded inside the window counts: the baseline is
+    // the total at first dispatch, so pre-dispatch waiting (a queued
+    // Work's execution-less wait folded on the mint) never charges
+    // against it (#831). A legacy row without a baseline reads 0 and
+    // keeps the pre-#831 derivation (no retroactive correction).
+    let waits = usage
+        .human_wait_seconds_total
+        .saturating_sub(usage.human_wait_seconds_at_first_dispatch.unwrap_or(0))
+        .saturating_add(open_wait);
+    Some(elapsed - waits.min(elapsed))
 }
 
 /// `usage` as every ceiling gate reads it once `execution`'s still-open
 /// pause closes: the unclosed span is human-decision waiting — exactly
-/// what `close_pause_effects` will persist on the transition — never
+/// what `close_wait_effects` will persist on the transition — never
 /// automatic usage. Saturating like the persisted fold; a `paused_since`
 /// ahead of the clock contributes nothing. Read-side only: the recorded
-/// row stays untouched.
-fn usage_charging_open_pause(
+/// row stays untouched. The charge applies only while the Execution is
+/// `paused` — a `cancelled` row deliberately retains `paused_since` for
+/// audit (#710) with the span already folded into the recorded total,
+/// so reading it again would double-charge the same waiting.
+/// `projection::supervision`'s runtime-leg truncation follows the same
+/// rule — keep the two in step if this ever changes.
+pub(crate) fn usage_charging_open_pause(
     usage: &WorkUsage,
     execution: &Execution,
     now_unix_seconds: i64,
 ) -> WorkUsage {
     let mut usage = usage.clone();
-    if let Some(paused_since) = execution.paused_since_unix_seconds {
+    if execution.state == ExecutionState::Paused
+        && let Some(paused_since) = execution.paused_since_unix_seconds
+    {
         usage.human_wait_seconds_total = usage
             .human_wait_seconds_total
             .saturating_add((now_unix_seconds - paused_since).max(0) as u64);
@@ -14271,6 +14773,7 @@ fn sweep_one(
                         &execution,
                         "artifact_recovery_exhausted",
                         "bounded artifact recovery exhausted; WIP preserved",
+                        now_unix_seconds,
                     )?;
                     return Ok(SweepOutcome::TerminalFailure);
                 }
@@ -14366,6 +14869,7 @@ fn sweep_one(
                         &execution,
                         "automatic_time_exhausted",
                         "Work-wide automatic time limit reached",
+                        now_unix_seconds,
                     )?;
                     return Ok(SweepOutcome::TerminalFailure);
                 }
@@ -14433,6 +14937,7 @@ fn fail_terminal(
     execution: &Execution,
     code: &str,
     detail: &str,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
@@ -14472,6 +14977,17 @@ fn fail_terminal(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     })?;
+    // The Work's last nonterminal Execution going terminal opens the
+    // execution-less wait (#831): from here a human Command — not the
+    // machinery — owes the next move, so the span is human-decision
+    // waiting recorded on the usage row.
+    settle_wait(
+        tx,
+        &execution.work_id,
+        Some(&execution.id),
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     let usage = tx
         .work_usage(&execution.work_id)?
         .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
@@ -14880,7 +15396,7 @@ fn fire_requeue_intent(
     // Work-wide automatic-time ceiling: an exhausted budget can only
     // hand off, never requeue (same rule as sweep and resume). The
     // current pause has not been closed yet, so charge it as
-    // human-decision waiting here — exactly what `close_pause_effects`
+    // human-decision waiting here — exactly what `close_wait_effects`
     // will persist on the transition. Otherwise a long human/repair
     // pause would count as automatic time and terminally fail the
     // Execution the design says must be excluded.
@@ -14904,6 +15420,7 @@ fn fire_requeue_intent(
             execution,
             "automatic_time_exhausted",
             "Work-wide automatic time limit reached",
+            now,
         )?;
         return Ok(FireOutcome::Consumed {
             requeued: false,
@@ -15272,6 +15789,15 @@ mod lifecycle_tests {
             output: format!("deferred ({class})"),
             recorded_seq: 1,
         }
+    }
+
+    /// #831: the pause anchor helper keeps an existing anchor when a
+    /// caller supplies an older timestamp and anchors at now otherwise.
+    #[test]
+    fn pause_anchor_keeps_existing_anchor_when_now_is_older() {
+        assert_eq!(pause_anchor(None, 100), Some(100));
+        assert_eq!(pause_anchor(Some(200), 100), Some(200));
+        assert_eq!(pause_anchor(Some(100), 200), Some(200));
     }
 
     /// A terminal-but-retryable run refines its owed retry through the

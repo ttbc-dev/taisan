@@ -1752,8 +1752,9 @@ pub struct SupervisionRecord {
     /// instant: the Execution's active-runtime deadline once dispatched
     /// (shifted by durably excluded pause spans, evaluated at `now`),
     /// and the Work-wide automatic-time deadline once the chain has a
-    /// first dispatch (shifted by recorded human-decision waiting, which
-    /// the ceiling excludes). `None` while neither bound is anchored.
+    /// first dispatch (shifted by recorded human-decision waiting plus
+    /// the Execution's still-open pause span, which the ceiling
+    /// excludes). `None` while neither bound is anchored.
     pub deadline_unix_seconds: Option<i64>,
     /// Resource keys of the reservations this Execution holds.
     pub reservation_ids: Vec<String>,
@@ -1781,17 +1782,50 @@ pub fn supervision(
     // `extend-budget` widens (#709) — is clamped the same way: a bound
     // past i64::MAX reads as "far future", never a wrapped or panicking
     // deadline.
-    let mut deadline = execution.runtime_deadline_unix_seconds(now_unix_seconds);
+    // The open pause span charges the deadline only while the
+    // Execution is paused: a `cancelled` row deliberately retains
+    // `paused_since` for audit (#710) with the span already folded
+    // into the wait ledger — reading it again would slide the
+    // reported deadline forever as `now` advances. The truncation is
+    // display-side only: `runtime_deadline_unix_seconds` itself keeps
+    // the live-span semantics the sweep and request bodies rely on.
+    let mut deadline = {
+        let mut deadline_execution = execution.clone();
+        if deadline_execution.state != ExecutionState::Paused {
+            deadline_execution.paused_since_unix_seconds = None;
+        }
+        deadline_execution.runtime_deadline_unix_seconds(now_unix_seconds)
+    };
     if let (Some(work), Some(usage)) = (
         tx.work(&execution.work_id)?,
         tx.work_usage(&execution.work_id)?,
     ) && let Some(first) = usage.first_dispatch_unix_seconds
     {
         // First dispatch + the limit + excluded human waiting = the
-        // wall-clock instant the automatic-time ceiling fires.
+        // wall-clock instant the automatic-time ceiling fires. Only
+        // waiting recorded inside the window counts — the same
+        // exclusion `automatic_seconds_used` derives (#831): the total
+        // minus the first-dispatch baseline, plus the still-open
+        // execution-less wait span. A legacy row without a baseline
+        // reads 0 and keeps the pre-#831 derivation.
+        //
+        // The exclusion charges the Execution's still-open pause span
+        // exactly like the ceiling gates that can see one do —
+        // `usage_charging_open_pause` is the derivation those gates
+        // read before `automatic_seconds_used` — so paused time counts
+        // as human-decision waiting and the reported deadline moves
+        // with the pause, matching when the ceiling will actually fire.
+        let usage = crate::work::usage_charging_open_pause(&usage, &execution, now_unix_seconds);
+        let open_wait = usage
+            .human_wait_open_since_unix_seconds
+            .map_or(0, |since| (now_unix_seconds - since).max(0) as u64);
+        let excluded = usage
+            .human_wait_seconds_total
+            .saturating_sub(usage.human_wait_seconds_at_first_dispatch.unwrap_or(0))
+            .saturating_add(open_wait);
         let work_deadline = first
             .saturating_add(bounded_seconds(work.policy.automatic_time_limit_seconds))
-            .saturating_add(bounded_seconds(usage.human_wait_seconds_total));
+            .saturating_add(bounded_seconds(excluded));
         deadline = Some(deadline.map_or(work_deadline, |d| d.min(work_deadline)));
     }
     let holder = ReservationHolder::Execution {

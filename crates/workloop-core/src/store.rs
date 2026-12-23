@@ -1144,6 +1144,19 @@ pub trait ReadView {
     }
 
     fn works(&self) -> Result<Vec<Work>, StoreError>;
+    /// Works whose own adoption record (`works.change_binding`) names
+    /// the change — the `change_binding`-JSON direction of the
+    /// arm↔Work linkage the execution-less wait re-checks on every arm
+    /// open/death transition (#831). A `works()` scan would deserialize
+    /// every Work row on that hot path; the predicate runs store-side
+    /// on the host-insensitive repository id (a stored record may
+    /// carry a pre-unification host spelling), so callers needing exact
+    /// linkage confirm the deserialized change equality themselves.
+    fn works_bound_to_change(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<Work>, StoreError>;
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError>;
 
     fn stop_intent(&self, invocation_id: &InvocationId) -> Result<Option<StopIntent>, StoreError>;
@@ -1427,7 +1440,10 @@ pub trait ReadView {
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError>;
 
     /// The durable change→Work binding for `(repository, change_request)`,
-    /// if one is recorded (review-arming.md §4).
+    /// if one is recorded (review-arming.md §4). A stored row whose
+    /// repository JSON carries a pre-unification raw host spelling still
+    /// matches on the host-insensitive repository id and canonicalized
+    /// ref.
     fn change_binding(
         &self,
         repository: &crate::identity::RepositoryRef,
@@ -1438,16 +1454,28 @@ pub trait ReadView {
         &self,
         work_id: &WorkId,
     ) -> Result<Option<crate::arm::ChangeBinding>, StoreError>;
+    /// Every change binding recorded against this Work, oldest first —
+    /// a Work may be bound to more than one change over its life, and
+    /// the execution-less wait predicate consults every one (#831).
+    fn change_bindings_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<crate::arm::ChangeBinding>, StoreError>;
 
     /// The single open (`pending`/`deferred`) arm for the pair, if any —
-    /// enforced by the `one_open_arm_per_change` index.
+    /// enforced by the `one_open_arm_per_change` index. A stored row
+    /// whose repository JSON carries a pre-unification raw host spelling
+    /// still matches on the host-insensitive repository id and
+    /// canonicalized ref.
     fn open_arm(
         &self,
         repository: &crate::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<crate::arm::ReviewArm>, StoreError>;
     /// Every arm row for the pair, oldest first — bound-hit counting and
-    /// supersede history.
+    /// supersede history. A stored row whose repository JSON carries a
+    /// pre-unification raw host spelling still matches on the
+    /// host-insensitive repository id and canonicalized ref.
     fn arms_for_change(
         &self,
         repository: &crate::identity::RepositoryRef,

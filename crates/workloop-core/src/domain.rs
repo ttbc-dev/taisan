@@ -604,6 +604,29 @@ pub struct WorkUsage {
     /// Total recorded human-decision waiting, subtracted from elapsed
     /// wall time when computing automatic usage.
     pub human_wait_seconds_total: u64,
+    /// The still-open human-decision wait's anchor — `Some(t)` while
+    /// the Work holds no nonterminal Execution and no open arm could
+    /// still mint one (#831). From `t` the Work can advance only on a
+    /// human Command or a fresh external event, so the span is
+    /// human-decision waiting: the derivation
+    /// (`automatic_seconds_used`) charges it meanwhile, and it folds
+    /// into `human_wait_seconds_total` when the next Execution is
+    /// minted. `None` on rows written before the field existed — they
+    /// read exactly as before.
+    #[serde(default)]
+    pub human_wait_open_since_unix_seconds: Option<i64>,
+    /// `human_wait_seconds_total` (plus any still-open wait's span) at
+    /// the instant `first_dispatch_unix_seconds` anchored (#831): the
+    /// automatic window starts at first dispatch, so waiting recorded
+    /// before it — a queued Work's execution-less wait folded on the
+    /// next mint — is not subtracted from it. `None` on rows written
+    /// before the field existed: pre-dispatch pause spans (#710) may
+    /// already sit in `human_wait_seconds_total`, but the pre-dispatch
+    /// share cannot be reconstructed for an already-dispatched row, so
+    /// the baseline reads `0` and the pre-#831 derivation is preserved
+    /// — no retroactive usage correction for existing Works.
+    #[serde(default)]
+    pub human_wait_seconds_at_first_dispatch: Option<u64>,
     /// The "last serviced" record for each recorded change on the Work
     /// — one entry per pair, updated in place on every service. The
     /// merge-detection and merge-scan passes order by it; keeping it
@@ -892,6 +915,8 @@ impl WorkUsage {
             last_progress_unix_seconds: None,
             last_progress_basis: None,
             human_wait_seconds_total: 0,
+            human_wait_open_since_unix_seconds: None,
+            human_wait_seconds_at_first_dispatch: None,
             merge_check_services: Vec::new(),
             source_refresh_services: Vec::new(),
             change_poll_services: Vec::new(),

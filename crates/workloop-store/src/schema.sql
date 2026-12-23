@@ -1,6 +1,6 @@
--- workloop v41 store: current-state tables enforcing structural
+-- workloop v42 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 41` marks the format; a stamped older file with
+-- `PRAGMA user_version = 42` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -83,7 +83,12 @@
 -- (#334, docs/review-signals.md); v41 adds
 -- work_usage.change_poll_services and work_usage.poll_enqueues, the
 -- bounded per-pair change-poll service cursor and never-serviced
--- arrival positions (#852).
+-- arrival positions (#852); v42 adds
+-- work_usage.human_wait_open_since_unix_seconds, the open anchor of
+-- the execution-less wait a Work holds once its last nonterminal
+-- Execution settled with no open arm able to mint a successor, and
+-- work_usage.human_wait_seconds_at_first_dispatch, the recorded
+-- human-wait baseline at the first-dispatch anchor (#831).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -172,6 +177,18 @@ CREATE TABLE IF NOT EXISTS work_usage (
     last_dispatch_unix_seconds INTEGER,
     last_progress_unix_seconds INTEGER,
     human_wait_seconds_total INTEGER NOT NULL DEFAULT 0,
+    -- The open execution-less wait's anchor (#831): set while the Work
+    -- holds no nonterminal Execution and no open arm could mint one —
+    -- the span is human-decision waiting the automatic-time derivation
+    -- charges, folded into human_wait_seconds_total at the next mint.
+    -- Null on rows written before the column existed.
+    human_wait_open_since_unix_seconds INTEGER,
+    -- human_wait_seconds_total at the first-dispatch anchor (#831):
+    -- the automatic window starts at dispatch, so waiting recorded
+    -- before it is never subtracted from it. Null on rows written
+    -- before the column existed — the baseline then reads 0 and the
+    -- pre-#831 derivation is preserved (no retroactive correction).
+    human_wait_seconds_at_first_dispatch INTEGER,
     last_progress_basis TEXT,
     merge_check_services TEXT,
     -- Bounded per-source "last serviced" records ordering the

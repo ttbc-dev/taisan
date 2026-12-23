@@ -36,7 +36,7 @@ use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::store::*;
-use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
+use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -1148,6 +1148,2011 @@ fn a_dropped_bound_decision_surfaces_attention_on_the_owning_work() {
     );
 }
 
+/// #831: an open arm bound to the Work's change can still mint a
+/// successor — the wait belongs to the machinery, so the terminal
+/// settle does NOT open the execution-less marker. When the gate then
+/// drops that arm and nothing remains able to act, the same commit
+/// opens the marker: from there the wait is the operator's.
+#[test]
+fn an_open_arm_keeps_the_wait_machinery_owned_until_it_drops() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-wait");
+    let owned = change("cr-wait", 7);
+    bind_change(&store, &work, &owned);
+    // The change's D7 bound is already spent by the armed row, so the
+    // pending arm's next evaluation drops it; while it holds open it is
+    // the machinery's pending continuation.
+    insert_arm(
+        &store,
+        arm_row("arm-spent", &owned, &rev("h-0"), ArmState::Armed),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-open", &owned, &rev("h-1"), ArmState::Pending),
+    );
+
+    // The last Execution settles — but the open arm can still mint, so
+    // the execution-less wait stays closed.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-wait-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the open arm is still able to mint — the wait is the machinery's"
+    );
+
+    // The gate evaluates the due arm, the spent bound drops it, and the
+    // bound drop re-checks the marker: nothing left able to act, so the
+    // execution-less wait opens inside the same service pass.
+    let mut config = config();
+    config.policy.max_review_arms_per_change = 1;
+    let at = NOW + DEBOUNCE as i64;
+    service(&store, &config, at);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the spent bound drops the pending arm: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(at),
+        "the bound drop left nothing able to act — the wait opens"
+    );
+}
+
+/// #831: a fresh `pending` arm on the bound Work's change is a pending
+/// continuation — the machinery owns the wait again, so the anchored
+/// execution-less marker closes and its span folds into
+/// `human_wait_seconds_total` at the record.
+#[test]
+fn a_fresh_arm_closes_the_dead_works_execution_less_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-link");
+    let owned = change("cr-link", 8);
+    bind_change(&store, &work, &owned);
+    // The last Execution settles with nothing able to act — the
+    // execution-less wait opens at the settle.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-link-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "nothing able to act — the wait opens"
+    );
+
+    // The arm records open against the bound change: the wait is the
+    // machinery's again from that instant.
+    let outcome = arm_review(&store, &config(), &request(&owned, &rev("h-2")), NOW + 100).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the emit records: {outcome:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the open arm is able to mint — the machinery owns the wait"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 100,
+        "the closed span folded into recorded human-decision waiting"
+    );
+}
+
+/// #831: an adoption record written before host-instance unification
+/// persists the raw endpoint spelling (`api.github.com`) — Serialize
+/// emits the stored fields verbatim while Deserialize canonicalizes
+/// the host. The linked-Work re-check narrows store-side on the
+/// repository id and confirms the exact change on the deserialized
+/// record, so the arm still closes the dead Work's wait.
+#[test]
+fn a_raw_spelling_adoption_record_still_links_the_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-raw");
+    let raw_repo = RepositoryRef::new(
+        HostInstanceId::trusted("api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let owned = ChangeRequestRef {
+        repository: canonical_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-raw"),
+        display_number: Some(7),
+    };
+    store
+        .transact(|tx| {
+            let mut w = tx.work(&work)?.expect("work exists");
+            let expected = w.version;
+            w.change_binding = Some(Box::new(workloop_core::domain::ChangeBinding {
+                change: ChangeRequestRef {
+                    repository: raw_repo.clone(),
+                    change_request: ChangeRequestId::trusted("cr-raw"),
+                    display_number: Some(7),
+                },
+                source_branch: "pr-branch".into(),
+                target_branch: "main".into(),
+                head: CommitRevision::new(raw_repo.clone(), "h-1").unwrap(),
+                base: CommitRevision::new(raw_repo.clone(), "h-0").unwrap(),
+                adopted_by: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                adopted_seq: 1,
+            }));
+            tx.apply(&Effect::UpdateWork { work: w, expected })
+        })
+        .unwrap();
+    // The last Execution settles with nothing able to act — the
+    // execution-less wait opens.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-raw-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "nothing able to act — the wait opens"
+    );
+
+    // The arm records against the canonical spelling of the same
+    // change: the stored record's raw host canonicalizes on read, the
+    // link is seen, and the wait folds closed.
+    let head = CommitRevision::new(canonical_repo, "h-2").unwrap();
+    let outcome = arm_review(&store, &config(), &request(&owned, &head), NOW + 100).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the emit records: {outcome:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the raw-spelling adoption record still links the arm — the machinery owns the wait"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 100,
+        "the closed span folded into recorded human-decision waiting"
+    );
+}
+
+/// #831: a `change_bindings` row persisted before host-instance
+/// unification carries the raw endpoint spelling (`api.github.com`) —
+/// Serialize emits the stored fields verbatim while Deserialize
+/// canonicalizes the host. The arm open transition must still find the
+/// linked Work through that raw-spelling binding row and close its
+/// execution-less wait.
+#[test]
+fn a_raw_spelling_binding_still_links_the_arm_to_the_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-raw-bind");
+    let raw_repo = RepositoryRef::new(
+        HostInstanceId::trusted("api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let owned = ChangeRequestRef {
+        repository: canonical_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-raw-bind"),
+        display_number: Some(7),
+    };
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: raw_repo,
+                    change_request: "cr-raw-bind".into(),
+                    work_id: work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    // The last Execution settles with nothing able to act — the
+    // execution-less wait opens.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-raw-bind-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "nothing able to act — the wait opens"
+    );
+
+    let head = CommitRevision::new(canonical_repo, "h-2").unwrap();
+    let outcome = arm_review(&store, &config(), &request(&owned, &head), NOW + 100).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the emit records: {outcome:?}"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the raw-spelling binding still links the arm — the machinery owns the wait"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 100,
+        "the closed span folded into recorded human-decision waiting"
+    );
+}
+
+/// #831: a `review_arms` row persisted with a raw host spelling
+/// (`api.github.com`) still counts as an open arm for the Work's
+/// execution-less wait predicate, so the last Execution settling does
+/// not open the wait marker while the machinery can still mint.
+#[test]
+fn a_raw_spelling_open_arm_holds_the_works_wait_closed() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-raw-arm");
+    let raw_repo = RepositoryRef::new(
+        HostInstanceId::trusted("api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let owned = ChangeRequestRef {
+        repository: canonical_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-raw-arm"),
+        display_number: Some(8),
+    };
+    bind_change(&store, &work, &owned);
+    let raw_change = ChangeRequestRef {
+        repository: raw_repo,
+        change_request: ChangeRequestId::trusted("cr-raw-arm"),
+        display_number: Some(8),
+    };
+    let head = CommitRevision::new(canonical_repo, "h-1").unwrap();
+    insert_arm(
+        &store,
+        arm_row("arm-raw-open", &raw_change, &head, ArmState::Pending),
+    );
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-raw-arm-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the raw-spelling open arm can still mint — the wait is the machinery's"
+    );
+}
+
+/// #831: the repository-id fallback narrows candidates but the
+/// deserialized canonical `RepositoryRef` confirm rejects a different
+/// host sharing the same repository id — no false linkage.
+#[test]
+fn a_cross_host_repository_id_collision_is_not_linked() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, _e1) = submit_work(&store, "k-cross-host");
+    let github_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let gitlab_repo = RepositoryRef::new(
+        HostInstanceId::trusted("gitlab.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let gitlab_change = ChangeRequestRef {
+        repository: gitlab_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-collide"),
+        display_number: Some(12),
+    };
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: gitlab_repo,
+                    change_request: "cr-collide".into(),
+                    work_id: work,
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let head = CommitRevision::new(github_repo.clone(), "h-1").unwrap();
+    insert_arm(
+        &store,
+        arm_row("arm-gitlab", &gitlab_change, &head, ArmState::Pending),
+    );
+
+    let binding = store
+        .transact(|tx| tx.change_binding(&github_repo, "cr-collide"))
+        .unwrap();
+    assert!(
+        binding.is_none(),
+        "same repository id on another host is not a binding match"
+    );
+    let arm = store
+        .transact(|tx| tx.open_arm(&github_repo, "cr-collide"))
+        .unwrap();
+    assert!(
+        arm.is_none(),
+        "same repository id on another host is not an open-arm match"
+    );
+}
+
+/// #831: an applied `open_change_request` receipt writes the durable
+/// binding that links a previously-unbound open arm to the Work. That
+/// binding write must re-evaluate the Work's execution-less wait marker
+/// so a marker opened at terminal settle closes and folds — the open
+/// arm is now a durable machinery continuation.
+#[test]
+fn an_applied_open_receipt_binding_closes_the_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-open-bind-wait");
+    let owned = change("cr-open-bind-wait", 14);
+    // An open arm on a change with no binding to the Work yet.
+    insert_arm(
+        &store,
+        arm_row("arm-open-bind", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-open-bind-wait-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "the unbound arm does not hold the wait — the marker opens"
+    );
+
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open-bind".into(),
+                    work_id: work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-open-bind".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    let binding = store
+        .transact(|tx| tx.change_binding(&owned.repository, "cr-open-bind-wait"))
+        .unwrap()
+        .expect("the applied receipt writes the binding");
+    assert_eq!(binding.work_id, work);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the binding links the open arm — the wait marker closes"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 100,
+        "the closed span folds into recorded human-decision waiting"
+    );
+}
+
+/// #831: an applied open receipt whose observation time predates the
+/// marker's anchor must not fold a negative wait span — the fold
+/// clamps the non-positive span to zero and still closes the marker.
+#[test]
+fn an_applied_open_receipt_with_earlier_observation_time_does_not_fold_negative_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-open-bind-early");
+    let owned = change("cr-open-bind-early", 15);
+    insert_arm(
+        &store,
+        arm_row(
+            "arm-open-bind-early",
+            &owned,
+            &rev("h-1"),
+            ArmState::Pending,
+        ),
+    );
+    let cancel_at = NOW + 100;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-open-bind-early-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        cancel_at,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(cancel_at),
+        "the marker anchors at the terminal settle"
+    );
+
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open-bind-early".into(),
+                    work_id: work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    let earlier = NOW + 50;
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-open-bind-early".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: earlier,
+        },
+        earlier,
+    )
+    .unwrap();
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the binding links the open arm — the wait marker closes"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 0,
+        "an observation time before the marker anchor folds zero, never negative"
+    );
+}
+
+/// #831: the receipt-path re-bind twin — an applied `open_change_request`
+/// receipt that re-binds the change's row to its lane Work re-checks the
+/// superseded Work's execution-less wait in the same commit. The stale
+/// row no longer names it, so its marker anchors at the receipt rather
+/// than leaking automatic time until an unrelated transition.
+#[test]
+fn an_applied_open_receipt_rebind_settles_the_superseded_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (old_work, e_old) = submit_work(&store, "k-rebind-old");
+    let owned = change("cr-rebind-wait", 16);
+    insert_arm(
+        &store,
+        arm_row("arm-rebind", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    // The change's row still names the old lane Work: its linkage
+    // holds that Work's wait closed through the terminal settle.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: owned.repository.clone(),
+                    change_request: owned.change_request.as_str().to_string(),
+                    work_id: old_work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-rebind-old-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: old_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        read_execution_state(&store, &e_old),
+        ExecutionState::Cancelled
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&old_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the change's linkage keeps the soon-superseded Work's wait closed"
+    );
+
+    // The lane Work's applied open receipt re-binds the row to it.
+    let (new_work, _e_new) = submit_work(&store, "k-rebind-new");
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", new_work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-rebind".into(),
+                    work_id: new_work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(new_work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-rebind".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.change_binding(&owned.repository, "cr-rebind-wait"))
+            .unwrap()
+            .map(|b| b.work_id),
+        Some(new_work.clone()),
+        "the receipt re-binds the row to its lane Work"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&old_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW + 100),
+        "the re-bind opens the superseded Work's wait marker at the receipt"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&new_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the bound Work's own Execution keeps its wait closed"
+    );
+}
+
+/// #831: the same re-bind while the superseded Work still carries a
+/// live Execution — its own accounting stays machinery-owned and the
+/// re-check opens no marker.
+#[test]
+fn an_applied_open_receipt_rebind_on_a_live_superseded_work_opens_no_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (old_work, _e_old) = submit_work(&store, "k-rebind-live-old");
+    let owned = change("cr-rebind-live", 17);
+    insert_arm(
+        &store,
+        arm_row("arm-rebind-live", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: owned.repository.clone(),
+                    change_request: owned.change_request.as_str().to_string(),
+                    work_id: old_work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (new_work, _e_new) = submit_work(&store, "k-rebind-live-new");
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", new_work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-rebind-live".into(),
+                    work_id: new_work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(new_work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-rebind-live".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.change_binding(&owned.repository, "cr-rebind-live"))
+            .unwrap()
+            .map(|b| b.work_id),
+        Some(new_work),
+        "the receipt re-binds the row to its lane Work"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&old_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the superseded Work's live Execution keeps its own accounting — no marker"
+    );
+}
+
+/// #831: a Work linked to the change only through its embedded
+/// `works.change_binding` adoption record — the live binding row never
+/// named it — is stale-linked the moment the row re-binds. The write
+/// itself re-checks its wait in the same commit: `wait_linked_works`
+/// excludes stale-linked Works from an arm transition's settle set, so
+/// without the write-seam re-check a closed marker keeps charging
+/// human-decision waiting as automatic time.
+#[test]
+fn a_rebind_settles_a_work_linked_only_by_its_adoption_record() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (old_work, e_old) = submit_work(&store, "k-record-old");
+    let owned = change("cr-record-rebind", 21);
+    insert_arm(
+        &store,
+        arm_row("arm-record", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: owned.repository.clone(),
+                    change_request: owned.change_request.as_str().to_string(),
+                    work_id: old_work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    // The record-linked Work: its embedded adoption record names the
+    // change but the live row never did — linkage already stale (a
+    // record outliving the row's move to the lane Work).
+    let (recorded_work, e_rec) = submit_work(&store, "k-record-side");
+    let mut recorded = store
+        .transact(|tx| tx.work(&recorded_work))
+        .unwrap()
+        .expect("the record-linked Work exists");
+    let recorded_version = recorded.version;
+    recorded.change_binding = Some(Box::new(workloop_core::domain::ChangeBinding {
+        change: owned.clone(),
+        source_branch: "src".into(),
+        target_branch: "main".into(),
+        head: rev("h-1"),
+        base: rev("b-0"),
+        adopted_by: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        adopted_seq: 1,
+    }));
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateWork {
+                work: recorded,
+                expected: recorded_version,
+            })
+        })
+        .unwrap();
+    // Its execution ends while the linkage is already stale, so the
+    // settle opens the marker — then fold it shut to stage the closed
+    // state the write seam must reopen: a marker left closed by a
+    // store written before the settle coverage existed.
+    let version = store
+        .transact(|tx| tx.work(&recorded_work))
+        .unwrap()
+        .expect("the record-linked Work exists")
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-record-side-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: recorded_work.clone(),
+                expected_work_version: version,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        read_execution_state(&store, &e_rec),
+        ExecutionState::Cancelled
+    );
+    assert!(
+        store
+            .transact(|tx| tx.work_usage(&recorded_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds)
+            .is_some(),
+        "a stale-linked Work's settle already opens its marker"
+    );
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&recorded_work)?.expect("usage row");
+            usage.human_wait_open_since_unix_seconds = None;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    // The live linkage still holds the soon-superseded Work's wait
+    // closed through its terminal settle.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-record-old-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: old_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        read_execution_state(&store, &e_old),
+        ExecutionState::Cancelled
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&old_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the change's live linkage keeps the bound Work's wait closed"
+    );
+
+    // The lane Work's applied open receipt re-binds the row to it.
+    let (new_work, _e_new) = submit_work(&store, "k-record-new");
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", new_work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-record".into(),
+                    work_id: new_work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(new_work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-record".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.change_binding(&owned.repository, "cr-record-rebind"))
+            .unwrap()
+            .map(|b| b.work_id),
+        Some(new_work.clone()),
+        "the receipt re-binds the row to its lane Work"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&recorded_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW + 100),
+        "the re-bind opens the record-linked Work's marker at the receipt"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&old_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW + 100),
+        "the re-bind still opens the superseded row Work's marker"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&new_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the bound Work's own Execution keeps its wait closed"
+    );
+}
+
+/// #831: a Work linked to the change only through an open arm's
+/// `bound_work_id` that no longer matches the live row — linkage a
+/// store written before the settle coverage existed can leave behind —
+/// keeps its execution-less wait closed past its terminal settle, and
+/// no arm transition ever rechecks it (`wait_linked_works` treats the
+/// arm as stale). The next binding write re-settles it in the same
+/// commit; without the arm-bound direction the closed marker keeps
+/// charging human-decision waiting as automatic time.
+#[test]
+fn a_rebind_settles_a_work_linked_only_by_a_stale_bound_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (bound_work, e_bound) = submit_work(&store, "k-bound-arm");
+    let owned = change("cr-bound-arm", 22);
+    // The consistent post-bind state: the live row names the bound
+    // Work and the open arm's bound_work_id copies it.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: owned.repository.clone(),
+                    change_request: owned.change_request.as_str().to_string(),
+                    work_id: bound_work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let mut arm = arm_row("arm-bound", &owned, &rev("h-1"), ArmState::Pending);
+    arm.bound_work_id = Some(bound_work.clone());
+    insert_arm(&store, arm);
+    // Terminal settle while the linkage is live: the marker stays
+    // closed.
+    let version = store
+        .transact(|tx| tx.work(&bound_work))
+        .unwrap()
+        .expect("the bound Work exists")
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-bound-arm-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: bound_work.clone(),
+                expected_work_version: version,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        read_execution_state(&store, &e_bound),
+        ExecutionState::Cancelled
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&bound_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the live linkage keeps the bound Work's wait closed"
+    );
+    // A store written before the settle coverage existed re-points the
+    // live row without rechecking the bound Work — its only remaining
+    // linkage is the arm's now-stale bound_work_id.
+    let (other_work, _e_other) = submit_work(&store, "k-bound-other");
+    store
+        .transact(|tx| {
+            let existing = tx
+                .change_binding(&owned.repository, owned.change_request.as_str())?
+                .expect("live binding row exists");
+            let seq = tx.alloc_seq()?;
+            let mut binding = existing.clone();
+            binding.work_id = other_work.clone();
+            binding.recorded_seq = seq;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding,
+                expected_seq: existing.recorded_seq,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&bound_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "nothing rechecks the Work whose arm linkage went stale"
+    );
+    // The row's new owner also goes terminal while the row still
+    // names it — its marker likewise stays closed through the settle.
+    let other_version = store
+        .transact(|tx| tx.work(&other_work))
+        .unwrap()
+        .expect("the row-owner Work exists")
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-bound-other-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: other_work.clone(),
+                expected_work_version: other_version,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&other_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the live row keeps its owner's wait closed too"
+    );
+
+    // The lane Work's applied open receipt re-binds the row to it —
+    // the write seam settles the arm-bound Work in the same commit.
+    let (new_work, _e_new) = submit_work(&store, "k-bound-new");
+    let actor = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent"),
+    };
+    let source_branch = format!("work/{}", new_work.0);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-bound".into(),
+                    work_id: new_work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "open".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(new_work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-bound".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: owned.clone(),
+                    head: rev("h-2"),
+                    source_branch,
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.change_binding(&owned.repository, "cr-bound-arm"))
+            .unwrap()
+            .map(|b| b.work_id),
+        Some(new_work.clone()),
+        "the receipt re-binds the row to its lane Work"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&bound_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW + 100),
+        "the re-bind opens the arm-bound Work's marker at the receipt"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&other_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW + 100),
+        "the re-bind still opens the superseded row Work's marker"
+    );
+}
+
+/// #831: the stale-bound residue heals at the *arm* transition too,
+/// not only at binding writes — the gate's bound_work_id overwrite
+/// would otherwise erase the only evidence by which the stale-linked
+/// Work could be found, leaving its marker closed forever.
+#[test]
+fn a_gate_rebind_settles_the_stale_bound_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (bound_work, e_bound) = submit_work(&store, "k-gate-bound");
+    let owned = change("cr-gate-bound", 23);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: owned.repository.clone(),
+                    change_request: owned.change_request.as_str().to_string(),
+                    work_id: bound_work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let mut arm = arm_row("arm-gate", &owned, &rev("h-1"), ArmState::Pending);
+    arm.bound_work_id = Some(bound_work.clone());
+    insert_arm(&store, arm);
+    // Terminal settle while the linkage is live: the marker stays
+    // closed.
+    let version = store
+        .transact(|tx| tx.work(&bound_work))
+        .unwrap()
+        .expect("the bound Work exists")
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-gate-bound-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: bound_work.clone(),
+                expected_work_version: version,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    assert_eq!(
+        read_execution_state(&store, &e_bound),
+        ExecutionState::Cancelled
+    );
+    // The residue: a store written before the settle coverage existed
+    // re-points the row to a live Work without rechecking the bound
+    // Work.
+    let (other_work, _e_other) = submit_work(&store, "k-gate-other");
+    store
+        .transact(|tx| {
+            let existing = tx
+                .change_binding(&owned.repository, owned.change_request.as_str())?
+                .expect("live binding row exists");
+            let seq = tx.alloc_seq()?;
+            let mut binding = existing.clone();
+            binding.work_id = other_work.clone();
+            binding.recorded_seq = seq;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding,
+                expected_seq: existing.recorded_seq,
+            })
+        })
+        .unwrap();
+    // The service pass evaluates the arm past the quiet window: the
+    // gate resolves the live binding and re-points bound_work_id at
+    // the row's Work — settling the stale-bound Work in the same
+    // commit before the evidence is overwritten.
+    service(&store, &config(), NOW + DEBOUNCE as i64);
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&owned.repository, "cr-gate-bound")?
+                .into_iter()
+                .find(|a| a.arm_id.as_str() == "arm-gate")
+                .expect("the arm row exists"))
+        })
+        .unwrap();
+    assert_eq!(
+        arm.bound_work_id,
+        Some(other_work),
+        "the gate re-points the arm at the live binding's Work"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&bound_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW + DEBOUNCE as i64),
+        "the bound_work_id overwrite settles the stale-bound Work"
+    );
+}
+
+/// #831: the same residue heals when the arm *closes* before any
+/// binding write — a covered head skips the arm ahead of binding
+/// resolution, and without the bound-work leg of the close's settle
+/// set the stale-bound Work's marker would stay closed forever.
+#[test]
+fn an_arm_close_settles_the_stale_bound_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (bound_work, e_bound) = submit_work(&store, "k-close-bound");
+    let owned = change("cr-close-bound", 24);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: owned.repository.clone(),
+                    change_request: owned.change_request.as_str().to_string(),
+                    work_id: bound_work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let mut arm = arm_row("arm-close", &owned, &rev("h-1"), ArmState::Pending);
+    arm.bound_work_id = Some(bound_work.clone());
+    insert_arm(&store, arm);
+    let version = store
+        .transact(|tx| tx.work(&bound_work))
+        .unwrap()
+        .expect("the bound Work exists")
+        .version;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-close-bound-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: bound_work.clone(),
+                expected_work_version: version,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    assert_eq!(
+        read_execution_state(&store, &e_bound),
+        ExecutionState::Cancelled
+    );
+    // The residue: the row moves to a live Work without rechecking
+    // the bound Work.
+    let (other_work, _e_other) = submit_work(&store, "k-close-other");
+    store
+        .transact(|tx| {
+            let existing = tx
+                .change_binding(&owned.repository, owned.change_request.as_str())?
+                .expect("live binding row exists");
+            let seq = tx.alloc_seq()?;
+            let mut binding = existing.clone();
+            binding.work_id = other_work.clone();
+            binding.recorded_seq = seq;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding,
+                expected_seq: existing.recorded_seq,
+            })
+        })
+        .unwrap();
+    // A sealed complete round on the arm's head covers it — the gate
+    // skips the arm before ever reaching binding resolution, so the
+    // stale bound_work_id on the closing row is the last evidence.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewRound {
+                round: ReviewRound {
+                    id: "round-covered".into(),
+                    work_id: other_work.clone(),
+                    target: DiffTarget {
+                        change: owned.clone(),
+                        head: rev("h-1"),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: "reviewer".into(),
+                    source_revision: None,
+                    completeness: "complete".into(),
+                    set_digest: "digest-covered".into(),
+                    generation: 1,
+                    seq,
+                },
+                occurrences: vec![],
+            })
+        })
+        .unwrap();
+    service(&store, &config(), NOW + DEBOUNCE as i64);
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&owned.repository, "cr-close-bound")?
+                .into_iter()
+                .find(|a| a.arm_id.as_str() == "arm-close")
+                .expect("the arm row exists"))
+        })
+        .unwrap();
+    assert_eq!(
+        arm.state,
+        ArmState::Skipped,
+        "the covered head skips the arm"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&bound_work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW + DEBOUNCE as i64),
+        "the arm close settles the stale-bound Work"
+    );
+}
+
+/// #831: a wait re-check carrying an older caller timestamp must not
+/// move an already-open marker backwards — the existing anchor stays
+/// put while the dropped arm's re-check runs.
+#[test]
+fn an_older_recheck_never_moves_the_wait_marker_backwards() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-older-recheck");
+    let anchor_at = NOW + 1000;
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-older-recheck-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        anchor_at,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(anchor_at),
+        "the marker anchors at the terminal settle"
+    );
+
+    // Link the Work to an arm set after the marker opened: the spent
+    // bound will drop the pending arm at a service pass whose clock is
+    // older than the marker anchor.
+    let owned = change("cr-older-recheck", 16);
+    bind_change(&store, &work, &owned);
+    insert_arm(
+        &store,
+        arm_row("arm-spent-old", &owned, &rev("h-0"), ArmState::Armed),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-open-old", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    let mut config = config();
+    config.policy.max_review_arms_per_change = 1;
+    let older = NOW + 400;
+    service(&store, &config, older);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the spent bound drops the pending arm: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(anchor_at),
+        "the older re-check keeps the existing marker anchor"
+    );
+    assert_eq!(
+        usage.human_wait_seconds_total, 0,
+        "a non-positive re-check span folds zero"
+    );
+}
+
+/// #831: a settle re-check on an already-open marker folds the elapsed
+/// span exactly once and re-anchors the marker at the re-check instant —
+/// not at the original anchor — so repeated settles tile the wait
+/// without ever counting a span both folded and still-open.
+#[test]
+fn a_later_recheck_moves_the_wait_anchor_forward_without_double_counting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-later-recheck");
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-later-recheck-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&work))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the terminal settle opens the wait"
+    );
+
+    // A spent bound drops the pending arm at a service pass whose clock
+    // is newer than the marker anchor — the re-check folds the elapsed
+    // span once and moves the anchor to its own timestamp.
+    let owned = change("cr-later-recheck", 17);
+    bind_change(&store, &work, &owned);
+    insert_arm(
+        &store,
+        arm_row("arm-spent-later", &owned, &rev("h-0"), ArmState::Armed),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-open-later", &owned, &rev("h-1"), ArmState::Pending),
+    );
+    let mut config = config();
+    config.policy.max_review_arms_per_change = 1;
+    let later = NOW + DEBOUNCE as i64;
+    service(&store, &config, later);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the spent bound drops the pending arm: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total,
+        (later - NOW) as u64,
+        "the elapsed span folds exactly once"
+    );
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(later),
+        "the marker re-anchors at the re-check instant, not the original anchor"
+    );
+
+    // A second re-check folds only the span since the last anchor: the
+    // recorded total plus the still-open span equals the whole wait —
+    // repeated settles never inflate the excluded human waiting.
+    insert_arm(
+        &store,
+        arm_row("arm-open-later-2", &owned, &rev("h-2"), ArmState::Pending),
+    );
+    let later_2 = later + DEBOUNCE as i64;
+    service(&store, &config, later_2);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the second pending arm drops too: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_seconds_total,
+        (later_2 - NOW) as u64,
+        "the second fold covers only the span since the last anchor"
+    );
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(later_2),
+        "the anchor advances with each re-check — total + open span tiles the wait"
+    );
+}
+
+/// #831: an arm skipped *before* binding resolution still holds
+/// `bound_work_id = None` — the death re-check must reach the linked
+/// Work through the change binding, not only through the bound slot.
+#[test]
+fn an_unbound_arms_skip_reopens_the_linked_works_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-skip");
+    let owned = change("cr-skip", 9);
+    bind_change(&store, &work, &owned);
+    // The pending arm's head is already covered by an armed row whose
+    // recorded review vehicle is still outstanding — the first
+    // evaluation skips it `covered` before binding resolution, leaving
+    // `bound_work_id` unset.
+    let (vehicle_work, e2) = submit_work(&store, "k-vehicle");
+    insert_arm(
+        &store,
+        armed_row("arm-cover", &owned, &rev("h-1"), &vehicle_work, &e2),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-open", &owned, &rev("h-1"), ArmState::Pending),
+    );
+
+    // The last Execution settles — but the open arm can still mint, so
+    // the execution-less wait stays closed.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-skip-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the open arm is still able to mint — the wait is the machinery's"
+    );
+
+    // The gate skips the arm covered: nothing is left able to act, so
+    // the wait opens inside the same service pass — resolved through
+    // the change binding even though `bound_work_id` was never set.
+    let at = NOW + DEBOUNCE as i64;
+    service(&store, &config(), at);
+    assert!(
+        open_arm(&store, &owned).is_none(),
+        "the covered head skips the pending arm: {:?}",
+        arms_of(&store, &owned)
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(at),
+        "the unbound skip left nothing able to act — the wait opens"
+    );
+}
+
+/// #831: a Work may hold several `change_bindings` rows over its life.
+/// The wait predicate must consult every one: an older binding's open
+/// arm is still a durable machinery continuation even when the newest
+/// binding's change has no open arm, so the last Execution settling
+/// must not open the execution-less wait.
+#[test]
+fn an_older_bindings_open_arm_keeps_the_wait_closed() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-multi-bind");
+    let older = change("cr-older", 10);
+    let newest = change("cr-newest", 11);
+    // The older binding carries the open arm; the newer binding (the
+    // one `change_binding_for_work`'s latest-row read would return)
+    // carries none.
+    bind_change(&store, &work, &older);
+    insert_arm(
+        &store,
+        arm_row("arm-older-open", &older, &rev("h-1"), ArmState::Pending),
+    );
+    bind_change(&store, &work, &newest);
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "k-multi-bind-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds, None,
+        "the older binding's open arm can still mint — the wait is the machinery's"
+    );
+}
+
+fn read_execution_state(store: &SqliteStore, id: &ExecutionId) -> ExecutionState {
+    store
+        .transact(|tx| tx.execution(id))
+        .unwrap()
+        .expect("execution exists")
+        .state
+}
+
 /// INV-002: the repository-level cursor services the stalest scope
 /// first — a repository with no coverage rows precedes every serviced
 /// one, and a bounded pass rotates instead of always leading with the
@@ -1514,4 +3519,146 @@ fn a_partial_review_observation_classifies_incomplete() {
         row.decision.starts_with("rearm:"),
         "the scan re-arms under the bound: {row:?}"
     );
+}
+
+/// #831 (verdict 769f6f01df46): a store can carry open arms for the
+/// same logical change under different repository spellings (a
+/// pre-unification raw-host row beside a canonical one, and multiple
+/// raw spellings). The host-insensitive `open_arm` resolves the newest
+/// as the live arm, and the arm write converges that row's stored
+/// repository text to the canonical spelling. Every other open spelling
+/// must be closed in the same write, or the canonicalizing UPDATE
+/// collides with the textual `one_open_arm_per_change` unique index and
+/// wedges the arm.
+#[test]
+fn an_arm_write_converges_open_rows_across_spellings() {
+    let root = std::env::temp_dir().join(format!(
+        "workloop-issue831-arm-spelling-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let raw_repo = RepositoryRef::new(
+        HostInstanceId::trusted("api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let raw_scheme_repo = RepositoryRef::new(
+        HostInstanceId::trusted("https://api.github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let canonical_repo = RepositoryRef::new(
+        HostInstanceId::trusted("github.com"),
+        RepositoryId::trusted("local-repo"),
+    );
+    let owned = ChangeRequestRef {
+        repository: canonical_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-spell-converge"),
+        display_number: Some(9),
+    };
+    let raw_change = ChangeRequestRef {
+        repository: raw_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-spell-converge"),
+        display_number: Some(9),
+    };
+    let raw_scheme_change = ChangeRequestRef {
+        repository: raw_scheme_repo.clone(),
+        change_request: ChangeRequestId::trusted("cr-spell-converge"),
+        display_number: Some(9),
+    };
+    let other_host_change = ChangeRequestRef {
+        repository: RepositoryRef::new(
+            HostInstanceId::trusted("github.example.com"),
+            RepositoryId::trusted("local-repo"),
+        ),
+        change_request: ChangeRequestId::trusted("cr-spell-converge"),
+        display_number: Some(9),
+    };
+    let old_head = CommitRevision::new(canonical_repo.clone(), "h-1").unwrap();
+    insert_arm(
+        &store,
+        arm_row("arm-spell-canonical", &owned, &old_head, ArmState::Pending),
+    );
+    insert_arm(
+        &store,
+        arm_row("arm-spell-raw", &raw_change, &old_head, ArmState::Pending),
+    );
+    insert_arm(
+        &store,
+        arm_row(
+            "arm-spell-raw-scheme",
+            &raw_scheme_change,
+            &old_head,
+            ArmState::Pending,
+        ),
+    );
+    insert_arm(
+        &store,
+        arm_row(
+            "arm-spell-other-host",
+            &other_host_change,
+            &old_head,
+            ArmState::Pending,
+        ),
+    );
+
+    let new_head = CommitRevision::new(canonical_repo, "h-2").unwrap();
+    let outcome = arm_review(&store, &config(), &request(&owned, &new_head), NOW + 10)
+        .expect("the arm write converges instead of colliding on the unique index");
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the emit re-targets the live arm: {outcome:?}"
+    );
+    let arms = arms_of(&store, &owned);
+    assert_eq!(
+        arms.len(),
+        3,
+        "all canonically-equal rows remain as history"
+    );
+    let open: Vec<_> = arms.iter().filter(|a| a.state.is_open()).collect();
+    assert_eq!(open.len(), 1, "one logical open arm remains: {arms:?}");
+    assert_eq!(
+        open[0].arm_id.as_str(),
+        "arm-spell-raw-scheme",
+        "the newest row is the live arm"
+    );
+    assert_eq!(open[0].event_head.object, "h-2");
+    for closed_id in ["arm-spell-canonical", "arm-spell-raw"] {
+        let closed = arms.iter().find(|a| a.arm_id == closed_id).unwrap();
+        assert_eq!(
+            closed.state,
+            ArmState::Superseded,
+            "the older spelling {closed_id} is superseded residue"
+        );
+    }
+    let other_host = store
+        .transact(|tx| tx.review_arms())
+        .unwrap()
+        .into_iter()
+        .find(|a| a.arm_id == "arm-spell-other-host")
+        .expect("the different-host arm exists");
+    assert_eq!(
+        other_host.state,
+        ArmState::Pending,
+        "a same-repository-id row on another host is not converged"
+    );
+    drop(store);
+    // Closed siblings keep their original stored spelling (the helper
+    // updates only state/closed_reason); the live arm's repository
+    // text converged to canonical.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let stored_host = |arm_id: &str| -> String {
+        conn.query_row(
+            "SELECT json_extract(repository, '$.host') FROM review_arms WHERE arm_id=?1",
+            [arm_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(stored_host("arm-spell-canonical"), "github.com");
+    assert_eq!(stored_host("arm-spell-raw"), "api.github.com");
+    assert_eq!(stored_host("arm-spell-raw-scheme"), "github.com");
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&root);
 }
