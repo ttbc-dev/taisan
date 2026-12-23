@@ -9374,6 +9374,12 @@ fn settle_after_writer_gone(
         execution_id: execution.id.clone(),
     })?;
     if release_reservations {
+        // A terminal Execution is never a deferred one: any stale stall
+        // explanation recorded against it would otherwise keep
+        // surfacing on the `capacity` Query after settlement.
+        tx.apply(&Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        })?;
         tx.apply(&Effect::DeleteReservations {
             resource_keys: resources_keys_of(tx, execution)?,
             holder: ReservationHolder::Execution {
@@ -9395,6 +9401,51 @@ fn settle_after_writer_gone(
     }
     let _ = config;
     Ok(())
+}
+
+/// Level-triggered settle for a `stopping` Execution whose stop proof is
+/// the empty writer set (#864): no request row and no Invocation row was
+/// ever recorded, so there is no writer to signal or inspect. Both the
+/// supervisor stop drive and the sweep reach this path; the guards are
+/// re-read inside the transaction, and `settle_after_writer_gone` still
+/// owns the desired-action outcome and the outbox/signal deferral.
+///
+/// Returns `true` when the Execution carried the writerless stopping
+/// shape and the settle was attempted (it may still be deferred).
+pub fn settle_writerless_stop(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    execution_id: &ExecutionId,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    store.transact(|tx| {
+        let Some(execution) = tx.execution(execution_id)? else {
+            return Ok(false);
+        };
+        settle_writerless_stop_in_tx(tx, config, &execution, now_unix_seconds)
+    })
+}
+
+/// The in-transaction half of `settle_writerless_stop`: the state check
+/// and both empty-row guards read the same snapshot as the settle, so a
+/// request or Invocation committed concurrently can never be settled
+/// over by a stale read.
+fn settle_writerless_stop_in_tx(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    if execution.state != ExecutionState::Stopping {
+        return Ok(false);
+    }
+    if !tx.invocations_for_execution(&execution.id)?.is_empty()
+        || !tx.requests_for_execution(&execution.id)?.is_empty()
+    {
+        return Ok(false);
+    }
+    settle_after_writer_gone(tx, config, execution, now_unix_seconds)?;
+    Ok(true)
 }
 
 fn assess_artifact(
@@ -14789,6 +14840,22 @@ fn sweep_one(
                 })?;
                 clear_deferral(tx, execution_id)?;
                 return Ok(SweepOutcome::StopRecorded);
+            }
+        }
+        ExecutionState::Stopping => {
+            // #864: a stopping Execution with no request and no
+            // Invocation never had a writer — the empty writer set is
+            // the stop proof. The supervisor drives the same settle,
+            // but this level-triggered arm keeps a missed observation
+            // (or a tick that stopped at the deadline) from stranding
+            // the state and its capacity slot forever.
+            if settle_writerless_stop_in_tx(tx, config, &execution, now_unix_seconds)? {
+                let settled = tx.execution(&execution.id)?.map(|e| e.state);
+                clear_sweep_conflict(tx, execution_id)?;
+                return Ok(match settled {
+                    Some(ExecutionState::Failed) => SweepOutcome::TerminalFailure,
+                    _ => SweepOutcome::Unchanged,
+                });
             }
         }
         ExecutionState::Queued => {
