@@ -7,13 +7,15 @@
 //! sub-probes — so a cold Node start in a delegate probe killed the
 //! whole `describe` as an opaque timeout and refused the launch (#862).
 //! Both sides now derive from the constants below and the outer bound is
-//! proven to cover the inner budget plus the retry budget.
+//! proven to cover the inner budget, the retry budget, and the shims'
+//! bounded post-deadline teardown.
 //!
 //! Accounting rule (asserted by
-//! `issue_862_outer_bound_covers_inner_budget_and_retry_budget`):
+//! `issue_862_outer_bound_covers_inner_budget_and_retry_budget` and
+//! `issue_862_outer_bound_covers_post_deadline_teardown`):
 //!
 //! ```text
-//! outer >= inner + retry_budget + overhead_margin
+//! outer >= inner + retry_budget + teardown_budget + overhead_margin
 //! ```
 
 use std::time::Duration;
@@ -40,17 +42,34 @@ pub const DESCRIBE_PROBE_RETRY_DELAY_MILLIS: u64 = 200;
 pub const DESCRIBE_RETRY_BUDGET_MILLIS: u64 =
     (DESCRIBE_PROBE_ATTEMPTS as u64 - 1) * DESCRIBE_PROBE_RETRY_DELAY_MILLIS;
 
+/// Grace between SIGTERM and SIGKILL on a shim's child process group —
+/// the same grace the shims apply to any child (`procutil` `KILL_GRACE`
+/// and the reference adapter's `KILL_GRACE`). Single-sourced so the
+/// outer bound accounting stays honest if it changes (#862 FIND-001).
+pub const DESCRIBE_SUBPROBE_KILL_GRACE_SECONDS: u64 = 3;
+
+/// The shims' bounded post-exit drain grace after killing a sub-probe
+/// child (the reference adapter's version-probe collect window and the
+/// cloud-review shim's `procutil` drain).
+pub const DESCRIBE_SUBPROBE_DRAIN_GRACE_MILLIS: u64 = 500;
+
+/// The worst-case teardown a shim may spend after its inner deadline
+/// elapsed: the SIGTERM→SIGKILL grace plus the post-exit drain.
+pub const DESCRIBE_TEARDOWN_BUDGET_MILLIS: u64 =
+    DESCRIBE_SUBPROBE_KILL_GRACE_SECONDS * 1000 + DESCRIBE_SUBPROBE_DRAIN_GRACE_MILLIS;
+
 /// Margin for endpoint-side work outside the shim's own sub-probe
-/// budget — process spawn, containment setup, teardown, and parse — so
+/// budget and teardown — process spawn, containment setup, parse — so
 /// the outer bound can never cut off a shim that used its full inner
-/// budget.
+/// budget and bounded teardown.
 pub const DESCRIBE_OUTER_MARGIN_MILLIS: u64 = 1000;
 
 /// The endpoint's outer bound for one bounded `describe` attempt
-/// sequence: the inner budget plus the retry budget plus the overhead
-/// margin.
+/// sequence: the inner budget plus the retry budget plus the teardown
+/// budget plus the overhead margin.
 pub const DESCRIBE_PROBE_TIMEOUT_MILLIS: u64 = DESCRIBE_INNER_BUDGET_SECONDS * 1000
     + DESCRIBE_RETRY_BUDGET_MILLIS
+    + DESCRIBE_TEARDOWN_BUDGET_MILLIS
     + DESCRIBE_OUTER_MARGIN_MILLIS;
 
 /// The shims' total `describe` sub-probe budget.
@@ -62,6 +81,18 @@ pub const DESCRIBE_PROBE_RETRY_DELAY: Duration =
 
 /// The retry budget inside the outer bound.
 pub const DESCRIBE_RETRY_BUDGET: Duration = Duration::from_millis(DESCRIBE_RETRY_BUDGET_MILLIS);
+
+/// The shims' SIGTERM→SIGKILL grace on child process groups.
+pub const DESCRIBE_SUBPROBE_KILL_GRACE: Duration =
+    Duration::from_secs(DESCRIBE_SUBPROBE_KILL_GRACE_SECONDS);
+
+/// The shims' post-exit drain grace.
+pub const DESCRIBE_SUBPROBE_DRAIN_GRACE: Duration =
+    Duration::from_millis(DESCRIBE_SUBPROBE_DRAIN_GRACE_MILLIS);
+
+/// The worst-case post-deadline teardown budget.
+pub const DESCRIBE_TEARDOWN_BUDGET: Duration =
+    Duration::from_millis(DESCRIBE_TEARDOWN_BUDGET_MILLIS);
 
 /// The endpoint's outer `describe` probe bound.
 pub const DESCRIBE_PROBE_TIMEOUT: Duration = Duration::from_millis(DESCRIBE_PROBE_TIMEOUT_MILLIS);
@@ -92,5 +123,26 @@ mod tests {
         // the single source keeps both on the same side of that line.
         assert!(DESCRIBE_INNER_BUDGET > Duration::from_secs(5));
         assert!(DESCRIBE_PROBE_TIMEOUT > Duration::from_secs(5));
+    }
+
+    /// #862 FIND-001: the outer bound must also cover the shim's
+    /// bounded post-deadline teardown (SIGTERM→SIGKILL grace + drain),
+    /// or a SIGTERM-resistant sub-probe still overruns the whole
+    /// describe and is killed as an opaque timeout.
+    #[test]
+    fn issue_862_outer_bound_covers_post_deadline_teardown() {
+        assert_eq!(
+            DESCRIBE_TEARDOWN_BUDGET,
+            DESCRIBE_SUBPROBE_KILL_GRACE + DESCRIBE_SUBPROBE_DRAIN_GRACE
+        );
+        assert!(
+            DESCRIBE_PROBE_TIMEOUT
+                >= DESCRIBE_INNER_BUDGET + DESCRIBE_RETRY_BUDGET + DESCRIBE_TEARDOWN_BUDGET,
+            "outer {:?} must cover inner {:?} + retry {:?} + teardown {:?}",
+            DESCRIBE_PROBE_TIMEOUT,
+            DESCRIBE_INNER_BUDGET,
+            DESCRIBE_RETRY_BUDGET,
+            DESCRIBE_TEARDOWN_BUDGET
+        );
     }
 }

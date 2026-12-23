@@ -943,11 +943,14 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let slow = make("slow.sh", "#!/bin/sh\nexec sleep 5\n");
-        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
-        // Generous enough for shell startup under parallel test load,
+        let slow = make("slow.sh", "#!/bin/sh\nexec sleep 10\n");
+        // A pre-existing binary answers the cwctl probe without a shell
+        // startup racing the small test budget; its first non-empty line
+        // is a syntactically valid version string.
+        let cwctl = PathBuf::from("/bin/echo");
+        // Generous enough for process startup under parallel test load,
         // small enough that the slow fixture never answers.
-        let budget = Duration::from_millis(1000);
+        let budget = Duration::from_millis(2000);
 
         // cwctl overruns the inner budget → the specific cwctl sub-probe
         // failure, named before any outer timeout.
@@ -976,6 +979,58 @@ mod tests {
         assert!(
             started.elapsed() < DESCRIBE_INNER_BUDGET,
             "the degraded declaration answered inside the inner budget: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #862 FIND-001: a SIGTERM-resistant sub-probe cannot push the
+    /// shim past the endpoint's outer bound — that bound accounts for
+    /// the shim's SIGTERM→SIGKILL grace and drain, so the specific
+    /// cwctl sub-probe failure still reaches the endpoint inside it.
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_resistant_subprobe_reports_specific_failure_inside_outer_bound() {
+        let tmp = env::temp_dir().join(format!("cr-subprobe-term-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let stubborn = tmp.join("stubborn.sh");
+        // The shell ignores SIGTERM and keeps working even after its
+        // sleep child dies in the same process-group signal.
+        fs::write(&stubborn, "#!/bin/sh\ntrap '' TERM\nwhile :; do :; done\n").unwrap();
+        fs::set_permissions(&stubborn, fs::Permissions::from_mode(0o755)).unwrap();
+        // Give the script ample time to install the TERM trap before the
+        // deadline fires, even under parallel test load.
+        let budget = Duration::from_millis(3000);
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = stubborn.to_string_lossy().into();
+        let started = Instant::now();
+        let why = build_declaration_within(&cfg, Instant::now() + budget)
+            .expect_err("a timed-out cwctl sub-probe has no declaration");
+        assert!(
+            why.contains("cwctl --version did not answer within"),
+            "{why}"
+        );
+        // The sub-probe failure returns only after the bounded teardown
+        // (SIGTERM grace elapsed, then SIGKILL) and still inside the
+        // endpoint's single-source outer bound.
+        assert!(
+            started.elapsed() >= workloop_core::describe_budget::DESCRIBE_SUBPROBE_KILL_GRACE,
+            "the fixture must survive SIGTERM and use the kill grace: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed()
+                < budget
+                    + workloop_core::describe_budget::DESCRIBE_TEARDOWN_BUDGET
+                    + Duration::from_millis(500),
+            "teardown stayed bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < workloop_core::describe_budget::DESCRIBE_PROBE_TIMEOUT,
+            "the specific failure is reported inside the outer bound: {:?}",
             started.elapsed()
         );
         let _ = fs::remove_dir_all(&tmp);

@@ -61,7 +61,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use workloop_core::describe_budget::DESCRIBE_INNER_BUDGET;
+use workloop_core::describe_budget::{DESCRIBE_INNER_BUDGET, DESCRIBE_SUBPROBE_KILL_GRACE};
 use workloop_core::{
     domain::{VerificationExitContract, canonical_json, sha256_hex, verification_outcome_contract},
     executor::{HandoffArtifact, HandoffRepository, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
@@ -110,8 +110,9 @@ const MAX_STREAM_LINE: usize = 2
 /// Per-verification-command output capture bound (each claimed check
 /// reports only the digest of this capture).
 const CHECK_OUTPUT_CAP: usize = 1024 * 1024;
-/// Grace between SIGTERM and SIGKILL on the runtime process group.
-const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Grace between SIGTERM and SIGKILL on the runtime process group —
+/// single-sourced with the describe outer-bound accounting (#862).
+const KILL_GRACE: Duration = DESCRIBE_SUBPROBE_KILL_GRACE;
 /// Poll interval while the runtime runs.
 const POLL: Duration = Duration::from_millis(50);
 
