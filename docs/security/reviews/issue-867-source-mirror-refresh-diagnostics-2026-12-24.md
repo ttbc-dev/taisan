@@ -4,7 +4,9 @@
   on `issue-867-agent`, manifest-review findings resolved in
   `964646b12c41fef2a327ada59e47064d30985ed0`, and shadow-review
   findings resolved in `967ae0228478225c76b67ef63035e8867372630b` /
-  `44c7b9cb3e009faea0040a8bdf16125c4cc01b03` plus this record.
+  `44c7b9cb3e009faea0040a8bdf16125c4cc01b03`, the second shadow
+  review resolved in `d23dc2a1d0d686280e63ee49197353d753a6cae9`, plus
+  this record.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, plus an independent pi
   manifest-conformance review (packet-only, model default) whose
@@ -30,50 +32,50 @@
   operator-side `exchange_capturing_stderr` opts in
   (`bounded.rs:235-253`). The retained prefix is re-rendered to one
   line and at most 200 bytes by
-  `bounded_git_excerpt` (`workspace.rs:1513-1533`,
+  `bounded_git_excerpt` (`workspace.rs:1511-1529`,
   `REFRESH_DIAGNOSTIC_EXCERPT_BYTES` at `workspace.rs:110`), flattening
   control/format characters through the shared #580 renderer
   (`adapter.rs` `single_line_bounded`). `redact_git_diagnostic`
-  (`workspace.rs:1465-1511`) redacts the mirror's configured origin URL
+  (`workspace.rs:1465-1509`) redacts the mirror's configured origin URL
   **and its path component**, URL-shaped tokens (`://`), and
   userinfo/scp-shaped tokens (`@` + `:`) before rendering. The failing
   refresh fixture (`workspace_preparation.rs:1793-1843`) carries a
   secret-shaped origin path and asserts the refusal neither echoes the
   token nor exceeds the bound; the unit test at
-  `workspace.rs:2629-2691` pins URL, slashless-path and userinfo
+  `workspace.rs:2627-2689` pins URL, slashless-path and userinfo
   redaction, control-character flattening and the 200-byte bound;
-  `workspace.rs:2693-2722` pins stderr-overflow classification and
-  `workspace.rs:2724-2745` pins the staging-import failure excerpt.
+  `workspace.rs:2691-2720` pins stderr-overflow classification and
+  `workspace.rs:2722-2743` pins the staging-import failure excerpt.
 - **Stage and outcome are never swallowed into generic detail.** Every
   refresh branch sets a typed diagnostic: lock wait expiry
-  (`workspace.rs:1639-1650`), unconfigured/failed origin read
-  (`workspace.rs:1659-1674`, `source_origin` at `workspace.rs:1320-1337`),
-  nonzero fetch/timeout/overflow/launch (`workspace.rs:1676-1727`,
+  (`workspace.rs:1637-1648`), unconfigured/failed origin read
+  (`workspace.rs:1657-1672`, `source_origin` at `workspace.rs:1320-1337`),
+  nonzero fetch/timeout/overflow/launch (`workspace.rs:1674-1725`,
   `RefreshFetchFailure` at `workspace.rs:1392-1451`), or genuine
   absence after successful fetches (`RefreshDiagnostic::absent`). The
   diagnostic is appended to every `MissingBase` arm in
-  `validate_git_gate` (`workspace.rs:1738-1826`) and therefore reaches
+  `validate_git_gate` (`workspace.rs:1736-1824`) and therefore reaches
   the durable `LaunchRefused` observation reason (`supervisor.rs:4664`,
   `refuse_launch` at `supervisor.rs:5114`). Staging import fetch
   failures also carry a bounded git excerpt through `git_import`
-  (`workspace.rs:1568-1590`, `build_staging`/import call sites
-  `workspace.rs:1899`, `:1951`, `:1986`, `:2025`) instead of a bare
+  (`workspace.rs:1572-1594`, `build_staging`/import call sites
+  `workspace.rs:1899`, `:1950`, `:1984`, `:2022`) instead of a bare
   "could not be imported". Pinned by
-  `workspace.rs:2567-2745` and the v2 durable-observation test
+  `workspace.rs:2565-2743` and the v2 durable-observation test
   `request_v2_dispatch.rs:1762-1825`.
 - **Bounds and fail-closed behavior are unchanged.** The refresh pass
   still shares one 30 s ceiling, 45 s per-mirror lock wait, 5 s local
   checks and one advertised-ref fetch + raw-object fallback with no
-  retry loop (`workspace.rs:92-110`, `:1592-1727`). A failed/skipped or
+  retry loop (`workspace.rs:92-110`, `:1592-1725`). A failed/skipped or
   genuinely absent object still refuses with `MissingBase` before any
   staging tree exists; the existing #848 refresh tests and all
   `workspace_preparation` contract tests are green. The lock
-  contention unit test (`workspace.rs:2567-2592`) pins the skip stage,
-  and expired-deadline test (`workspace.rs:2596-2626`) pins the fetch
+  contention unit test (`workspace.rs:2565-2590`) pins the skip stage,
+  and expired-deadline test (`workspace.rs:2594-2624`) pins the fetch
   stage.
 - **Refresh argv stays object-id only and subprocess-hardened.** The
   `is_hex_sha1` gate remains before any fetch argv is built
-  (`workspace.rs:1627-1636`); `SOURCE_REFRESH_GIT_CONFIG_ARGS` and the
+  (`workspace.rs:1625-1634`); `SOURCE_REFRESH_GIT_CONFIG_ARGS` and the
   allowlisted environment are unchanged (`workspace.rs:150-203`). The
   diagnostic capture reuses the same `bounded::exchange_core` process
   group, deadline, and drain bounds (`bounded.rs:261-...`), so the
@@ -115,7 +117,7 @@
     `issue_867_staging_import_fetch_failure_carries_bounded_git_excerpt`
     drives `import_conflict_target` to failure and asserts the
     `could not be imported: exit ...` excerpt and bound
-    (`workspace.rs:2724-2745`), with the call sites at
+    (`workspace.rs:2722-2743`), with the call sites at
     `workspace.rs:1891`, `:1943`, `:1978`, `:2017`.
   - *FIND-003 (low) — selector nonzero-exit classification changed*:
     `exchange_core` now returns the old `ExchangeError::Exit`
@@ -142,16 +144,16 @@
   - *bug — unbounded substring replacement of a short origin path
     corrupted ordinary diagnostic words* (`/app` rewriting `appear`,
     `/git` rewriting `git`): redaction is now token-scoped
-    (`workspace.rs:1465-1511`); a path fragment matches only a whole
+    (`workspace.rs:1465-1509`); a path fragment matches only a whole
     token or a path-boundary suffix, single-component bare fragments
     are never globally replaced, and the unit test pins
     `does not appear: git failed` surviving `file:///app` and
-    `file:///git` (`workspace.rs:2683-2691`).
+    `file:///git` (`workspace.rs:2681-2689`).
   - *other — the redaction unit test placed URL/userinfo secrets after
     80 repeats of control text, past the 200-byte excerpt bound*: the
     test now puts the URL and userinfo tokens inside the first 200
     bytes and asserts both are redacted, plus a separate slashless-path
-    sample (`workspace.rs:2629-2691`).
+    sample (`workspace.rs:2627-2689`).
   - *docs — operator docs claimed every skip/timeout carried a git
     stderr excerpt when skipped branches carry only a bounded reason*:
     `docs/v0.3-installation.md:129-139`,
@@ -161,3 +163,22 @@
     bounded skip reason.
   - *docs — PR metadata language*: PR title/body retitled in English
     per repository rule.
+- **Shadow review on `619bf020` — three findings, all resolved in
+  `d23dc2a1`:**
+  - *bug — `DiagnosticExchange.stderr_truncated` was always false and
+    the truncated branch unreachable*: the dead field/branch was removed
+    (`bounded.rs` DiagnosticExchange / `workspace.rs:1511-1529`);
+    stderr overflow remains a typed `RefreshFetchFailure::StderrOverflow`
+    rendered as `stderr overflow`, and the 200-byte excerpt clip is the
+    only truncation flag (`workspace.rs:2691-2720`).
+  - *security — `git_import` passed no source path to excerpt
+    redaction, so staging-import failures could echo the local
+    mirror/handoff path*: all four `git_import` call sites now pass the
+    fetch source path and `redact_git_diagnostic` treats a plain local
+    path as a redaction path (`workspace.rs:1465-1509`); the staging
+    test asserts the source path is absent (`workspace.rs:2722-2743`).
+  - *docs — timeout was described as skipped*: timeout/deadline is a
+    failed `fetch_refs`/`fetch_object` stage, while only lock contention
+    and an unconfigured origin are skipped; `docs/v0.3-installation.md`,
+    `docs/remote-executor-quickstart.md`, and
+    `docs/worker-protocol.md` now state that split accurately.
