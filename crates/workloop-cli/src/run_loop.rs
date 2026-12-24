@@ -246,8 +246,11 @@ impl TickSchedule {
     /// the gate ran ends it, and a `skipped` phase the gate never
     /// consulted neither counts nor clears. The rotation re-anchors
     /// on the newest unscoped pass whose attention phase completed —
-    /// its `deferred` remainder is in service order, so the first
-    /// entry is exactly where the next window starts. The scan looks
+    /// its durable `next_cursor` carries the committed rotation
+    /// position (even when a full-window rotation leaves `deferred`
+    /// empty), and a legacy report without that field falls back to
+    /// its `deferred` remainder, whose first entry is the next
+    /// window's start. The scan looks
     /// past `skipped` tails up to [`RESUME_REPORT_SCAN_BOUND`]
     /// reports; a streak still open at the horizon restores as
     /// at-bound (escalating early is the safe direction for an
@@ -298,7 +301,13 @@ impl TickSchedule {
                 && attention.status == "completed"
             {
                 cursor_open = false;
-                if let Some(first) = attention.deferred.first() {
+                if let Some(cursor) = attention.next_cursor {
+                    // The durable cursor preserves a full-window
+                    // rotation whose `deferred` remainder is empty.
+                    schedule.attention_cursor = cursor;
+                } else if let Some(first) = attention.deferred.first() {
+                    // Legacy reports (written before the cursor field)
+                    // re-anchor on their deferred remainder.
                     let works = store.transact(|tx| tx.works())?;
                     schedule.attention_cursor =
                         works.iter().position(|w| &w.id.0 == first).unwrap_or(0);
@@ -413,6 +422,12 @@ pub struct PhaseReport {
     /// Items left for a later pass (tick deadline or pass bound).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred: Vec<String>,
+    /// The rotation cursor an unscoped `attention_derivation` pass
+    /// committed for the next window (#329). Durable so a restart
+    /// restores the exact position even when a full-window rotation
+    /// leaves `deferred` empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<usize>,
     /// Items deliberately not acted on, with their recorded reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
@@ -427,6 +442,7 @@ impl PhaseReport {
             status: status.to_string(),
             processed: 0,
             deferred: Vec::new(),
+            next_cursor: None,
             held: Vec::new(),
             reason: None,
         }
@@ -590,6 +606,19 @@ fn cut_label(class_deadline: i64, phase_deadline: i64, class: &str) -> String {
     } else {
         "tick.deadline".to_string()
     }
+}
+
+/// The deadline for `host_outbox`'s read-only reconcile leg inside
+/// the effective window ending at `class_deadline` (#329): the
+/// window's first half, except that a one-second window gives the
+/// reconcile leg the whole second. Flooring the half of a one-second
+/// window to `gate_now` would make the leg observe its deadline
+/// already expired and reconcile nothing before the drain; clamping
+/// the half to the window keeps a leg from ever extending past the
+/// effective deadline.
+fn outbox_reconcile_deadline(gate_now: i64, class_deadline: i64) -> i64 {
+    let window = class_deadline.saturating_sub(gate_now);
+    gate_now.saturating_add((window / 2).max(1).min(window))
 }
 
 /// The cut suffix `host_outbox` stamps from what actually stopped
@@ -1467,8 +1496,7 @@ pub fn run_pass<H: HostDriver>(
             // or one slow reconcile read — can never consume the
             // drain's share, so outbox writes make bounded progress
             // every pass.
-            let reconcile_deadline = class_deadline
-                .min(gate_now.saturating_add(class_deadline.saturating_sub(gate_now) / 2));
+            let reconcile_deadline = outbox_reconcile_deadline(gate_now, class_deadline);
             let result = pass
                 .host
                 .reconcile_outbox_bounded(
@@ -1882,6 +1910,11 @@ pub fn run_pass<H: HostDriver>(
                         .take(ATTENTION_REPORT_DEFERRED_BOUND)
                         .map(|w| w.0.clone())
                         .collect();
+                    if scope.is_none() {
+                        // The rotation cursor is unscoped state; a
+                        // diagnostic `--work` pass carries none.
+                        p.next_cursor = Some(value.next_cursor);
+                    }
                     p.reason = Some(format!(
                         "works_scanned={}/{} deferred={}{}",
                         value.works_scanned,
@@ -4161,6 +4194,68 @@ mod tests {
         // No reports: cold start, same as a first-ever run.
         let store2 = SqliteStore::in_memory(2).unwrap();
         assert_eq!(TickSchedule::resumed(&store2).unwrap().attention_cursor, 0);
+    }
+
+    /// #329 review: a completed full-window rotation commits its
+    /// cursor even though every Work was serviced and `deferred` is
+    /// empty. The durable report must carry that cursor so a restart
+    /// resumes at the committed position instead of resetting to 0.
+    #[test]
+    fn a_completed_full_attention_rotation_resumes_at_its_committed_cursor() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let total = 4usize; // fits in one window; a full rotation
+        for n in 0..total {
+            submit(&store, &format!("k-full-att-{n}"));
+        }
+        let settings = settings();
+        let mut host = FixtureGithub::new();
+        let state_root = pass_state_root();
+        let mut schedule = TickSchedule {
+            attention_cursor: 2,
+            ..TickSchedule::default()
+        };
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &config(),
+                settings: &settings,
+                supervisor: None,
+                host: &mut host,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            None,
+            &mut || NOW,
+            &|| false,
+        );
+        let attention = &report.phases[8];
+        assert_eq!(attention.status, "completed");
+        assert!(
+            attention.deferred.is_empty(),
+            "a full-window rotation leaves no deferred remainder: {attention:?}"
+        );
+        assert_eq!(
+            schedule.attention_cursor, 2,
+            "a full rotation preserves the committed cursor position"
+        );
+        store
+            .append_event("tick_report", &serde_json::to_string(&report).unwrap())
+            .unwrap();
+        let resumed = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(
+            resumed.attention_cursor, 2,
+            "the durable report restores the committed cursor after restart: {attention:?}"
+        );
     }
 
     /// A scoped `--work` pass is a diagnostic detour — it derives the
@@ -7201,6 +7296,264 @@ mod tests {
         assert!(
             reconcile < drain,
             "the reconcile leg ends by the window's first half; the drain keeps the remainder"
+        );
+    }
+
+    /// #329 review: a one-second outbox window — a one-second class
+    /// budget or one second remaining before tick.deadline — must not
+    /// round the reconcile leg's midpoint to gate_now. A zero-length
+    /// reconcile slice always observes its deadline already expired
+    /// and reconciles nothing; instead the reconcile leg gets the
+    /// whole one-second window and settles outstanding work before
+    /// the drain.
+    #[test]
+    fn a_one_second_outbox_window_still_reconciles_before_the_drain() {
+        for one_second_tick in [false, true] {
+            let store = SqliteStore::in_memory(2).unwrap();
+            let key = if one_second_tick {
+                "k-one-sec-tick-window"
+            } else {
+                "k-one-sec-class-window"
+            };
+            let (w, _e) = submit(&store, key);
+            insert_outbox_intent(
+                &store,
+                &w,
+                push_intent("work/prod", "prod-head-1"),
+                HostActionStatus::Applied,
+            );
+            let mut fake = FakeGitHub::new();
+            fake.seed_branch_head(&config().host.repository, "work/prod", "prod-head-1");
+            let open_id = insert_outbox_intent(
+                &store,
+                &w,
+                HostAction::OpenChangeRequest {
+                    source_branch: "work/prod".into(),
+                    target_branch: "main".into(),
+                    title: "t".into(),
+                    body: String::new(),
+                },
+                HostActionStatus::Pending,
+            );
+            // The create lands but its response is lost: `unknown`,
+            // with the remote now holding one matching change.
+            fake.arm(
+                "open_pull",
+                ArmedFault::Lose(ApiError::Unknown {
+                    reason: "response lost".into(),
+                }),
+            );
+            let mut adapter = production_adapter(fake);
+            let wide = settings();
+            run_production(&store, &wide, &mut adapter, &mut || NOW);
+            assert!(
+                matches!(
+                    intent_status(&store, &open_id),
+                    HostActionStatus::Unknown { .. }
+                ),
+                "the lost response is unknown before the narrow pass"
+            );
+            let remote = adapter.client().clone();
+            let mut adapter = production_adapter(remote);
+            let mut narrow = settings();
+            if one_second_tick {
+                narrow.loop_config.tick_deadline_seconds = 1;
+            } else {
+                narrow.maintenance.host_outbox_seconds = 1;
+            }
+            let report = run_production(&store, &narrow, &mut adapter, &mut || NOW);
+            let outbox = &report.phases[4];
+            assert_eq!(outbox.status, "completed", "{outbox:?}");
+            assert_eq!(
+                intent_status(&store, &open_id),
+                HostActionStatus::Applied,
+                "a one-second window still reconciles the unknown intent first: {outbox:?}"
+            );
+            assert!(
+                !outbox.deferred.contains(&open_id),
+                "the reconciled intent is no longer deferred: {outbox:?}"
+            );
+            let reason = outbox.reason.as_deref().unwrap_or_default();
+            assert!(
+                !reason.contains("cut=host_outbox.reconcile"),
+                "a positive one-second slice did not cut the reconcile leg: {outbox:?}"
+            );
+            assert_eq!(
+                adapter.client().pull_seq,
+                1,
+                "reconciliation adopts the landed change instead of re-issuing it"
+            );
+        }
+    }
+
+    /// A pending write still drains inside a one-second outbox
+    /// window after the reconcile leg takes it: the static clock has
+    /// not crossed the shared one-second deadline, and the completed
+    /// pass stamps no false cut label.
+    #[test]
+    fn a_one_second_outbox_window_still_drains_a_pending_intent() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-one-sec-drain");
+        let push_id = insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/one-sec-drain", "h-1"),
+            HostActionStatus::Pending,
+        );
+        let mut fake = FakeGitHub::new();
+        fake.branches
+            .insert(cfg_key("work/one-sec-drain"), Ok(None));
+        let mut adapter = production_adapter(fake);
+        let mut narrow = settings();
+        narrow.maintenance.host_outbox_seconds = 1;
+        let report = run_production(&store, &narrow, &mut adapter, &mut || NOW);
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.status, "completed", "{outbox:?}");
+        assert_eq!(
+            intent_status(&store, &push_id),
+            HostActionStatus::Applied,
+            "the one-second window still drains the pending intent after reconcile: {outbox:?}"
+        );
+        assert!(outbox.deferred.is_empty(), "{outbox:?}");
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            !reason.contains("cut="),
+            "a completed one-second outbox pass stamps no cut: {outbox:?}"
+        );
+    }
+
+    /// A one-second outbox window consumed by the reconcile leg
+    /// leaves the drain at the shared deadline: the drain defers the
+    /// pending intent honestly under the outer bound, never stamping
+    /// a lone `cut=host_outbox.reconcile` for work that a later leg
+    /// stopped.
+    #[test]
+    fn a_one_second_outbox_window_defers_the_drain_honestly_when_reconcile_consumes_it() {
+        use std::cell::Cell as StdCell;
+        use std::rc::Rc;
+
+        struct ConsumingHost {
+            adapter: GitHubAdapter<FakeGitHub>,
+            reconcile_done: Rc<StdCell<bool>>,
+        }
+
+        impl HostDriver for ConsumingHost {
+            fn refresh_sources(
+                &mut self,
+                store: &SqliteStore,
+                config: &WorkloopConfig,
+                clock: &mut dyn FnMut() -> i64,
+                deadline: Option<i64>,
+                scope: Option<&WorkId>,
+            ) -> Result<SourceRefreshReport, StoreError> {
+                self.adapter
+                    .refresh_sources(store, config, clock, deadline, scope)
+            }
+
+            fn reconcile_outbox_bounded(
+                &mut self,
+                store: &SqliteStore,
+                config: &WorkloopConfig,
+                clock: &mut dyn FnMut() -> i64,
+                deadline: Option<i64>,
+                scope: Option<&WorkId>,
+                max_items: usize,
+            ) -> Result<ReconcileReport, StoreError> {
+                let report = self
+                    .adapter
+                    .reconcile_outbox_bounded(store, config, clock, deadline, scope, max_items);
+                self.reconcile_done.set(true);
+                report
+            }
+
+            fn apply_outbox_bounded(
+                &mut self,
+                store: &SqliteStore,
+                config: &WorkloopConfig,
+                clock: &mut dyn FnMut() -> i64,
+                deadline: Option<i64>,
+                scope: Option<&WorkId>,
+                max_items: usize,
+            ) -> Result<OutboxReport, StoreError> {
+                self.adapter
+                    .apply_outbox_bounded(store, config, clock, deadline, scope, max_items)
+            }
+
+            fn reconcile_review_coverage_bounded(
+                &mut self,
+                store: &SqliteStore,
+                config: &WorkloopConfig,
+                clock: &mut dyn FnMut() -> i64,
+                deadline: Option<i64>,
+                read_deadline: Option<i64>,
+                reconcile: &ReconcileSettings,
+            ) -> Result<CoverageReport, StoreError> {
+                self.adapter.reconcile_review_coverage_bounded(
+                    store,
+                    config,
+                    clock,
+                    deadline,
+                    read_deadline,
+                    reconcile,
+                )
+            }
+        }
+
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-one-sec-consumed");
+        let push_id = insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/one-sec-consumed", "h-1"),
+            HostActionStatus::Pending,
+        );
+        let mut fake = FakeGitHub::new();
+        fake.branches
+            .insert(cfg_key("work/one-sec-consumed"), Ok(None));
+        let reconcile_done = Rc::new(StdCell::new(false));
+        let mut host = ConsumingHost {
+            adapter: production_adapter(fake),
+            reconcile_done: reconcile_done.clone(),
+        };
+        let mut narrow = settings();
+        narrow.maintenance.host_outbox_seconds = 1;
+        let cfg = config();
+        let state_root = pass_state_root();
+        let mut clock = || if reconcile_done.get() { NOW + 1 } else { NOW };
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &cfg,
+                settings: &narrow,
+                supervisor: None,
+                host: &mut host,
+                state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
+            },
+            None,
+            &mut clock,
+            &|| false,
+        );
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.status, "completed", "{outbox:?}");
+        assert_eq!(
+            intent_status(&store, &push_id),
+            HostActionStatus::Pending,
+            "the drain deferred the pending intent instead of applying it past the window: {outbox:?}"
+        );
+        assert_eq!(
+            outbox.deferred,
+            vec![push_id],
+            "the pending intent is named as the deferred remainder: {outbox:?}"
+        );
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("cut=maintenance.host_outbox"),
+            "the drain attributes its stop to the outer class window: {outbox:?}"
+        );
+        assert!(
+            !reason.contains("cut=host_outbox.reconcile"),
+            "a reconcile leg that consumed its window before the drain never stamps a lone reconcile cut: {outbox:?}"
         );
     }
 
