@@ -441,7 +441,19 @@ fn exchange_core(
     // bounded stderr prefix that explains it (#867).
     let (success, exit_code) = match &status {
         Ok(s) if s.success() => (true, Some(s.code().unwrap_or(0))),
-        Ok(s) => (false, s.code()),
+        Ok(s) => {
+            if !keep_stderr {
+                // Preserve the selector exchange contract: a nonzero
+                // or signalled exit is classified before inspecting
+                // the drains, which are still reaped for the grace.
+                let _ = stdout_rx.recv_timeout(DRAIN_GRACE);
+                let _ = stderr_rx.recv_timeout(DRAIN_GRACE);
+                return Err(ExchangeError::Exit {
+                    exit_code: s.code(),
+                });
+            }
+            (false, s.code())
+        }
         Err(e) => {
             let _ = stdout_rx.recv_timeout(DRAIN_GRACE);
             let _ = stderr_rx.recv_timeout(DRAIN_GRACE);

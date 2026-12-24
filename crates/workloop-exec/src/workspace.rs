@@ -1464,16 +1464,19 @@ fn redact_git_diagnostic(raw: &[u8], origin_url: Option<&str>) -> String {
     let mut cleaned = text.into_owned();
     if let Some(url) = origin_url.map(str::trim).filter(|u| !u.is_empty()) {
         cleaned = cleaned.replace(url, "<origin>");
-        if let Some((_, rest)) = url.split_once("://") {
-            if let Some(path) = rest.find('/').map(|i| &rest[i..])
-                && path.len() > 1
-            {
+        let path = if let Some((_, rest)) = url.split_once("://") {
+            rest.find('/').map(|i| &rest[i..])
+        } else {
+            url.rsplit_once(':').map(|(_, path)| path)
+        };
+        if let Some(path) = path {
+            if path.len() > 1 {
                 cleaned = cleaned.replace(path, "<origin>");
             }
-        } else if let Some((_, path)) = url.rsplit_once(':')
-            && path.len() > 1
-        {
-            cleaned = cleaned.replace(path, "<origin>");
+            let bare = path.trim_start_matches('/');
+            if bare.len() > 1 && bare != path {
+                cleaned = cleaned.replace(bare, "<origin>");
+            }
         }
     }
     cleaned
@@ -2610,7 +2613,8 @@ mod tests {
 
     /// #867: timeout rendering and bounded credential-free excerpts
     /// hold for URL-shaped tokens, userinfo, and the mirror's own URL
-    /// path, including control-heavy output.
+    /// path — including a slashless path fragment inside the first
+    /// 200 bytes and control-heavy output.
     #[test]
     fn issue_867_timeout_renders_and_excerpts_are_bounded_and_redacted() {
         assert_eq!(
@@ -2620,9 +2624,13 @@ mod tests {
             .render(),
             "timed out"
         );
+        assert_eq!(
+            RefreshDiagnostic::absent().to_string(),
+            "object not on origin"
+        );
         let origin = "https://user:secret-pass@example.invalid/secret-org/secret-repo.git";
         let raw = format!(
-            "fatal: unable to access '{origin}': {} \n next secret-org/secret-repo.git {}",
+            "fatal: unable to access 'secret-org/secret-repo.git': {} '{origin}' {}",
             "control\u{1}\u{2028}text ".repeat(80),
             "user:secret-pass@example.invalid:secret-org"
         );
@@ -2632,10 +2640,67 @@ mod tests {
             "excerpt bounded to {REFRESH_DIAGNOSTIC_EXCERPT_BYTES}: {} bytes",
             excerpt.len()
         );
+        assert!(
+            excerpt.starts_with("fatal: unable to access"),
+            "the excerpt still carries git's error: {excerpt}"
+        );
         assert!(!excerpt.contains("secret-pass"), "{excerpt}");
         assert!(!excerpt.contains("secret-org"), "{excerpt}");
         assert!(!excerpt.contains("secret-repo"), "{excerpt}");
         assert!(!excerpt.contains("\u{1}") && !excerpt.contains('\u{2028}'));
+    }
+
+    /// #867: the diagnostic capture path keeps the bounded-exchange
+    /// overflow classification and renders it as a refresh failure.
+    #[test]
+    fn issue_867_stderr_overflow_is_a_bounded_fetch_failure() {
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "head -c 20000 /dev/zero >&2".into(),
+        ];
+        let env = WorkerEnv {
+            vars: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        };
+        let error = bounded::exchange_capturing_stderr(
+            &argv,
+            Path::new("/tmp"),
+            &env,
+            &[],
+            &GIT_BOUNDS,
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ExchangeError::StderrOverflow),
+            "stderr over the drain bound is a typed overflow: {error:?}"
+        );
+        assert_eq!(
+            RefreshFetchFailure::from_exchange(error).render(),
+            "stderr overflow"
+        );
+    }
+
+    /// #867: a staging import fetch failure carries the bounded git
+    /// exit/excerpt detail instead of only the generic import message.
+    #[test]
+    fn issue_867_staging_import_fetch_failure_carries_bounded_git_excerpt() {
+        let dir = temp_repo("import-failure");
+        let source = fixture_source(&dir.join("missing-source"));
+        let target = "1".repeat(40);
+        let err = import_conflict_target(&dir, &source, &target).unwrap_err();
+        let detail = err.to_string();
+        assert!(
+            detail.starts_with("missing base: conflict target could not be imported: exit "),
+            "staging import failure names git exit: {detail}"
+        );
+        assert!(
+            detail.contains("does not appear to be a git repository")
+                || detail.contains("No such file or directory"),
+            "staging import failure carries a git excerpt: {detail}"
+        );
+        assert!(detail.len() < 700, "detail stays bounded: {}", detail.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
