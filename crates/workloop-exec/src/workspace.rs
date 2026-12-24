@@ -1459,28 +1459,30 @@ impl RefreshFetchFailure {
 /// git's diagnostic text before bounding it (#867). Git errors often
 /// echo a remote URL verbatim — including embedded credentials — or the
 /// file URL's bare path; neither may reach a durable refusal record.
+/// Matching is token-scoped (never a global substring replace) so a
+/// short single-component path such as `/app` or `/git` cannot corrupt
+/// ordinary diagnostic words like "appear" or "git".
 fn redact_git_diagnostic(raw: &[u8], origin_url: Option<&str>) -> String {
     let text = String::from_utf8_lossy(raw);
-    let mut cleaned = text.into_owned();
-    if let Some(url) = origin_url.map(str::trim).filter(|u| !u.is_empty()) {
-        cleaned = cleaned.replace(url, "<origin>");
-        let path = if let Some((_, rest)) = url.split_once("://") {
-            rest.find('/').map(|i| &rest[i..])
+    let origin = origin_url.map(str::trim).filter(|u| !u.is_empty());
+    let origin_path: Option<String> = origin.and_then(|url| {
+        if let Some((_, rest)) = url.split_once("://") {
+            rest.find('/').map(|i| rest[i..].to_string())
         } else {
-            url.rsplit_once(':').map(|(_, path)| path)
-        };
-        if let Some(path) = path {
-            if path.len() > 1 {
-                cleaned = cleaned.replace(path, "<origin>");
-            }
-            let bare = path.trim_start_matches('/');
-            if bare.len() > 1 && bare != path {
-                cleaned = cleaned.replace(bare, "<origin>");
-            }
+            url.rsplit_once(':').map(|(_, path)| path.to_string())
         }
-    }
-    cleaned
-        .split_whitespace()
+    });
+    let origin_bare_path: Option<String> = origin_path
+        .as_deref()
+        .map(|path| path.trim_start_matches('/').to_string())
+        .filter(|path| path.contains('/'));
+    let path_matches = |core: &str, path: &str| {
+        if path.len() <= 1 {
+            return false;
+        }
+        core == path || ((path.starts_with('/') || path.contains('/')) && core.ends_with(path))
+    };
+    text.split_whitespace()
         .map(|token| {
             let core = token.trim_matches(|c: char| {
                 matches!(
@@ -1491,7 +1493,14 @@ fn redact_git_diagnostic(raw: &[u8], origin_url: Option<&str>) -> String {
             let looks_like_url = token.contains("://")
                 || (core.contains('@') && core.contains(':'))
                 || core.starts_with("git@");
-            if looks_like_url {
+            let is_origin_url = origin.is_some_and(|url| core == url);
+            let is_origin_path = origin_path
+                .as_deref()
+                .is_some_and(|path| path_matches(core, path));
+            let is_origin_bare_path = origin_bare_path
+                .as_deref()
+                .is_some_and(|path| path_matches(core, path));
+            if looks_like_url || is_origin_url || is_origin_path || is_origin_bare_path {
                 "<origin>".to_string()
             } else {
                 token.to_string()
@@ -2613,8 +2622,9 @@ mod tests {
 
     /// #867: timeout rendering and bounded credential-free excerpts
     /// hold for URL-shaped tokens, userinfo, and the mirror's own URL
-    /// path — including a slashless path fragment inside the first
-    /// 200 bytes and control-heavy output.
+    /// path — with every secret inside the first 200 bytes so each
+    /// redaction branch is non-vacuously exercised, and control-heavy
+    /// output flattened and bounded.
     #[test]
     fn issue_867_timeout_renders_and_excerpts_are_bounded_and_redacted() {
         assert_eq!(
@@ -2630,9 +2640,8 @@ mod tests {
         );
         let origin = "https://user:secret-pass@example.invalid/secret-org/secret-repo.git";
         let raw = format!(
-            "fatal: unable to access 'secret-org/secret-repo.git': {} '{origin}' {}",
-            "control\u{1}\u{2028}text ".repeat(80),
-            "user:secret-pass@example.invalid:secret-org"
+            "fatal: unable to access '{origin}': user:secret-pass@example.invalid:secret-org {}",
+            "control\u{1}\u{2028}text ".repeat(80)
         );
         let excerpt = bounded_git_excerpt(raw.as_bytes(), false, Some(origin));
         assert!(
@@ -2644,10 +2653,38 @@ mod tests {
             excerpt.starts_with("fatal: unable to access"),
             "the excerpt still carries git's error: {excerpt}"
         );
+        assert!(
+            excerpt.contains("[stderr truncated]"),
+            "long output is clipped and flagged: {excerpt}"
+        );
         assert!(!excerpt.contains("secret-pass"), "{excerpt}");
         assert!(!excerpt.contains("secret-org"), "{excerpt}");
         assert!(!excerpt.contains("secret-repo"), "{excerpt}");
         assert!(!excerpt.contains("\u{1}") && !excerpt.contains('\u{2028}'));
+
+        let slashless = bounded_git_excerpt(
+            b"fatal: unable to access 'secret-org/secret-repo.git': failed",
+            false,
+            Some(origin),
+        );
+        assert!(!slashless.contains("secret-org"), "{slashless}");
+        assert!(!slashless.contains("secret-repo"), "{slashless}");
+        assert!(slashless.contains("<origin>"), "{slashless}");
+
+        // Short single-component paths must not rewrite unrelated
+        // diagnostic words as substrings.
+        assert_eq!(
+            redact_git_diagnostic(b"does not appear: git failed", Some("file:///app")),
+            "does not appear: git failed"
+        );
+        assert_eq!(
+            redact_git_diagnostic(b"fatal: git upload-pack: not our ref", Some("file:///git")),
+            "fatal: git upload-pack: not our ref"
+        );
+        assert_eq!(
+            redact_git_diagnostic(b"fatal: '/app' missing", Some("file:///app")),
+            "fatal: <origin> missing"
+        );
     }
 
     /// #867: the diagnostic capture path keeps the bounded-exchange
