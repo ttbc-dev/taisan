@@ -486,8 +486,9 @@ each):
   automatically (one bounded refresh pass: 30 s fetch ceiling, 45 s
   per-mirror lock wait, 5 s per local check, #848), so conflict-repair
   Fix launches no longer need that manual fetch; a failed or skipped
-  refresh now surfaces its stage and a bounded credential-free git
-  error excerpt in the launch refusal (#867), while the remote
+  refresh now surfaces its stage and a bounded credential-free detail
+  (a git error excerpt when git produced one, or the bounded skip
+  reason) in the launch refusal (#867), while the remote
   export/review mint path still requires the mirror to already carry
   the produced head.
 - On Endpoint A (the Lima guest) the executor is a manual process —
