@@ -1,10 +1,12 @@
 # Per-change security review — issue #867 (source-mirror refresh diagnostics)
 
-- **Reviewed head**: implementation commit on `issue-867-agent` (see PR
-  head for the exact pin).
+- **Reviewed head**: implementation commits `801e5e57` / `0fb93cd1`
+  on `issue-867-agent`, with the manifest-review findings resolved in
+  `964646b12c41fef2a327ada59e47064d30985ed0` plus this record.
 - **Reviewer**: implementer self-review against
-  `docs/security/audit-checklist.md`; independent review disposition
-  recorded below once the manifest-conformance pass returns.
+  `docs/security/audit-checklist.md`, plus an independent pi
+  manifest-conformance review (packet-only, model default) whose
+  findings and dispositions are recorded below.
 - **Review date**: 2026-12-24.
 - **Verdict**: no blocking findings from the implementer self-review.
 - **Scope**: `crates/workloop-exec/src/bounded.rs` (diagnostic stderr
@@ -26,48 +28,50 @@
   operator-side `exchange_capturing_stderr` opts in
   (`bounded.rs:235-253`). The retained prefix is re-rendered to one
   line and at most 200 bytes by
-  `bounded_git_excerpt` (`workspace.rs:1501-1521`,
+  `bounded_git_excerpt` (`workspace.rs:1504-1524`,
   `REFRESH_DIAGNOSTIC_EXCERPT_BYTES` at `workspace.rs:110`), flattening
   control/format characters through the shared #580 renderer
   (`adapter.rs` `single_line_bounded`). `redact_git_diagnostic`
-  (`workspace.rs:1462-1499`) redacts the mirror's configured origin URL
+  (`workspace.rs:1462-1502`) redacts the mirror's configured origin URL
   **and its path component**, URL-shaped tokens (`://`), and
   userinfo/scp-shaped tokens (`@` + `:`) before rendering. The failing
   refresh fixture (`workspace_preparation.rs:1793-1843`) carries a
   secret-shaped origin path and asserts the refusal neither echoes the
   token nor exceeds the bound; the unit test at
-  `workspace.rs:2615-2639` pins URL/userinfo redaction, control-character
-  flattening and the 200-byte bound.
+  `workspace.rs:2619-2654` pins URL, slashless-path and userinfo
+  redaction, control-character flattening and the 200-byte bound;
+  `workspace.rs:2656-2681` pins stderr-overflow classification and
+  `workspace.rs:2687-2704` pins the staging-import failure excerpt.
 - **Stage and outcome are never swallowed into generic detail.** Every
   refresh branch sets a typed diagnostic: lock wait expiry
-  (`workspace.rs:1627-1638`), unconfigured/failed origin read
-  (`workspace.rs:1647-1662`, `source_origin` at `workspace.rs:1320-1337`),
-  nonzero fetch/timeout/overflow/launch (`workspace.rs:1664-1715`,
+  (`workspace.rs:1630-1641`), unconfigured/failed origin read
+  (`workspace.rs:1650-1665`, `source_origin` at `workspace.rs:1320-1337`),
+  nonzero fetch/timeout/overflow/launch (`workspace.rs:1667-1718`,
   `RefreshFetchFailure` at `workspace.rs:1392-1451`), or genuine
   absence after successful fetches (`RefreshDiagnostic::absent`). The
   diagnostic is appended to every `MissingBase` arm in
-  `validate_git_gate` (`workspace.rs:1726-1814`) and therefore reaches
+  `validate_git_gate` (`workspace.rs:1729-1817`) and therefore reaches
   the durable `LaunchRefused` observation reason (`supervisor.rs:4664`,
   `refuse_launch` at `supervisor.rs:5114`). Staging import fetch
   failures also carry a bounded git excerpt through `git_import`
-  (`workspace.rs:1556-1574`, `build_staging` call sites
-  `workspace.rs:1890`, `:1941`, `:1976`, `:2015`) instead of a bare
+  (`workspace.rs:1559-1581`, `build_staging`/import call sites
+  `workspace.rs:1891`, `:1943`, `:1978`, `:2017`) instead of a bare
   "could not be imported". Pinned by
-  `workspace.rs:2555-2613` and the v2 durable-observation test
+  `workspace.rs:2558-2704` and the v2 durable-observation test
   `request_v2_dispatch.rs:1762-1825`.
 - **Bounds and fail-closed behavior are unchanged.** The refresh pass
   still shares one 30 s ceiling, 45 s per-mirror lock wait, 5 s local
   checks and one advertised-ref fetch + raw-object fallback with no
-  retry loop (`workspace.rs:92-110`, `:1580-1715`). A failed/skipped or
+  retry loop (`workspace.rs:92-110`, `:1583-1718`). A failed/skipped or
   genuinely absent object still refuses with `MissingBase` before any
   staging tree exists; the existing #848 refresh tests and all
   `workspace_preparation` contract tests are green. The lock
-  contention unit test (`workspace.rs:2555-2580`) pins the skip stage,
-  and expired-deadline test (`workspace.rs:2584-2611`) pins the fetch
+  contention unit test (`workspace.rs:2558-2583`) pins the skip stage,
+  and expired-deadline test (`workspace.rs:2587-2615`) pins the fetch
   stage.
 - **Refresh argv stays object-id only and subprocess-hardened.** The
   `is_hex_sha1` gate remains before any fetch argv is built
-  (`workspace.rs:1615-1624`); `SOURCE_REFRESH_GIT_CONFIG_ARGS` and the
+  (`workspace.rs:1618-1627`); `SOURCE_REFRESH_GIT_CONFIG_ARGS` and the
   allowlisted environment are unchanged (`workspace.rs:150-203`). The
   diagnostic capture reuses the same `bounded::exchange_core` process
   group, deadline, and drain bounds (`bounded.rs:261-...`), so the
@@ -82,7 +86,8 @@
   `refund_refused_attempt` restores role-scoped accounts/`next_role`/
   `resume_note` while `invocations_used` stays charged so request ids
   never repeat (`work.rs:9092-9114`, `docs/lifecycle.md:170`). Pinned by
-  `request_v2_dispatch.rs:1829-1886`.
+  `request_v2_dispatch.rs:1829-1886` and
+  `workloop-store/tests/contract_commands.rs:7812-7908`.
 - **On-demand refresh rationale recorded.** No periodic/startup loop is
   added; `docs/v0.3-installation.md:128-139` and
   `docs/worker-protocol.md` document that on-demand refresh is the only
@@ -97,5 +102,37 @@
   and line-sanitized but not a general secret scrubber; the real 30 s
   timeout arm is exercised through the expired-deadline unit path
   rather than a 30 s wait.
-- **Independent review**: pending manifest-conformance pass; this
-  section will record its disposition.
+- **Independent pi manifest-conformance review on `0fb93cd1` — seven
+  findings, all resolved in `964646b12c41fef2a327ada59e47064d30985ed0`:**
+  - *FIND-001 (medium) — diagnostic runner failure-classification not
+    documented/tested*: manifest now records that the capture path
+    keeps the bounded-exchange deadline/overflow/Unknown classes, and
+    `issue_867_stderr_overflow_is_a_bounded_fetch_failure` pins the
+    overflow stage render. No new bound or process-lifetime was added.
+  - *FIND-002 (medium) — staging-import excerpt had no test*:
+    `issue_867_staging_import_fetch_failure_carries_bounded_git_excerpt`
+    drives `import_conflict_target` to failure and asserts the
+    `could not be imported: exit ...` excerpt and bound
+    (`workspace.rs:2687-2704`), with the call sites at
+    `workspace.rs:1891`, `:1943`, `:1978`, `:2017`.
+  - *FIND-003 (low) — selector nonzero-exit classification changed*:
+    `exchange_core` now returns the old `ExchangeError::Exit`
+    classification for selector callers (`keep_stderr = false`) before
+    inspecting drains (`bounded.rs:442-467`), preserving selector
+    behavior exactly; diagnostic callers still collect the bounded
+    stderr prefix.
+  - *FIND-004 (low) — unit tests missing from manifest*: all five
+    added workspace unit tests now appear in `tests.added`.
+  - *FIND-005 (low) — INV-007 grep was case-sensitive*: verification
+    command is `grep -ni 'on-demand' docs/v0.3-installation.md` and its
+    match was recorded in the manifest execution list.
+  - *FIND-006 (low) — INV-006 fix-account refund not pinned*: added
+    `issue_867_workspace_preparation_refusal_refunds_the_fix_account_once_and_mints_a_new_request_id`
+    in the store contract suite, asserting invocations_used stays
+    charged, the Fix account refunds exactly once, and resume mints a
+    fresh request id under the re-armed Fix role.
+  - *FIND-007 (low) — redaction test was vacuous for slashless path*:
+    `redact_git_diagnostic` now also replaces the leading-slash-stripped
+    origin path (`workspace.rs:1467-1480`), and the unit test puts the
+    secret paths inside the first 200 bytes so the redaction assertion
+    is non-vacuous.
