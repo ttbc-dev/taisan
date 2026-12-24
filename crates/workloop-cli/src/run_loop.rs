@@ -592,6 +592,27 @@ fn cut_label(class_deadline: i64, phase_deadline: i64, class: &str) -> String {
     }
 }
 
+/// The cut suffix `host_outbox` stamps from what actually stopped
+/// work: a reconcile stop at its leg-split boundary names that leg —
+/// never `tick.deadline`, and never the class window's name when the
+/// budget was not the binding bound (or the slot was exempt) — while
+/// the write drain names the outer window it stopped at. When both
+/// legs stop work the reason names both boundaries.
+fn outbox_cut_label(
+    class_deadline: i64,
+    phase_deadline: i64,
+    reconcile_cut: bool,
+    drain_cut: bool,
+) -> Option<String> {
+    let drain = || cut_label(class_deadline, phase_deadline, PHASES[4]);
+    match (reconcile_cut, drain_cut) {
+        (false, false) => None,
+        (true, false) => Some("host_outbox.reconcile".to_string()),
+        (false, true) => Some(drain()),
+        (true, true) => Some(format!("host_outbox.reconcile+{}", drain())),
+    }
+}
+
 pub trait HostDriver {
     fn refresh_sources(
         &mut self,
@@ -1528,14 +1549,14 @@ pub fn run_pass<H: HostDriver>(
                         r.unsupported,
                         credential_blocked,
                         r.skipped.len(),
-                        if reconciled.deadline_cut || r.deadline_cut {
-                            format!(
-                                " cut={}",
-                                cut_label(class_deadline, phase_deadline, PHASES[4])
-                            )
-                        } else {
-                            String::new()
-                        }
+                        outbox_cut_label(
+                            class_deadline,
+                            phase_deadline,
+                            reconciled.deadline_cut,
+                            r.deadline_cut,
+                        )
+                        .map(|label| format!(" cut={label}"))
+                        .unwrap_or_default()
                     ));
                     p
                 }
@@ -4447,6 +4468,12 @@ mod tests {
             vec![action_id.clone()],
             "the untouched intent is reported for the next pass"
         );
+        assert!(
+            outbox.reason.as_deref().is_some_and(
+                |reason| reason.contains("cut=host_outbox.reconcile+maintenance.host_outbox")
+            ),
+            "a pass where both legs stopped work names both boundaries: {outbox:?}"
+        );
         assert!(report.deadline_exceeded);
         let intents = store.transact(|tx| tx.action_intents()).unwrap();
         assert_eq!(intents.len(), 1);
@@ -4558,6 +4585,139 @@ mod tests {
             "the unread intent stays outstanding: {:?}",
             intents[0].status
         );
+        assert!(
+            outbox
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("cut=host_outbox.reconcile")),
+            "the reconcile leg's split cut names its own leg: {outbox:?}"
+        );
+    }
+
+    /// #329 review regression: when the class budget is not tighter
+    /// than the granted slot (or the slot is escalated or scoped),
+    /// the reconcile leg still ends by the effective window's
+    /// midpoint, and a stop there is the internal leg split — never
+    /// misattributed as `cut=tick.deadline` or a maintenance window.
+    #[test]
+    fn a_reconcile_leg_split_cut_never_masquerades_as_the_tick_deadline() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-reconcile-leg-split");
+        let unknown_id = insert_outbox_intent(&store, &w, push_intent("work/unread", "head-1"), {
+            HostActionStatus::Unknown {
+                reason: "response lost".into(),
+            }
+        });
+        let mut settings = settings();
+        // The configured class budget is far wider than the tick slot:
+        // the effective window is the slot, not a maintenance budget.
+        settings.maintenance.host_outbox_seconds = 1000;
+        let mut calls = 0u32;
+        let report = run(&store, &settings, None, &mut || {
+            calls += 1;
+            if calls <= 10 { NOW } else { NOW + TICK as i64 }
+        });
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.phase, "host_outbox");
+        assert_eq!(outbox.status, "completed");
+        assert_eq!(outbox.processed, 0, "{outbox:?}");
+        assert_eq!(
+            outbox.deferred,
+            vec![unknown_id],
+            "the reconcile split stops the read before its first item: {outbox:?}"
+        );
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("cut=host_outbox.reconcile"),
+            "the reconcile leg's split cut names its own leg: {outbox:?}"
+        );
+        assert!(
+            !reason.contains("cut=tick.deadline"),
+            "the internal leg split is not a tick-deadline deferral: {outbox:?}"
+        );
+        assert!(
+            !reason.contains("cut=maintenance.host_outbox"),
+            "a stricter class window did not stop the reconcile leg: {outbox:?}"
+        );
+    }
+
+    /// The escalated outbox slot is exempt from the class budget, and
+    /// its split is still window-derived: a reconcile stop at the
+    /// granted slice's midpoint names the leg split, not
+    /// `cut=tick.deadline`.
+    #[test]
+    fn an_escalated_reconcile_leg_split_cut_names_the_leg_split() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-escalated-reconcile-split");
+        let unknown_id = insert_outbox_intent(&store, &w, push_intent("work/unread", "head-1"), {
+            HostActionStatus::Unknown {
+                reason: "response lost".into(),
+            }
+        });
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        // The first blown pass spends host_outbox's single-deferral
+        // bound; the next pass escalates it under a fresh tick slice.
+        run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        let mut calls = 0u32;
+        let report = run_scripted(&store, &settings, &mut schedule, &mut host, &mut || {
+            calls += 1;
+            if calls == 1 {
+                NOW
+            } else {
+                NOW + TICK as i64 + i64::from(calls - 2) * 30
+            }
+        });
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.status, "completed", "{outbox:?}");
+        assert_eq!(outbox.processed, 0, "{outbox:?}");
+        assert_eq!(
+            outbox.deferred,
+            vec![unknown_id],
+            "the escalated reconcile split stops the read: {outbox:?}"
+        );
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("cut=host_outbox.reconcile"),
+            "the escalated split names its own leg: {outbox:?}"
+        );
+        assert!(
+            !reason.contains("cut=tick.deadline"),
+            "the escalated leg split is not a tick-deadline cut: {outbox:?}"
+        );
+    }
+
+    /// The label matrix: the drain keeps the outer window's label and
+    /// a pass where both legs stop work names both boundaries.
+    #[test]
+    fn outbox_cut_labels_name_the_boundary_that_stopped_work() {
+        assert_eq!(
+            outbox_cut_label(NOW + 15, NOW + 120, true, false).as_deref(),
+            Some("host_outbox.reconcile")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 120, NOW + 120, true, false).as_deref(),
+            Some("host_outbox.reconcile")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 15, NOW + 120, false, true).as_deref(),
+            Some("maintenance.host_outbox")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 120, NOW + 120, false, true).as_deref(),
+            Some("tick.deadline")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 15, NOW + 120, true, true).as_deref(),
+            Some("host_outbox.reconcile+maintenance.host_outbox")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 120, NOW + 120, true, true).as_deref(),
+            Some("host_outbox.reconcile+tick.deadline")
+        );
+        assert_eq!(outbox_cut_label(NOW + 15, NOW + 120, false, false), None);
     }
 
     /// The retention sweep starts inside the deadline but has no
