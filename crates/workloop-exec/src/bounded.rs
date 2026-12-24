@@ -72,9 +72,9 @@ pub struct DiagnosticExchange {
     pub exit_code: Option<i32>,
     pub stdout: Vec<u8>,
     /// Bounded prefix of stderr (at most `bounds.max_stderr` bytes).
+    /// Stderr exceeding the bound is `Err(ExchangeError::StderrOverflow)`
+    /// with no partial content returned, matching `exchange`.
     pub stderr: Vec<u8>,
-    /// Whether the retained stderr prefix tripped the drain bound.
-    pub stderr_truncated: bool,
 }
 
 /// Why an exchange produced no usable output. Every variant is a
@@ -245,7 +245,6 @@ pub fn exchange_capturing_stderr(
         exit_code: captured.exit_code,
         stdout: captured.stdout,
         stderr: captured.stderr,
-        stderr_truncated: captured.stderr_truncated,
     })
 }
 
@@ -253,7 +252,6 @@ struct CapturedExchange {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     stderr_len: usize,
-    stderr_truncated: bool,
     exit_code: Option<i32>,
     success: bool,
 }
@@ -505,7 +503,6 @@ fn exchange_core(
         stdout: out.kept,
         stderr: err.kept,
         stderr_len: err.observed,
-        stderr_truncated: err.overflowed,
         exit_code,
         success,
     })

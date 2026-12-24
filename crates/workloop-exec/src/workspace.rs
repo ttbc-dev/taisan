@@ -1468,8 +1468,13 @@ fn redact_git_diagnostic(raw: &[u8], origin_url: Option<&str>) -> String {
     let origin_path: Option<String> = origin.and_then(|url| {
         if let Some((_, rest)) = url.split_once("://") {
             rest.find('/').map(|i| rest[i..].to_string())
+        } else if let Some((_, path)) = url.rsplit_once(':').filter(|(host, _)| !host.contains('/'))
+        {
+            Some(path.to_string())
         } else {
-            url.rsplit_once(':').map(|(_, path)| path.to_string())
+            // A plain local filesystem path (e.g. a source mirror or
+            // handoff repository) is its own redaction path.
+            Some(url.to_string())
         }
     });
     let origin_bare_path: Option<String> = origin_path
@@ -1510,19 +1515,15 @@ fn redact_git_diagnostic(raw: &[u8], origin_url: Option<&str>) -> String {
         .join(" ")
 }
 
-fn bounded_git_excerpt(raw: &[u8], truncated: bool, origin_url: Option<&str>) -> String {
+fn bounded_git_excerpt(raw: &[u8], origin_url: Option<&str>) -> String {
     let redacted = redact_git_diagnostic(raw, origin_url);
     let trimmed = redacted.trim();
     if trimmed.is_empty() {
-        return if truncated {
-            "[stderr truncated]".into()
-        } else {
-            String::new()
-        };
+        return String::new();
     }
     let (excerpt, clipped) =
         crate::adapter::single_line_bounded(trimmed, REFRESH_DIAGNOSTIC_EXCERPT_BYTES);
-    if truncated || clipped {
+    if clipped {
         let marker = " [stderr truncated]";
         let head_budget = REFRESH_DIAGNOSTIC_EXCERPT_BYTES.saturating_sub(marker.len());
         let (head, _) = crate::adapter::single_line_bounded(&excerpt, head_budget);
@@ -1554,7 +1555,7 @@ fn source_fetch(
             Some(0) => Ok(()),
             exit_code => Err(RefreshFetchFailure::Exit {
                 exit_code,
-                excerpt: bounded_git_excerpt(&out.stderr, out.stderr_truncated, origin_url),
+                excerpt: bounded_git_excerpt(&out.stderr, origin_url),
             }),
         },
         Err(error) => Err(RefreshFetchFailure::from_exchange(error)),
@@ -1565,7 +1566,7 @@ fn source_fetch(
 /// stderr excerpt on failure (#867). Used by the staging import fetches
 /// so a failure is reported with git's own error rather than only the
 /// generic import detail.
-fn git_import(dir: &Path, args: &[&str]) -> Result<(), String> {
+fn git_import(dir: &Path, args: &[&str], source_path: &str) -> Result<(), String> {
     let argv = git_argv(dir, GIT_CONFIG_ARGS, args);
     match bounded::exchange_capturing_stderr(&argv, dir, &git_env(), &[], &GIT_BOUNDS, GIT_TIMEOUT)
     {
@@ -1573,7 +1574,7 @@ fn git_import(dir: &Path, args: &[&str]) -> Result<(), String> {
             Some(0) => Ok(()),
             exit_code => Err(RefreshFetchFailure::Exit {
                 exit_code,
-                excerpt: bounded_git_excerpt(&out.stderr, out.stderr_truncated, None),
+                excerpt: bounded_git_excerpt(&out.stderr, Some(source_path)),
             }
             .render()),
         },
@@ -1897,6 +1898,7 @@ fn import_conflict_target(
             &src,
             &format!("+{target}"),
         ],
+        &src,
     )
     .map_err(|failure| PreparationError::MissingBase {
         detail: format!("conflict target could not be imported: {failure}"),
@@ -1948,6 +1950,7 @@ fn build_staging(
                     &src,
                     base,
                 ],
+                &src,
             )
             .map_err(|failure| PreparationError::MissingBase {
                 detail: format!("base object could not be imported: {failure}"),
@@ -1983,6 +1986,7 @@ fn build_staging(
                     &src,
                     &format!("+{reference}"),
                 ],
+                &src,
             )
             .map_err(|failure| PreparationError::InvalidPredecessor {
                 detail: format!("predecessor objects could not be imported: {failure}"),
@@ -2022,6 +2026,7 @@ fn build_staging(
                     &src,
                     &format!("+{head}"),
                 ],
+                &src,
             )
             .map_err(|failure| PreparationError::InvalidPredecessor {
                 detail: format!("predecessor objects could not be imported: {failure}"),
@@ -2643,7 +2648,7 @@ mod tests {
             "fatal: unable to access '{origin}': user:secret-pass@example.invalid:secret-org {}",
             "control\u{1}\u{2028}text ".repeat(80)
         );
-        let excerpt = bounded_git_excerpt(raw.as_bytes(), false, Some(origin));
+        let excerpt = bounded_git_excerpt(raw.as_bytes(), Some(origin));
         assert!(
             excerpt.len() <= REFRESH_DIAGNOSTIC_EXCERPT_BYTES,
             "excerpt bounded to {REFRESH_DIAGNOSTIC_EXCERPT_BYTES}: {} bytes",
@@ -2664,7 +2669,6 @@ mod tests {
 
         let slashless = bounded_git_excerpt(
             b"fatal: unable to access 'secret-org/secret-repo.git': failed",
-            false,
             Some(origin),
         );
         assert!(!slashless.contains("secret-org"), "{slashless}");
@@ -2735,6 +2739,10 @@ mod tests {
             detail.contains("does not appear to be a git repository")
                 || detail.contains("No such file or directory"),
             "staging import failure carries a git excerpt: {detail}"
+        );
+        assert!(
+            !detail.contains("missing-source"),
+            "the staging import detail redacts the source repository path: {detail}"
         );
         assert!(detail.len() < 700, "detail stays bounded: {}", detail.len());
         let _ = std::fs::remove_dir_all(&dir);
