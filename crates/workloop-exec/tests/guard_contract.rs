@@ -278,6 +278,37 @@ fn clustered_shell_options_keep_the_dash_c_string_evaluated() {
 }
 
 #[test]
+fn value_taking_o_before_c_in_a_shell_cluster_refuses() {
+    let root = Root::new("shell-o-before-c");
+    let policy = guard_policy(root.path(), &["cat", "zsh", "bash", "sh"], &["secret"]);
+    // `zsh -oexec cat` parses `-oexec` as the option name `exec` and
+    // treats `cat` as the script operand. The cluster carries `c`
+    // after an earlier value-taking `o`, so the inline-command position
+    // is ambiguous across supported shells; reading the trailing `c` +
+    // next word `cat` as the inline command admits an unallowlisted
+    // script while the real shell runs it unchecked.
+    for command in [
+        "zsh -oexec cat",
+        "zsh -oexec -c 'cat secret/file'",
+        "bash -eocat public/file",
+        "bash +oexec cat",
+    ] {
+        let refusal = evaluate_command(command, &policy)
+            .unwrap_err_or_else(|| panic!("{command:?} must refuse the ambiguous cluster"));
+        assert!(
+            matches!(
+                refusal.reason,
+                RefusalReason::UnevaluableShellOptionCluster { .. }
+            ),
+            "{command:?}: {refusal:?}"
+        );
+    }
+    // Unambiguous trailing-c and trailing-o clusters keep their parse.
+    assert!(evaluate_command("zsh -ec 'cat public/file'", &policy).is_ok());
+    assert!(evaluate_command("zsh -eo pipefail -c 'cat public/file'", &policy).is_ok());
+}
+
+#[test]
 fn an_empty_quoted_word_is_a_real_argv_element() {
     let root = Root::new("empty-word");
     let policy = guard_policy(root.path(), &["cat"], &["secret"]);
@@ -1803,6 +1834,7 @@ fn execution_redirecting_env_assignments_refuse() {
         "env XDG_CONFIG_HOME=public git log",
         "env GIT_CONFIG_GLOBAL=public/cfg git log",
         "env GIT_SSH=public/x git fetch",
+        "env GIT_SEQUENCE_EDITOR=public/editor git rebase -i",
         "env PAGER=public/p git log",
         "env PERL5OPT=-Mlib cat public/file",
         "env NODE_OPTIONS=--require=public/hook cat public/file",
@@ -1815,6 +1847,7 @@ fn execution_redirecting_env_assignments_refuse() {
         "env TAR_OPTIONS=--checkpoint-action=exec=x tar cf out a",
         "sudo PATH=public/bin cat public/file",
         "sudo GIT_SSH_COMMAND=public/x git fetch",
+        "sudo GIT_SEQUENCE_EDITOR=public/editor git rebase -i",
     ] {
         let refusal = evaluate_command(command, &policy).unwrap_err_or_else(|| {
             panic!("{command:?} admitted an execution-redirecting assignment")
@@ -1840,4 +1873,47 @@ fn execution_redirecting_env_assignments_refuse() {
         refusal.reason,
         RefusalReason::ForbiddenPath { .. }
     ));
+}
+
+#[test]
+fn non_identifier_env_assignment_is_stripped_and_inner_argv_evaluated() {
+    let root = Root::new("env-non-identifier");
+    // GNU env treats any non-option word with a non-empty name before
+    // the first `=` as a NAME=value assignment — the name need not be
+    // a shell identifier (`cat.x=1`, `a b=1`, `./cat=x`). `env
+    // cat.x=1 sh -c 'cat secret/file'` must strip the assignment and
+    // evaluate the hidden `sh -c` string rather than treating
+    // `cat.x=1` as the program and matching a `cat*` allowlist entry.
+    let policy = guard_policy(root.path(), &["env", "cat*"], &["secret"]);
+    let refusal = evaluate_command("env cat.x=1 sh -c 'cat secret/file'", &policy)
+        .expect_err("the hidden inner command must be evaluated");
+    assert!(
+        matches!(refusal.reason, RefusalReason::ForbiddenPath { .. }),
+        "expected ForbiddenPath, got {:?}",
+        refusal.reason
+    );
+    // The inner argv also goes through the allowlist, independent of the
+    // path-deny order: without stripping, `cat.x=1` itself would match
+    // `cat*` and the unlisted inner command would be admitted.
+    let refusal = evaluate_command("env cat.x=1 sh -c 'evil public/file'", &policy)
+        .expect_err("the hidden inner command must pass the allowlist");
+    assert!(
+        matches!(refusal.reason, RefusalReason::CommandNotAllowed { .. }),
+        "expected CommandNotAllowed, got {:?}",
+        refusal.reason
+    );
+    // A benign non-identifier assignment strips like any other env word.
+    let policy = guard_policy(root.path(), &["env", "cat"], &["secret"]);
+    assert!(evaluate_command("env cat.x=1 cat public/file", &policy).is_ok());
+    assert!(evaluate_command("env 'a b=1' cat public/file", &policy).is_ok());
+    assert!(evaluate_command("env ./cat=x cat public/file", &policy).is_ok());
+    // Option-shaped words are still options, not assignments: the
+    // root-shifting `--chdir=` spelling keeps refusing.
+    let refusal = evaluate_command("env --chdir=public cat public/file", &policy)
+        .expect_err("an option spelling must not be stripped as an assignment");
+    assert!(
+        matches!(refusal.reason, RefusalReason::Unparseable { .. }),
+        "expected Unparseable, got {:?}",
+        refusal.reason
+    );
 }

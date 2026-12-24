@@ -1390,6 +1390,26 @@ fn is_env_assignment(token: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The variable name of a wrapper environment-assignment word, if the
+/// wrapper interprets `arg` as one. GNU `env` accepts any non-option
+/// word whose first `=` has a non-empty name before it — the name need
+/// not be a shell identifier (`cat.x=1`, `a b=1`, `./cat=x`). `sudo`
+/// keeps the shell-identifier grammar. Option spellings (`-...`) are
+/// always options, never assignments.
+fn wrapper_env_assignment_name<'a>(name: &str, arg: &'a str) -> Option<&'a str> {
+    match name {
+        "env" => {
+            if arg.starts_with('-') {
+                return None;
+            }
+            let (variable, _) = arg.split_once('=')?;
+            (!variable.is_empty()).then_some(variable)
+        }
+        "sudo" if is_env_assignment(arg) => arg.split_once('=').map(|(variable, _)| variable),
+        _ => None,
+    }
+}
+
 fn refusal(
     segment: &Segment,
     segment_index: usize,
@@ -1456,42 +1476,50 @@ fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
                 .filter(|rest| !rest.is_empty())
         };
         if let Some(cluster) = cluster {
-            if let Some(offset) = cluster.find('c') {
-                // The first `c` in the cluster opens `-c`; the rest of
-                // the same word is its attached argument (`-ccat f`,
-                // `-xclocal`), and only a trailing `c` takes the next
-                // argv word. Reading the next word either way would
-                // evaluate the command's $0 while the attached string
-                // — the command the shell actually runs — goes
-                // unchecked.
-                let attached = &cluster[offset + 1..];
-                return if attached.is_empty() {
-                    match args.get(index + 1) {
-                        Some(inline) => ShellCommand::Inline(inline),
-                        None => ShellCommand::Missing,
-                    }
-                } else {
-                    ShellCommand::Inline(attached)
-                };
-            }
+            // Parse the short-option cluster left to right. `c` opens
+            // `-c` and carries the rest of the same word as its attached
+            // argument (`-ccat f`, `-xclocal`), taking the next argv
+            // word only when it ends the cluster — reading the next
+            // word either way would evaluate the command's $0 while the
+            // attached string goes unchecked.
+            //
             // `o`/`O` consume an option name. When the letter ends the
             // cluster (`-euo pipefail`), the next argv word is that
-            // value. When flags follow it in the same word (`-oeu`),
-            // the supported shells disagree: bash consumes the next
-            // word and keeps the tail as flags, while zsh reads the
-            // tail as the option name. Skipping the next word would let
-            // zsh's attached spelling hide a later `-c`; not skipping
-            // it would let bash's cluster hide the value. Refuse the
-            // cluster instead of guessing.
+            // value. When flags follow it in the same word (`-oeu`,
+            // `-oexec`), the supported shells disagree: bash consumes
+            // the next word and keeps the tail as flags, while zsh
+            // reads the tail as the option name. Skipping the next word
+            // would let zsh's attached spelling hide a later `-c`; not
+            // skipping it would let bash's cluster hide the value.
+            // Refuse the cluster instead of guessing.
+            //
+            // The first of `c`/`o`/`O` decides: an earlier `o`/`O` may
+            // absorb a later `c` as its option name (`zsh -oexec`), so
+            // searching the whole cluster for `c` first would read the
+            // following script operand as an inline command.
             let mut consumes_next = false;
             for (position, ch) in cluster.char_indices() {
-                if ch != 'o' && ch != 'O' {
-                    continue;
-                }
-                if position + ch.len_utf8() == cluster.len() {
-                    consumes_next = true;
-                } else {
-                    return ShellCommand::UnevaluableCluster(arg);
+                match ch {
+                    'c' => {
+                        let attached = &cluster[position + 1..];
+                        return if attached.is_empty() {
+                            match args.get(index + 1) {
+                                Some(inline) => ShellCommand::Inline(inline),
+                                None => ShellCommand::Missing,
+                            }
+                        } else {
+                            ShellCommand::Inline(attached)
+                        };
+                    }
+                    'o' | 'O' => {
+                        if position + ch.len_utf8() == cluster.len() {
+                            consumes_next = true;
+                        } else {
+                            return ShellCommand::UnevaluableCluster(arg);
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
             }
             if consumes_next {
@@ -1529,8 +1557,8 @@ fn shell_inline_command(args: &[String]) -> ShellCommand<'_> {
 ///   `DOCKER_CONFIG`, `HGRCPATH`
 /// - spawned-helper and toolchain program-name variables — the tool
 ///   exec's the named program: `GIT_SSH`/`GIT_SSH_COMMAND`/
-///   `GIT_EXEC_PATH`/`GIT_PAGER`/`GIT_EDITOR`/`GIT_EXTERNAL_DIFF`/
-///   `GIT_ASKPASS`/`GIT_PROXY_COMMAND`, the askpass/rsh/editor/pager
+///   `GIT_EXEC_PATH`/`GIT_PAGER`/`GIT_EDITOR`/`GIT_SEQUENCE_EDITOR`/
+///   `GIT_EXTERNAL_DIFF`/`GIT_ASKPASS`/`GIT_PROXY_COMMAND`, the askpass/rsh/editor/pager
 ///   family, the shell variable build tools spawn recipes through
 ///   (`SHELL`), compiler/toolchain names (`CC`/`CXX`/`LD`/`AR`/...),
 ///   and runtime/toolchain homes (`JAVA_HOME`, `DOTNET_ROOT`,
@@ -1566,6 +1594,7 @@ const EXECUTION_REDIRECTING_ENV_VARS: &[&str] = &[
     "GIT_EXEC_PATH",
     "GIT_PAGER",
     "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
     "GIT_EXTERNAL_DIFF",
     "GIT_ASKPASS",
     "GIT_PROXY_COMMAND",
@@ -1681,10 +1710,10 @@ fn unwrap(name: &str, argv: &[String]) -> Result<Option<Vec<String>>, RefusalRea
         // interpret a `NAME=value` word as an environment assignment.
         // For every other wrapper it is the inner program word: it must
         // reach the operand arm so the inner argv is refused as an
-        // EnvAssignmentPrefix rather than silently stripped.
-        if is_env_assignment(arg) && matches!(name, "env" | "sudo") {
-            // `is_env_assignment` guarantees the `=` split.
-            let (variable, _) = arg.split_once('=').unwrap();
+        // EnvAssignmentPrefix rather than silently stripped. GNU `env`
+        // accepts any non-empty name before `=` (not only shell
+        // identifiers), while `sudo` restricts names to identifiers.
+        if let Some(variable) = wrapper_env_assignment_name(name, arg) {
             // A variable that can redirect the inner command's execution
             // names a program the evaluator never saw — refuse rather
             // than strip it.
