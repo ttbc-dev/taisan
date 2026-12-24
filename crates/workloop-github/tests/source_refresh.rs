@@ -13,8 +13,13 @@ use workloop_core::store::*;
 use workloop_core::work::{
     HostTemplate, WorkloopConfig, admit_queued, dispatch_once, handle_command,
 };
+use workloop_github::adapter::GitHubAdapter;
 use workloop_github::fixture::FixtureGithub;
 use workloop_store::sqlite::SqliteStore;
+
+mod support;
+
+use support::InMemoryGitHub;
 
 const NOW: i64 = 1_700_000_000;
 
@@ -1649,4 +1654,107 @@ fn a_change_poll_fact_exposes_its_change_reference() {
     };
     assert_eq!(fact.kind_tag(), "change_poll");
     assert_eq!(fact.change(), Some(&change));
+}
+
+/// #329 review: the production GitHubAdapter retains a completed
+/// issue read's snapshot through the callback before emitting that
+/// read's observation, and charges the retention time to the same
+/// class-window item loop: when retention consumes the window the next
+/// source defers and no unretained observation is ingested.
+#[test]
+fn github_adapter_retains_before_ingesting_and_charges_retention_to_the_deadline() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let (w, _e) = submit_with_sources(
+        &store,
+        "k-prod-retain-window",
+        vec![source(9, "rev-1", "d-1"), source(10, "rev-1", "d-1")],
+    );
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
+    remote.set_issue(&issue(9), "rev-1", "d-1", IssueState::Open);
+    remote.set_issue(&issue(10), "rev-1", "d-1", IssueState::Open);
+    let mut adapter = GitHubAdapter::new(remote);
+    let now = std::cell::Cell::new(NOW);
+    let deadline = NOW + 4;
+    let mut retained = Vec::new();
+    let mut observed_during_retention = Vec::new();
+    let report = adapter
+        .refresh_sources_retaining(
+            &store,
+            &config(),
+            &mut || now.get(),
+            Some(deadline),
+            None,
+            &mut |read, _timestamp| {
+                observed_during_retention.push(issue_observations(&store, &w).len());
+                retained.push(read.issue.issue.as_str().to_string());
+                now.set(deadline);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(retained, vec!["issue-9".to_string()]);
+    assert_eq!(
+        observed_during_retention,
+        vec![0usize],
+        "retention runs before the read's observation is ingested"
+    );
+    assert_eq!(report.ingested, 1, "{report:?}");
+    assert_eq!(report.deferred.len(), 1, "{report:?}");
+    assert!(report.deadline_cut, "{report:?}");
+    assert_eq!(
+        issue_observations(&store, &w).len(),
+        1,
+        "the deferred source ingested no observation"
+    );
+}
+
+/// #329 review: a retention fault on the production adapter aborts
+/// the refresh before that read's observation is ingested — the
+/// faulted read never becomes dispatchable material.
+#[test]
+fn github_adapter_retention_fault_aborts_before_ingesting_observation() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let (w, _e) = submit_with_sources(
+        &store,
+        "k-prod-retain-fault",
+        vec![source(11, "rev-1", "d-1"), source(12, "rev-1", "d-1")],
+    );
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
+    remote.set_issue(&issue(11), "rev-1", "d-1", IssueState::Open);
+    remote.set_issue(&issue(12), "rev-1", "d-1", IssueState::Open);
+    let mut adapter = GitHubAdapter::new(remote);
+    let mut calls = 0usize;
+    let error = adapter
+        .refresh_sources_retaining(
+            &store,
+            &config(),
+            &mut || NOW,
+            None,
+            None,
+            &mut |_read, _timestamp| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(StoreError::Internal {
+                        detail: "retention fault".into(),
+                    });
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("retention fault"),
+        "the retention fault surfaces: {error}"
+    );
+    assert_eq!(calls, 2);
+    let observed = issue_observations(&store, &w);
+    assert_eq!(
+        observed.len(),
+        1,
+        "only the retained read's observation was ingested: {observed:?}"
+    );
 }

@@ -1942,6 +1942,38 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         deadline: Option<i64>,
         scope: Option<&WorkId>,
     ) -> Result<SourceRefreshReport, StoreError> {
+        let mut snapshots = Vec::new();
+        let mut report = self.refresh_sources_retaining(
+            store,
+            config,
+            clock,
+            deadline,
+            scope,
+            &mut |read, _now| {
+                snapshots.push(read);
+                Ok(())
+            },
+        )?;
+        report.snapshots = snapshots;
+        Ok(report)
+    }
+
+    /// Refresh with the retention callback invoked for each completed
+    /// authoritative issue read before its observation is ingested
+    /// (#329 review): snapshot persistence is charged to the same item
+    /// loop as the read, so a class-window cut lands between complete
+    /// items and never leaves an ingested observation without its
+    /// retained snapshot. The timestamp is the pass's own
+    /// refresh-start clock reading.
+    pub fn refresh_sources_retaining(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(crate::api::IssueSnapshotRead, i64) -> Result<(), StoreError>,
+    ) -> Result<SourceRefreshReport, StoreError> {
         // Host-level reads are ambient work: the transport's bound
         // credential is per intent and an earlier attempt's binding
         // must not leak into capability probing or source reads —
@@ -2177,14 +2209,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     // retention — even when the recorded observation is
                     // unchanged — so the composition root can (re)retain the
                     // immutable snapshot body a bound request resolves.
+                    // Retention runs here, before the observation is
+                    // ingested: a retention fault or a deadline cut lands
+                    // between complete items instead of leaving an ingested
+                    // observation without its snapshot.
                     if let Some(remote) = &remote {
-                        report.snapshots.push(crate::api::IssueSnapshotRead {
-                            issue: source.issue.clone(),
-                            source_revision: remote.source_revision.clone(),
-                            content_digest: remote.content_digest.clone(),
-                            title: remote.title.clone(),
-                            body: remote.body.clone(),
-                        });
+                        retain(
+                            crate::api::IssueSnapshotRead {
+                                issue: source.issue.clone(),
+                                source_revision: remote.source_revision.clone(),
+                                content_digest: remote.content_digest.clone(),
+                                title: remote.title.clone(),
+                                body: remote.body.clone(),
+                            },
+                            now,
+                        )?;
                     }
                     // The consumed slot stamps the source's durable service
                     // cursor — including a deduped or unavailable read, which

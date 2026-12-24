@@ -33,7 +33,7 @@ use workloop_core::work::{
 };
 use workloop_selector::collect::{CollectedIssue, IssuePage, SourceReadError, SourceReader};
 
-use crate::api::RemoteIssueComment;
+use crate::api::{IssueSnapshotRead, RemoteIssueComment};
 use crate::credential::{
     CredentialError, CredentialProviders, ResolvedCredential, bind_credential,
     read_credential_file, run_credential_command,
@@ -483,7 +483,9 @@ pub struct SourceRefreshReport {
     pub merge_detections: usize,
     /// Every issue source whose authoritative read completed this
     /// pass, whether or not the recorded observation changed — the
-    /// retained body must exist even when the gate already matched.
+    /// inherent `refresh_sources` wrappers populate it for callers
+    /// that retain outside; `refresh_sources_retaining` hands each
+    /// read to its callback before observation ingest instead.
     pub snapshots: Vec<crate::api::IssueSnapshotRead>,
     /// The pass's own clock reading at refresh start — the timestamp
     /// retention stamps on the bodies this report's snapshots produce,
@@ -2485,6 +2487,38 @@ impl FixtureGithub {
         deadline: Option<i64>,
         scope: Option<&WorkId>,
     ) -> Result<SourceRefreshReport, StoreError> {
+        let mut snapshots = Vec::new();
+        let mut report = self.refresh_sources_retaining(
+            store,
+            config,
+            clock,
+            deadline,
+            scope,
+            &mut |read, _now| {
+                snapshots.push(read);
+                Ok(())
+            },
+        )?;
+        report.snapshots = snapshots;
+        Ok(report)
+    }
+
+    /// Refresh with the retention callback invoked for each completed
+    /// authoritative issue read before its observation is ingested
+    /// (#329 review): snapshot persistence is charged to the same item
+    /// loop as the read, so a class-window cut lands between complete
+    /// items and never leaves an ingested observation without its
+    /// retained snapshot. The timestamp is the pass's own
+    /// refresh-start clock reading.
+    pub fn refresh_sources_retaining(
+        &self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
+    ) -> Result<SourceRefreshReport, StoreError> {
         let now = clock();
         let mut report = SourceRefreshReport {
             now_unix_seconds: now,
@@ -2812,13 +2846,20 @@ impl FixtureGithub {
                         None => (String::new(), String::new(), IssueState::Unavailable),
                     };
                     if let Some(read) = read {
-                        report.snapshots.push(crate::api::IssueSnapshotRead {
-                            issue: source.issue.clone(),
-                            source_revision: read.source_revision.clone(),
-                            content_digest: read.content_digest.clone(),
-                            title: read.title.clone(),
-                            body: read.body.clone(),
-                        });
+                        // Retain the snapshot here, before the observation
+                        // is emitted: a retention fault or a deadline cut
+                        // lands between complete items and never leaves an
+                        // ingested observation without its snapshot.
+                        retain(
+                            IssueSnapshotRead {
+                                issue: source.issue.clone(),
+                                source_revision: read.source_revision.clone(),
+                                content_digest: read.content_digest.clone(),
+                                title: read.title.clone(),
+                                body: read.body.clone(),
+                            },
+                            now,
+                        )?;
                     }
                     self.emit(
                         store,

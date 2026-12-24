@@ -650,6 +650,7 @@ pub trait HostDriver {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
     ) -> Result<SourceRefreshReport, StoreError>;
 
     fn reconcile_outbox_bounded(
@@ -697,8 +698,11 @@ impl HostDriver for FixtureGithub {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
     ) -> Result<SourceRefreshReport, StoreError> {
-        FixtureGithub::refresh_sources(self, store, config, clock, deadline, scope)
+        FixtureGithub::refresh_sources_retaining(
+            self, store, config, clock, deadline, scope, retain,
+        )
     }
 
     fn reconcile_outbox_bounded(
@@ -757,8 +761,11 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
     ) -> Result<SourceRefreshReport, StoreError> {
-        GitHubAdapter::refresh_sources(self, store, config, clock, deadline, scope)
+        GitHubAdapter::refresh_sources_retaining(
+            self, store, config, clock, deadline, scope, retain,
+        )
     }
 
     fn reconcile_outbox_bounded(
@@ -872,10 +879,27 @@ impl HostDriver for RunHost {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
     ) -> Result<SourceRefreshReport, StoreError> {
         match self {
-            Self::Fixture(host) => host.refresh_sources(store, config, clock, deadline, scope),
-            Self::Github(host) => host.refresh_sources(store, config, clock, deadline, scope),
+            Self::Fixture(host) => HostDriver::refresh_sources(
+                host.as_mut(),
+                store,
+                config,
+                clock,
+                deadline,
+                scope,
+                retain,
+            ),
+            Self::Github(host) => HostDriver::refresh_sources(
+                host.as_mut(),
+                store,
+                config,
+                clock,
+                deadline,
+                scope,
+                retain,
+            ),
         }
     }
 
@@ -964,7 +988,7 @@ pub struct Pass<'a, H: HostDriver = FixtureGithub> {
     pub schedule: &'a mut TickSchedule,
 }
 
-/// Retain every issue snapshot a source refresh read as an immutable
+/// Retain one issue snapshot a source refresh read as an immutable
 /// CAS body (`docs/v0.3.md` §4): the envelope's canonical bytes land
 /// under the spec-bound lookup path, so the dispatch builder resolves
 /// the exact retained body without enumerating the catalogue and a
@@ -972,48 +996,47 @@ pub struct Pass<'a, H: HostDriver = FixtureGithub> {
 /// horizon is the CAS category's documented age limit from now —
 /// re-observation on later passes extends it, so a body lives exactly
 /// as long as its source keeps being read plus the retention window.
-/// A retention fault fails the phase: an unretained read is not
-/// dispatchable material, and the next pass re-reads and retries.
-fn retain_issue_snapshots(
+/// The refresh adapter invokes this through the retention callback
+/// between a completed authoritative read and the ingest of that
+/// read's observation, so the class-window deadline check runs
+/// between complete items: a cut never leaves an ingested observation
+/// without its retained snapshot, and a retention fault fails the
+/// phase before the observation is recorded.
+fn retain_issue_snapshot(
     store: &SqliteStore,
     state_root: &Path,
-    snapshots: &[IssueSnapshotRead],
+    read: &IssueSnapshotRead,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
-    if snapshots.is_empty() {
-        return Ok(());
-    }
     let bodies = BodyStore::new(state_root.to_path_buf());
     let horizon = CategoryLimits::documented_default(CAS_CATEGORY)
         .and_then(|limits| limits.max_age)
         .map(|max_age| now_unix_seconds.saturating_add(max_age));
-    for read in snapshots {
-        let issue = &read.issue;
-        let snapshot = IssueSnapshotBody::new(
-            WireIssue {
-                host: issue.repository.host.as_str().to_string(),
-                repository: issue.repository.repository.as_str().to_string(),
-                issue: issue.issue.as_str().to_string(),
-            },
-            read.source_revision.clone(),
-            read.title.clone(),
-            read.body.clone(),
-            read.content_digest.clone(),
-        );
-        let bytes = snapshot.canonical_bytes();
-        bodies
-            .retain_at(
-                store,
-                CAS_CATEGORY,
-                &snapshot.retained_path(),
-                &bytes,
-                now_unix_seconds,
-                horizon,
-            )
-            .map_err(|e| StoreError::Internal {
-                detail: format!("retain issue snapshot {}: {e}", issue.issue.as_str()),
-            })?;
-    }
+    let issue = &read.issue;
+    let snapshot = IssueSnapshotBody::new(
+        WireIssue {
+            host: issue.repository.host.as_str().to_string(),
+            repository: issue.repository.repository.as_str().to_string(),
+            issue: issue.issue.as_str().to_string(),
+        },
+        read.source_revision.clone(),
+        read.title.clone(),
+        read.body.clone(),
+        read.content_digest.clone(),
+    );
+    let bytes = snapshot.canonical_bytes();
+    bodies
+        .retain_at(
+            store,
+            CAS_CATEGORY,
+            &snapshot.retained_path(),
+            &bytes,
+            now_unix_seconds,
+            horizon,
+        )
+        .map_err(|e| StoreError::Internal {
+            detail: format!("retain issue snapshot {}: {e}", issue.issue.as_str()),
+        })?;
     Ok(())
 }
 
@@ -1111,12 +1134,16 @@ pub fn run_pass<H: HostDriver>(
             scope.is_some(),
         );
         let refresh_deadline = refresh_deadline.min(class_deadline);
+        let store = pass.store;
+        let config = pass.config;
+        let state_root = pass.state_root;
         let result = pass.host.refresh_sources(
-            pass.store,
-            pass.config,
+            store,
+            config,
             clock,
             Some(refresh_deadline),
             scope,
+            &mut |read, now| retain_issue_snapshot(store, state_root, &read, now),
         );
         push!(match result {
             Ok(r) => {
@@ -1142,19 +1169,13 @@ pub fn run_pass<H: HostDriver>(
                         "cut=source_refresh.timeout".to_string()
                     });
                 }
-                // Retain the immutable snapshot bodies the dispatch
-                // builder resolves — before the phase reports done, so
-                // a retained read is never lost between observation
-                // and request materialization.
-                match retain_issue_snapshots(
-                    pass.store,
-                    pass.state_root,
-                    &r.snapshots,
-                    r.now_unix_seconds,
-                ) {
-                    Ok(()) => p,
-                    Err(e) => PhaseReport::failed(PHASES[0], e),
-                }
+                // The refresh adapter retained each completed read's
+                // immutable snapshot through the callback before
+                // ingesting its observation — before the phase reports
+                // done, so a retained read is never lost between
+                // observation and request materialization, and a class
+                // window cut lands between complete items.
+                p
             }
             Err(e) => PhaseReport::failed(PHASES[0], e),
         });
@@ -5688,6 +5709,142 @@ mod tests {
         assert_eq!(entry2.bytes, entry.bytes);
     }
 
+    /// #329 review: snapshot retention is charged to the refresh
+    /// item loop, before the read's observation is ingested. A slow
+    /// retention that consumes the remaining class window stops the
+    /// next source as deferred, and the ingested observation has its
+    /// snapshot already retained.
+    #[test]
+    fn source_refresh_charges_snapshot_retention_to_the_window_between_items() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        let (w, _e) = submit_with_sources(
+            &store,
+            "k-retain-window",
+            (0..3).map(|n| source(400 + n, "rev-1", "d-1")).collect(),
+        );
+        let mut host = FixtureGithub::new();
+        for n in 0..3 {
+            host.set_issue_content(&issue(400 + n), "rev-1", "title", "body", IssueState::Open);
+        }
+        let state_root = pass_state_root();
+        let now = std::cell::Cell::new(NOW);
+        let deadline = NOW + 4;
+        let mut retained = Vec::new();
+        let report = host
+            .refresh_sources_retaining(
+                &store,
+                &config(),
+                &mut || now.get(),
+                Some(deadline),
+                None,
+                &mut |read, timestamp| {
+                    retain_issue_snapshot(&store, &state_root, &read, timestamp)?;
+                    retained.push(read.issue.issue.as_str().to_string());
+                    // Retention consumed the remaining class window.
+                    now.set(deadline);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            retained,
+            vec!["issue-400".to_string()],
+            "only the read whose retention completed inside the window retained"
+        );
+        assert_eq!(
+            report.deferred.len(),
+            2,
+            "the next two sources defer after retention consumes the window: {report:?}"
+        );
+        assert!(report.deadline_cut, "{report:?}");
+        let observations = store.transact(|tx| tx.observations_for_work(&w)).unwrap();
+        let ingested_issues: Vec<String> = observations
+            .iter()
+            .filter_map(|o| match &o.fact {
+                ObservationFact::Issue { issue, .. } => Some(issue.issue.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ingested_issues,
+            vec!["issue-400".to_string()],
+            "no deferred source ingested an observation"
+        );
+        let retained_snapshot = IssueSnapshotBody::new(
+            WireIssue {
+                host: "host-local".into(),
+                repository: "local-repo".into(),
+                issue: "issue-400".into(),
+            },
+            "rev-1",
+            "title",
+            "body",
+            issue_content_digest("title", "body"),
+        );
+        assert!(
+            store
+                .catalogue_entry_at(CAS_CATEGORY, &retained_snapshot.retained_path())
+                .unwrap()
+                .is_some(),
+            "every ingested observation's snapshot is already retained"
+        );
+    }
+
+    /// A retention fault aborts the refresh before the read's
+    /// observation is ingested — an unretained read never becomes
+    /// dispatchable material.
+    #[test]
+    fn a_snapshot_retention_fault_aborts_before_ingesting_the_observation() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        let (w, _e) = submit_with_sources(
+            &store,
+            "k-retain-fault",
+            (0..2).map(|n| source(410 + n, "rev-1", "d-1")).collect(),
+        );
+        let mut host = FixtureGithub::new();
+        for n in 0..2 {
+            host.set_issue_content(&issue(410 + n), "rev-1", "title", "body", IssueState::Open);
+        }
+        let state_root = pass_state_root();
+        let mut calls = 0usize;
+        let error = host
+            .refresh_sources_retaining(
+                &store,
+                &config(),
+                &mut || NOW,
+                None,
+                None,
+                &mut |read, timestamp| {
+                    calls += 1;
+                    if calls == 2 {
+                        return Err(StoreError::Internal {
+                            detail: "retention fault".into(),
+                        });
+                    }
+                    retain_issue_snapshot(&store, &state_root, &read, timestamp)
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("retention fault"),
+            "the retention fault surfaces: {error}"
+        );
+        assert_eq!(calls, 2, "the first snapshot retained, the second faulted");
+        let observations = store.transact(|tx| tx.observations_for_work(&w)).unwrap();
+        let ingested_issues: Vec<String> = observations
+            .iter()
+            .filter_map(|o| match &o.fact {
+                ObservationFact::Issue { issue, .. } => Some(issue.issue.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ingested_issues,
+            vec!["issue-410".to_string()],
+            "the faulted read's observation was never ingested without its snapshot"
+        );
+    }
+
     /// A crash after the queued→ready commit replays the durable request
     /// exactly once on the next pass: the supervisor reconciles the
     /// recorded request and launches a single writer.
@@ -7445,9 +7602,17 @@ mod tests {
                 clock: &mut dyn FnMut() -> i64,
                 deadline: Option<i64>,
                 scope: Option<&WorkId>,
+                retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
             ) -> Result<SourceRefreshReport, StoreError> {
-                self.adapter
-                    .refresh_sources(store, config, clock, deadline, scope)
+                HostDriver::refresh_sources(
+                    &mut self.adapter,
+                    store,
+                    config,
+                    clock,
+                    deadline,
+                    scope,
+                    retain,
+                )
             }
 
             fn reconcile_outbox_bounded(
