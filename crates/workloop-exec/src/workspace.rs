@@ -1455,18 +1455,66 @@ impl RefreshFetchFailure {
     }
 }
 
+/// Characters that continue a filesystem path/URL token when matching a
+/// known origin path for redaction.
+fn is_path_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '+' | '@' | '%')
+}
+
+/// Replace boundary-matched occurrences of a known path/URL (which may
+/// contain whitespace) and any `/`-continuation with `<origin>`, without
+/// touching substrings inside unrelated words or longer path components.
+fn redact_known(text: &str, needle: &str) -> String {
+    if needle.len() <= 1 || !needle.contains('/') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(needle) {
+        let before = rest[..pos].chars().next_back();
+        let after = &rest[pos + needle.len()..];
+        let after_first = after.chars().next();
+        let left_ok = before.is_none_or(|c| !is_path_char(c));
+        // A path prefix of a longer component (`/app` in `/application`)
+        // is a different path; only a `/` continuation is ours.
+        let prefix_of_longer = after_first.is_some_and(|c| is_path_char(c) && c != '/');
+        if !left_ok || prefix_of_longer {
+            let cut = pos + needle.len();
+            out.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        out.push_str("<origin>");
+        let consumed = if after_first == Some('/') {
+            after
+                .chars()
+                .take_while(|c| is_path_char(*c))
+                .map(char::len_utf8)
+                .sum()
+        } else {
+            0
+        };
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Redact URL-shaped tokens and the mirror's own origin URL/path from
 /// git's diagnostic text before bounding it (#867). Git errors often
 /// echo a remote URL verbatim — including embedded credentials — or the
 /// file URL's bare path; neither may reach a durable refusal record.
-/// Matching is token-scoped (never a global substring replace) so a
-/// short single-component path such as `/app` or `/git` cannot corrupt
-/// ordinary diagnostic words like "appear" or "git".
+/// Known paths are matched at path boundaries (not as arbitrary
+/// substrings), so a short single-component path such as `/app` or
+/// `/git` cannot corrupt ordinary diagnostic words like "appear" or
+/// "git", while paths containing whitespace or trailing subpaths are
+/// still fully redacted.
 fn redact_git_diagnostic(raw: &[u8], origin_url: Option<&str>) -> String {
     let text = String::from_utf8_lossy(raw);
     let origin = origin_url.map(str::trim).filter(|u| !u.is_empty());
     let origin_path: Option<String> = origin.and_then(|url| {
-        if let Some((_, rest)) = url.split_once("://") {
+        let path = if let Some((_, rest)) = url.split_once("://") {
             rest.find('/').map(|i| rest[i..].to_string())
         } else if let Some((_, path)) = url.rsplit_once(':').filter(|(host, _)| !host.contains('/'))
         {
@@ -1475,19 +1523,38 @@ fn redact_git_diagnostic(raw: &[u8], origin_url: Option<&str>) -> String {
             // A plain local filesystem path (e.g. a source mirror or
             // handoff repository) is its own redaction path.
             Some(url.to_string())
-        }
+        };
+        path.map(|p| {
+            if p.len() > 1 {
+                p.trim_end_matches('/').to_string()
+            } else {
+                p
+            }
+        })
+        .filter(|p| p.len() > 1)
     });
     let origin_bare_path: Option<String> = origin_path
         .as_deref()
         .map(|path| path.trim_start_matches('/').to_string())
         .filter(|path| path.contains('/'));
+    let mut cleaned = text.into_owned();
+    if let Some(url) = origin {
+        cleaned = redact_known(&cleaned, url);
+    }
+    if let Some(path) = origin_path.as_deref() {
+        cleaned = redact_known(&cleaned, path);
+    }
+    if let Some(path) = origin_bare_path.as_deref() {
+        cleaned = redact_known(&cleaned, path);
+    }
     let path_matches = |core: &str, path: &str| {
         if path.len() <= 1 {
             return false;
         }
         core == path || ((path.starts_with('/') || path.contains('/')) && core.ends_with(path))
     };
-    text.split_whitespace()
+    cleaned
+        .split_whitespace()
         .map(|token| {
             let core = token.trim_matches(|c: char| {
                 matches!(
@@ -2687,7 +2754,29 @@ mod tests {
         );
         assert_eq!(
             redact_git_diagnostic(b"fatal: '/app' missing", Some("file:///app")),
-            "fatal: <origin> missing"
+            "fatal: '<origin>' missing"
+        );
+
+        // Paths containing whitespace and path continuations still
+        // redact, while a longer unrelated component is untouched.
+        let spaced = redact_git_diagnostic(
+            b"fatal: '/tmp/my mirror/secret repo' missing",
+            Some("/tmp/my mirror/secret repo"),
+        );
+        assert!(!spaced.contains("my mirror"), "{spaced}");
+        assert!(!spaced.contains("secret repo"), "{spaced}");
+        assert!(spaced.contains("<origin>"), "{spaced}");
+        let subpath = redact_git_diagnostic(
+            b"fatal: '/tmp/source/sub/file' missing",
+            Some("/tmp/source"),
+        );
+        assert!(!subpath.contains("/tmp/source"), "{subpath}");
+        assert!(subpath.contains("<origin>"), "{subpath}");
+        let trailing = redact_git_diagnostic(b"fatal: '/tmp/source/' missing", Some("/tmp/source"));
+        assert!(!trailing.contains("/tmp/source"), "{trailing}");
+        assert_eq!(
+            redact_git_diagnostic(b"fatal: '/tmp/source2' unrelated", Some("/tmp/source")),
+            "fatal: '/tmp/source2' unrelated"
         );
     }
 
