@@ -134,6 +134,118 @@ fn walk_key<'a>(state: &str, registered: i64, body_id: &'a str) -> (u8, i64, &'a
     (walk_rank(state), registered, body_id)
 }
 
+/// A sweep's Phase A snapshot and its Phase C checkpoint write are
+/// separated by filesystem work. A body that becomes serviceable in
+/// that window must not be skipped by the written checkpoint — but
+/// only when the checkpoint could actually skip it (its walk key is
+/// before the resume position and its eligibility horizon is not newer
+/// than the checkpoint's write time). `retention_sweep_risky` records a
+/// bounded set of those transition keys since the current pass's
+/// snapshot; Phase C discards the checkpoint only when an entry with
+/// `eligible_after <= written` sorts before the position it would
+/// persist. Future-horizon entries are ignored there, matching the
+/// non-concurrent filter arm `eligible_after > written_unix_seconds`.
+const SWEEP_RESUME_KEY: &str = "retention_sweep_resume";
+const SWEEP_RISKY_KEY: &str = "retention_sweep_risky";
+const MAX_SWEEP_RISKY_KEYS: usize = 64;
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+struct SweepRiskyKey {
+    registered: i64,
+    body_id: String,
+    eligible_after: i64,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+struct SweepRiskyKeys {
+    keys: Vec<SweepRiskyKey>,
+    overflow: bool,
+}
+
+fn note_present_serviceability_change(
+    tx: &rusqlite::Transaction<'_>,
+    registered_unix_seconds: i64,
+    body_id: &str,
+    eligible_after: Option<i64>,
+) -> Result<(), StoreError> {
+    // A `NULL` horizon is unattributed and never enters the candidate
+    // query; it cannot be skipped by a checkpoint.
+    let Some(eligible_after) = eligible_after else {
+        return Ok(());
+    };
+    let key = walk_key("present", registered_unix_seconds, body_id);
+    let prior_raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM store_meta WHERE key=?1",
+            params![SWEEP_RISKY_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_err)?;
+    let mut risky = match prior_raw {
+        Some(raw) => serde_json::from_str::<SweepRiskyKeys>(&raw).unwrap_or(SweepRiskyKeys {
+            keys: Vec::new(),
+            overflow: true,
+        }),
+        None => SweepRiskyKeys {
+            keys: Vec::new(),
+            overflow: false,
+        },
+    };
+    let duplicate = risky.keys.iter().any(|k| {
+        k.registered == registered_unix_seconds
+            && k.body_id == body_id
+            && k.eligible_after == eligible_after
+    });
+    if !duplicate {
+        if risky.keys.len() >= MAX_SWEEP_RISKY_KEYS {
+            risky.overflow = true;
+        } else {
+            risky.keys.push(SweepRiskyKey {
+                registered: registered_unix_seconds,
+                body_id: body_id.to_string(),
+                eligible_after,
+            });
+        }
+    }
+    let value = serde_json::to_string(&risky).map_err(|e| StoreError::Internal {
+        detail: format!("retention risky-key encode: {e}"),
+    })?;
+    tx.execute(
+        "INSERT INTO store_meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value=?2",
+        params![SWEEP_RISKY_KEY, value],
+    )
+    .map_err(map_err)?;
+    let resume_raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM store_meta WHERE key=?1",
+            params![SWEEP_RESUME_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_err)?;
+    let Some(resume) = resume_raw.and_then(|s| serde_json::from_str::<SweepResume>(&s).ok()) else {
+        return Ok(());
+    };
+    if resume.state != "reclaiming" && resume.state != "present" {
+        return Ok(());
+    }
+    let resume_key = walk_key(&resume.state, resume.registered, &resume.body_id);
+    // Only clear an existing checkpoint when the current filter would
+    // actually skip this row: before the resume key and with a horizon
+    // no newer than the checkpoint's write clock. A future horizon is
+    // already retained by `eligible_after > written_unix_seconds`, so
+    // clearing for it would needlessly re-walk the dispositioned prefix.
+    if key < resume_key && eligible_after <= resume.written_unix_seconds {
+        tx.execute(
+            "DELETE FROM store_meta WHERE key=?1",
+            params![SWEEP_RESUME_KEY],
+        )
+        .map_err(map_err)?;
+    }
+    Ok(())
+}
 /// One managed body as its producer registers it: durable metadata in
 /// `body_catalog`, the body itself at `path`. `eligible_after_unix_seconds`
 /// is `NULL` while the body is unattributed — never sweep-eligible.
@@ -401,6 +513,13 @@ impl SqliteStore {
                 params![body.body_id],
             )
             .map_err(map_err)?;
+        } else {
+            note_present_serviceability_change(
+                &tx,
+                body.registered_unix_seconds,
+                &body.body_id,
+                body.eligible_after_unix_seconds,
+            )?;
         }
         tx.commit().map_err(internal)?;
         Ok(())
@@ -441,16 +560,34 @@ impl SqliteStore {
     /// the live body as Unavailable. The stale reclaim reason clears
     /// with the state so audit reads see the current availability.
     pub fn restore_body_presence(&self, body_id: &str) -> Result<(), StoreError> {
-        let guard = self.conn.lock().map_err(|_| StoreError::Internal {
+        let mut guard = self.conn.lock().map_err(|_| StoreError::Internal {
             detail: "store lock poisoned".into(),
         })?;
-        guard
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(internal)?;
+        let registered: Option<(i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT registered_unix_seconds, eligible_after_unix_seconds \
+                 FROM body_catalog WHERE body_id=?1",
+                params![body_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_err)?;
+        let restored = tx
             .execute(
                 "UPDATE body_catalog SET state='present', reclaim_reason=NULL \
                  WHERE body_id=?1 AND state != 'present'",
                 params![body_id],
             )
             .map_err(map_err)?;
+        if restored == 1
+            && let Some((registered, eligible_after)) = registered
+        {
+            note_present_serviceability_change(&tx, registered, body_id, eligible_after)?;
+        }
+        tx.commit().map_err(internal)?;
         Ok(())
     }
 
@@ -483,15 +620,16 @@ impl SqliteStore {
         // Distinguish "never registered" from "registered but no
         // longer present" before touching the ledger, so the caller
         // follows the right rule.
-        let state: Option<String> = tx
+        let state_and_pin: Option<(String, i64, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT state FROM body_catalog WHERE body_id=?1",
+                "SELECT state, pinned, registered_unix_seconds, \
+                 eligible_after_unix_seconds FROM body_catalog WHERE body_id=?1",
                 params![body_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(map_err)?;
-        let Some(state) = state else {
+        let Some((state, was_pinned, registered, eligible_after)) = state_and_pin else {
             return Err(StoreError::ConstraintConflict {
                 detail: format!("body {body_id} is not registered"),
             });
@@ -528,6 +666,16 @@ impl SqliteStore {
             params![body_id],
         )
         .map_err(map_err)?;
+        let now_pinned: i64 = tx
+            .query_row(
+                "SELECT pinned FROM body_catalog WHERE body_id=?1",
+                params![body_id],
+                |r| r.get(0),
+            )
+            .map_err(map_err)?;
+        if state == "present" && was_pinned != 0 && now_pinned == 0 {
+            note_present_serviceability_change(&tx, registered, body_id, eligible_after)?;
+        }
         tx.commit().map_err(internal)?;
         Ok(())
     }
@@ -690,15 +838,16 @@ impl SqliteStore {
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(internal)?;
-        let state: Option<String> = tx
+        let state_and_pin: Option<(String, i64, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT state FROM body_catalog WHERE body_id=?1",
+                "SELECT state, pinned, registered_unix_seconds, \
+                 eligible_after_unix_seconds FROM body_catalog WHERE body_id=?1",
                 params![body_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(map_err)?;
-        let Some(state) = state else {
+        let Some((state, was_pinned, registered, eligible_after)) = state_and_pin else {
             return Err(StoreError::ConstraintConflict {
                 detail: format!("body {body_id} is not registered"),
             });
@@ -739,6 +888,9 @@ impl SqliteStore {
             params![body_id, i64::from(remaining), effective.as_str()],
         )
         .map_err(map_err)?;
+        if state == "present" && was_pinned != 0 && !remaining {
+            note_present_serviceability_change(&tx, registered, body_id, eligible_after)?;
+        }
         tx.commit().map_err(internal)?;
         Ok(())
     }
@@ -1058,14 +1210,22 @@ impl SqliteStore {
         }
 
         // Phase A: read cadence + resume checkpoint + candidates (no
-        // fs work under a lock).
+        // fs work under a lock). The immediate transaction also clears
+        // the pass's risky-change watermark: any mutation committed
+        // before this snapshot is reflected in the candidate read, and
+        // any mutation after it records a fresh watermark for Phase C.
         let (last_sweep_at, resume_at, mut candidates, pinned_eligible, erroring) = {
             let mut guard = self.conn.lock().map_err(|_| StoreError::Internal {
                 detail: "store lock poisoned".into(),
             })?;
             let tx = guard
-                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(internal)?;
+            tx.execute(
+                "DELETE FROM store_meta WHERE key=?1",
+                params![SWEEP_RISKY_KEY],
+            )
+            .map_err(map_err)?;
             let last: Option<String> = tx
                 .query_row(
                     "SELECT value FROM store_meta WHERE key='retention_last_sweep_at'",
@@ -1157,7 +1317,7 @@ impl SqliteStore {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_err)?;
             drop(stmt);
-            drop(tx);
+            tx.commit().map_err(internal)?;
             (last_sweep_at, resume_at, candidates, pinned, erroring)
         };
 
@@ -1443,10 +1603,14 @@ impl SqliteStore {
     /// first candidate it never reached — plus this pass's clock: the
     /// written time is what lets the next pass tell a pre-checkpoint
     /// `present` row it already dispositioned (eligible at the write)
-    /// from one that became eligible after. Written under the same
-    /// immediate-transaction discipline as the cadence stamp; a crash
-    /// before the write leaves the previous checkpoint or none, and
-    /// either resumable state re-scans rather than skipping work.
+    /// from one that became eligible after. A concurrent serviceability
+    /// transition recorded in `retention_sweep_risky` before this
+    /// resume position drops the checkpoint instead of writing it, so
+    /// the next pass re-scans; a transition at or after the position
+    /// stays retained by the normal key comparison. Written under the
+    /// same immediate-transaction discipline as the cadence stamp; a
+    /// crash before the write leaves the previous checkpoint or none,
+    /// and either resumable state re-scans rather than skipping work.
     fn write_sweep_resume(
         &self,
         first_unserviced: &Candidate,
@@ -1467,6 +1631,49 @@ impl SqliteStore {
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(internal)?;
+        let risky_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM store_meta WHERE key=?1",
+                params![SWEEP_RISKY_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_err)?;
+        let risky = match risky_raw {
+            Some(s) => serde_json::from_str::<SweepRiskyKeys>(&s).unwrap_or(SweepRiskyKeys {
+                keys: Vec::new(),
+                overflow: true,
+            }),
+            None => SweepRiskyKeys {
+                keys: Vec::new(),
+                overflow: false,
+            },
+        };
+        let resume_key = walk_key(
+            &first_unserviced.state,
+            first_unserviced.registered,
+            &first_unserviced.body_id,
+        );
+        let risky_before_resume = risky.overflow
+            || risky.keys.iter().any(|r| {
+                r.eligible_after <= now_unix_seconds
+                    && walk_key("present", r.registered, &r.body_id) < resume_key
+            });
+        if risky_before_resume {
+            // A body that could be skipped by this checkpoint became
+            // serviceable while this pass held its snapshot. Drop the
+            // skip position so the next pass re-scans instead; a
+            // transition at or after the resume key, or one whose
+            // horizon is newer than this pass's write clock, is already
+            // retained by the next pass's normal filter.
+            tx.execute(
+                "DELETE FROM store_meta WHERE key=?1",
+                params![SWEEP_RESUME_KEY],
+            )
+            .map_err(map_err)?;
+            tx.commit().map_err(internal)?;
+            return Ok(());
+        }
         tx.execute(
             "INSERT INTO store_meta (key, value) VALUES ('retention_sweep_resume', ?1) \
              ON CONFLICT(key) DO UPDATE SET value=?1",

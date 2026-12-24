@@ -5,7 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use workloop_store::retention::{CatalogBody, SweepParams};
+use workloop_store::retention::{
+    CatalogBody, CategoryLimits, CategorySettings, PinState, SweepParams,
+};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -1456,6 +1458,670 @@ fn a_resume_checkpoint_still_retries_reclaiming_rows_and_newly_eligible_bodies()
     );
     assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
     assert!(!late.exists());
+    assert!(!tail.exists());
+    assert!(held.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: a body that was pinned when a bound-stopped pass wrote
+/// its resume checkpoint was absent from that pass's candidate query —
+/// it was never dispositioned. Discharging the pin after the write must
+/// make the body serviceable on the next pass even though its old
+/// `eligible_after` sorts before the checkpoint.
+#[test]
+fn a_checkpoint_does_not_skip_a_body_unpinned_after_it_was_written() {
+    let dir = root("resume-unpin");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let pinned = register(&store, &dir, "pinned", NOW - 400, Some(NOW - 10), true, 8);
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+    assert!(pinned.exists());
+
+    store.set_body_pin("pinned", "registered", false).unwrap();
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(
+        reclaimed.contains(&"pinned"),
+        "the newly serviceable unpinned body is reclaimed: {reclaimed:?} / {again:?}"
+    );
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!pinned.exists());
+    assert!(!tail.exists());
+    assert!(held.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: the pin-state path is a second way a pre-checkpoint
+/// body becomes serviceable without a newer `eligible_after`.
+#[test]
+fn a_checkpoint_does_not_skip_a_body_unpinned_through_pin_state() {
+    let dir = root("resume-unpin-state");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let pinned = register(&store, &dir, "pinned", NOW - 400, Some(NOW - 10), false, 8);
+    store.set_pin_state("pinned", PinState::Active).unwrap();
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+    assert!(pinned.exists());
+
+    store.set_pin_state("pinned", PinState::None).unwrap();
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(
+        reclaimed.contains(&"pinned"),
+        "a pin_state-cleared body is reclaimed: {reclaimed:?} / {again:?}"
+    );
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!pinned.exists());
+    assert!(!tail.exists());
+    assert!(held.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: a row reclaimed before the checkpoint pass was absent
+/// from its candidate query; re-observing it after the write restores
+/// `present` with the old eligibility horizon. It must be walked on the
+/// next pass rather than skipped by the checkpoint's write-time test.
+#[test]
+fn a_checkpoint_does_not_skip_a_body_restored_after_it_was_written() {
+    let dir = root("resume-restore");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let restored = register(
+        &store,
+        &dir,
+        "restored",
+        NOW - 400,
+        Some(NOW - 10),
+        false,
+        8,
+    );
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let settings: CategorySettings = [("cas".to_string(), CategoryLimits::new(Some(10), None))]
+        .into_iter()
+        .collect();
+    let reclaim = store
+        .reclaim_catalogue_body("restored", &settings, &dir, &[], NOW)
+        .unwrap();
+    assert!(reclaim.reclaimed, "{reclaim:?}");
+    assert!(!restored.exists());
+
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+
+    // Re-observe after the checkpoint write: the horizon extends to
+    // NOW - 5, still not newer than the checkpoint's NOW.
+    std::fs::write(&restored, vec![0u8; 8]).unwrap();
+    workloop_core::store::BodyCatalog::register_body(
+        &store,
+        &workloop_core::store::NewCatalogBody {
+            body_id: "restored".into(),
+            category: "cas".into(),
+            path: restored.to_string_lossy().into_owned(),
+            bytes: 8,
+            registered_unix_seconds: NOW - 400,
+            eligible_after_unix_seconds: Some(NOW - 5),
+            pinned: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(store.body_state("restored").unwrap().unwrap().0, "present");
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(
+        reclaimed.contains(&"restored"),
+        "the restored body is reclaimed: {reclaimed:?} / {again:?}"
+    );
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!restored.exists());
+    assert!(!tail.exists());
+    assert!(held.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A body registered after the checkpoint write is new work even when
+/// its backdated registration key sorts before the checkpoint and its
+/// eligibility horizon is older than the checkpoint clock.
+#[test]
+fn a_checkpoint_does_not_skip_a_body_registered_after_it_was_written() {
+    let dir = root("resume-register");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+
+    let new = register(&store, &dir, "new", NOW - 500, Some(NOW - 5), false, 8);
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(
+        reclaimed.contains(&"new"),
+        "the newly registered body is walked: {reclaimed:?} / {again:?}"
+    );
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!new.exists());
+    assert!(!tail.exists());
+    assert!(held.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: a pre-checkpoint body whose eligibility horizon is
+/// newer than the checkpoint write time is already retained by the
+/// `eligible_after > written` arm of the filter. Discharging its pin
+/// must not clear the checkpoint — otherwise the already-serviced held
+/// prefix is re-walked and the starvation protection is lost.
+#[test]
+fn a_checkpoint_survives_unpinning_a_pre_checkpoint_body_with_newer_eligible_after() {
+    let dir = root("resume-unpin-future");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let pinned = register(&store, &dir, "pinned", NOW - 400, Some(NOW + 100), true, 8);
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+    assert!(pinned.exists());
+
+    store.set_body_pin("pinned", "registered", false).unwrap();
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    assert!(
+        !again.held.iter().any(|h| h.body_id == "held"),
+        "a future-horizon unpin must not clear the checkpoint: {:?}",
+        again.held
+    );
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!tail.exists());
+    assert!(held.exists());
+    assert!(pinned.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: a serviceability transition concurrent with a sweep
+/// whose key sorts at or after the checkpoint's resume key is retained
+/// by the next pass's normal key comparison; it must not discard the
+/// checkpoint and force a held-prefix re-walk.
+#[test]
+fn a_checkpoint_survives_concurrent_registration_after_resume_key() {
+    let dir = root("resume-concurrent-after");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+    let new_path = dir.join("new.blob");
+    let mut registered = false;
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 {
+                std::fs::write(&new_path, vec![0u8; 8]).unwrap();
+                store
+                    .register_body(&CatalogBody {
+                        body_id: "new".into(),
+                        category: "cas".into(),
+                        path: new_path.to_string_lossy().into_owned(),
+                        bytes: 8,
+                        registered_unix_seconds: NOW - 100,
+                        eligible_after_unix_seconds: Some(NOW - 10),
+                        pinned: false,
+                    })
+                    .unwrap();
+                registered = true;
+                NOW
+            } else {
+                NOW + 10
+            }
+        })
+        .unwrap();
+    assert!(registered);
+    assert!(report.deadline_cut, "{report:?}");
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    assert!(
+        !again.held.iter().any(|h| h.body_id == "held"),
+        "a transition after the resume key keeps the checkpoint: {:?}",
+        again.held
+    );
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(reclaimed.contains(&"new"), "{reclaimed:?}");
+    assert!(!tail.exists());
+    assert!(!new_path.exists());
+    assert!(held.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: a serviceability transition concurrent with a sweep
+/// whose key sorts before the checkpoint's resume key must discard the
+/// checkpoint so the next pass walks the new work instead of skipping
+/// it behind the checkpoint.
+#[test]
+fn a_concurrent_registration_before_the_resume_key_discards_the_checkpoint() {
+    let dir = root("resume-concurrent-before");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let _held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+    let new_path = dir.join("before.blob");
+    let mut registered = false;
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 {
+                std::fs::write(&new_path, vec![0u8; 8]).unwrap();
+                store
+                    .register_body(&CatalogBody {
+                        body_id: "before".into(),
+                        category: "cas".into(),
+                        path: new_path.to_string_lossy().into_owned(),
+                        bytes: 8,
+                        registered_unix_seconds: NOW - 400,
+                        eligible_after_unix_seconds: Some(NOW - 5),
+                        pinned: false,
+                    })
+                    .unwrap();
+                registered = true;
+                NOW
+            } else {
+                NOW + 10
+            }
+        })
+        .unwrap();
+    assert!(registered);
+    assert!(report.deadline_cut, "{report:?}");
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(
+        reclaimed.contains(&"before"),
+        "the concurrent pre-checkpoint registration is walked: {reclaimed:?} / {again:?}"
+    );
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!new_path.exists());
+    assert!(!tail.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: a concurrent unpin during Phase B of a row whose
+/// eligibility horizon is newer than the checkpoint write time is
+/// already retained by the filter's `eligible_after > written` arm;
+/// it must not discard the checkpoint and re-walk the held prefix.
+#[test]
+fn a_checkpoint_survives_concurrent_unpinning_of_a_row_with_newer_eligible_after() {
+    let dir = root("resume-concurrent-unpin-future");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let pinned = register(&store, &dir, "pinned", NOW - 400, Some(NOW + 100), true, 8);
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+    let mut unpinned = false;
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 {
+                store.set_body_pin("pinned", "registered", false).unwrap();
+                unpinned = true;
+                NOW
+            } else {
+                NOW + 10
+            }
+        })
+        .unwrap();
+    assert!(unpinned);
+    assert!(report.deadline_cut, "{report:?}");
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    assert!(
+        !again.held.iter().any(|h| h.body_id == "held"),
+        "a future-horizon concurrent unpin keeps the checkpoint: {:?}",
+        again.held
+    );
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!tail.exists());
+    assert!(held.exists());
+    assert!(pinned.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: exercise `restore_body_presence` directly (not only via
+/// the register replay) with an old horizon — the restored row must be
+/// walked on the next pass instead of being skipped by the checkpoint.
+#[test]
+fn restore_body_presence_clears_a_covering_checkpoint_for_an_old_horizon() {
+    let dir = root("resume-restore-direct-old");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let restored = register(
+        &store,
+        &dir,
+        "restored",
+        NOW - 400,
+        Some(NOW - 10),
+        false,
+        8,
+    );
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+    let settings: CategorySettings = [("cas".to_string(), CategoryLimits::new(Some(10), None))]
+        .into_iter()
+        .collect();
+    store
+        .reclaim_catalogue_body("restored", &settings, &dir, &[], NOW)
+        .unwrap();
+    assert_eq!(
+        store.body_state("restored").unwrap().unwrap().0,
+        "reclaimed"
+    );
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+
+    std::fs::write(&restored, vec![0u8; 8]).unwrap();
+    store.restore_body_presence("restored").unwrap();
+    assert_eq!(store.body_state("restored").unwrap().unwrap().0, "present");
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(
+        reclaimed.contains(&"restored"),
+        "restore_body_presence clears the covering checkpoint: {reclaimed:?} / {again:?}"
+    );
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!restored.exists());
+    assert!(!tail.exists());
+    assert!(held.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: `restore_body_presence` on a row with a future horizon
+/// keeps the checkpoint because the row is already retained by
+/// `eligible_after > written`; the dispositioned held prefix stays
+/// skipped until the horizon matures.
+#[test]
+fn restore_body_presence_keeps_a_checkpoint_for_a_future_horizon() {
+    let dir = root("resume-restore-direct-future");
+    let db = dir.join("store.db");
+    let restored;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        restored = register(
+            &store,
+            &dir,
+            "restored",
+            NOW - 400,
+            Some(NOW - 10),
+            false,
+            8,
+        );
+        let settings: CategorySettings = [("cas".to_string(), CategoryLimits::new(Some(10), None))]
+            .into_iter()
+            .collect();
+        store
+            .reclaim_catalogue_body("restored", &settings, &dir, &[], NOW)
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE body_catalog SET eligible_after_unix_seconds=?1 WHERE body_id='restored'",
+            rusqlite::params![NOW + 100],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 { NOW } else { NOW + 10 }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+
+    std::fs::write(&restored, vec![0u8; 8]).unwrap();
+    store.restore_body_presence("restored").unwrap();
+    assert_eq!(store.body_state("restored").unwrap().unwrap().0, "present");
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    assert!(
+        !again.held.iter().any(|h| h.body_id == "held"),
+        "a future-horizon restore keeps the checkpoint: {:?}",
+        again.held
+    );
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!tail.exists());
+    assert!(held.exists());
+    assert!(restored.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: the risky set must retain every transition's
+/// eligible_after, not just the smallest or the latest key. A
+/// future-horizon transition with the smallest key and another with the
+/// largest key must not mask an old-horizon transition in between: the
+/// checkpoint is discarded and the old-horizon row is reclaimed.
+#[test]
+fn concurrent_transitions_with_a_newer_horizon_smaller_key_do_not_mask_an_old_horizon_entry() {
+    let dir = root("resume-concurrent-mixed-horizon");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let future_min = register(
+        &store,
+        &dir,
+        "future-min",
+        NOW - 500,
+        Some(NOW + 100),
+        true,
+        8,
+    );
+    let old_mid = register(&store, &dir, "old-mid", NOW - 450, Some(NOW - 10), true, 8);
+    let future_max = register(
+        &store,
+        &dir,
+        "future-max",
+        NOW - 400,
+        Some(NOW + 100),
+        true,
+        8,
+    );
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 {
+                store
+                    .set_body_pin("future-min", "registered", false)
+                    .unwrap();
+                store.set_body_pin("old-mid", "registered", false).unwrap();
+                store
+                    .set_body_pin("future-max", "registered", false)
+                    .unwrap();
+                NOW
+            } else {
+                NOW + 10
+            }
+        })
+        .unwrap();
+    assert!(report.deadline_cut, "{report:?}");
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(
+        reclaimed.contains(&"old-mid"),
+        "the old-horizon transition is not masked by future-horizon entries: {reclaimed:?} / {again:?}"
+    );
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
+    assert!(!old_mid.exists());
+    assert!(!tail.exists());
+    assert!(future_min.exists());
+    assert!(future_max.exists());
+    assert!(held.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #329 review: more than 64 distinct serviceability transitions in
+/// one pass overflow the bounded risky set, which conservatively
+/// discards the checkpoint so the next pass full-scans.
+#[test]
+fn risky_set_overflow_discards_the_checkpoint_conservatively() {
+    let dir = root("resume-risky-overflow");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let held = register(&store, &dir, "held", NOW - 300, Some(NOW - 10), false, 200);
+    let tail = register(&store, &dir, "tail", NOW - 200, Some(NOW - 10), false, 8);
+    let mut registered = 0u32;
+
+    let mut p = params();
+    p.max_bytes = 100;
+    let mut calls = 0u32;
+    let report = store
+        .retention_sweep(&p, &dir, NOW, Some(NOW + 5), &mut || {
+            calls += 1;
+            if calls == 1 {
+                for i in 0..65 {
+                    register(
+                        &store,
+                        &dir,
+                        &format!("bulk-{i}"),
+                        NOW - 3000 + i,
+                        Some(NOW + 100),
+                        false,
+                        8,
+                    );
+                    registered += 1;
+                }
+                NOW
+            } else {
+                NOW + 10
+            }
+        })
+        .unwrap();
+    assert_eq!(registered, 65);
+    assert!(report.deadline_cut, "{report:?}");
+
+    let again = store
+        .retention_sweep(&p, &dir, NOW + 2, None, &mut || NOW + 2)
+        .unwrap();
+    assert!(again.ran);
+    assert!(
+        again
+            .held
+            .iter()
+            .any(|h| h.body_id == "held" && h.reason == "exceeds_max_bytes"),
+        "overflow falls back to a full pass: {again:?}"
+    );
+    let reclaimed: Vec<&str> = again.reclaimed.iter().map(|r| r.body_id.as_str()).collect();
+    assert!(reclaimed.contains(&"tail"), "{reclaimed:?}");
     assert!(!tail.exists());
     assert!(held.exists());
     let _ = std::fs::remove_dir_all(&dir);
