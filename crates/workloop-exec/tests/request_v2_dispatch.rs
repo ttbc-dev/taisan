@@ -248,6 +248,15 @@ fn origin_and_mirror(root: &Path) -> (PathBuf, PathBuf, String) {
     (origin, mirror, base)
 }
 
+/// Like `origin_and_mirror`, with one more commit on the origin target
+/// after the clone so an unblocked target-ref refresh moves the mirror's
+/// remote-tracking ref and `HEAD` to `newer`.
+fn advanced_origin_and_mirror(root: &Path) -> (PathBuf, PathBuf, String, String) {
+    let (origin, mirror, base) = origin_and_mirror(root);
+    let newer = commit_file(&origin, "next.txt", "next\n", "next");
+    (origin, mirror, base, newer)
+}
+
 fn issue(number: u64) -> IssueRef {
     IssueRef {
         repository: repo(),
@@ -1811,6 +1820,171 @@ fn issue_867_missing_coding_base_is_refreshed_from_origin_end_to_end() {
         "the prepared workspace pins the refreshed base"
     );
     assert!(has_object(&src, &base), "the mirror refreshed the base");
+}
+
+/// An already-expired Coding request refuses at the deadline check
+/// before any target-ref fetch or mirror `HEAD` mutation: even with an
+/// origin that would advance the target, the mirror stays untouched and
+/// the deterministic `request.invalid` deadline refusal is recorded.
+#[test]
+fn a_deadline_elapsed_coding_dispatch_refuses_before_refresh_or_head_mutation() {
+    let root = tmp_root("deadline-before-refresh");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_origin, mirror, base, newer) = advanced_origin_and_mirror(&root);
+    let (_w, e, rid) = admit(&store, "v2-deadline-before-refresh", vec![]);
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&e)?.expect("execution");
+            exec.started_unix_seconds = Some(NOW);
+            exec.budget.runtime_limit_seconds = 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: ExecutionState::Ready,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid)
+        .expect("request pending");
+
+    let err = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &mirror),
+        &request,
+        "inv-deadline-before-refresh",
+        NOW + 2,
+    )
+    .expect_err("expired request must refuse at the deadline check");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::RequestInvalid { detail })
+            if detail == "request deadline has already elapsed"),
+        "{err:?}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        base,
+        "the expired request must not mutate the mirror HEAD"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main").as_deref(),
+        Some(base.as_str()),
+        "the expired request must not fetch the advanced target"
+    );
+    assert_eq!(
+        git_ref(&_origin, "refs/heads/main").as_deref(),
+        Some(newer.as_str()),
+        "fixture origin target advanced"
+    );
+}
+
+/// A request whose closed envelope fails validation refuses as
+/// `request.invalid` before base resolution, so it never fetches the
+/// target ref or mutates the mirror `HEAD` first.
+#[test]
+fn an_invalid_coding_request_refuses_before_refresh_or_head_mutation() {
+    let root = tmp_root("invalid-before-refresh");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_origin, mirror, base, _newer) = advanced_origin_and_mirror(&root);
+    let argv: Vec<Vec<String>> = (0..5).map(|i| vec!["true".into(), i.to_string()]).collect();
+    let (_w, _e, rid) = admit_ex(&store, "v2-invalid-before-refresh", vec![], argv, vec![]);
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid)
+        .expect("request pending");
+
+    let err = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &mirror),
+        &request,
+        "inv-invalid-before-refresh",
+        NOW,
+    )
+    .expect_err("invalid request must refuse at envelope validation");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::RequestInvalid { detail })
+            if detail.starts_with("built request failed validation")),
+        "{err:?}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        base,
+        "the invalid request must not mutate the mirror HEAD"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main").as_deref(),
+        Some(base.as_str()),
+        "the invalid request must not fetch the advanced target"
+    );
+}
+
+/// A configured-but-unusable origin (an empty URL or a fetch-only
+/// remote with no URL) fails closed `request.base_unavailable` instead
+/// of reading as "no origin" and resolving the stale local remote ref.
+#[test]
+fn a_configured_unusable_origin_refuses_instead_of_resolving_the_stale_local_ref() {
+    let root = tmp_root("unusable-origin");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_origin, mirror, base, _newer) = advanced_origin_and_mirror(&root);
+    let (_w, _e, rid) = admit(&store, "v2-unusable-origin", vec![]);
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid)
+        .expect("request pending");
+    let dispatch = dispatch_profile(&state_root, &mirror);
+
+    git(&mirror, &["config", "remote.origin.url", ""]);
+    let err = build_request_body(
+        &store,
+        &dispatch,
+        &request,
+        "inv-unusable-origin-empty",
+        NOW,
+    )
+    .expect_err("empty configured origin URL must refuse");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::BaseUnavailable { detail })
+            if detail == "source origin probe failed"),
+        "{err:?}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        base,
+        "refused unusable origin must not resolve/mutate the mirror HEAD"
+    );
+
+    git(&mirror, &["config", "--unset", "remote.origin.url"]);
+    let err = build_request_body(
+        &store,
+        &dispatch,
+        &request,
+        "inv-unusable-origin-no-url",
+        NOW,
+    )
+    .expect_err("fetch-only configured origin must refuse");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::BaseUnavailable { detail })
+            if detail == "source origin probe failed"),
+        "{err:?}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        base,
+        "refused unusable origin must not resolve/mutate the mirror HEAD"
+    );
 }
 
 /// #867 + #869: a Coding target-ref refresh failure is a durable

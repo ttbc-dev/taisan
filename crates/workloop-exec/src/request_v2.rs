@@ -1179,6 +1179,19 @@ fn refusal_constraint(
 /// Build the durable v2 request body for one pending `InvocationRequest`.
 /// `invocation_id` is allocated by the caller so the consume commit can
 /// record the Invocation and the body atomically.
+fn validate_built_request(wire: &WorkerRequestV2) -> Result<(), BuildError> {
+    WorkerRequestV2::parse(&wire.to_canonical_bytes())
+        .map(|_| ())
+        .map_err(|e| match e {
+            workloop_core::worker_v2::RequestInvalid::Invalid { .. } => {
+                refusal(DispatchRefusal::RequestInvalid {
+                    detail: format!("built request failed validation: {e}"),
+                })
+            }
+            other => BuildError::Fault(format!("built request failed validation: {other}")),
+        })
+}
+
 pub fn build_request_body(
     store: &impl Store,
     dispatch: &V2Dispatch,
@@ -1201,6 +1214,31 @@ pub fn build_request_body(
         dispatch,
         gathered.expect("transact ran the gather closure")?,
     )?;
+
+    // --- budget ---------------------------------------------------------
+    // The deadline anchors at first dispatch: the Execution's recorded
+    // runtime limit shifted by the durably excluded pause spans — the
+    // same active-time bound `over_runtime` enforces (#710), so a pause
+    // that spanned the old wall instant does not strand a resumed
+    // Execution at dispatch. `max_runtime_seconds` is what remains.
+    let runtime_limit =
+        i64::try_from(durable.execution.budget.runtime_limit_seconds).unwrap_or(i64::MAX);
+    let deadline = durable
+        .execution
+        .runtime_deadline_unix_seconds(now_unix_seconds)
+        .unwrap_or_else(|| now_unix_seconds.saturating_add(runtime_limit));
+    if deadline <= now_unix_seconds {
+        return Err(refusal(invalid("request deadline has already elapsed")));
+    }
+    let budget = RequestBudget {
+        deadline_unix_seconds: deadline,
+        max_runtime_seconds: (deadline - now_unix_seconds) as u64,
+        max_turns: dispatch.budget.max_turns,
+        max_report_bytes: dispatch.budget.max_report_bytes,
+        max_log_bytes: dispatch.budget.max_log_bytes,
+        max_verification_commands: dispatch.budget.max_verification_commands,
+        max_continuation_refs: dispatch.budget.max_continuation_refs,
+    };
 
     let catalog = store.body_catalog();
     let horizon = CategoryLimits::documented_default(CAS_CATEGORY)
@@ -1292,24 +1330,6 @@ pub fn build_request_body(
     };
 
     // --- base object ----------------------------------------------------
-    // Every workspace-writing role resolves its objects through a
-    // configured local source: without one the request could never be
-    // prepared, so the refusal lands here — before the consume commit —
-    // rather than as a launch failure after an Invocation exists.
-    if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
-        let source = dispatch
-            .source_for(&durable.work.binding.repository)
-            .ok_or_else(|| {
-                refusal(DispatchRefusal::BaseUnavailable {
-                    detail: "no repository source is configured for this work".into(),
-                })
-            })?;
-        if !source.path.is_dir() {
-            return Err(refusal(DispatchRefusal::BaseUnavailable {
-                detail: format!("repository source {} is unavailable", source.path.display()),
-            }));
-        }
-    }
     // A Work's first Coding request resolves the immutable target commit
     // from the configured source mirror's target ref after a bounded
     // refresh (#869) — never the mirror's mutable HEAD — and freezes it
@@ -1319,27 +1339,23 @@ pub fn build_request_body(
     // with its live `ws-<work>` receipt. Follow-on roles pin the
     // acknowledged handoff's recorded base, which is the workspace's
     // durable start and what `workspace::prepare` re-validates.
+    //
+    // External base resolution (the target-ref fetch and mirror `HEAD`
+    // alignment) runs only after the request deadline check above and
+    // the closed-envelope validation below, so an expired or invalid
+    // request never triggers external git work or a mirror mutation and
+    // always returns its deterministic deadline/validation refusal. The
+    // placeholder for a fresh Coding base is a structurally valid
+    // 40-hex object that the preflight validation sees before any
+    // source probe; the resolved commit replaces it and the digest is
+    // recomputed before the final validation.
+    let mut fresh_coding_base = false;
     let base_object = match request.role {
         InvocationRole::Coding => match durable.prior_coding_base {
             Some(base) => base,
             None => {
-                let source = dispatch
-                    .source_for(&durable.work.binding.repository)
-                    .expect("writer source checked above");
-                let target_branch = durable
-                    .work
-                    .change_binding
-                    .as_ref()
-                    .map(|binding| binding.target_branch.as_str());
-                workspace::resolve_coding_base(&source.path, target_branch).map_err(
-                    |e| match e {
-                        PreparationError::MissingBase { detail }
-                        | PreparationError::Git { detail } => {
-                            refusal(DispatchRefusal::BaseUnavailable { detail })
-                        }
-                        other => BuildError::Fault(other.to_string()),
-                    },
-                )?
+                fresh_coding_base = true;
+                "0".repeat(40)
             }
         },
         _ => {
@@ -1809,31 +1825,6 @@ pub fn build_request_body(
         }
     };
 
-    // --- budget ---------------------------------------------------------
-    // The deadline anchors at first dispatch: the Execution's recorded
-    // runtime limit shifted by the durably excluded pause spans — the
-    // same active-time bound `over_runtime` enforces (#710), so a pause
-    // that spanned the old wall instant does not strand a resumed
-    // Execution at dispatch. `max_runtime_seconds` is what remains.
-    let runtime_limit =
-        i64::try_from(durable.execution.budget.runtime_limit_seconds).unwrap_or(i64::MAX);
-    let deadline = durable
-        .execution
-        .runtime_deadline_unix_seconds(now_unix_seconds)
-        .unwrap_or_else(|| now_unix_seconds.saturating_add(runtime_limit));
-    if deadline <= now_unix_seconds {
-        return Err(refusal(invalid("request deadline has already elapsed")));
-    }
-    let budget = RequestBudget {
-        deadline_unix_seconds: deadline,
-        max_runtime_seconds: (deadline - now_unix_seconds) as u64,
-        max_turns: dispatch.budget.max_turns,
-        max_report_bytes: dispatch.budget.max_report_bytes,
-        max_log_bytes: dispatch.budget.max_log_bytes,
-        max_verification_commands: dispatch.budget.max_verification_commands,
-        max_continuation_refs: dispatch.budget.max_continuation_refs,
-    };
-
     // --- capabilities ----------------------------------------------------
     let mut capabilities = dispatch.capabilities.clone();
     if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix)
@@ -1915,22 +1906,55 @@ pub fn build_request_body(
     };
     wire.request_digest = wire.digest();
     // The builder's own output must pass the same closed-envelope
-    // validation the worker and `workspace::prepare` apply. A bound
-    // the request's own spec input can exceed — too many verification
-    // commands, an oversized argv, a capability shape — fails the
-    // body as `Invalid`: that is a typed dispatch refusal recorded
-    // against this request, never a fault that wedges the consume
-    // loop on every pass. Only a body the builder itself could never
-    // produce — malformed JSON, an unknown version, a digest
-    // mismatch — stays an infrastructure fault.
-    WorkerRequestV2::parse(&wire.to_canonical_bytes()).map_err(|e| match e {
-        workloop_core::worker_v2::RequestInvalid::Invalid { .. } => {
-            refusal(DispatchRefusal::RequestInvalid {
-                detail: format!("built request failed validation: {e}"),
-            })
+    // validation the worker and `workspace::prepare` apply. This
+    // preflight runs before the external base resolution below so an
+    // invalid request refuses as `request.invalid` without fetching or
+    // mutating the mirror; a bound the request's own spec input can
+    // exceed — too many verification commands, an oversized argv, a
+    // capability shape — fails the body as `Invalid`: that is a typed
+    // dispatch refusal recorded against this request, never a fault
+    // that wedges the consume loop on every pass. Only a body the
+    // builder itself could never produce — malformed JSON, an unknown
+    // version, a digest mismatch — stays an infrastructure fault.
+    validate_built_request(&wire)?;
+
+    // Every workspace-writing role resolves its objects through a
+    // configured local source: without one the request could never be
+    // prepared, so the refusal lands here — before the consume commit —
+    // rather than as a launch failure after an Invocation exists.
+    if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
+        let source = dispatch
+            .source_for(&durable.work.binding.repository)
+            .ok_or_else(|| {
+                refusal(DispatchRefusal::BaseUnavailable {
+                    detail: "no repository source is configured for this work".into(),
+                })
+            })?;
+        if !source.path.is_dir() {
+            return Err(refusal(DispatchRefusal::BaseUnavailable {
+                detail: format!("repository source {} is unavailable", source.path.display()),
+            }));
         }
-        other => BuildError::Fault(format!("built request failed validation: {other}")),
-    })?;
+        if fresh_coding_base {
+            let target_branch = durable
+                .work
+                .change_binding
+                .as_ref()
+                .map(|binding| binding.target_branch.as_str());
+            let base = workspace::resolve_coding_base(&source.path, target_branch).map_err(
+                |e| match e {
+                    PreparationError::MissingBase { detail } | PreparationError::Git { detail } => {
+                        refusal(DispatchRefusal::BaseUnavailable { detail })
+                    }
+                    other => BuildError::Fault(other.to_string()),
+                },
+            )?;
+            wire.base.object = base;
+            wire.request_digest = wire.digest();
+            validate_built_request(&wire)?;
+        }
+    }
+    wire.request_digest = wire.digest();
     Ok(WorkerRequestBody {
         request_id: request.request_id.clone(),
         format_version: WORKER_REQUEST_V2_FORMAT.into(),

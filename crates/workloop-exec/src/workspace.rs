@@ -1820,6 +1820,38 @@ enum OriginCheck {
     Failed(String),
 }
 
+fn source_origin_configured(dir: &Path) -> Result<bool, ()> {
+    // Status only: the entries may carry raw URL values and are never
+    // echoed or formatted into a diagnostic. Exit 1 is "no
+    // remote.origin.* key"; any other status is a probe failure.
+    match source_local_run(dir, &["config", "--get-regexp", "^remote\\.origin\\."]) {
+        Ok((_, Some(0))) => Ok(true),
+        Ok((_, Some(1))) => Ok(false),
+        _ => Err(()),
+    }
+}
+
+fn source_origin_url_config(dir: &Path) -> Result<Option<String>, ()> {
+    // Exact `remote.origin.url` presence check for the `get-url`
+    // fallback case; the value is only tested for emptiness and never
+    // enters an error or diagnostic.
+    match source_local_run(dir, &["config", "--get", "remote.origin.url"]) {
+        Ok((url, Some(0))) => Ok(Some(url)),
+        Ok((_, Some(1))) => Ok(None),
+        _ => Err(()),
+    }
+}
+
+fn classify_origin_exit2(configured: Result<bool, ()>) -> OriginCheck {
+    match configured {
+        Ok(true) => {
+            OriginCheck::Failed("origin check failed for a configured-but-unusable remote".into())
+        }
+        Ok(false) => OriginCheck::Absent,
+        Err(()) => OriginCheck::Failed("origin configuration probe failed".into()),
+    }
+}
+
 fn source_origin(dir: &Path) -> OriginCheck {
     // `remote get-url` returns the expanded fetch URL after `url.*.insteadOf`
     // rewriting — the same URL `git fetch origin` resolves and may echo on
@@ -1829,15 +1861,33 @@ fn source_origin(dir: &Path) -> OriginCheck {
         Ok((url, Some(0))) => {
             let url = url.trim();
             if url.is_empty() {
-                OriginCheck::Absent
-            } else {
-                OriginCheck::Configured(url.to_string())
+                return OriginCheck::Failed("origin check returned an empty URL".into());
             }
+            // `git remote get-url` falls back to the remote name when the
+            // remote has no configured URL (or its URL is empty); verify
+            // the configured URL before trusting that literal name so a
+            // configured-but-unusable remote never reads as configured.
+            if url == "origin" {
+                return match source_origin_url_config(dir) {
+                    Ok(Some(configured)) if !configured.trim().is_empty() => {
+                        OriginCheck::Configured(url.to_string())
+                    }
+                    Ok(Some(_)) => {
+                        OriginCheck::Failed("origin check returned an empty configured URL".into())
+                    }
+                    Ok(None) => OriginCheck::Failed("configured origin has no URL".into()),
+                    Err(()) => OriginCheck::Failed("origin configuration probe failed".into()),
+                };
+            }
+            OriginCheck::Configured(url.to_string())
         }
-        // `git remote get-url` exits 2 for an unknown remote; any other
-        // exit status or missing status is a probe failure, never "no
-        // remote".
-        Ok((_, Some(2))) => OriginCheck::Absent,
+        // `git remote get-url` exits 2 for an unknown remote, but a
+        // configured remote can also be unusable (for example a broken
+        // remote definition). Check whether remote.origin.* keys exist:
+        // only a truly unconfigured remote is Absent; a configured one
+        // refuses as a failed probe so the required fetch is never
+        // skipped in favor of stale local refs.
+        Ok((_, Some(2))) => classify_origin_exit2(source_origin_configured(dir)),
         Ok((_, Some(_))) => OriginCheck::Failed("origin check exited non-zero".into()),
         Ok((_, None)) => OriginCheck::Failed("origin check terminated by signal".into()),
         Err(PreparationError::Git { detail }) => {
@@ -3484,6 +3534,42 @@ mod tests {
             ),
             _ => panic!("expected configured expanded origin"),
         }
+        // An empty configured URL is a configured-but-unusable remote,
+        // never "no origin remote".
+        test_git(&root, &["config", "remote.origin.url", ""]);
+        assert!(
+            matches!(source_origin(&root), OriginCheck::Failed(_)),
+            "an empty configured origin URL must fail closed"
+        );
+        // A fetch-only remote with no URL is likewise configured but
+        // unusable (get-url falls back to the remote name).
+        test_git(&root, &["config", "--unset", "remote.origin.url"]);
+        test_git(
+            &root,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        assert!(
+            matches!(source_origin(&root), OriginCheck::Failed(_)),
+            "a remote with no configured URL must fail closed"
+        );
+        // Exit 2 is Absent only when no remote.origin.* key exists; a
+        // configured-but-unusable remote refuses as Failed.
+        assert!(matches!(
+            classify_origin_exit2(Ok(false)),
+            OriginCheck::Absent
+        ));
+        assert!(matches!(
+            classify_origin_exit2(Ok(true)),
+            OriginCheck::Failed(_)
+        ));
+        assert!(matches!(
+            classify_origin_exit2(Err(())),
+            OriginCheck::Failed(_)
+        ));
         let config = root.join(".git/config");
         let mut bytes = std::fs::read(&config).unwrap();
         bytes.extend_from_slice(b"\n[bad]\ninvalid config line\n");
