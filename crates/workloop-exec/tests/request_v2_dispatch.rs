@@ -28,9 +28,9 @@ use workloop_core::executor::{
 use workloop_core::identity::*;
 use workloop_core::mergeability::{ConflictEpisode, conflict_payload};
 use workloop_core::observation::{
-    ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState, Completeness,
-    HostActionStatus, IssueState, NormalizedEffectFact, Observation, ObservationFact,
-    ProcessStateFact, RefRelation, WorkerReportEvidence,
+    ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState,
+    CheckConclusion, Completeness, HostActionStatus, IssueState, NormalizedEffectFact, Observation,
+    ObservationFact, ProcessStateFact, RefRelation, WorkerReportEvidence,
 };
 use workloop_core::placement::{BoundEndpoint, PlacementBinding, PlacementTarget};
 use workloop_core::ports::{
@@ -22907,6 +22907,177 @@ fn pre_publication_invalid_conforms_evidence_rechecks_not_pause() {
             .iter()
             .any(|d| d.classification == "invariant_violation"),
         "the unverifiable pending report never pauses as a violation: {decisions:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
+    );
+}
+
+/// Shadow-review verdict `4b516397375a` (#871): completion reached on
+/// an observation path that never runs `maybe_publish`'s CurrentHead
+/// recheck still re-adjudicates the retained report evidence refs, so
+/// evidence invalidated after bind cannot settle the Execution as
+/// Succeeded.
+#[test]
+fn a_later_invalidated_evidence_never_settles_completion() {
+    let dir = tmp_root("ic-871-completion-rejudge-items");
+    let items_path = dir.join("items.json");
+    let mut cfg = stamped_cfg(&["no-todo".into(), "tests-pass".into()]);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_cfg(
+        "ic-871-completion-rejudge",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items-file",
+                items_path.to_str().unwrap(),
+            ],
+        ),
+        true,
+        &cfg,
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    let mut digest = String::new();
+    let rid = run_invariant_check_with_items(&rig, 1, &items_path, |rig, rid| {
+        let wire = preview_wire_request(rig, rid);
+        let TaskBody::InvariantCheck {
+            verification_evidence,
+            ..
+        } = &wire.task
+        else {
+            unreachable!("invariant check request")
+        };
+        let entry = verification_evidence
+            .iter()
+            .find(|e| e.evidence_id == "vr-b")
+            .expect("bound verification evidence");
+        digest = entry.digest.clone();
+        format!(
+            r#"[{{"id":"no-todo","verdict":"conforms"}},{{"id":"tests-pass","verdict":"conforms","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}}]"#
+        )
+    });
+    // Bind the complete positive Assessment to the check before any
+    // evidence changes.
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        if newest_assessment(&rig.store, &rig.work_id).is_some() {
+            break;
+        }
+    }
+    let check_invocation_id = invocation_for(&rig.store, &rid)
+        .expect("check invocation")
+        .id;
+    let (complete, bound, items) =
+        newest_assessment(&rig.store, &rig.work_id).expect("the check binds an Assessment");
+    assert!(
+        complete,
+        "the valid conforms report binds complete: {items:?}"
+    );
+    assert_eq!(bound, Some(check_invocation_id));
+    assert!(
+        items
+            .iter()
+            .all(|(_, verdict)| *verdict == AssessmentVerdict::Positive),
+        "the valid report binds positive items: {items:?}"
+    );
+    let report_facts = report_facts(&rig.store, &rig.execution_id);
+    assert!(
+        report_facts.iter().any(|fact| matches!(
+            fact,
+            ObservationFact::WorkerReport {
+                classification: ReportClassification::Success,
+                ..
+            }
+        )),
+        "the check accepted a success report: {report_facts:?}"
+    );
+    // The stage effects are already satisfied, so without the decision-
+    // time re-adjudication an awaiting observation would settle Succeeded.
+    rig.store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-completion-rejudge".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        observed: rig.head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq,
+                },
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    std::fs::remove_file(
+        rig.state_root
+            .join(format!("bodies/verification-evidence/{digest}")),
+    )
+    .unwrap();
+    park_waiting(&rig.store, &rig.execution_id);
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::Check {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+                check_id: "probe".into(),
+                producer: config().host.actors[0].actor.clone(),
+                conclusion: CheckConclusion::Success,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "invalidated evidence never settles completion: {e:?}"
+    );
+    assert_ne!(
+        e.terminal_code.as_deref(),
+        Some("succeeded"),
+        "the stale success classification never completes the lane"
+    );
+    // The level-triggered sweep takes the bounded recheck instead.
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the invalidated completion evidence re-drives the bounded check: {e:?}"
     );
     assert!(
         rig.store

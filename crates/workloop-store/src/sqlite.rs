@@ -8830,6 +8830,68 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_legacy_store_records_the_parent_default_body_root() {
+        let dir =
+            std::env::temp_dir().join(format!("workloop-store-root-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        let body = b"legacy-retained-body".to_vec();
+        let body_id = workloop_core::store::retained_body_content_id(&body);
+        let path = format!("bodies/{body_id}");
+        {
+            let store = SqliteStore::open(&db, 1).unwrap();
+            // Simulate a store populated before body_root metadata existed.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM store_meta WHERE key='body_root'", [])
+                .unwrap();
+            std::fs::create_dir_all(dir.join("bodies")).unwrap();
+            std::fs::write(dir.join(&path), &body).unwrap();
+            workloop_core::store::BodyCatalog::register_body(
+                &store,
+                &workloop_core::store::NewCatalogBody {
+                    body_id: body_id.clone(),
+                    category: "cas".into(),
+                    path: path.clone(),
+                    bytes: body.len() as u64,
+                    registered_unix_seconds: 1,
+                    eligible_after_unix_seconds: None,
+                    pinned: false,
+                },
+            )
+            .unwrap();
+        }
+        let reopened = SqliteStore::open(&db, 1).unwrap();
+        let root: String = reopened
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM store_meta WHERE key='body_root'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            root,
+            managed_body_root_for(&db).to_string_lossy(),
+            "a legacy store without body_root metadata gains the database parent default"
+        );
+        let resolved = reopened
+            .transact(|tx| tx.read_retained_body("cas", &path))
+            .unwrap();
+        assert_eq!(
+            resolved.as_deref(),
+            Some(body.as_slice()),
+            "pre-existing retained bodies resolve after upgrade"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_relative_db_basename_resolves_to_the_absolute_current_directory() {
         let root = managed_body_root_for(std::path::Path::new("workloop.db"));
         assert!(root.is_absolute(), "{root:?}");
