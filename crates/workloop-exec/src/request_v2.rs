@@ -778,15 +778,18 @@ struct Durable {
 /// ranked by their durable `ordinal`, and each Execution's requests are
 /// read in committed order (`requests_for_execution`) from newest to
 /// oldest. When a Work's only prior Coding invocations are bodyless
-/// legacy v1 rows, the live `ws-<work>` prepare receipt's base (or the
-/// newest acknowledged handoff base) is reused. If neither records a
-/// base and a non-empty `ws-<work>` exists, the Coding request fails
-/// closed as `request.base_unavailable` instead of resolving a possibly
-/// moved target fresh; with no existing workspace content there is no
-/// workspace pin to contradict and the first v2 base resolves fresh. A
-/// v2 body older than a newer bodyless Coding invocation is ambiguous
-/// and faults instead of silently reusing the stale pin or re-resolving
-/// the target.
+/// legacy v1 rows, the live `ws-<work>` prepare receipt's base is reused
+/// when `workspace_root` is available and the receipt exists (regardless
+/// of whether the tree is absent or empty), else the newest acknowledged
+/// handoff base when 40-hex (even when `workspace_root` is unavailable).
+/// If neither records a base and a non-empty `ws-<work>` exists, the
+/// Coding request fails closed as `request.base_unavailable` instead of
+/// resolving a possibly moved target fresh; with no recorded base and no
+/// non-empty workspace content (including an unavailable workspace root)
+/// there is no workspace pin to contradict and the first v2 base resolves
+/// fresh. A v2 body older than a newer bodyless Coding invocation is
+/// ambiguous and faults instead of silently reusing the stale pin or
+/// re-resolving the target.
 fn prior_coding_base(
     tx: &dyn workloop_core::store::TxView,
     work_id: &WorkId,

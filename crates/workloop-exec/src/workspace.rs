@@ -1825,8 +1825,7 @@ fn source_origin(dir: &Path) -> OriginCheck {
     // rewriting — the same URL `git fetch origin` resolves and may echo on
     // failure — so the diagnostic redactor knows the real secret-bearing
     // path/URL, not just an unexpanded alias.
-    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["remote", "get-url", "origin"]);
-    match bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT) {
+    match source_local_run(dir, &["remote", "get-url", "origin"]) {
         Ok((url, Some(0))) => {
             let url = url.trim();
             if url.is_empty() {
