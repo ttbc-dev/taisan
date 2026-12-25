@@ -276,6 +276,11 @@ impl BodyStore {
         eligible_after_unix_seconds: Option<i64>,
     ) -> Result<String, BodyError> {
         let id = content_id(bytes);
+        // Record the managed root even when this call takes the
+        // existing-present early return below: a store populated before
+        // the root was persisted still needs transaction-level readers
+        // to resolve the same body (#871).
+        catalog.record_body_root(&self.root.to_string_lossy())?;
         // The same content may already be catalogued under another
         // logical path — e.g. a materialized input a worker echoes
         // into its own report. That is an alias of the same content
@@ -499,6 +504,7 @@ mod tests {
     struct MemCatalog {
         rows: Mutex<HashMap<String, MemRow>>,
         by_path: Mutex<HashMap<(String, String), String>>,
+        recorded_root: Mutex<Option<String>>,
     }
 
     impl BodyCatalog for MemCatalog {
@@ -571,6 +577,10 @@ mod tests {
             }
             Ok(())
         }
+        fn record_body_root(&self, root: &str) -> Result<(), StoreError> {
+            *self.recorded_root.lock().unwrap() = Some(root.to_string());
+            Ok(())
+        }
     }
 
     fn tmp(tag: &str) -> PathBuf {
@@ -578,6 +588,39 @@ mod tests {
             std::env::temp_dir().join(format!("workloop-bodies-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn retain_records_body_root_when_the_body_is_already_present() {
+        let root = tmp("record-root");
+        let store = BodyStore::new(root.clone());
+        let catalog = MemCatalog::default();
+        let bytes = b"legacy-retained-body".to_vec();
+        let id = content_id(&bytes);
+        let path = format!("bodies/{id}");
+        std::fs::create_dir_all(root.join("bodies")).unwrap();
+        std::fs::write(root.join(&path), &bytes).unwrap();
+        catalog
+            .register_body(&NewCatalogBody {
+                body_id: id.clone(),
+                category: CAS_CATEGORY.into(),
+                path,
+                bytes: bytes.len() as u64,
+                registered_unix_seconds: 0,
+                eligible_after_unix_seconds: None,
+                pinned: false,
+            })
+            .unwrap();
+        assert!(catalog.recorded_root.lock().unwrap().is_none());
+        store
+            .retain(&catalog, CAS_CATEGORY, &bytes, 100, None)
+            .expect("existing-present retain");
+        assert_eq!(
+            catalog.recorded_root.lock().unwrap().as_deref(),
+            Some(root.to_string_lossy().as_ref()),
+            "the existing-present early return still records the managed root"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

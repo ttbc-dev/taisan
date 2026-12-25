@@ -38,10 +38,10 @@ use workloop_core::publication::{
 };
 use workloop_core::signal::{ReviewSignal, SignalDecision, SignalStatus};
 use workloop_core::store::{
-    CommandRecord, Deferral, Effect, HostActionIntent, IntakeCandidate, IntakeCandidateStatus,
-    IntakePinRelease, IntakeRun, IntakeRunState, IntakeSettingsRecord, IntakeSourceOwner,
-    OutboxHold, ReadView, RecoveryIntent, RecoveryIntentState, Store, StoreError, TxView,
-    released_replay_key,
+    BodyCatalog, CommandRecord, Deferral, Effect, HostActionIntent, IntakeCandidate,
+    IntakeCandidateStatus, IntakePinRelease, IntakeRun, IntakeRunState, IntakeSettingsRecord,
+    IntakeSourceOwner, OutboxHold, ReadView, RecoveryIntent, RecoveryIntentState, Store,
+    StoreError, TxView, released_replay_key,
 };
 use workloop_core::worker::WorkerRequestExport;
 
@@ -513,7 +513,23 @@ pub enum StoreProbe {
 impl SqliteStore {
     pub fn open(path: &std::path::Path, capacity: u32) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(internal)?;
-        Self::init(conn, capacity, BUSY_TIMEOUT)
+        let store = Self::init(conn, capacity, BUSY_TIMEOUT)?;
+        Self::record_managed_root(&store, path)?;
+        Ok(store)
+    }
+
+    /// Record the managed bodies root beside an on-disk store file so
+    /// transaction-level readers resolve retained bodies even for a
+    /// store populated before that metadata existed (#871).
+    fn record_managed_root(store: &Self, db_path: &std::path::Path) -> Result<(), StoreError> {
+        let Some(parent) = db_path.parent() else {
+            return Ok(());
+        };
+        if parent.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let root = std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf());
+        store.record_body_root(&root.to_string_lossy())
     }
 
     /// Open with an explicit writer-lock wait budget. Mutating operator
@@ -533,7 +549,9 @@ impl SqliteStore {
         busy_timeout: Duration,
     ) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(internal)?;
-        Self::init(conn, capacity, busy_timeout)
+        let store = Self::init(conn, capacity, busy_timeout)?;
+        Self::record_managed_root(&store, path)?;
+        Ok(store)
     }
 
     /// In-memory store for contract tests.
