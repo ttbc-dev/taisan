@@ -2052,8 +2052,17 @@ fn the_attention_detector_lists_unretired_superseded_versions() {
     // outstanding retirement.
     store
         .transact(|tx| {
+            let seq = tx.alloc_seq()?;
             let mut e = tx.execution(&eid)?.unwrap();
             e.state = ExecutionState::Succeeded;
+            e.terminal_code = Some("succeeded".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Succeeded,
+                code: Some("succeeded".into()),
+                detail: None,
+                evidence_refs: vec![],
+                recorded_seq: seq,
+            });
             tx.apply(&Effect::UpdateExecution {
                 execution: e,
                 expected_state: ExecutionState::Queued,

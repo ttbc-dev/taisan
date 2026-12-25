@@ -7,10 +7,12 @@
 //!
 //! Pinned here:
 //!
-//! - a decided Work (`Succeeded`/`Cancelled`) owes no re-arm decision —
-//!   its recorded `review_arm_dropped` versions leave the actionable
-//!   enumeration as `work_terminal` supersessions, while a `Failed`
-//!   Execution's stay actionable;
+//! - a decided Work (`Succeeded`/`Cancelled`) owes no re-arm decision for
+//!   arm drops recorded at or before its terminal transition — those
+//!   versions leave the actionable enumeration as `work_terminal`
+//!   supersessions, while a fresh drop recorded after the terminal
+//!   outcome surfaces as a new obligation and a `Failed` Execution's
+//!   stay actionable;
 //! - per-(Execution, drop-reason) fan-out aggregates to one open item —
 //!   the newest decision anchors the version so a fresh drop resurfaces
 //!   it instead of multiplying it;
@@ -25,6 +27,7 @@ use workloop_core::arm::*;
 use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
+use workloop_core::observation::Outcome;
 use workloop_core::projection::*;
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command};
@@ -173,7 +176,28 @@ fn set_state(
 ) {
     store
         .transact(|tx| {
+            let terminal_seq = if to.is_terminal() {
+                Some(tx.alloc_seq()?)
+            } else {
+                None
+            };
             let mut e = tx.execution(execution)?.unwrap();
+            if let Some(seq) = terminal_seq {
+                let code = match to {
+                    ExecutionState::Succeeded => "succeeded",
+                    ExecutionState::Cancelled => "cancelled",
+                    ExecutionState::Failed => "failed",
+                    _ => "terminal",
+                };
+                e.terminal_code = Some(code.into());
+                e.outcome = Some(Outcome {
+                    state: to.clone(),
+                    code: Some(code.into()),
+                    detail: None,
+                    evidence_refs: vec![],
+                    recorded_seq: seq,
+                });
+            }
             e.state = to;
             tx.apply(&Effect::UpdateExecution {
                 execution: e,
@@ -350,6 +374,42 @@ fn a_terminal_works_arm_drops_leave_the_actionable_set() {
             .all(|v| v.reason != "review_arm_dropped"),
         "retirement is durable"
     );
+}
+
+/// Shadow review of #806: terminal-Work supersession is bounded by the
+/// terminal outcome's commit sequence. A fresh `review_arm_dropped`
+/// decision recorded after the Work already succeeded or was cancelled
+/// is a new obligation — it must surface in Attention and never be
+/// classified `work_terminal` or auto-retired by the reconciler.
+#[test]
+fn a_fresh_arm_drop_after_a_terminal_work_surfaces() {
+    for terminal in [ExecutionState::Succeeded, ExecutionState::Cancelled] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work, eid) = submit(&store, &format!("t-fresh-{terminal:?}"));
+        set_state(&store, &eid, ExecutionState::Queued, terminal.clone());
+        // The fresh drop is recorded after the terminal outcome's
+        // committed sequence.
+        drop_decision(&store, "fresh-after-terminal", &work, &eid, "arm_bound");
+
+        let views = open_attention(&store);
+        assert!(
+            views.iter().any(|v| v.reason == "review_arm_dropped"),
+            "{terminal:?}: a fresh post-terminal arm drop must surface: {views:?}"
+        );
+        let scan = scan(&store);
+        assert!(
+            scan.superseded.iter().all(|s| s.scope != work),
+            "{terminal:?}: terminal state must not auto-supersede a fresh drop: {:?}",
+            scan.superseded
+        );
+        assert!(
+            store
+                .transact(|tx| tx.attention_acks(&work))
+                .unwrap()
+                .is_empty(),
+            "{terminal:?}: nothing durable was auto-acknowledged"
+        );
+    }
 }
 
 /// Fail-closed: a `Failed` Execution's arm drops stay actionable — the

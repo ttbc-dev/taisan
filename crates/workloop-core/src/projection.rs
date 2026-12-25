@@ -411,6 +411,13 @@ pub(crate) struct DerivedAttention {
     /// owed — a newer arm for the same change, or a landed binding for
     /// a `binding_unresolvable` drop. `None` keeps the item open.
     bound_supersession: Option<AttentionSupersession>,
+    /// For a bound `review_arm_dropped` group, whether every decision
+    /// in the group was recorded at or before the current terminal
+    /// outcome's commit. A decision recorded after a `Succeeded`/
+    /// `Cancelled` transition is a fresh obligation that terminal
+    /// state cannot supersede; without a recorded terminal boundary
+    /// the proof fails closed (`false`).
+    work_terminal_proof: bool,
 }
 
 impl DerivedAttention {
@@ -737,8 +744,13 @@ fn derive_attention(
 /// attention reconciler owes a durable retirement — acked versions are
 /// excluded from the retire set since they already left the surface.
 /// A decided Work — `Succeeded` completed or `Cancelled`
-/// operator-stopped — owes no re-arm decision, so its recorded arm
-/// drops are stale by construction. `review_arm_dropped` is the only
+/// operator-stopped — owes no re-arm decision for arm drops recorded
+/// at or before the terminal transition (the terminal outcome's
+/// `recorded_seq` is the durable boundary), so those are
+/// `work_terminal` supersessions. A fresh `review_arm_dropped`
+/// decision recorded after the Work already decided is a new
+/// obligation terminal state cannot erase and stays open unless the
+/// change's own proof supersedes it. `review_arm_dropped` is the only
 /// reason that derives under a terminal Execution at all; every other
 /// reason is state-gated. A live or `Failed` Execution's bound arm
 /// drop still supersedes on the change's own durable proof — a newer
@@ -763,7 +775,7 @@ fn partition_attention(
         if entry.is_acknowledged(&acked) {
             continue;
         }
-        if work_decided && entry.view.reason == "review_arm_dropped" {
+        if work_decided && entry.view.reason == "review_arm_dropped" && entry.work_terminal_proof {
             retired.push(SupersededAttention {
                 scope: work_id.clone(),
                 attention_id: entry.view.attention_id,
@@ -819,6 +831,7 @@ fn attention_views(
         execution.enqueued_seq,
         execution_evidence + work_evidence
     );
+    let terminal_seq = execution.outcome.as_ref().map(|o| o.recorded_seq);
     let mut out: Vec<(AttentionView, Vec<String>)> = Vec::new();
     let outcome_evidence: Vec<String> = execution
         .outcome
@@ -1077,6 +1090,8 @@ fn attention_views(
     }
     let mut arm_drop_supersessions: std::collections::BTreeMap<String, AttentionSupersession> =
         std::collections::BTreeMap::new();
+    let mut arm_drop_terminal_proofs: std::collections::BTreeMap<String, bool> =
+        std::collections::BTreeMap::new();
     for ((execution_id, reason), decisions) in arm_drops {
         let supersession = bound_arm_drop_supersession(
             tx,
@@ -1085,6 +1100,8 @@ fn attention_views(
             &reason,
             decisions.len(),
         )?;
+        let work_terminal_proof = terminal_seq
+            .is_some_and(|terminal_seq| decisions.iter().all(|d| d.seq <= terminal_seq));
         let newest = decisions
             .iter()
             .max_by_key(|d| d.seq)
@@ -1121,8 +1138,9 @@ fn attention_views(
             legacy_ack_ids,
         );
         if let Some(supersession) = supersession {
-            arm_drop_supersessions.insert(attention_id, supersession);
+            arm_drop_supersessions.insert(attention_id.clone(), supersession);
         }
+        arm_drop_terminal_proofs.insert(attention_id, work_terminal_proof);
     }
     // No-progress: durable usage says nothing material happened inside the
     // policy window. Attention only — never proof of termination. A
@@ -1169,10 +1187,14 @@ fn attention_views(
         .into_iter()
         .map(|(view, legacy_ack_ids)| {
             let bound_supersession = arm_drop_supersessions.remove(&view.attention_id);
+            let work_terminal_proof = arm_drop_terminal_proofs
+                .remove(&view.attention_id)
+                .unwrap_or(false);
             DerivedAttention {
                 view,
                 legacy_ack_ids,
                 bound_supersession,
+                work_terminal_proof,
             }
         })
         .collect())

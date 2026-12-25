@@ -2237,7 +2237,7 @@ mod tests {
     use workloop_core::identity::*;
     use workloop_core::observation::{
         ArtifactFact, BranchState, CheckConclusion, Completeness, HostActionStatus, IssueState,
-        NormalizedEffectFact, Observation, ObservationFact, ProcessStateFact,
+        NormalizedEffectFact, Observation, ObservationFact, Outcome, ProcessStateFact,
     };
     use workloop_core::store::{Effect, HostAction, HostActionIntent};
     use workloop_core::work::handle_command;
@@ -3684,8 +3684,17 @@ mod tests {
             .unwrap();
         store
             .transact(|tx| {
+                let seq = tx.alloc_seq()?;
                 let mut e = tx.execution(&eid)?.unwrap();
                 e.state = ExecutionState::Succeeded;
+                e.terminal_code = Some("succeeded".into());
+                e.outcome = Some(Outcome {
+                    state: ExecutionState::Succeeded,
+                    code: Some("succeeded".into()),
+                    detail: None,
+                    evidence_refs: vec![],
+                    recorded_seq: seq,
+                });
                 tx.apply(&Effect::UpdateExecution {
                     execution: e,
                     expected_state: ExecutionState::Queued,
@@ -3733,6 +3742,117 @@ mod tests {
         assert!(value.views.is_empty() && value.superseded.is_empty());
     }
 
+    /// Shadow review of #806: a fresh `review_arm_dropped` recorded
+    /// after the Work already succeeded is a new obligation. The
+    /// attention pass must surface it and retire nothing (retired=0/0),
+    /// never auto-ack it as `work_terminal`.
+    #[test]
+    fn a_fresh_arm_drop_after_a_terminal_work_surfaces_and_is_not_retired() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let (work, eid) = submit(&store, "k-fresh-after-terminal");
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                let mut e = tx.execution(&eid)?.unwrap();
+                e.state = ExecutionState::Succeeded;
+                e.terminal_code = Some("succeeded".into());
+                e.outcome = Some(Outcome {
+                    state: ExecutionState::Succeeded,
+                    code: Some("succeeded".into()),
+                    detail: None,
+                    evidence_refs: vec![],
+                    recorded_seq: seq,
+                });
+                tx.apply(&Effect::UpdateExecution {
+                    execution: e,
+                    expected_state: ExecutionState::Queued,
+                })
+            })
+            .unwrap();
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: "rd-fresh-after-terminal".into(),
+                        work_id: work.clone(),
+                        execution_id: Some(eid.clone()),
+                        classification: "review_arm_dropped:arm_bound".into(),
+                        signature: None,
+                        prerequisites: vec![],
+                        detail: "review arm a-1 dropped: arm_bound".into(),
+                        usage_after: serde_json::to_value(WorkUsage::new(&work))
+                            .unwrap_or_default(),
+                        seq,
+                    },
+                })
+            })
+            .unwrap();
+
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let state_root = pass_state_root();
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &config(),
+                settings: &settings,
+                supervisor: None,
+                host: &mut host,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            None,
+            &mut || NOW,
+            &|| false,
+        );
+        let attention = &report.phases[8];
+        assert_eq!(
+            attention.reason.as_deref(),
+            Some("works_scanned=1/1 deferred=0 retired=0/0"),
+            "a fresh post-terminal drop is not retired: {attention:?}"
+        );
+        let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
+        assert!(
+            acks.is_empty(),
+            "the reconciler must not auto-ack a fresh drop: {acks:?}"
+        );
+        let views = store
+            .transact(|tx| projection::attention(tx, Some(&work), NOW))
+            .unwrap();
+        let projection::QueryResult::Found { value, .. } = views else {
+            panic!("attention resolves")
+        };
+        assert!(
+            value.iter().any(|v| v.reason == "review_arm_dropped"),
+            "the fresh drop surfaces in the actionable Attention: {value:?}"
+        );
+        let scan = store
+            .transact(|tx| {
+                projection::attention_bounded(tx, None, NOW, usize::MAX, 0, &mut || NOW, None)
+            })
+            .unwrap();
+        let projection::QueryResult::Found { value, .. } = scan else {
+            panic!("the scan resolves")
+        };
+        assert!(
+            value.superseded.iter().all(|s| s.scope != work),
+            "the fresh drop is not in the reconciler's superseded set: {:?}",
+            value.superseded
+        );
+    }
+
     /// Shadow review of #806: the attention phase reads and then writes
     /// `attention_acks`; a concurrent CLI writer committing between
     /// those steps must not fail the phase with a stale WAL snapshot
@@ -3765,8 +3885,17 @@ mod tests {
             .unwrap();
         store
             .transact(|tx| {
+                let seq = tx.alloc_seq()?;
                 let mut e = tx.execution(&eid)?.unwrap();
                 e.state = ExecutionState::Succeeded;
+                e.terminal_code = Some("succeeded".into());
+                e.outcome = Some(Outcome {
+                    state: ExecutionState::Succeeded,
+                    code: Some("succeeded".into()),
+                    detail: None,
+                    evidence_refs: vec![],
+                    recorded_seq: seq,
+                });
                 tx.apply(&Effect::UpdateExecution {
                     execution: e,
                     expected_state: ExecutionState::Queued,
