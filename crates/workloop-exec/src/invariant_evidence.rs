@@ -24,7 +24,12 @@
 //! pair against the request's artifact binding and checks the durable
 //! handoff/adopted row that owns the exact work, produced revision,
 //! and manifest digest. The three body/row types resolve their actual
-//! bytes and recompute each digest directly.
+//! bytes and recompute each digest directly. The `verification_result:`
+//! / legacy `verification:` form authenticates a full recorded
+//! `VerificationResult` row (its digest covers `environment_digest`,
+//! `recorded_seq`, and full output) and is accepted for durable
+//! coordinator-authored references; staged InvariantCheck inputs expose
+//! only `verification_evidence:` bodies, which Workers cite directly.
 
 use std::collections::BTreeMap;
 

@@ -21351,9 +21351,12 @@ fn a_wrong_revision_evidence_record_does_not_substantiate_a_violation() {
     assert_unsubstantiated_recheck(&rig);
 }
 
-/// A cited `verification_result` resolves its canonical bytes and
-/// recomputed digest on the reviewed artifact revision: the genuine
-/// violation still binds Negative and pauses the lane.
+/// A coordinator-authored cited `verification_result` (the full durable
+/// row whose digest covers environment digest, recorded_seq, and full
+/// output — Workers cite staged `verification_evidence:` instead)
+/// resolves its canonical bytes and recomputed digest on the reviewed
+/// artifact revision: the genuine violation still binds Negative and
+/// pauses the lane.
 #[test]
 fn a_bound_verification_result_substantiates_a_genuine_violation() {
     let dir = tmp_root("ic-871-result-items");
