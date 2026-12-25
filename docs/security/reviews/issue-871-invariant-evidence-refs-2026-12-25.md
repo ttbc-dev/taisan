@@ -109,11 +109,11 @@ be trusted once evidence changes.
   (`crates/workloop-core/src/work.rs:11697-11740`). Bound-marker rows
   are ignored by the unjudged-evidence scan
   (`crates/workloop-core/src/work.rs:13373-13384`), completion evidence
-  (`:14752-14762`), and mechanical proof (`:10270-10290`), so placeholders
+  (`:14752-14762`), and mechanical proof (`:10299-10314`), so placeholders
   can never substantiate a verdict.
 - **Bind-time and collection-time parity.** Both paths invalidate the
   report to `report.unverifiable` on invalid `conforms` references
-  (`crates/workloop-exec/src/assessment_v2.rs:705-712`, `:926-933`),
+  (`crates/workloop-exec/src/assessment_v2.rs:655-661`, `:926-933`),
   so no invalid id leaks as honest unproven evidence into `Assessment`.
 - **No credential, mount, environment, frame, or containment change.**
   The diff adds no process spawn, env passthrough, mount plan, budget
@@ -181,7 +181,7 @@ be trusted once evidence changes.
   evidence settle a Succeeded outcome. **Resolved in-change** —
   `assess_completion` re-adjudicates the retained report refs and refuses
   completion on unverifiable or unsubstantiated claims
-  (`crates/workloop-core/src/work.rs:14323-14340`).
+  (`crates/workloop-core/src/work.rs:14347-14360`).
 - **Shadow-review verdict `3afdc4779da7`** — stale accepted-head
   standing violations were resurrected by a bound `Assessment` when a
   `violates` claim became unsubstantiated; §6.1 overstated the
@@ -200,6 +200,11 @@ be trusted once evidence changes.
   coordinator-authored rows whose full row is on record, and Workers
   cite `verification_evidence:<evidence_id>`; the regression-test
   comment names the coordinator-authored row form.
+- **Shadow-review verdict `9b53497ebb02`** — several review-record
+  citations pointed at shifted lines. **Resolved in-change** — the
+  mechanical-proof guards cite `work.rs:10299-10314`, collection-time
+  invalidation cites `assessment_v2.rs:655-661` and bind-time `:926-933`,
+  and the completion gate cites `work.rs:14347-14360`.
 - **Residual risk**: a same-UID writer that can rewrite the state root
   or `store_meta` is outside the v0.3 trust boundary (`AGENTS.md`
   Out of scope); retained-body checks detect accidental corruption and
