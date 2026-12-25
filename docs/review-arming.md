@@ -380,11 +380,14 @@ retry/defer policy.
   bounded re-arm), `declined` (the newest arm for the head dropped
   `automatic_time_exhausted` and the bound Work's automatic-time
   ceiling is still spent — or dropped `arm_bound` and the change's
-  armed count still meets the D7 bound; the re-arm outcome is already
+  armed count still meets the D7 bound, or dropped
+  `binding_unresolvable` while no durable binding resolves and the
+  change is still lane-plausible; the re-arm outcome is already
   decided, so the scan records the decline instead of emitting — #694,
-  #815). The exhausted condition is re-evaluated each scan, so a
-  raised budget or bound un-declines the head. The class + decision is
-  recorded as per-head coverage evidence each scan.
+  #815, #872). The exhausted condition is re-evaluated each scan, so a
+  raised budget or bound, or a later binding write, un-declines the
+  head. The class + decision is recorded as per-head coverage evidence
+  each scan.
 - **Dedup across scans**: exactly one arm per uncovered `(change,
   head)` — the ledger's per-head rule makes the second scan a no-op.
 - **Read-only toward the host**: writes nothing to the PR or the

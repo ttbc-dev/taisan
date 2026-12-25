@@ -815,6 +815,58 @@ fn an_exhausted_arm_bound_declines_the_unchanged_head() {
     );
 }
 
+/// A `dropped{binding_unresolvable}` arm whose change still has no
+/// resolvable binding is a decided verdict for the head — the same
+/// decline the spent-ceiling (#694) and exhausted-bound (#815) drops
+/// earn. Without it every scan re-observes the unchanged head,
+/// classifies it `failed`, and emits a fresh arm the gate can only
+/// defer and drop again (#872: 261 dropped arms for one foreign PR).
+/// A later binding write un-declines the head and re-arms it.
+#[test]
+fn a_binding_unresolvable_drop_declines_the_unchanged_head() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let cr = change("cr-1", 1);
+    let (work, _execution) = submit_work(&store, "k-binding-decline");
+    let mut dropped = arm_row("arm-foreign", &cr, &rev("h-1"), ArmState::Dropped);
+    dropped.closed_reason = Some("binding_unresolvable".into());
+    dropped.hold_reason = Some(ArmHold::BindingUnresolvable);
+    insert_arm(&store, dropped);
+
+    // Every scan over the unchanged, unresolvable head records the
+    // decline — no emit, no new arm row.
+    for _ in 0..2 {
+        let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+        assert_eq!(report.armed, 0, "a declined head emits nothing");
+        let row = coverage_of(&store, &repository)
+            .into_iter()
+            .find(|r| r.change == cr)
+            .expect("the coverage row recorded");
+        assert_eq!(row.class, CoverageClass::Declined);
+        assert!(
+            row.decision.starts_with("declined:"),
+            "the decline names its arm evidence: {row:?}"
+        );
+        assert_eq!(arms_of(&store, &cr).len(), 1, "no re-arm row minted");
+    }
+
+    // A binding write makes the change resolvable again: the next
+    // scan un-declines the head and emits a legitimate arm.
+    bind_change(&store, &work, &cr);
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+    assert_eq!(report.armed, 1, "a resolvable binding re-arms the head");
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == cr)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Failed);
+    assert_eq!(
+        arms_of(&store, &cr).len(),
+        2,
+        "the re-arm minted a fresh arm"
+    );
+}
+
 /// A `deferred` open arm retargeted by a newer head keeps its hold and
 /// revisit bookkeeping — only the target moves.
 #[test]

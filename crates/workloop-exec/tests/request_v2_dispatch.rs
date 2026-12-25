@@ -13928,6 +13928,58 @@ fn a_clean_code_review_seals_a_zero_finding_round() {
     );
 }
 
+/// A finished Review report whose binding is pending still binds when
+/// the pass deadline has already elapsed (#872): the tick deadline cut
+/// e-2250's supervision passes before their end-of-pass bind, leaving
+/// six done review invocations with zero rounds and zero publications.
+/// Binding is bounded by nonterminal Executions' done assessment
+/// Invocations and runs before the deadline-gated loops.
+#[test]
+fn a_review_report_binds_before_a_past_deadline_cuts_the_pass() {
+    let rig = assess_rig("review-deadline-bind", v2_argv("clean-exit", &[]), true);
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+
+    // The accepted head moves before the report is collected, so the
+    // retained report has nothing to bind yet.
+    let moved = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &moved, "main");
+    drive_to_done(&rig.sup, &rig.store, &rid);
+    assert!(
+        review_facts(&rig.store, &rig.work_id).is_empty(),
+        "a moved head binds no review yet"
+    );
+    assert!(sealed_rounds(&rig.store, &rig.work_id).is_empty());
+
+    // The target is accepted again while the done report still awaits
+    // binding. A pass whose deadline is already spent reports the cut
+    // but still binds the pending evidence before any gated loop runs.
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &rig.head, "main");
+    let cut = rig
+        .sup
+        .run_once_scoped(&rig.store, NOW, None, &mut || NOW, Some(NOW))
+        .unwrap();
+    assert!(cut, "the pass reports the deadline stopped it");
+    assert_eq!(
+        review_facts(&rig.store, &rig.work_id),
+        vec![(Completeness::Complete, 0)],
+        "the pending review binds despite the deadline cut"
+    );
+    assert_eq!(
+        sealed_rounds(&rig.store, &rig.work_id).len(),
+        1,
+        "the bound complete review seals its round"
+    );
+}
+
 /// A Negative review report that names no findings — `checks_failed`
 /// or `invariant_violated` — records partial evidence under its own
 /// reason code and never seals a clean round, so a report that

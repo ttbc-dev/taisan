@@ -2249,6 +2249,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
     ) -> Result<bool, ExecError> {
+        // Bind assessment evidence collected by an earlier pass before
+        // any deadline-gated loop runs: the pass that collected a review
+        // report can be cut before its end-of-pass bind, and once the
+        // Execution settles the evidence would otherwise never seal its
+        // round (#872). Binding is bounded by the nonterminal
+        // Executions' done assessment Invocations and is not deferrable
+        // by this pass's deadline.
+        self.bind_v2_assessments_scoped(store, scope, clock, None)?;
         self.consume_requests_scoped(store, now_unix_seconds, scope, clock, deadline)?;
         if deadline_reached(clock, deadline) {
             return Ok(true);
