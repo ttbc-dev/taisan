@@ -2255,40 +2255,49 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // Execution settles the evidence would otherwise never seal its
         // round (#872). Binding is bounded by the nonterminal
         // Executions' done assessment Invocations and is not deferrable
-        // by this pass's deadline.
-        self.bind_v2_assessments_scoped(store, scope, clock, None)?;
-        self.consume_requests_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.poll_invocations_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.collect_deferred_reports_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.drive_stops_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.drive_remote_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.drive_handoffs_scoped(store, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.bind_v2_assessments_scoped(store, scope, clock, deadline)?;
-        if deadline_reached(clock, deadline) {
-            return Ok(true);
-        }
-        self.run_recovery_scoped(store, now_unix_seconds, scope, clock, deadline)?;
-        self.sweep_isolation_scratch(store)?;
-        self.sweep_invocation_io(store)?;
-        Ok(deadline_reached(clock, deadline))
+        // by this pass's deadline. Capture the outcome instead of
+        // propagating it here: a corrupt or unreadable assessment report
+        // must never abort the pass before the protective supervision
+        // loops below run; the error is returned after the pass.
+        let early_bind = self.bind_v2_assessments_scoped(store, scope, clock, None);
+        let pass = (|| -> Result<(bool, Result<(), ExecError>), ExecError> {
+            self.consume_requests_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.poll_invocations_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.collect_deferred_reports_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.drive_stops_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.drive_remote_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            self.drive_handoffs_scoped(store, scope, clock, deadline)?;
+            if deadline_reached(clock, deadline) {
+                return Ok((true, Ok(())));
+            }
+            let late_bind = self.bind_v2_assessments_scoped(store, scope, clock, deadline);
+            if deadline_reached(clock, deadline) {
+                return Ok((true, late_bind));
+            }
+            self.run_recovery_scoped(store, now_unix_seconds, scope, clock, deadline)?;
+            self.sweep_isolation_scratch(store)?;
+            self.sweep_invocation_io(store)?;
+            Ok((deadline_reached(clock, deadline), late_bind))
+        })();
+        let (cut, late_bind) = pass?;
+        early_bind?;
+        late_bind?;
+        Ok(cut)
     }
 
     /// Bound `.isolation`: scratch trees are released with their

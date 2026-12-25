@@ -46,12 +46,14 @@ pub enum CoverageClass {
     /// `automatic_time_exhausted` and the bound Work's automatic-time
     /// ceiling is still spent — or dropped `arm_bound` while the
     /// change's armed count still meets the D7 bound, or dropped
-    /// `binding_unresolvable` while the binding is still unresolvable
-    /// — the re-arm outcome is already decided (a fresh arm could only
-    /// drop the same way), so the scan records the decline instead of
-    /// emitting. The exhausted condition is re-evaluated each scan,
-    /// so a raised budget or bound, or a binding write, un-declines
-    /// the head (#694, #815, #872).
+    /// `binding_unresolvable` while no binding resolves to a live Work
+    /// and bound Execution (unresolved, lane-plausible, missing Work, or
+    /// Work without an Execution) — the re-arm outcome is already
+    /// decided (a fresh arm could only drop the same way), so the scan
+    /// records the decline instead of emitting. The exhausted condition
+    /// is re-evaluated each scan, so a raised budget or bound, or a
+    /// binding/Work/Execution write, un-declines the head (#694, #815,
+    /// #872).
     Declined,
 }
 
@@ -84,8 +86,8 @@ pub struct ReviewCoverage {
     /// validation refused it before any write), `declined:<id>` (the
     /// newest arm for the head dropped `automatic_time_exhausted` and
     /// the ceiling is still spent, dropped `arm_bound` and the D7
-    /// bound is still met, or dropped `binding_unresolvable` and the
-    /// binding is still unresolvable — no emit).
+    /// bound is still met, or dropped `binding_unresolvable` and no
+    /// binding resolves to a live Work and bound Execution — no emit).
     pub decision: String,
     /// The Work the change attributes to, when resolvable — evidence
     /// for the arm's downstream binding, not a gate.
@@ -251,13 +253,13 @@ pub fn classify_coverage(
     // A `dropped{automatic_time_exhausted}` arm whose bound Work's
     // ceiling is still spent, a `dropped{arm_bound}` arm while the
     // change's armed count still meets the D7 bound, or a
-    // `dropped{binding_unresolvable}` arm while the binding is still
-    // unresolvable, is a decided verdict for this head: re-arming
-    // mints a copy that can only drop the same way — an unbounded
-    // ledger of arm rows and recovery decisions for one exhausted
-    // obligation (#694, #815, #872). The exhausted condition is
-    // re-evaluated each scan, so a raised budget or bound, or a
-    // binding write, un-declines the head.
+    // `dropped{binding_unresolvable}` arm while no binding resolves to
+    // a live Work and bound Execution, is a decided verdict for this
+    // head: re-arming mints a copy that can only drop the same way —
+    // an unbounded ledger of arm rows and recovery decisions for one
+    // exhausted obligation (#694, #815, #872). The exhausted condition
+    // is re-evaluated each scan, so a raised budget or bound, or a
+    // binding/Work/Execution write, un-declines the head.
     if let Some(arm) = latest
         && arm.state == ArmState::Dropped
     {
