@@ -14134,6 +14134,265 @@ fn a_clean_code_review_seals_a_zero_finding_round() {
     );
 }
 
+/// A finished Review report whose binding is pending still binds when
+/// the pass deadline has already elapsed (#872): the tick deadline cut
+/// e-2250's supervision passes before their end-of-pass bind, leaving
+/// six done review invocations with zero rounds and zero publications.
+/// Binding is bounded by nonterminal Executions' done assessment
+/// Invocations and runs before the deadline-gated loops.
+#[test]
+fn a_review_report_binds_before_a_past_deadline_cuts_the_pass() {
+    let rig = assess_rig("review-deadline-bind", v2_argv("clean-exit", &[]), true);
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+
+    // The accepted head moves before the report is collected, so the
+    // retained report has nothing to bind yet.
+    let moved = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &moved, "main");
+    drive_to_done(&rig.sup, &rig.store, &rid);
+    assert!(
+        review_facts(&rig.store, &rig.work_id).is_empty(),
+        "a moved head binds no review yet"
+    );
+    assert!(sealed_rounds(&rig.store, &rig.work_id).is_empty());
+
+    // The target is accepted again while the done report still awaits
+    // binding. A pass whose deadline is already spent reports the cut
+    // but still binds the pending evidence before any gated loop runs.
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &rig.head, "main");
+    let cut = rig
+        .sup
+        .run_once_scoped(&rig.store, NOW, None, &mut || NOW, Some(NOW))
+        .unwrap();
+    assert!(cut, "the pass reports the deadline stopped it");
+    assert_eq!(
+        review_facts(&rig.store, &rig.work_id),
+        vec![(Completeness::Complete, 0)],
+        "the pending review binds despite the deadline cut"
+    );
+    assert_eq!(
+        sealed_rounds(&rig.store, &rig.work_id).len(),
+        1,
+        "the bound complete review seals its round"
+    );
+}
+
+/// A corrupt retained assessment report makes assessment binding fail,
+/// but that fault must not abort the supervisor pass before the
+/// protective supervision loops run (#872): a writerless stopping
+/// Execution still settles to its terminal outcome, and the bind error
+/// is reported after the pass.
+#[test]
+fn an_assessment_bind_fault_never_skips_protective_supervision() {
+    let rig = assess_rig("review-bind-fault", v2_argv("clean-exit", &[]), true);
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let moved = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &moved, "main");
+    drive_to_done(&rig.sup, &rig.store, &rid);
+
+    let body_id = report_facts(&rig.store, &rig.execution_id)
+        .into_iter()
+        .find_map(|fact| match fact {
+            ObservationFact::WorkerReport {
+                request_id,
+                report: Some(report),
+                ..
+            } if request_id == rid => Some(report.body_id),
+            _ => None,
+        })
+        .expect("the done review report is retained");
+    let body_path = rig.state_root.join("bodies").join(&body_id);
+    assert!(
+        body_path.is_file(),
+        "the CAS body exists before corruption: {}",
+        body_path.display()
+    );
+    std::fs::write(&body_path, b"{corrupt").unwrap();
+
+    // A second Work's writerless stopping Execution is protective work
+    // drive_stops must settle in the same pass.
+    let decision = handle_command(
+        &rig.store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "k-bind-fault-stop".into(),
+            body: CommandBody::Submit {
+                intent: "stop".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let stop_eid = match decision {
+        CommandDecision::Accepted {
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } => execution_id,
+        other => panic!("submit must succeed: {other:?}"),
+    };
+    let parked = execution(&rig.store, &stop_eid);
+    let from = parked.state.clone();
+    let mut parked = parked;
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution: parked,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let error = rig
+        .sup
+        .run_once_scoped(&rig.store, NOW, None, &mut || NOW, None)
+        .expect_err("the bind fault is still reported");
+    assert!(
+        error.to_string().contains("resolve worker report body"),
+        "the assessment-bind fault is surfaced: {error}"
+    );
+    let stopped = execution(&rig.store, &stop_eid);
+    assert_eq!(
+        stopped.state,
+        ExecutionState::Failed,
+        "protective stop supervision still ran despite the bind fault"
+    );
+    assert_eq!(
+        stopped.terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+}
+
+/// An assessment-bind fault that appears only before the end-of-pass
+/// bind (early bind still sees the valid report) must still not abort
+/// the pass before recovery supervision runs (#872). The clock hook
+/// corrupts the retained report after the early bind, so only the late
+/// bind faults; the waiting ArtifactRecovery Execution still charges
+/// its bounded attempt and the bind error is returned after the pass.
+#[test]
+fn a_late_assessment_bind_fault_never_skips_recovery_supervision() {
+    let rig = assess_rig("review-late-bind-fault", v2_argv("clean-exit", &[]), true);
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let moved = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &moved, "main");
+    drive_to_done(&rig.sup, &rig.store, &rid);
+
+    let body_id = report_facts(&rig.store, &rig.execution_id)
+        .into_iter()
+        .find_map(|fact| match fact {
+            ObservationFact::WorkerReport {
+                request_id,
+                report: Some(report),
+                ..
+            } if request_id == rid => Some(report.body_id),
+            _ => None,
+        })
+        .expect("the done review report is retained");
+    let body_path = rig.state_root.join("bodies").join(&body_id);
+    assert!(body_path.is_file(), "the CAS body exists before corruption");
+
+    // A second Work's Execution waiting on bounded artifact recovery is
+    // recovery work run_recovery_scoped must service in the same pass.
+    let decision = handle_command(
+        &rig.store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "k-late-bind-fault-recovery".into(),
+            body: CommandBody::Submit {
+                intent: "recover".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let recovery_eid = match decision {
+        CommandDecision::Accepted {
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } => execution_id,
+        other => panic!("submit must succeed: {other:?}"),
+    };
+    let parked = execution(&rig.store, &recovery_eid);
+    let from = parked.state.clone();
+    let mut parked = parked;
+    parked.state = ExecutionState::Waiting;
+    parked.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution: parked,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    // The clock is first consulted after the early bind has passed over
+    // the still-valid report, so the corruption lands before the
+    // end-of-pass bind only.
+    let mut corrupt_once = Some(body_path);
+    let mut clock = || {
+        if let Some(path) = corrupt_once.take() {
+            std::fs::write(&path, b"{corrupt").unwrap();
+        }
+        NOW
+    };
+    let error = rig
+        .sup
+        .run_once_scoped(&rig.store, NOW, None, &mut clock, Some(NOW + 100))
+        .expect_err("the late bind fault is still reported");
+    assert!(
+        error.to_string().contains("resolve worker report body"),
+        "the assessment-bind fault is surfaced: {error}"
+    );
+    let recovered = execution(&rig.store, &recovery_eid);
+    assert_eq!(
+        recovered.recovery_attempts_used, 1,
+        "recovery supervision still ran after the late bind fault"
+    );
+    assert_eq!(recovered.state, ExecutionState::Waiting);
+}
+
 /// A Negative review report that names no findings — `checks_failed`
 /// or `invariant_violated` — records partial evidence under its own
 /// reason code and never seals a clean round, so a report that

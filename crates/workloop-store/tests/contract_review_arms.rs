@@ -815,6 +815,223 @@ fn an_exhausted_arm_bound_declines_the_unchanged_head() {
     );
 }
 
+/// A `dropped{binding_unresolvable}` arm whose change still has no
+/// resolvable binding is a decided verdict for the head — the same
+/// decline the spent-ceiling (#694) and exhausted-bound (#815) drops
+/// earn. Without it every scan re-observes the unchanged head,
+/// classifies it `failed`, and emits a fresh arm the gate can only
+/// defer and drop again (#872: 261 dropped arms for one foreign PR).
+/// A later binding write un-declines the head and re-arms it.
+#[test]
+fn a_binding_unresolvable_drop_declines_the_unchanged_head() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let cr = change("cr-1", 1);
+    let (work, _execution) = submit_work(&store, "k-binding-decline");
+    let mut dropped = arm_row("arm-foreign", &cr, &rev("h-1"), ArmState::Dropped);
+    dropped.closed_reason = Some("binding_unresolvable".into());
+    dropped.hold_reason = Some(ArmHold::BindingUnresolvable);
+    insert_arm(&store, dropped);
+
+    // Every scan over the unchanged, unresolvable head records the
+    // decline — no emit, no new arm row.
+    for _ in 0..2 {
+        let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+        assert_eq!(report.armed, 0, "a declined head emits nothing");
+        let row = coverage_of(&store, &repository)
+            .into_iter()
+            .find(|r| r.change == cr)
+            .expect("the coverage row recorded");
+        assert_eq!(row.class, CoverageClass::Declined);
+        assert!(
+            row.decision.starts_with("declined:"),
+            "the decline names its arm evidence: {row:?}"
+        );
+        assert_eq!(arms_of(&store, &cr).len(), 1, "no re-arm row minted");
+    }
+
+    // A binding write makes the change resolvable again: the next
+    // scan un-declines the head and emits a legitimate arm.
+    bind_change(&store, &work, &cr);
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+    assert_eq!(report.armed, 1, "a resolvable binding re-arms the head");
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == cr)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Failed);
+    assert_eq!(
+        arms_of(&store, &cr).len(),
+        2,
+        "the re-arm minted a fresh arm"
+    );
+}
+
+/// An `attribute_change` fallback (a `change_head` observation naming
+/// a Work) resolves the binding just as a durable row does, so the
+/// decline lifts and the head re-arms instead of staying suppressed.
+#[test]
+fn a_binding_unresolvable_decline_lifts_on_attribute_change_fallback() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let cr = change("cr-1", 1);
+    let (work, _execution) = submit_work(&store, "k-binding-fallback");
+    let mut dropped = arm_row("arm-foreign", &cr, &rev("h-1"), ArmState::Dropped);
+    dropped.closed_reason = Some("binding_unresolvable".into());
+    dropped.hold_reason = Some(ArmHold::BindingUnresolvable);
+    insert_arm(&store, dropped);
+
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+    assert_eq!(report.armed, 0, "the unresolvable head is declined");
+    assert_eq!(
+        arms_of(&store, &cr).len(),
+        1,
+        "no arm minted while unresolvable"
+    );
+
+    attribute_change(&store, &work, &cr, &rev("h-1"));
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+    assert_eq!(report.armed, 1, "the fallback binding un-declines the head");
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == cr)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Failed);
+    assert_eq!(
+        arms_of(&store, &cr).len(),
+        2,
+        "the un-declined head minted a fresh arm"
+    );
+}
+
+/// The gate also defers `binding_unresolvable` when a durable binding
+/// names a missing Work or a Work with no bound Execution. Coverage's
+/// decline must cover those causes too, or every scan re-arms a head
+/// the gate can only defer and drop again (#872).
+#[test]
+fn a_binding_unresolvable_decline_covers_missing_work_and_no_execution() {
+    let root = std::env::temp_dir().join(format!(
+        "workloop-issue872-binding-decline-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let repository = repo();
+    let missing_change = change("cr-missing", 101);
+    let no_exec_change = change("cr-no-exec", 102);
+    let missing_work;
+    let no_exec_work;
+    let no_exec_execution;
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (w1, _) = submit_work(&store, "k-binding-missing-work");
+        let (w2, e2) = submit_work(&store, "k-binding-no-execution");
+        bind_change(&store, &w1, &missing_change);
+        bind_change(&store, &w2, &no_exec_change);
+        missing_work = w1;
+        no_exec_work = w2;
+        no_exec_execution = store
+            .transact(|tx| tx.execution(&e2))
+            .unwrap()
+            .expect("execution exists");
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        conn.execute(
+            "UPDATE change_bindings SET work_id='w-missing-872' WHERE work_id=?1",
+            [missing_work.0.as_str()],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM executions WHERE work_id=?1",
+            [no_exec_work.0.as_str()],
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 2).unwrap();
+    for (arm_id, cr, head) in [
+        ("arm-missing-work", &missing_change, "h-missing"),
+        ("arm-no-execution", &no_exec_change, "h-no-exec"),
+    ] {
+        let mut dropped = arm_row(arm_id, cr, &rev(head), ArmState::Dropped);
+        dropped.closed_reason = Some("binding_unresolvable".into());
+        dropped.hold_reason = Some(ArmHold::BindingUnresolvable);
+        insert_arm(&store, dropped);
+    }
+
+    let report = scan(
+        &store,
+        &repository,
+        &[
+            pull("cr-missing", 101, "h-missing"),
+            pull("cr-no-exec", 102, "h-no-exec"),
+        ],
+        16,
+        None,
+    );
+    assert_eq!(report.armed, 0, "neither unresolvable head re-arms");
+    let rows = coverage_of(&store, &repository);
+    for cr in [&missing_change, &no_exec_change] {
+        let row = rows
+            .iter()
+            .find(|r| &r.change == cr)
+            .expect("the coverage row recorded");
+        assert_eq!(row.class, CoverageClass::Declined, "{cr:?}: {row:?}");
+        assert!(
+            row.decision.starts_with("declined:"),
+            "the decline names its arm evidence: {row:?}"
+        );
+        assert_eq!(arms_of(&store, cr).len(), 1, "no re-arm row minted");
+    }
+
+    // Resolution lifts the decline: restore the deleted Execution and
+    // re-point the missing-Work binding at the live Work, then the next
+    // scan re-arms both heads.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertExecution {
+                execution: no_exec_execution,
+            })?;
+            let current = tx
+                .change_binding(
+                    &missing_change.repository,
+                    missing_change.change_request.as_str(),
+                )?
+                .expect("binding exists");
+            let expected = current.recorded_seq;
+            let mut resolved = current;
+            resolved.work_id = missing_work.clone();
+            resolved.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: resolved,
+                expected_seq: expected,
+            })
+        })
+        .unwrap();
+    let report = scan(
+        &store,
+        &repository,
+        &[
+            pull("cr-missing", 101, "h-missing"),
+            pull("cr-no-exec", 102, "h-no-exec"),
+        ],
+        16,
+        None,
+    );
+    assert_eq!(report.armed, 2, "resolved bindings re-arm both heads");
+    let rows = coverage_of(&store, &repository);
+    for cr in [&missing_change, &no_exec_change] {
+        let row = rows
+            .iter()
+            .find(|r| &r.change == cr)
+            .expect("the coverage row recorded");
+        assert_eq!(row.class, CoverageClass::Failed, "{cr:?}: {row:?}");
+        assert_eq!(arms_of(&store, cr).len(), 2, "the re-arm minted a new arm");
+    }
+}
+
 /// A `deferred` open arm retargeted by a newer head keeps its hold and
 /// revisit bookkeeping — only the target moves.
 #[test]
