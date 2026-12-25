@@ -2390,6 +2390,101 @@ fn a_prior_coding_base_prefers_the_newest_body_and_faults_on_bodyless_shadowing(
     );
 }
 
+/// The prior Coding base is chosen by explicit execution ordinal, not
+/// storage arrival order: a newer Execution's body wins over an older
+/// Execution's differing base.
+#[test]
+fn a_prior_coding_base_prefers_the_newer_execution_ordinal() {
+    let root = tmp_root("prior-coding-ordinal");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, older_base, newer_base) = git_source(&root);
+    let (w, e, _rid0) = admit(&store, "v2-prior-coding-ordinal", vec![]);
+    let dispatch = dispatch_profile(&state_root, &src);
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-e1",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req_e1 = store
+        .transact(|tx| tx.request("req-e1"))
+        .unwrap()
+        .expect("req-e1 recorded");
+    let body_e1 = build_request_body(&store, &dispatch, &req_e1, "inv-e1", NOW).unwrap();
+    let wire_e1 = WorkerRequestV2::parse(&body_e1.canonical_body).unwrap();
+    assert_eq!(wire_e1.base.object, newer_base);
+    // Re-encode the older Execution's body with the other base.
+    let mut older_wire = WorkerRequestV2::parse(&body_e1.canonical_body).unwrap();
+    older_wire.base.object = older_base.clone();
+    older_wire.request_digest = older_wire.digest();
+    let older_body = WorkerRequestBody {
+        request_id: "req-e1".into(),
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        canonical_body: older_wire.to_canonical_bytes(),
+        body_digest: older_wire.digest(),
+    };
+    assert!(older_body.verifies());
+    record_prior_coding_body(&store, &e, "req-e1", "inv-e1", older_body);
+
+    let mut e2 = execution(&store, &e);
+    e2.id = ExecutionId("exec-ordinal-2".into());
+    e2.ordinal += 1;
+    e2.state = ExecutionState::Succeeded;
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertExecution {
+                execution: e2.clone(),
+            })
+        })
+        .unwrap();
+    insert_request(
+        &store,
+        &w,
+        &e2.id,
+        "req-e2",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    // The newer Execution carries a different base; ordinal order must win.
+    let mut new_wire = WorkerRequestV2::parse(&body_e1.canonical_body).unwrap();
+    new_wire.request_id = "req-e2".into();
+    new_wire.invocation_id = "inv-e2".into();
+    new_wire.base.object = newer_base.clone();
+    new_wire.request_digest = new_wire.digest();
+    let newer_body = WorkerRequestBody {
+        request_id: "req-e2".into(),
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        canonical_body: new_wire.to_canonical_bytes(),
+        body_digest: new_wire.digest(),
+    };
+    assert!(newer_body.verifies());
+    record_prior_coding_body(&store, &e2.id, "req-e2", "inv-e2", newer_body);
+
+    insert_request(
+        &store,
+        &w,
+        &e2.id,
+        "req-e2-current",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let current = store
+        .transact(|tx| tx.request("req-e2-current"))
+        .unwrap()
+        .expect("req-e2-current recorded");
+    let body = build_request_body(&store, &dispatch, &current, "inv-e2-current", NOW).unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    assert_eq!(
+        wire.base.object, newer_base,
+        "the higher execution ordinal's body wins over the older execution's base"
+    );
+}
+
 /// #869: two concurrent Coding base resolutions on one mirror are
 /// serialized by the mirror refresh lock, and a target movement that
 /// lands while they run cannot produce a partial or non-target base:
@@ -2637,7 +2732,12 @@ fn a_target_branch_hint_is_never_silently_discarded() {
     let release_sha = commit_file(&origin, "release.txt", "release", "release");
     git(&origin, &["checkout", "-b", "fix@2"]);
     let at_sha = commit_file(&origin, "at.txt", "at", "at");
+    git(&origin, &["checkout", "-b", "dash-src"]);
+    let dash_sha = commit_file(&origin, "dash.txt", "dash", "dash");
     git(&origin, &["checkout", "main"]);
+    git(&origin, &["update-ref", "refs/heads/-topic", &dash_sha]);
+    git(&origin, &["branch", "-D", "dash-src"]);
+    git(&origin, &["update-ref", "refs/heads/refs/alias", &at_sha]);
     let mirror = root.join("mirror");
     git(
         &root,
@@ -2661,6 +2761,14 @@ fn a_target_branch_hint_is_never_silently_discarded() {
         .expect("a git-valid branch hint containing @ resolves");
     assert_eq!(at_resolved, at_sha, "the @ branch hint is honored");
 
+    let dash_resolved = workloop_exec::workspace::resolve_coding_base(&mirror, Some("-topic"))
+        .expect("a dash-leading branch hint resolves");
+    assert_eq!(dash_resolved, dash_sha, "the dash-leading hint is honored");
+
+    let ref_like_hint = workloop_exec::workspace::resolve_coding_base(&mirror, Some("refs/alias"))
+        .expect("a refs/…-looking branch hint resolves");
+    assert_eq!(ref_like_hint, at_sha, "the refs/…-looking hint is honored");
+
     git(
         &mirror,
         &[
@@ -2676,36 +2784,58 @@ fn a_target_branch_hint_is_never_silently_discarded() {
         "a git-valid origin/HEAD branch is not filtered out into the main fallback"
     );
 
-    // Candidate resolution (no origin/HEAD, detached HEAD) must also
-    // accept a git-valid '+' branch as the sole declared target.
-    let candidate_origin = root.join("candidate-origin");
-    std::fs::create_dir_all(&candidate_origin).unwrap();
-    git(&candidate_origin, &["init", "-b", "topic+x"]);
-    git(&candidate_origin, &["config", "user.email", "t@t"]);
-    git(&candidate_origin, &["config", "user.name", "t"]);
-    let candidate_sha = commit_file(&candidate_origin, "c.txt", "candidate", "candidate");
-    let candidate_mirror = root.join("candidate-mirror");
+    // A branch whose name looks like a full ref is still a valid branch
+    // component under refs/heads/; origin/HEAD must not silently fall
+    // back to main for it.
     git(
-        &root,
+        &mirror,
         &[
-            "clone",
-            "--no-hardlinks",
-            candidate_origin.to_str().unwrap(),
-            candidate_mirror.to_str().unwrap(),
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/refs/alias",
         ],
     );
-    git(
-        &candidate_mirror,
-        &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"],
-    );
-    git(&candidate_mirror, &["checkout", "--detach", "HEAD"]);
-    let candidate_resolved = workloop_exec::workspace::resolve_coding_base(&candidate_mirror, None)
-        .expect("a sole git-valid '+' candidate branch resolves");
+    let from_ref_like_branch = workloop_exec::workspace::resolve_coding_base(&mirror, None)
+        .expect("a refs/…-looking branch under origin/HEAD resolves");
     assert_eq!(
-        candidate_resolved, candidate_sha,
-        "candidate resolution honors a '+' branch name"
+        from_ref_like_branch, at_sha,
+        "a refs/…-looking origin/HEAD branch is honored, not replaced by main"
     );
 
+    // Candidate resolution (no origin/HEAD, detached HEAD) must also
+    // accept git-valid '+' and dash-leading / refs-looking sole branches.
+    for (index, branch) in ["topic+x", "-solo", "refs/cand"].iter().enumerate() {
+        let candidate_origin = root.join(format!("candidate-origin-{index}"));
+        std::fs::create_dir_all(&candidate_origin).unwrap();
+        git(&candidate_origin, &["init", "-b", branch]);
+        git(&candidate_origin, &["config", "user.email", "t@t"]);
+        git(&candidate_origin, &["config", "user.name", "t"]);
+        let candidate_sha = commit_file(&candidate_origin, "c.txt", "candidate", "candidate");
+        let candidate_mirror = root.join(format!("candidate-mirror-{index}"));
+        git(
+            &root,
+            &[
+                "clone",
+                "--no-hardlinks",
+                candidate_origin.to_str().unwrap(),
+                candidate_mirror.to_str().unwrap(),
+            ],
+        );
+        git(
+            &candidate_mirror,
+            &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"],
+        );
+        git(&candidate_mirror, &["checkout", "--detach", "HEAD"]);
+        let candidate_resolved =
+            workloop_exec::workspace::resolve_coding_base(&candidate_mirror, None)
+                .expect("a sole git-valid candidate branch resolves");
+        assert_eq!(
+            candidate_resolved, candidate_sha,
+            "candidate resolution honors the {branch} branch name"
+        );
+    }
+
+    let head_before_refusal = git(&mirror, &["rev-parse", "HEAD"]);
     let err = workloop_exec::workspace::resolve_coding_base(&mirror, Some("bad branch"))
         .expect_err("an unusable hint refuses");
     assert!(
@@ -2715,7 +2845,7 @@ fn a_target_branch_hint_is_never_silently_discarded() {
     );
     assert_eq!(
         git(&mirror, &["rev-parse", "HEAD"]),
-        release_sha,
+        head_before_refusal,
         "a refused hint does not advance HEAD or fall back to another branch"
     );
 }

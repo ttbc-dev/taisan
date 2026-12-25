@@ -794,7 +794,8 @@ fn prior_coding_base(
                 Some(body) => {
                     if let Some(bodyless) = &bodyless_coding {
                         return Err(BuildError::Fault(format!(
-                            "recorded Coding invocation {bodyless} has no durable request body                              while an older Coding body {} exists",
+                            "recorded Coding invocation {bodyless} has no durable request body \
+                             while an older Coding body {} exists",
                             request.request_id
                         )));
                     }

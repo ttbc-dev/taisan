@@ -303,21 +303,23 @@ fn valid_ref_components(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && s.split('/').all(valid_component)
 }
 
-/// A target branch name this resolver will interpolate into a ref. It
-/// accepts the full git branch grammar adopted change bindings may
-/// carry (`+`, `@`, and other git-valid characters), unlike the
-/// stricter wire-identifier predicate, while still refusing every
-/// shape git itself rejects or that cannot name a branch (`HEAD`,
-/// `refs/…`, control/space/`~^:?*[`, backslash, `..`, `@{`, empty or
-/// `.lock` components, leading `-`, trailing `/` or `.`).
+/// A target branch name this resolver will interpolate after the
+/// literal `refs/heads/` or `refs/remotes/origin/` prefix. It accepts
+/// the full git branch grammar a remote branch or adopted binding may
+/// carry (`+`, `@`, a `refs/…`-looking component, leading `-`, and
+/// other git-valid characters), unlike the stricter wire-identifier
+/// predicate, while still refusing shapes git rejects or that cannot
+/// name a branch (`HEAD`, empty, leading/trailing `/`, trailing `.`,
+/// double slash, `..`, `@{`, control/space/`~^:?*[`, backslash, empty
+/// or dot-leading or `.lock` components). Every caller prefixes the
+/// branch before passing it to git, so a full-ref-looking or
+/// dash-leading component never reaches argv bare.
 fn valid_source_branch_name(s: &str) -> bool {
     !s.is_empty()
         && s != "HEAD"
-        && !s.starts_with('-')
         && !s.starts_with('/')
         && !s.ends_with('/')
         && !s.ends_with('.')
-        && !s.starts_with("refs/")
         && !s.contains("//")
         && !s.contains("..")
         && !s.contains("@{")
@@ -330,13 +332,21 @@ fn valid_source_branch_name(s: &str) -> bool {
 }
 
 fn check_ref(dir: &Path, reference: &str) -> Result<(), PreparationError> {
-    let (_, code) = source_local_run(dir, &["check-ref-format", reference])?;
-    if code == Some(0) {
-        Ok(())
-    } else {
-        Err(PreparationError::InvalidRequest {
+    let (_, code) = source_local_run(dir, &["check-ref-format", reference]).map_err(|_| {
+        PreparationError::Git {
+            detail: "git check-ref-format failed".into(),
+        }
+    })?;
+    match code {
+        Some(0) => Ok(()),
+        // `git check-ref-format` exits 1 for an invalid ref name; any
+        // other status or missing status is a probe failure.
+        Some(1) => Err(PreparationError::InvalidRequest {
             detail: "identifier does not form a valid git ref".into(),
-        })
+        }),
+        _ => Err(PreparationError::Git {
+            detail: "git check-ref-format failed".into(),
+        }),
     }
 }
 
@@ -1330,8 +1340,31 @@ fn source_git_dir(dir: &Path) -> PathBuf {
     dot_git
 }
 
+/// The git dir whose shared refs the mirror lock must cover. A linked
+/// worktree's per-worktree gitdir carries a `commondir` pointer to the
+/// shared git dir; locking there serializes every worktree checkout of
+/// the same mirror, not just one worktree directory.
+fn source_common_git_dir(dir: &Path) -> PathBuf {
+    let git_dir = source_git_dir(dir);
+    let common = git_dir.join("commondir");
+    if common.is_file()
+        && let Ok(contents) = std::fs::read_to_string(&common)
+    {
+        let raw = contents.trim();
+        if !raw.is_empty() {
+            let path = PathBuf::from(raw);
+            return if path.is_absolute() {
+                path
+            } else {
+                git_dir.join(path)
+            };
+        }
+    }
+    git_dir
+}
+
 fn source_refresh_lock_path(dir: &Path) -> PathBuf {
-    source_git_dir(dir).join("taisan-source-refresh.lock")
+    source_common_git_dir(dir).join("taisan-source-refresh.lock")
 }
 
 /// Hold the cross-process mirror lock on one open file description.
@@ -1614,12 +1647,17 @@ fn source_fetch_checked(dir: &Path, refspec: &str) -> Result<(), PreparationErro
     }
 }
 
+/// Build the `update-ref` arguments for one alignment. A non-attached
+/// update with no observed old object has no compare-and-swap guard
+/// (git rejects an all-zero old object on a dangling symbolic HEAD), so
+/// such a call is refused by returning `None` rather than issuing an
+/// unguarded update.
 fn source_align_head_update_args(
     attached_target: bool,
     reference: &str,
     sha: &str,
     expected: Option<&str>,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     let mut args = if attached_target {
         vec![
             "update-ref".to_string(),
@@ -1640,17 +1678,16 @@ fn source_align_head_update_args(
         // absent: the all-zero old object is git's compare-and-swap
         // sentinel for "must not exist".
         None if attached_target => args.push("0000000000000000000000000000000000000000".into()),
-        None => {}
+        None => return None,
     }
-    args
+    Some(args)
 }
 
 fn source_observed_head(dir: &Path) -> Result<Option<String>, PreparationError> {
-    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "HEAD"]).map_err(|_| {
-        PreparationError::MissingBase {
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .map_err(|_| PreparationError::MissingBase {
             detail: "source mirror HEAD is unreadable".into(),
-        }
-    })?;
+        })?;
     match code {
         Some(0) => {
             let sha = out.trim();
@@ -1661,7 +1698,13 @@ fn source_observed_head(dir: &Path) -> Result<Option<String>, PreparationError> 
             }
             Ok(Some(sha.to_string()))
         }
-        _ => Ok(None),
+        // `rev-parse --verify --quiet HEAD` exits 1 only for an unborn /
+        // absent HEAD; any other status or execution error is a probe
+        // failure, never an absent HEAD.
+        Some(1) => Ok(None),
+        _ => Err(PreparationError::MissingBase {
+            detail: "source mirror HEAD is unreadable".into(),
+        }),
     }
 }
 
@@ -1691,8 +1734,10 @@ fn source_align_head(
         // HEAD/branch during that window (outside the refresh lock), git
         // refuses this update with the stale expected old value and the
         // resolver fails closed instead of regressing HEAD to the older
-        // resolved commit.
-        let args = source_align_head_update_args(attached_target, &reference, sha, observed_head);
+        // resolved commit. An unborn detached HEAD has no comparable old
+        // object, so the unguarded update is refused instead.
+        let args = source_align_head_update_args(attached_target, &reference, sha, observed_head)
+            .ok_or_else(|| fail("source mirror HEAD could not be advanced"))?;
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let (_, code) = source_local_run(dir, &arg_refs)
             .map_err(|_| fail("source mirror HEAD could not be advanced"))?;
@@ -1737,7 +1782,9 @@ pub fn resolve_coding_base(
         return Err(unavailable("repository source is not a git repository"));
     }
     let lock = source_refresh_lock(dir);
-    let Some(_guard) = acquire_refresh_lock(dir, &lock)? else {
+    let Some(_guard) = acquire_refresh_lock(dir, &lock)
+        .map_err(|_| unavailable("source refresh lock is unavailable"))?
+    else {
         return Err(unavailable("source refresh lock wait timed out"));
     };
     let observed_head = source_observed_head(dir)?;
@@ -1752,8 +1799,12 @@ pub fn resolve_coding_base(
     } else {
         format!("refs/heads/{branch}")
     };
-    if check_ref(dir, &reference).is_err() {
-        return Err(unavailable("source target ref is not a valid git ref"));
+    match check_ref(dir, &reference) {
+        Ok(()) => {}
+        Err(PreparationError::InvalidRequest { .. }) => {
+            return Err(unavailable("source target ref is not a valid git ref"));
+        }
+        Err(_) => return Err(unavailable("source target ref probe failed")),
     }
     let sha = source_ref_commit(dir, &reference)?
         .ok_or_else(|| unavailable("source target ref does not resolve to a commit"))?;
@@ -2736,6 +2787,11 @@ mod tests {
         test_git(&root, &["add", "."]);
         test_git(&root, &["commit", "-m", "base"]);
 
+        assert!(check_ref(&root, "refs/heads/main").is_ok());
+        assert!(matches!(
+            check_ref(&root, "refs/heads/bad ref"),
+            Err(PreparationError::InvalidRequest { .. })
+        ));
         let origin_head = root.join(".git/refs/remotes/origin/HEAD");
         std::fs::create_dir_all(origin_head.parent().unwrap()).unwrap();
         std::fs::write(&origin_head, "garbage\n").unwrap();
@@ -2764,16 +2820,23 @@ mod tests {
             source_branch_candidates(&root, false),
             Err(PreparationError::MissingBase { .. })
         ));
+        assert!(matches!(
+            check_ref(&root.join("missing-dir"), "refs/heads/main"),
+            Err(PreparationError::Git { .. })
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn source_align_head_update_args_carry_the_expected_old_value() {
-        let attached = source_align_head_update_args(true, "refs/heads/main", "aa", Some("bb"));
+        let attached = source_align_head_update_args(true, "refs/heads/main", "aa", Some("bb"))
+            .expect("an observed old object builds the guarded update");
         assert_eq!(attached, ["update-ref", "refs/heads/main", "aa", "bb"]);
-        let detached = source_align_head_update_args(false, "refs/heads/main", "aa", Some("bb"));
+        let detached = source_align_head_update_args(false, "refs/heads/main", "aa", Some("bb"))
+            .expect("an observed old object builds the guarded update");
         assert_eq!(detached, ["update-ref", "--no-deref", "HEAD", "aa", "bb"]);
-        let unborn = source_align_head_update_args(true, "refs/heads/main", "aa", None);
+        let unborn = source_align_head_update_args(true, "refs/heads/main", "aa", None)
+            .expect("an attached unborn branch creates only if absent");
         assert_eq!(
             unborn,
             [
@@ -2783,8 +2846,11 @@ mod tests {
                 "0000000000000000000000000000000000000000"
             ]
         );
-        let detached_unborn = source_align_head_update_args(false, "refs/heads/main", "aa", None);
-        assert_eq!(detached_unborn, ["update-ref", "--no-deref", "HEAD", "aa"]);
+        assert_eq!(
+            source_align_head_update_args(false, "refs/heads/main", "aa", None),
+            None,
+            "an unguarded detached unborn update is refused rather than emitted"
+        );
     }
 
     #[test]
@@ -2899,7 +2965,12 @@ mod tests {
         let lock_path = source_refresh_lock_path(&wt);
         assert!(
             lock_path.parent().is_some_and(|parent| parent.is_dir()),
-            "the lock file resolves into the worktree's real git dir: {lock_path:?}"
+            "the lock file resolves into the shared git dir: {lock_path:?}"
+        );
+        assert_eq!(
+            lock_path.parent().unwrap().canonicalize().unwrap(),
+            repo.join(".git").canonicalize().unwrap(),
+            "linked worktrees lock the common git dir, not their per-worktree gitdir"
         );
         assert_ne!(lock_path, wt.join(".git/taisan-source-refresh.lock"));
         let acquired =
@@ -2953,6 +3024,126 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&now.stdout).trim(), current);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_observed_head_distinguishes_unborn_from_probe_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-observe-head-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("seed.txt"), "base").unwrap();
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-m", "base"]);
+        let sha = source_observed_head(&root)
+            .unwrap()
+            .expect("a committed HEAD resolves");
+        test_git(&root, &["update-ref", "-d", "refs/heads/main"]);
+        assert_eq!(
+            source_observed_head(&root).unwrap(),
+            None,
+            "a genuinely unborn HEAD is the only absent answer"
+        );
+        test_git(&root, &["update-ref", "refs/heads/main", &sha]);
+        let config = root.join(".git/config");
+        let mut bytes = std::fs::read(&config).unwrap();
+        bytes.extend_from_slice(b"\n[bad]\ninvalid config line\n");
+        std::fs::write(&config, bytes).unwrap();
+        let err = source_observed_head(&root)
+            .expect_err("a probe failure must refuse, never read as an absent HEAD");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_align_head_refuses_an_unguarded_unborn_symbolic_head() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-unborn-detach-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("seed.txt"), "base").unwrap();
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-m", "base"]);
+        let sha = source_observed_head(&root)
+            .unwrap()
+            .expect("the target commit exists");
+        test_git(&root, &["checkout", "--orphan", "other"]);
+        assert_eq!(
+            source_observed_head(&root).unwrap(),
+            None,
+            "HEAD is symbolic to the unborn other branch"
+        );
+        let err = source_align_head(&root, &sha, "main", None)
+            .expect_err("a detached update without an observed old object must refuse");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+        let symbolic = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&symbolic.stdout).trim(),
+            "refs/heads/other",
+            "the refused update leaves the unborn symbolic HEAD untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_coding_base_maps_a_symlinked_refresh_lock_to_unavailable() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-symlink-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("seed.txt"), "base").unwrap();
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-m", "base"]);
+        let lock_path = source_refresh_lock_path(&root);
+        let target = root.join("not-a-lock");
+        std::fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        let err = resolve_coding_base(&root, None)
+            .expect_err("a symlinked refresh lock refuses as unavailable");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "the lock error maps to a typed base unavailable refusal: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("source refresh lock is unavailable")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
