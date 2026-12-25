@@ -23088,3 +23088,168 @@ fn a_later_invalidated_evidence_never_settles_completion() {
         "a fresh check is minted under the bounded recheck"
     );
 }
+
+/// Shadow-review verdict `f05e5334a56b` (#871): `standing_violations`
+/// only lets a check report suppress a genuine bound accepted-head
+/// Assessment violation when that check's stored classification is a
+/// valid judgment class; an `invalid` report whose retained bytes parse
+/// as an unresolvable `violates` item never erases the standing
+/// violation.
+#[test]
+fn an_invalid_report_classification_never_suppresses_a_bound_violation() {
+    let mut cfg = stamped_cfg(&["no-todo".into(), "tests-pass".into()]);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_cfg(
+        "ic-871-standing-invalid-class",
+        ic_argv(IC_CONFORMS),
+        true,
+        &cfg,
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let request = rig
+        .store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid)
+        .expect("pending invariant check request");
+    let request_body = build_request_body(
+        &rig.store,
+        &dispatch_profile(&rig.state_root, Path::new("unused-source")),
+        &request,
+        "inv-check-latest",
+        NOW,
+    )
+    .expect("invariant check request body");
+    let check_inv = "inv-check-latest".to_string();
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody { body: request_body })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(check_inv.clone()),
+                    request_id: rid.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: rid.clone(),
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let report_json = serde_json::json!({
+        "claimed_checks": [],
+        "claimed_head": null,
+        "continuation": {"report_refs": [], "workspace_commit": null},
+        "findings": [],
+        "format_version": "taisan.worker.report/2",
+        "invariant_items": [{"id": "no-todo", "verdict": "violates"}],
+        "invocation_id": check_inv,
+        "reason": {"code": "completed"},
+        "report_digest": "d".repeat(64),
+        "request_digest": "d".repeat(64),
+        "request_id": rid.clone(),
+        "role": "invariant_check",
+        "status": "success",
+        "runtime_usage": null,
+        "log": null
+    });
+    let report_bytes = serde_json::to_vec(&report_json).unwrap();
+    let bodies = BodyStore::new(rig.state_root.clone());
+    let body_id = bodies
+        .retain(
+            rig.store.body_catalog(),
+            CAS_CATEGORY,
+            &report_bytes,
+            NOW,
+            None,
+        )
+        .unwrap();
+    let target = rig
+        .store
+        .transact(|tx| workloop_core::work::current_target(tx, &rig.work_id))
+        .unwrap()
+        .expect("accepted target");
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::WorkerReport {
+                        invocation_id: InvocationId(check_inv.clone()),
+                        request_id: rid.clone(),
+                        classification: ReportClassification::Invalid {
+                            reasons: vec!["report.malformed".into()],
+                        },
+                        reason_code: None,
+                        detail: None,
+                        report: Some(WorkerReportEvidence {
+                            body_id,
+                            bytes: report_bytes.len() as u64,
+                            truncated: false,
+                        }),
+                        log: None,
+                        violated_ids: vec![],
+                        inconclusive_ids: vec![],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Assessment {
+                        target,
+                        set_digest: "d".repeat(64),
+                        complete: false,
+                        items: vec![workloop_core::observation::AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                        invocation_id: Some(InvocationId(check_inv.clone())),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let standing = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+            workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+        })
+        .unwrap();
+    assert_eq!(
+        standing,
+        vec![(rig.produced.clone(), "no-todo".to_string())],
+        "an invalid stored classification never suppresses the genuine bound violation"
+    );
+}

@@ -3244,8 +3244,25 @@ fn standing_violations(
             Some(c) if tx.worker_request_body(&c.request_id)?.is_some() => Some(c.id.clone()),
             _ => None,
         };
-        let report_suppressed = match &check {
-            Some(c) => match check_report_ref_adjudication(tx, &execution.id, c)? {
+        // Only a check whose stored report classification is a valid
+        // judgment class may invalidate the bound accepted-head
+        // Assessment: an `invalid`/failed report body is never a
+        // judgment even when its retained bytes parse (#871).
+        let stored_judgment = match &check {
+            Some(c) => matches!(
+                check_report_classification(tx, &execution.id, c)?,
+                Some(
+                    ReportClassification::Success
+                        | ReportClassification::Negative
+                        | ReportClassification::Unproven
+                )
+            ),
+            None => false,
+        };
+        let report_suppressed = if !stored_judgment {
+            false
+        } else if let Some(c) = &check {
+            match check_report_ref_adjudication(tx, &execution.id, c)? {
                 Some(adjudication) if adjudication.unverifiable => true,
                 Some(adjudication) => {
                     let inconclusive: BTreeSet<&str> = adjudication
@@ -3270,8 +3287,9 @@ fn standing_violations(
                         )
                 }
                 None => false,
-            },
-            None => false,
+            }
+        } else {
+            false
         };
         if head_is_live
             && !report_suppressed
