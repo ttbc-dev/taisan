@@ -54,6 +54,7 @@
             "phase": "attention_derivation",
             "status": "completed",
             "processed": 0,
+            "next_cursor": 0,
             "reason": "works_scanned=0/0 deferred=0 retired=0/0"
         }
     ]

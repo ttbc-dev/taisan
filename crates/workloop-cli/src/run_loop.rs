@@ -1106,8 +1106,8 @@ fn bounded_retire_pending(mut pending: Vec<WorkId>) -> Vec<WorkId> {
 /// bounded 32-scope pending carry plus the unbound pool, at most 65
 /// groups, well under `ATTENTION_RETIRES_PER_TICK` — so the first
 /// round serves every group once per pass; the unbound pool is placed
-/// first so it is never starved even under a tighter synthetic budget,
-/// and any unserved bound scopes await the next pass's carried order.
+/// first so it is never starved behind bound scopes, and active groups
+/// are bounded by the caller's rotation window plus carried prefix.
 fn retirement_batch<'a>(
     superseded: &'a [projection::SupersededAttention],
     budget: usize,
@@ -1137,8 +1137,8 @@ fn retirement_batch<'a>(
     if !unbound.is_empty() {
         // The shared unbound pool is served first so dropped-arm
         // retirement is never starved behind bound scopes; with the
-        // caller's bounded active group set (at most 65 <= budget) the
-        // first round visits every group once.
+        // caller's bounded active group set the first round visits
+        // every group once.
         groups.insert(0, unbound);
     }
     let mut out = Vec::with_capacity(budget);
