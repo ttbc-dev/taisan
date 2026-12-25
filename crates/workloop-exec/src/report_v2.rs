@@ -194,6 +194,22 @@ pub(crate) fn retain_evidence(
     })
 }
 
+/// Whether one re-collected report is the idempotent replay of the
+/// accepted fact: identical retained bytes always replay, even when a
+/// mutable evidence-dependent classification recomputes differently
+/// (#871); evidence-free collections replay only on the same class, so
+/// an `absent` first report followed by an unsafe-path read remains a
+/// conflict.
+pub(crate) fn report_replay_matches(
+    accepted: &Option<WorkerReportEvidence>,
+    observed: &Option<WorkerReportEvidence>,
+    accepted_classification: &ReportClassification,
+    observed_classification: &ReportClassification,
+) -> bool {
+    accepted == observed
+        && (accepted_classification == observed_classification || observed.is_some())
+}
+
 /// Collect the v2 report evidence for one finished Invocation and
 /// return the observation fact to deliver — `WorkerReport` for the
 /// first accepted collection, `WorkerReportConflict` when the bytes
@@ -411,12 +427,12 @@ pub fn collect(
         else {
             unreachable!("filtered to WorkerReport facts")
         };
-        if accepted == report_evidence && accepted_classification == classification {
-            // Same report identity and class already accepted —
-            // idempotent replay; a differing measured log is not a
-            // new report. Equal evidence under a different class —
-            // an `absent` first report followed by an unsafe-path
-            // read, both evidence-free — is a conflict, not a replay.
+        if report_replay_matches(
+            &accepted,
+            &report_evidence,
+            &accepted_classification,
+            &classification,
+        ) {
             return Ok(None);
         }
         return Ok(Some(ObservationFact::WorkerReportConflict {
@@ -443,6 +459,38 @@ pub fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_replay_matches_identical_bytes_across_classification_changes() {
+        let evidence = Some(WorkerReportEvidence {
+            body_id: "body-1".into(),
+            bytes: 10,
+            truncated: false,
+        });
+        let other = Some(WorkerReportEvidence {
+            body_id: "body-2".into(),
+            bytes: 10,
+            truncated: false,
+        });
+        let success = ReportClassification::Success;
+        let invalid = ReportClassification::Invalid {
+            reasons: vec!["report.unverifiable".into()],
+        };
+        assert!(report_replay_matches(
+            &evidence, &evidence, &success, &invalid
+        ));
+        assert!(!report_replay_matches(
+            &evidence, &other, &success, &success
+        ));
+        assert!(report_replay_matches(&None, &None, &success, &success));
+        assert!(!report_replay_matches(
+            &None,
+            &None,
+            &ReportClassification::Absent,
+            &invalid
+        ));
+        assert!(!report_replay_matches(&None, &evidence, &success, &success));
+    }
 
     #[test]
     fn bounded_detail_text_bounds_bytes_not_chars() {

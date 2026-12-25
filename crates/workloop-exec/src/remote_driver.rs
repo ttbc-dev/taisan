@@ -3547,7 +3547,12 @@ fn emit_remote_report(
         else {
             unreachable!("filtered to WorkerReport facts")
         };
-        if accepted == report_evidence && accepted_classification == classification {
+        if crate::report_v2::report_replay_matches(
+            &accepted,
+            &report_evidence,
+            &accepted_classification,
+            &classification,
+        ) {
             return Ok(());
         }
         return report_fact(

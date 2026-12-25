@@ -38,10 +38,10 @@ use workloop_core::publication::{
 };
 use workloop_core::signal::{ReviewSignal, SignalDecision, SignalStatus};
 use workloop_core::store::{
-    BodyCatalog, CommandRecord, Deferral, Effect, HostActionIntent, IntakeCandidate,
-    IntakeCandidateStatus, IntakePinRelease, IntakeRun, IntakeRunState, IntakeSettingsRecord,
-    IntakeSourceOwner, OutboxHold, ReadView, RecoveryIntent, RecoveryIntentState, Store,
-    StoreError, TxView, released_replay_key,
+    CommandRecord, Deferral, Effect, HostActionIntent, IntakeCandidate, IntakeCandidateStatus,
+    IntakePinRelease, IntakeRun, IntakeRunState, IntakeSettingsRecord, IntakeSourceOwner,
+    OutboxHold, ReadView, RecoveryIntent, RecoveryIntentState, Store, StoreError, TxView,
+    released_replay_key,
 };
 use workloop_core::worker::WorkerRequestExport;
 
@@ -530,11 +530,26 @@ impl SqliteStore {
         Ok(store)
     }
 
-    /// Record the managed bodies root beside an on-disk store file so
-    /// transaction-level readers resolve retained bodies even for a
-    /// store populated before that metadata existed (#871).
+    /// Record the default managed bodies root beside an on-disk store
+    /// file only when none was recorded yet — a store whose explicit
+    /// BodyStore root differs from the database parent (remote/transfer
+    /// rigs) keeps its recorded root across reopen, while a legacy store
+    /// with no root metadata gains the parent default (#871).
     fn record_managed_root(store: &Self, db_path: &std::path::Path) -> Result<(), StoreError> {
-        store.record_body_root(&managed_body_root_for(db_path).to_string_lossy())
+        store.record_default_body_root(&managed_body_root_for(db_path).to_string_lossy())
+    }
+
+    fn record_default_body_root(&self, root: &str) -> Result<(), StoreError> {
+        let guard = self.conn.lock().map_err(|_| StoreError::Internal {
+            detail: "store lock poisoned".into(),
+        })?;
+        guard
+            .execute(
+                "INSERT OR IGNORE INTO store_meta (key, value) VALUES ('body_root', ?1)",
+                params![root],
+            )
+            .map_err(map_err)?;
+        Ok(())
     }
 
     /// Open with an explicit writer-lock wait budget. Mutating operator
@@ -8740,6 +8755,38 @@ mod tests {
             SCHEMA.contains(&format!("user_version = {FORMAT_VERSION}")),
             "schema.sql pragma comment drifted from FORMAT_VERSION"
         );
+    }
+
+    #[test]
+    fn reopening_a_store_preserves_its_recorded_managed_body_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "workloop-store-root-preserve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        {
+            let store = SqliteStore::open(&db, 1).unwrap();
+            workloop_core::store::BodyCatalog::record_body_root(&store, "/custom/state-root")
+                .unwrap();
+        }
+        let reopened = SqliteStore::open(&db, 1).unwrap();
+        let root: String = reopened
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM store_meta WHERE key='body_root'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            root, "/custom/state-root",
+            "reopening must not overwrite an explicit managed bodies root"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
