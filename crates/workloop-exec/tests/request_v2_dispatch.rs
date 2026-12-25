@@ -2664,6 +2664,65 @@ fn a_bodyless_legacy_coding_row_reuses_the_live_workspace_receipt_base() {
     );
 }
 
+/// A bodyless legacy Coding history with no live receipt or acknowledged
+/// handoff base must fail closed instead of resolving a moved target
+/// fresh and pinning a base that may contradict the previous workspace.
+#[test]
+fn a_bodyless_legacy_coding_row_without_recorded_base_fails_closed() {
+    let root = tmp_root("legacy-bodyless-no-base");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (origin, mirror, old_base) = origin_and_mirror(&root);
+    let (w, e, rid0) = admit(&store, "v2-legacy-bodyless-no-base", vec![]);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-legacy".into()),
+                    request_id: rid0.clone(),
+                    execution_id: e.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: rid0.clone(),
+            })
+        })
+        .unwrap();
+    let moved = commit_file(&origin, "moved.txt", "moved target", "moved target");
+    assert_ne!(old_base, moved);
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-v2-retry-no-base",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req = store
+        .transact(|tx| tx.request("req-v2-retry-no-base"))
+        .unwrap()
+        .expect("retry request recorded");
+    let workspace = root.join("ws").join(format!("ws-{}", w.0));
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("legacy.txt"), "legacy").unwrap();
+    let dispatch = dispatch_profile(&state_root, &mirror);
+    let err = build_request_body(&store, &dispatch, &req, "inv-v2-retry-no-base", NOW)
+        .expect_err("bodyless legacy history without a recorded base must fail closed");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::BaseUnavailable { detail })
+            if detail.contains("legacy coding history has no recorded workspace base")),
+        "{err:?}"
+    );
+}
+
 /// The prior Coding base is chosen by explicit execution ordinal, not
 /// storage arrival order: a newer Execution's body wins over an older
 /// Execution's differing base.

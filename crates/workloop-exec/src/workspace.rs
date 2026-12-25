@@ -3028,6 +3028,21 @@ pub(crate) fn live_receipt_base(
     }
 }
 
+/// Whether a live `ws-<work>` path exists and is not an empty residue
+/// directory. Used to fail closed when a bodyless legacy Coding history
+/// has an existing workspace but neither its receipt nor a handoff
+/// records the pinned base.
+pub(crate) fn live_workspace_has_content(workspace_root: &Path, work_id: &str) -> bool {
+    let path = workspace_root.join(format!("ws-{work_id}"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => true,
+        Ok(_) => std::fs::read_dir(&path)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(true),
+        Err(_) => false,
+    }
+}
+
 /// Reclaim archived preserved trees no incomplete handoff row still
 /// names — `keep` holds the 16-char request-digest suffixes of
 /// entries `drive_handoffs` may still read as export sources, so a

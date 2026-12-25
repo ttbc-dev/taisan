@@ -779,11 +779,14 @@ struct Durable {
 /// read in committed order (`requests_for_execution`) from newest to
 /// oldest. When a Work's only prior Coding invocations are bodyless
 /// legacy v1 rows, the live `ws-<work>` prepare receipt's base (or the
-/// newest acknowledged handoff base) is reused instead of resolving a
-/// moved target fresh; with no recorded workspace pin the first v2
-/// Coding request resolves fresh. A v2 body older than a newer bodyless
-/// Coding invocation is ambiguous and faults instead of silently
-/// reusing the stale pin or re-resolving the target.
+/// newest acknowledged handoff base) is reused. If neither records a
+/// base and a non-empty `ws-<work>` exists, the Coding request fails
+/// closed as `request.base_unavailable` instead of resolving a possibly
+/// moved target fresh; with no existing workspace content there is no
+/// workspace pin to contradict and the first v2 base resolves fresh. A
+/// v2 body older than a newer bodyless Coding invocation is ambiguous
+/// and faults instead of silently reusing the stale pin or re-resolving
+/// the target.
 fn prior_coding_base(
     tx: &dyn workloop_core::store::TxView,
     work_id: &WorkId,
@@ -849,6 +852,13 @@ fn prior_coding_base(
             .filter(|base| is_hex_sha1(base))
         {
             return Ok(Some(base));
+        }
+        if workspace_root
+            .is_some_and(|root| workspace::live_workspace_has_content(root, &work_id.0))
+        {
+            return Err(refusal(DispatchRefusal::BaseUnavailable {
+                detail: "legacy coding history has no recorded workspace base".into(),
+            }));
         }
     }
     Ok(None)
