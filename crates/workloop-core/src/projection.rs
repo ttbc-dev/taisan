@@ -406,6 +406,11 @@ pub(crate) fn derivable_attention_ids(
 pub(crate) struct DerivedAttention {
     pub(crate) view: AttentionView,
     legacy_ack_ids: Vec<String>,
+    /// Durable proof, for a bound `review_arm_dropped` group on a
+    /// live/Failed Execution, that its re-arm decision is no longer
+    /// owed — a newer arm for the same change, or a landed binding for
+    /// a `binding_unresolvable` drop. `None` keeps the item open.
+    bound_supersession: Option<AttentionSupersession>,
 }
 
 impl DerivedAttention {
@@ -488,6 +493,17 @@ fn unbound_arm_supersession(
     if arm.bound_work_id.is_some() {
         return Ok(Some(AttentionSupersession::SubjectTerminal));
     }
+    arm_supersession_for_change(tx, arm)
+}
+
+/// Durable proof for a dropped arm that its standing Attention record is
+/// superseded by the change's own later state: a newer arm row re-armed
+/// the change, or a landed binding resolved a `binding_unresolvable`
+/// drop. `None` means the re-arm question is still genuinely undecided.
+fn arm_supersession_for_change(
+    tx: &dyn ReadView,
+    arm: &crate::arm::ReviewArm,
+) -> Result<Option<AttentionSupersession>, StoreError> {
     // The change's review obligation was picked up again after this
     // drop — the newest arm's own lifecycle owns the surface, so every
     // earlier dropped arm for the same change is debris regardless of
@@ -510,6 +526,41 @@ fn unbound_arm_supersession(
         return Ok(Some(AttentionSupersession::BindingResolved));
     }
     Ok(None)
+}
+
+/// Whether a bound Work's `review_arm_dropped` group is superseded by
+/// the same durable proof an unbound drop uses — a newer arm row for
+/// the change, or a landed binding for a `binding_unresolvable` drop.
+/// The proof must cover every recorded drop decision in the group: one
+/// still-owed drop keeps the item open, and a group with no matching
+/// durable arm row stays open (fail-closed).
+fn bound_arm_drop_supersession(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    execution_id: Option<&str>,
+    reason: &str,
+    decisions: usize,
+) -> Result<Option<AttentionSupersession>, StoreError> {
+    let arms: Vec<crate::arm::ReviewArm> = tx
+        .arms_for_work(work_id)?
+        .into_iter()
+        .filter(|arm| {
+            arm.state == crate::arm::ArmState::Dropped
+                && arm.closed_reason.as_deref() == Some(reason)
+                && arm.bound_execution_id.as_ref().map(|e| e.0.as_str()) == execution_id
+        })
+        .collect();
+    if arms.len() != decisions {
+        return Ok(None);
+    }
+    let mut supersession = None;
+    for arm in &arms {
+        let Some(proof) = arm_supersession_for_change(tx, arm)? else {
+            return Ok(None);
+        };
+        supersession.get_or_insert(proof);
+    }
+    Ok(supersession)
 }
 
 /// The ack scope the dispatch-stall Attention records under (#329):
@@ -689,9 +740,11 @@ fn derive_attention(
 /// operator-stopped — owes no re-arm decision, so its recorded arm
 /// drops are stale by construction. `review_arm_dropped` is the only
 /// reason that derives under a terminal Execution at all; every other
-/// reason is state-gated. A `Failed` Execution is deliberately not
-/// covered: the retry/repair decision is still open, and the arm items
-/// stay actionable (aggregated) until the Work resolves either way.
+/// reason is state-gated. A live or `Failed` Execution's bound arm
+/// drop still supersedes on the change's own durable proof — a newer
+/// arm re-armed the change (`arm_superseded`) or a landed binding
+/// resolved a `binding_unresolvable` drop (`binding_resolved`); with
+/// neither proof the retry/repair decision stays open.
 fn partition_attention(
     tx: &dyn ReadView,
     work_id: &WorkId,
@@ -715,6 +768,13 @@ fn partition_attention(
                 scope: work_id.clone(),
                 attention_id: entry.view.attention_id,
                 superseded: AttentionSupersession::WorkTerminal,
+                bound: true,
+            });
+        } else if let Some(superseded) = entry.bound_supersession {
+            retired.push(SupersededAttention {
+                scope: work_id.clone(),
+                attention_id: entry.view.attention_id,
+                superseded,
                 bound: true,
             });
         } else {
@@ -775,11 +835,12 @@ fn attention_views(
                     threshold: Option<u64>,
                     action: &str,
                     evidence: Vec<String>,
-                    legacy_ack_ids: Vec<String>| {
+                    legacy_ack_ids: Vec<String>|
+     -> String {
         let attention_id = format!("att:{}:{}:{}:{}", work_id.0, reason, anchor, occurrence);
         out.push((
             AttentionView {
-                attention_id,
+                attention_id: attention_id.clone(),
                 work_id: Some(work_id.clone()),
                 reason: reason.to_string(),
                 evidence,
@@ -789,6 +850,7 @@ fn attention_views(
             },
             legacy_ack_ids,
         ));
+        attention_id
     };
     match execution.state {
         ExecutionState::Paused => {
@@ -1013,7 +1075,16 @@ fn attention_views(
                 .push(decision);
         }
     }
-    for ((_, reason), decisions) in arm_drops {
+    let mut arm_drop_supersessions: std::collections::BTreeMap<String, AttentionSupersession> =
+        std::collections::BTreeMap::new();
+    for ((execution_id, reason), decisions) in arm_drops {
+        let supersession = bound_arm_drop_supersession(
+            tx,
+            work_id,
+            execution_id.as_deref(),
+            &reason,
+            decisions.len(),
+        )?;
         let newest = decisions
             .iter()
             .max_by_key(|d| d.seq)
@@ -1041,7 +1112,7 @@ fn attention_views(
                 )
             })
             .collect();
-        push(
+        let attention_id = push(
             "review_arm_dropped",
             format!("{reason}:{}", newest.id),
             None,
@@ -1049,6 +1120,9 @@ fn attention_views(
             evidence,
             legacy_ack_ids,
         );
+        if let Some(supersession) = supersession {
+            arm_drop_supersessions.insert(attention_id, supersession);
+        }
     }
     // No-progress: durable usage says nothing material happened inside the
     // policy window. Attention only — never proof of termination. A
@@ -1093,9 +1167,13 @@ fn attention_views(
     }
     Ok(out
         .into_iter()
-        .map(|(view, legacy_ack_ids)| DerivedAttention {
-            view,
-            legacy_ack_ids,
+        .map(|(view, legacy_ack_ids)| {
+            let bound_supersession = arm_drop_supersessions.remove(&view.attention_id);
+            DerivedAttention {
+                view,
+                legacy_ack_ids,
+                bound_supersession,
+            }
         })
         .collect())
 }

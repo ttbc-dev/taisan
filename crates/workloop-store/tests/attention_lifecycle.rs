@@ -183,6 +183,23 @@ fn set_state(
         .unwrap();
 }
 
+/// A bound dropped arm row — the durable arm record `drop_arm` leaves
+/// alongside the recovery decision, carrying the Work/Execution
+/// binding and the recorded drop reason.
+fn bound_dropped_arm(
+    store: &SqliteStore,
+    arm_id: &str,
+    change: &ChangeRequestRef,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    reason: &str,
+) {
+    let mut arm = arm_row(arm_id, change, ArmState::Dropped, reason);
+    arm.bound_work_id = Some(work_id.clone());
+    arm.bound_execution_id = Some(execution_id.clone());
+    insert_arm(store, arm);
+}
+
 /// A bound arm drop's durable record — the row `drop_arm` writes on
 /// the bound Work's recovery ledger (`review_arm_dropped:<reason>`).
 fn drop_decision(
@@ -354,6 +371,95 @@ fn a_failed_execution_keeps_its_arm_drops_actionable() {
         scan(&store).superseded.iter().all(|s| s.scope != work),
         "nothing on a live-decision Work is superseded"
     );
+}
+
+/// Shadow review of #806: a bound `review_arm_dropped` item on a live
+/// or Failed Work supersedes when the same change re-arms — a newer
+/// arm row for the change proves the old re-arm decision is no longer
+/// owed (`arm_superseded`), without needing the Execution to be
+/// terminal.
+#[test]
+fn a_bound_drop_supersedes_when_the_change_re_arms() {
+    for to in [ExecutionState::Queued, ExecutionState::Failed] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work, eid) = submit(&store, &format!("t-bound-rearm-{to:?}"));
+        let c = change("cr-bound-rearm", 1);
+        bound_dropped_arm(&store, "arm-bound-old", &c, &work, &eid, "producer_unknown");
+        drop_decision(&store, "arm-bound-old", &work, &eid, "producer_unknown");
+        if to == ExecutionState::Failed {
+            set_state(&store, &eid, ExecutionState::Queued, ExecutionState::Failed);
+        }
+        assert!(
+            open_attention(&store)
+                .iter()
+                .any(|v| v.reason == "review_arm_dropped"),
+            "{to:?}: the bound drop is actionable until the change re-arms"
+        );
+
+        insert_arm(&store, arm_row("arm-bound-new", &c, ArmState::Armed, ""));
+        let views = open_attention(&store);
+        assert!(
+            views.iter().all(|v| v.reason != "review_arm_dropped"),
+            "{to:?}: the re-armed change leaves the bound drop's surface: {views:?}"
+        );
+        let superseded = scan(&store).superseded;
+        assert!(
+            superseded.iter().any(|s| {
+                s.scope == work && s.bound && s.superseded == AttentionSupersession::ArmSuperseded
+            }),
+            "{to:?}: the bound drop is arm_superseded: {superseded:?}"
+        );
+    }
+}
+
+/// Shadow review of #806: a bound `binding_unresolvable` drop on a
+/// live or Failed Work supersedes once a durable change→Work binding
+/// lands (`binding_resolved`) — the recorded cause resolved elsewhere.
+#[test]
+fn a_bound_drop_supersedes_on_a_landed_binding() {
+    for to in [ExecutionState::Queued, ExecutionState::Failed] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work, eid) = submit(&store, &format!("t-bound-bind-{to:?}"));
+        let c = change("cr-bound-bind", 1);
+        bound_dropped_arm(
+            &store,
+            "arm-bound-unresolvable",
+            &c,
+            &work,
+            &eid,
+            "binding_unresolvable",
+        );
+        drop_decision(
+            &store,
+            "arm-bound-unresolvable",
+            &work,
+            &eid,
+            "binding_unresolvable",
+        );
+        if to == ExecutionState::Failed {
+            set_state(&store, &eid, ExecutionState::Queued, ExecutionState::Failed);
+        }
+        assert!(
+            open_attention(&store)
+                .iter()
+                .any(|v| v.reason == "review_arm_dropped"),
+            "{to:?}: no binding yet leaves the unresolvable drop open"
+        );
+
+        bind_change(&store, &work, &c);
+        let views = open_attention(&store);
+        assert!(
+            views.iter().all(|v| v.reason != "review_arm_dropped"),
+            "{to:?}: the landed binding resolves the drop's recorded cause: {views:?}"
+        );
+        let superseded = scan(&store).superseded;
+        assert!(
+            superseded.iter().any(|s| {
+                s.scope == work && s.bound && s.superseded == AttentionSupersession::BindingResolved
+            }),
+            "{to:?}: the bound drop is binding_resolved: {superseded:?}"
+        );
+    }
 }
 
 /// The append-only ledger records one `review_arm_dropped` decision
@@ -791,6 +897,116 @@ fn a_bulk_acknowledge_retires_a_scope_class_in_one_decision() {
             }
         ),
         "an empty candidate set is a legible refusal: {drained:?}"
+    );
+}
+
+/// Shadow review of #806 (pi FIND-002): the bulk sweep's candidate set
+/// is every currently derivable, unacknowledged version — superseded
+/// versions the reconciler has not yet retired are candidates too, so
+/// the reported acknowledged/remaining counts cover both. Pin the
+/// WorkTerminal (work-scoped) and ArmSuperseded (work-less) cases.
+#[test]
+fn a_bulk_acknowledge_retires_superseded_but_unretired_versions() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    // A decided Work's recorded arm drop is superseded (work_terminal)
+    // and still unretired.
+    let (work, eid) = submit(&store, "t-bulk-superseded-work");
+    drop_decision(&store, "arm-work", &work, &eid, "arm_bound");
+    set_state(
+        &store,
+        &eid,
+        ExecutionState::Queued,
+        ExecutionState::Succeeded,
+    );
+    let superseded = scan(&store).superseded;
+    assert!(
+        superseded
+            .iter()
+            .any(|s| s.scope == work && s.superseded == AttentionSupersession::WorkTerminal),
+        "the decided Work's drop is the outstanding superseded version: {superseded:?}"
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "t-bulk-superseded-work-ack".into(),
+            body: CommandBody::AcknowledgeMany {
+                work_id: Some(work.clone()),
+                expected_work_version: Some(1),
+                reason: Some("review_arm_dropped".into()),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::BulkAttentionAcknowledged {
+                acknowledged: 1,
+                remaining: 0,
+            },
+        ..
+    } = d
+    else {
+        panic!("the work-scoped sweep retires the superseded version: {d:?}")
+    };
+    assert!(
+        scan(&store).superseded.iter().all(|s| s.scope != work),
+        "the work-scoped superseded version is durably retired"
+    );
+
+    // An unbound dropped arm superseded by a newer arm for the same
+    // change is also an outstanding version the work-less sweep retires.
+    let c = change("cr-bulk-superseded", 1);
+    insert_arm(
+        &store,
+        arm_row("arm-bulk-old", &c, ArmState::Dropped, "producer_unknown"),
+    );
+    insert_arm(&store, arm_row("arm-bulk-new", &c, ArmState::Armed, ""));
+    let superseded = scan(&store).superseded;
+    assert!(
+        superseded.iter().any(|s| {
+            s.attention_id.contains("arm-bulk-old")
+                && s.superseded == AttentionSupersession::ArmSuperseded
+        }),
+        "the re-armed change's old drop is superseded and unretired: {superseded:?}"
+    );
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "t-bulk-superseded-arm-ack".into(),
+            body: CommandBody::AcknowledgeMany {
+                work_id: None,
+                expected_work_version: None,
+                reason: Some("review_arm_dropped".into()),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        effect:
+            CommandEffect::BulkAttentionAcknowledged {
+                acknowledged: 1,
+                remaining: 0,
+            },
+        work_id: None,
+        ..
+    } = d
+    else {
+        panic!("the work-less sweep retires the superseded version: {d:?}")
+    };
+    assert!(
+        scan(&store)
+            .superseded
+            .iter()
+            .all(|s| !s.attention_id.contains("arm-bulk-old")),
+        "the work-less superseded version is durably retired"
     );
 }
 

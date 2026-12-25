@@ -2086,3 +2086,96 @@ fn the_attention_detector_lists_unretired_superseded_versions() {
         c.attention
     );
 }
+
+/// Shadow review of #806: a corrupt Attention-derivation record
+/// (`recovery_decisions` is read only by the attention scan, not the
+/// earlier census WorkScan) must surface as an unreadable record
+/// leading `judgment_waits` — never be swallowed into an applicable
+/// empty detector section that reads as a clean bill.
+#[test]
+fn an_unreadable_attention_derivation_record_is_reported_not_swallowed() {
+    let unique = format!(
+        "taisan-census-attention-corrupt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, eid) = submit(&store, "att-corrupt");
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-corrupt".into(),
+                    work_id: work_id.clone(),
+                    execution_id: Some(eid.clone()),
+                    classification: "review_arm_dropped:arm_bound".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "review arm a-1 dropped: arm_bound".into(),
+                    usage_after: serde_json::to_value(WorkUsage::new(&work_id)).unwrap_or_default(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE recovery_decisions SET usage_after = 'not-json' WHERE work_id = ?1",
+            rusqlite::params![work_id.0],
+        )
+        .unwrap();
+    }
+    let bounds = CensusBounds {
+        item_limit: 1,
+        deferral_age_events: 256,
+    };
+    let c = census_with(&store, &bounds);
+    assert_eq!(
+        c.judgment_waits.items.len(),
+        1,
+        "the unreadable record leads under the item cap: {:?}",
+        c.judgment_waits
+    );
+    assert!(
+        matches!(
+            &c.judgment_waits.items[0],
+            JudgmentWaitItem::UnreadableRecord { record, .. }
+                if record == "attention_derivation"
+        ),
+        "the corrupt Attention derivation read must surface: {:?}",
+        c.judgment_waits
+    );
+    assert!(
+        !c.attention.applicable,
+        "an unavailable scan must not carry the applicable:true clean-bill shape: {:?}",
+        c.attention
+    );
+    assert!(
+        c.attention
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("unavailable")),
+        "an unavailable scan must not read as a clean bill: {:?}",
+        c.attention
+    );
+    assert_eq!(
+        c.attention
+            .context
+            .as_ref()
+            .and_then(|v| v.get("scan"))
+            .and_then(|v| v.as_str()),
+        Some("unavailable"),
+        "the detector context names the unavailable scan: {:?}",
+        c.attention
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}

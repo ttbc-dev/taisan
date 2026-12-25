@@ -479,6 +479,24 @@ fn emit_resolution_signal(
             "attention acknowledged",
             &format!("attention {attention_id}"),
         )?,
+        // Work-scoped bulk acknowledgement resolves the same Work
+        // surface as the single-item form and owes the same head-bound
+        // resolution signal; the work-less scope has no Work to bind
+        // an obligation to, matching the single-item path.
+        CommandBody::AcknowledgeMany {
+            work_id: Some(work_id),
+            reason,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "acknowledge_many",
+            "attention acknowledged",
+            &match reason {
+                Some(reason) => format!("attention class {reason} under work {}", work_id.0),
+                None => format!("attention under work {}", work_id.0),
+            },
+        )?,
         _ => None,
     };
     let Some((kind, work_id, target, run_id, decision_text, evidence_text)) = resolved else {
@@ -4946,13 +4964,13 @@ fn decide_acknowledge(
 }
 
 /// Bulk acknowledgement by scope and class (#806): retires every
-/// currently derivable, still-open Attention matching `reason` under
-/// the scope in one accepted command, bounded by
-/// `MAX_BULK_ATTENTION_ACKS`. The derivable-only rule is the
+/// currently derivable, unacknowledged Attention matching `reason`
+/// under the scope in one accepted command — open versions plus
+/// superseded-but-unretired versions, which are candidates too — bounded
+/// by `MAX_BULK_ATTENTION_ACKS`. The derivable-only rule is the
 /// single-item acknowledge's, applied per written row; each retirement
 /// is an ordinary `attention_acks` row, so a re-issue after the bound
-/// drains the remainder and a superseded-but-unretired version is
-/// simply another open candidate.
+/// drains the remainder.
 fn decide_acknowledge_many(
     tx: &mut dyn TxView,
     req: &CommandRequest,

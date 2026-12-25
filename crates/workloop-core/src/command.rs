@@ -179,13 +179,15 @@ pub enum CommandBody {
         attention_id: String,
     },
     /// Bulk acknowledgement by scope and class (#806): one command
-    /// retires every currently derivable open Attention matching
-    /// `reason` under the scope, bounded by
-    /// [`MAX_BULK_ATTENTION_ACKS`] — each retirement is an ordinary
-    /// `attention_acks` row and the recorded decision names how many
-    /// it wrote and how many remain, so re-issuing the same body
-    /// drains a remainder without one command record per item.
-    /// `work_id: None` sweeps the unbound (`att:arm:`) scope.
+    /// retires every currently derivable, unacknowledged Attention
+    /// matching `reason` under the scope — open versions plus
+    /// superseded-but-unretired versions the reconciler has not yet
+    /// retired — bounded by [`MAX_BULK_ATTENTION_ACKS`]. Each
+    /// retirement is an ordinary `attention_acks` row and the recorded
+    /// decision names how many it wrote and how many remain, so
+    /// re-issuing the same body drains a remainder without one command
+    /// record per item. `work_id: None` sweeps the unbound
+    /// (`att:arm:`) scope.
     AcknowledgeMany {
         work_id: Option<WorkId>,
         expected_work_version: Option<WorkVersion>,

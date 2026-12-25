@@ -192,7 +192,8 @@ pub enum JudgmentWaitItem {
     /// A durable record the census could not decode; reported instead
     /// of guessing clean state. `record` names the table-level read
     /// (`executions`, `review_rounds`, `finding_occurrences`,
-    /// `round_judgments`, `attention_acks`, `invocations`).
+    /// `round_judgments`, `attention_acks`, `invocations`,
+    /// `attention_derivation`).
     UnreadableRecord {
         work_id: Option<WorkId>,
         record: String,
@@ -903,6 +904,72 @@ pub fn anomaly_census(
             }
         }
     }
+    // --- Detector 8 scan: attention reconciler coverage (#806) ---------
+    // The run loop's attention pass owns the durable retirement of
+    // superseded Attention versions; the census lists its outstanding
+    // set so a reconciler that falls behind is visible instead of the
+    // debris looking like open operator work. The unbounded scan is
+    // deliberate here — the census is the inventory, and the per-pass
+    // bounds belong to the run loop's pass, not to the anomaly count.
+    // The attention derivation reads recovery decisions and the arm
+    // ledger as well as the per-Work families above, so a corrupt
+    // record there surfaces only through this scan. An unreadable
+    // store record must not fail the whole census: it is reported as
+    // an unreadable record leading `judgment_waits`, and the detector
+    // names the scan unavailable instead of presenting an applicable
+    // empty section as a clean bill.
+    let mut attention_note: Option<String> = None;
+    let (attention_items, attention_context) = match crate::projection::attention_bounded(
+        tx,
+        None,
+        now_unix_seconds,
+        usize::MAX,
+        0,
+        &mut || now_unix_seconds,
+        None,
+    ) {
+        Ok(crate::projection::QueryResult::Found { value, .. }) => {
+            let open = value.views.len();
+            let items: Vec<AttentionAnomaly> = value
+                .superseded
+                .iter()
+                .map(|s| AttentionAnomaly {
+                    scope: s.scope.clone(),
+                    attention_id: s.attention_id.clone(),
+                    superseded: s.superseded.as_str().into(),
+                    bound: s.bound,
+                })
+                .collect();
+            (
+                items,
+                serde_json::json!({
+                    "open": open,
+                    "superseded_unretired": value.superseded.len(),
+                }),
+            )
+        }
+        Ok(_) => {
+            let detail = "attention scan did not resolve".to_string();
+            attention_note = Some(format!("attention scan unavailable: {detail}"));
+            unreadable.push(JudgmentWaitItem::UnreadableRecord {
+                work_id: None,
+                record: "attention_derivation".into(),
+                detail,
+            });
+            (Vec::new(), serde_json::json!({ "scan": "unavailable" }))
+        }
+        Err(e) => {
+            let detail = e.to_string();
+            attention_note = Some(format!("attention scan unavailable: {detail}"));
+            unreadable.push(JudgmentWaitItem::UnreadableRecord {
+                work_id: None,
+                record: "attention_derivation".into(),
+                detail,
+            });
+            (Vec::new(), serde_json::json!({ "scan": "unavailable" }))
+        }
+    };
+
     let mut judgment_items = unreadable;
     judgment_items.append(&mut detector_items);
     let judgment_waits = section(
@@ -1169,47 +1236,18 @@ pub fn anomaly_census(
     let outbox_holds = section(true, None, hold_items, limit, Some(hold_context));
 
     // --- Detector 8: attention reconciler coverage (#806) -------------
-    // The run loop's attention pass owns the durable retirement of
-    // superseded Attention versions; the census lists its outstanding
-    // set so a reconciler that falls behind is visible instead of the
-    // debris looking like open operator work. The unbounded scan is
-    // deliberate here — the census is the inventory, and the per-pass
-    // bounds belong to the run loop's pass, not to the anomaly count.
-    // An unreadable store record must not fail the whole census — the
-    // scan is reported unavailable and the underlying unreadable record
-    // surfaces in `judgment_waits` instead.
-    let (attention_items, attention_context) = match crate::projection::attention_bounded(
-        tx,
-        None,
-        now_unix_seconds,
-        usize::MAX,
-        0,
-        &mut || now_unix_seconds,
-        None,
-    ) {
-        Ok(crate::projection::QueryResult::Found { value, .. }) => {
-            let open = value.views.len();
-            let items: Vec<AttentionAnomaly> = value
-                .superseded
-                .iter()
-                .map(|s| AttentionAnomaly {
-                    scope: s.scope.clone(),
-                    attention_id: s.attention_id.clone(),
-                    superseded: s.superseded.as_str().into(),
-                    bound: s.bound,
-                })
-                .collect();
-            (
-                items,
-                serde_json::json!({
-                    "open": open,
-                    "superseded_unretired": value.superseded.len(),
-                }),
-            )
-        }
-        Ok(_) | Err(_) => (Vec::new(), serde_json::json!({ "scan": "unavailable" })),
-    };
-    let attention = section(true, None, attention_items, limit, Some(attention_context));
+    // An unavailable scan is not a clean bill: `applicable: false`
+    // with the unavailable note, matching the census contract's
+    // explicit-not-applicable convention, while the read failure
+    // itself leads `judgment_waits` as an unreadable record.
+    let attention_applicable = attention_note.is_none();
+    let attention = section(
+        attention_applicable,
+        attention_note,
+        attention_items,
+        limit,
+        Some(attention_context),
+    );
 
     Ok(AnomalyCensus {
         as_of,
