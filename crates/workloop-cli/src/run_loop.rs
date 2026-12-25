@@ -1135,17 +1135,19 @@ fn retirement_batch<'a>(
     let mut groups: Vec<Vec<&projection::SupersededAttention>> =
         bound_groups.into_iter().map(|(_, group)| group).collect();
     if !unbound.is_empty() {
-        if groups.len() >= budget {
-            // More active bound groups than the budget can touch:
-            // put the shared unbound pool first so dropped-arm
-            // retirement is never starved behind bound scopes. The
-            // unserved bound groups move to the front of the next
-            // pass's carried order, so every scope gets a turn.
-            groups.insert(0, unbound);
-        } else {
-            groups.push(unbound);
-        }
+        groups.push(unbound);
     }
+    // The caller bounds active groups to the rotation window
+    // (ATTENTION_WORKS_PER_TICK) plus the bounded carried prefix
+    // (ATTENTION_REPORT_PENDING_BOUND) plus the unbound pool — at most
+    // 65 groups, well under the retirement budget. Refuse loudly rather
+    // than silently starving a group if that invariant is ever broken:
+    // with groups <= budget the first round visits every group once.
+    assert!(
+        groups.len() <= budget,
+        "active retirement groups ({}) exceed the per-pass budget ({budget})",
+        groups.len()
+    );
     let mut out = Vec::with_capacity(budget);
     let mut index = 0usize;
     while out.len() < budget {
@@ -1254,6 +1256,11 @@ fn attention_scan_and_retire(
             )? {
                 QueryResult::Found { value: scoped, .. } => {
                     if scoped.window_cut {
+                        // A class-window cut while rescanning carried
+                        // pending work is a cut of this phase too: the
+                        // report must name it and the unscanned scope
+                        // rides to the next pass.
+                        value.window_cut = true;
                         carried_pending.insert(work.clone());
                     }
                     for s in scoped.superseded {
@@ -4202,13 +4209,12 @@ mod tests {
         );
     }
 
-    /// Shadow review of #806: when more active scopes compete than the
-    /// retirement budget can touch, the shared unbound pool still gets
-    /// a slot and unserved bound scopes rotate to the front of the next
-    /// carried order rather than starving behind the first budget of
-    /// groups.
+    /// Shadow review of #806: the caller's active groups stay within
+    /// the retirement budget, and at that boundary every active bound
+    /// scope and the shared unbound pool get one item in the first
+    /// round — the unbound pool is never starved behind bound scopes.
     #[test]
-    fn retirement_batch_reserves_unbound_and_rotates_overflow_groups() {
+    fn retirement_batch_serves_every_active_group_at_the_budget_boundary() {
         let entry = |scope: &str, bound: bool, id: &str| projection::SupersededAttention {
             scope: WorkId(scope.into()),
             attention_id: format!("att:{scope}:{id}"),
@@ -4216,7 +4222,7 @@ mod tests {
             bound,
         };
         let mut superseded = Vec::new();
-        for scope in ["w-1", "w-2", "w-3", "w-4"] {
+        for scope in ["w-1", "w-2"] {
             for n in 0..2 {
                 superseded.push(entry(scope, true, &format!("{scope}-{n}")));
             }
@@ -4224,50 +4230,21 @@ mod tests {
         superseded.push(entry("arm-a", false, "arm-a-0"));
         superseded.push(entry("arm-b", false, "arm-b-0"));
 
-        let first = retirement_batch(&superseded, 3);
-        assert_eq!(first.len(), 3);
-        assert!(
-            first.iter().any(|s| !s.bound),
-            "the shared unbound pool gets a slot even when bound groups exceed the budget: {first:?}"
-        );
-        let served: std::collections::BTreeSet<&str> = first
+        let batch = retirement_batch(&superseded, 3);
+        assert_eq!(batch.len(), 3);
+        let w1 = batch
             .iter()
-            .filter(|s| s.bound)
-            .map(|s| s.scope.0.as_str())
-            .collect();
-        let unserved: Vec<&str> = ["w-1", "w-2", "w-3", "w-4"]
-            .into_iter()
-            .filter(|scope| !served.contains(scope))
-            .collect();
-        assert_eq!(unserved.len(), 2, "two bound scopes wait for the next pass");
-
-        // The driver orders unserved scopes first for the next pass's
-        // carried backlog; that rotation serves the previously starved
-        // scopes on the next batch.
-        let mut reordered: Vec<projection::SupersededAttention> = superseded.clone();
-        reordered.sort_by_key(|s| {
-            if s.bound {
-                unserved
-                    .iter()
-                    .position(|scope| *scope == s.scope.0.as_str())
-                    .unwrap_or(2)
-            } else {
-                3
-            }
-        });
-        let second = retirement_batch(&reordered, 3);
-        let second_served: std::collections::BTreeSet<&str> = second
+            .filter(|s| s.bound && s.scope == WorkId("w-1".into()))
+            .count();
+        let w2 = batch
             .iter()
-            .filter(|s| s.bound)
-            .map(|s| s.scope.0.as_str())
-            .collect();
-        assert!(
-            unserved.iter().all(|scope| second_served.contains(scope)),
-            "the carried unserved scopes move to the front and are served next: {second:?}"
-        );
-        assert!(
-            second.iter().any(|s| !s.bound),
-            "the unbound pool still progresses on the rotated pass: {second:?}"
+            .filter(|s| s.bound && s.scope == WorkId("w-2".into()))
+            .count();
+        let unbound = batch.iter().filter(|s| !s.bound).count();
+        assert_eq!(
+            (w1, w2, unbound),
+            (1, 1, 1),
+            "every active group and the unbound pool is served in the first round: {batch:?}"
         );
     }
 
@@ -4535,6 +4512,112 @@ mod tests {
             "the carried prefix is bounded by the per-tick report limit"
         );
         assert_eq!(bounded.first(), Some(&WorkId("w-0".into())));
+    }
+
+    /// Shadow review of #806: a class-window deadline cut during
+    /// carried pending retirement rescans surfaces as `window_cut` on
+    /// the scan, so the phase report carries the maintenance-cut label
+    /// and the unscanned scope rides to the next pass.
+    #[test]
+    fn a_pending_retirement_rescan_cut_sets_window_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let _ = submit(&store, "k-pending-cut-0");
+        let mut pending_work = None;
+        for n in 1..=ATTENTION_WORKS_PER_TICK {
+            let (work, eid) = submit(&store, &format!("k-pending-cut-{n}"));
+            if n == ATTENTION_WORKS_PER_TICK {
+                pending_work = Some((work, eid));
+            }
+        }
+        let (pending_work, pending_eid) = pending_work.unwrap();
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: "rd-pending-cut".into(),
+                        work_id: pending_work.clone(),
+                        execution_id: Some(pending_eid.clone()),
+                        classification: "review_arm_dropped:arm_bound".into(),
+                        signature: None,
+                        prerequisites: vec![],
+                        detail: "review arm a-1 dropped: arm_bound".into(),
+                        usage_after: serde_json::to_value(WorkUsage::new(&pending_work))
+                            .unwrap_or_default(),
+                        seq,
+                    },
+                })?;
+                let seq = tx.alloc_seq()?;
+                let mut e = tx.execution(&pending_eid)?.unwrap();
+                e.state = ExecutionState::Succeeded;
+                e.terminal_code = Some("succeeded".into());
+                e.outcome = Some(Outcome {
+                    state: ExecutionState::Succeeded,
+                    code: Some("succeeded".into()),
+                    detail: None,
+                    evidence_refs: vec![],
+                    recorded_seq: seq,
+                });
+                tx.apply(&Effect::UpdateExecution {
+                    execution: e,
+                    expected_state: ExecutionState::Queued,
+                })
+            })
+            .unwrap();
+        // The 32-Work rotation window checks the clock once per Work
+        // (still inside the class window); the carried pending rescan
+        // then hits the expired deadline and must be reported as a cut.
+        let mut calls = 0usize;
+        let mut clock = || {
+            calls += 1;
+            if calls <= ATTENTION_WORKS_PER_TICK {
+                NOW
+            } else {
+                NOW + 100
+            }
+        };
+        let AttentionPassResult {
+            scan,
+            retire_pending,
+        } = attention_scan_and_retire(
+            &store,
+            None,
+            NOW,
+            0,
+            std::slice::from_ref(&pending_work),
+            &mut clock,
+            Some(NOW + 1),
+        )
+        .unwrap();
+        let projection::QueryResult::Found { value, .. } = scan else {
+            panic!("the scan resolves")
+        };
+        assert!(
+            value.window_cut,
+            "the pending rescan cut surfaces on the scan: {value:?}"
+        );
+        assert_eq!(
+            retire_pending,
+            vec![pending_work.clone()],
+            "the cut pending scope rides to the next pass"
+        );
+        assert!(
+            store
+                .transact(|tx| tx.attention_acks(&pending_work))
+                .unwrap()
+                .is_empty(),
+            "a cut pending rescan retires nothing"
+        );
     }
 
     /// Shadow review of #806: the attention phase reads and then writes

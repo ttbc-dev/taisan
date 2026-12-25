@@ -27,7 +27,9 @@ pub const MAX_EXTEND_BUDGET_RATIONALE_BYTES: usize = 2048;
 /// `attention_acks` rows, so a remediation sweep's ledger growth is
 /// one record per bound, never one per retired item. Re-issuing the
 /// command drains a remainder — each accepted command only names
-/// still-open versions, and a replay returns the recorded decision.
+/// currently derivable, unacknowledged versions (open plus
+/// superseded-but-unretired), and a replay returns the recorded
+/// decision.
 pub const MAX_BULK_ATTENTION_ACKS: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,7 +195,8 @@ pub enum CommandBody {
         work_id: Option<WorkId>,
         expected_work_version: Option<WorkVersion>,
         /// The Attention reason class to retire; `None` retires every
-        /// open item under the scope.
+        /// currently derivable, unacknowledged item under the scope
+        /// (open and superseded-but-unretired versions alike).
         reason: Option<String>,
     },
     JudgeFindings {
@@ -384,9 +387,10 @@ pub enum CommandEffect {
     },
     /// A bulk acknowledge retired a bounded set of Attention versions
     /// in one command record (#806): `acknowledged` names how many
-    /// `attention_acks` rows it wrote, `remaining` how many still-open
-    /// versions under the same scope and class the per-command bound
-    /// left for a re-issue.
+    /// `attention_acks` rows it wrote (including any
+    /// superseded-but-unretired versions) and `remaining` how many
+    /// currently derivable, unacknowledged versions under the same
+    /// scope and class the per-command bound left for a re-issue.
     BulkAttentionAcknowledged {
         acknowledged: u32,
         remaining: u32,
