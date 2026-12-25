@@ -21494,3 +21494,71 @@ fn invalid_conforming_evidence_never_binds_a_positive_assessment() {
         "an unverifiable conforms report binds no positive assessment"
     );
 }
+
+/// Shadow review #874: a `Negative` report whose `conforms` member
+/// cites invalid evidence must not leak that id into
+/// `inconclusive_ids` as an honest unproven item. The report is
+/// unverifiable and takes the bounded recheck instead of settling
+/// `invariant_unproven` or pausing `invariant_violation`.
+#[test]
+fn invalid_conforming_evidence_in_a_negative_report_rechecks_not_unproven() {
+    let fabricated = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let items = format!(
+        r#"[{{"id":"no-todo","verdict":"violates","refs":[{{"id":"artifact:inv-prev/artifact.json","digest":"{fabricated}"}}]}},{{"id":"tests-pass","verdict":"conforms","refs":[{{"id":"artifact:inv-prev/artifact.json","digest":"{fabricated}"}}]}}]"#
+    );
+    let rig = assess_rig(
+        "ic-871-neg-invalid-conforms",
+        v2_argv(
+            "clean-exit",
+            &["--report-mode", "violated", "--invariant-items", &items],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+        unreachable!()
+    };
+    let ReportClassification::Invalid { reasons } = classification else {
+        panic!("invalid conforms in a negative report must be unverifiable, got {classification:?}")
+    };
+    assert!(
+        reasons.iter().any(|r| r.starts_with("report.unverifiable")),
+        "reason names the unverifiable report: {reasons:?}"
+    );
+    for _ in 0..12 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "invalid conforms evidence re-drives the bounded check: {e:?}"
+    );
+    assert_ne!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "invalid evidence is not settled unproven"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "invalid evidence never pauses as a violation: {decisions:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
+    );
+}

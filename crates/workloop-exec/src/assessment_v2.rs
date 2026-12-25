@@ -618,9 +618,11 @@ pub(crate) fn classify_collected_report(
 /// record, recompute the declared digest, and bind to the exact
 /// reviewed revision; any invalid/missing/stale reference makes the
 /// member inconclusive/unsubstantiated. A `conforms` member whose
-/// refs do not resolve can never certify success: the classification
-/// is downgraded to `report.unverifiable` so the lane takes the
-/// bounded recheck instead of publishing.
+/// refs do not resolve can never certify success nor count as honest
+/// unproven evidence: on every judgment class (including `Negative`)
+/// the report is downgraded to `report.unverifiable` so the lane
+/// takes the bounded recheck instead of publishing, pausing
+/// `invariant_violation`, or settling `invariant_unproven`.
 pub(crate) fn adjudicate_collected_report(
     store: &impl Store,
     bodies: &BodyStore,
@@ -664,12 +666,7 @@ pub(crate) fn adjudicate_collected_report(
             invalid_conforms = true;
         }
     }
-    if invalid_conforms
-        && matches!(
-            classified.classification,
-            ReportClassification::Success | ReportClassification::Unproven
-        )
-    {
+    if invalid_conforms {
         classified.classification = ReportClassification::Invalid {
             reasons: vec![
                 "report.unverifiable: invariant item evidence refs do not resolve".into(),
