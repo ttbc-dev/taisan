@@ -325,7 +325,7 @@ fn describe_exit_detail(exit_code: Option<i32>, stderr: &[u8], stderr_truncated:
 /// a marker is wider than the raw character it replaces, so the
 /// render stops mid-stream rather than exceed it, and the caller is
 /// told the excerpt was clipped.
-fn single_line_bounded(text: &str, bound: usize) -> (String, bool) {
+pub(crate) fn single_line_bounded(text: &str, bound: usize) -> (String, bool) {
     let mut rendered = String::new();
     for c in text.chars() {
         let c = if forges_line_shape(c) { '�' } else { c };

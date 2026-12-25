@@ -9093,7 +9093,10 @@ fn mark_invocation(
 /// `None` on its row), so the restore is a no-op there.
 /// `invocations_used` deliberately stays charged: every request-creation
 /// attempt counts against `max_invocations`, and the counter mints
-/// request ids that must never repeat.
+/// request ids that must never repeat. A workspace-preparation refusal
+/// is a pre-spawn `LaunchRefused` like any other: the role-scoped
+/// accounts below refund exactly once, but `invocations_used` stays
+/// charged so the resumed attempt mints a fresh request id (#867).
 fn refund_refused_attempt(
     tx: &mut dyn TxView,
     next: &mut Execution,

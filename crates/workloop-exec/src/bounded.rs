@@ -59,6 +59,24 @@ pub struct ExchangeOutput {
     pub exit_code: Option<i32>,
 }
 
+/// A bounded exchange that retains a bounded stderr prefix for a
+/// caller-side diagnostic excerpt (#867). Selector-protocol callers
+/// keep using `exchange`, which still never retains stderr content;
+/// only trusted operator-side git diagnostics opt in here, and their
+/// excerpt is sanitized and bounded again before it reaches a durable
+/// record.
+#[derive(Debug)]
+pub struct DiagnosticExchange {
+    /// The proven exit status; `Some(0)` is success, `Some(n)` a
+    /// nonzero exit, `None` a signal death.
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    /// Bounded prefix of stderr (at most `bounds.max_stderr` bytes).
+    /// Stderr exceeding the bound is `Err(ExchangeError::StderrOverflow)`
+    /// with no partial content returned, matching `exchange`.
+    pub stderr: Vec<u8>,
+}
+
 /// Why an exchange produced no usable output. Every variant is a
 /// bounded, payload-free diagnostic — child stderr text and partial
 /// stdout never appear here.
@@ -196,6 +214,57 @@ pub fn exchange(
     bounds: &ExchangeBounds,
     timeout: Duration,
 ) -> Result<ExchangeOutput, ExchangeError> {
+    let captured = exchange_core(argv, cwd, env, stdin_bytes, bounds, timeout, false)?;
+    if !captured.success {
+        return Err(ExchangeError::Exit {
+            exit_code: captured.exit_code,
+        });
+    }
+    Ok(ExchangeOutput {
+        stdout: captured.stdout,
+        stderr_len: captured.stderr_len,
+        exit_code: captured.exit_code,
+    })
+}
+
+/// `exchange` for an operator-side diagnostic caller that needs a
+/// bounded stderr excerpt on a nonzero exit (#867). The same process
+/// group, deadline, and drain bounds apply; only proven exits return
+/// `Ok`, while launch/deadline/overflow/read failures stay `Err` with
+/// no partial output trusted.
+pub fn exchange_capturing_stderr(
+    argv: &[String],
+    cwd: &Path,
+    env: &WorkerEnv,
+    stdin_bytes: &[u8],
+    bounds: &ExchangeBounds,
+    timeout: Duration,
+) -> Result<DiagnosticExchange, ExchangeError> {
+    let captured = exchange_core(argv, cwd, env, stdin_bytes, bounds, timeout, true)?;
+    Ok(DiagnosticExchange {
+        exit_code: captured.exit_code,
+        stdout: captured.stdout,
+        stderr: captured.stderr,
+    })
+}
+
+struct CapturedExchange {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stderr_len: usize,
+    exit_code: Option<i32>,
+    success: bool,
+}
+
+fn exchange_core(
+    argv: &[String],
+    cwd: &Path,
+    env: &WorkerEnv,
+    stdin_bytes: &[u8],
+    bounds: &ExchangeBounds,
+    timeout: Duration,
+    keep_stderr: bool,
+) -> Result<CapturedExchange, ExchangeError> {
     // The deadline is anchored at call time — spawn, identity capture,
     // and thread setup all spend the same budget.
     let deadline = std::time::Instant::now() + timeout;
@@ -273,7 +342,7 @@ pub fn exchange(
     {
         let flag = Arc::clone(&stderr_overflow);
         std::thread::spawn(move || {
-            let report = drain(stderr, max_stderr, flag, false);
+            let report = drain(stderr, max_stderr, flag, keep_stderr);
             let _ = stderr_tx.send(report);
         });
     }
@@ -366,16 +435,22 @@ pub fn exchange(
     let status = exit_status.expect("exit status was received");
     // Classify the exit before draining: a nonzero status or signal
     // death is a transport failure regardless of how much output
-    // arrived.
-    let exit_code = match &status {
-        Ok(s) if s.success() => Some(s.code().unwrap_or(0)),
+    // arrived — but still drain so a diagnostic caller gets the
+    // bounded stderr prefix that explains it (#867).
+    let (success, exit_code) = match &status {
+        Ok(s) if s.success() => (true, Some(s.code().unwrap_or(0))),
         Ok(s) => {
-            let code = s.code();
-            // Still collect the drains for completeness of the
-            // record, but the outcome is already decided.
-            let _ = stdout_rx.recv_timeout(DRAIN_GRACE);
-            let _ = stderr_rx.recv_timeout(DRAIN_GRACE);
-            return Err(ExchangeError::Exit { exit_code: code });
+            if !keep_stderr {
+                // Preserve the selector exchange contract: a nonzero
+                // or signalled exit is classified before inspecting
+                // the drains, which are still reaped for the grace.
+                let _ = stdout_rx.recv_timeout(DRAIN_GRACE);
+                let _ = stderr_rx.recv_timeout(DRAIN_GRACE);
+                return Err(ExchangeError::Exit {
+                    exit_code: s.code(),
+                });
+            }
+            (false, s.code())
         }
         Err(e) => {
             let _ = stdout_rx.recv_timeout(DRAIN_GRACE);
@@ -386,9 +461,9 @@ pub fn exchange(
         }
     };
 
-    // Normal exit proven. EOF on both streams is still required: the
-    // group sweep above already removed same-group stragglers, so the
-    // drains' grace now measures only escaped (`setsid`) members.
+    // EOF on both streams is still required: the group sweep above
+    // already removed same-group stragglers, so the drains' grace now
+    // measures only escaped (`setsid`) members.
     let out = match stdout_rx.recv_timeout(DRAIN_GRACE) {
         Ok(r) => r,
         Err(_) => {
@@ -424,10 +499,12 @@ pub fn exchange(
             reason: format!("stderr read failed: {kind:?}"),
         });
     }
-    Ok(ExchangeOutput {
+    Ok(CapturedExchange {
         stdout: out.kept,
+        stderr: err.kept,
         stderr_len: err.observed,
         exit_code,
+        success,
     })
 }
 
