@@ -1305,15 +1305,33 @@ fn source_refresh_lock(path: &Path) -> Arc<Mutex<()>> {
     Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
-fn source_refresh_lock_path(dir: &Path) -> PathBuf {
+fn source_git_dir(dir: &Path) -> PathBuf {
     let dot_git = dir.join(".git");
     if dot_git.is_dir() {
-        dot_git.join("taisan-source-refresh.lock")
-    } else if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
-        dir.join("taisan-source-refresh.lock")
-    } else {
-        dot_git.join("taisan-source-refresh.lock")
+        return dot_git;
     }
+    if dot_git.is_file()
+        && let Ok(contents) = std::fs::read_to_string(&dot_git)
+        && let Some(rest) = contents.trim().strip_prefix("gitdir:")
+    {
+        let raw = rest.trim();
+        if !raw.is_empty() {
+            let path = PathBuf::from(raw);
+            return if path.is_absolute() {
+                path
+            } else {
+                dir.join(path)
+            };
+        }
+    }
+    if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+        return dir.to_path_buf();
+    }
+    dot_git
+}
+
+fn source_refresh_lock_path(dir: &Path) -> PathBuf {
+    source_git_dir(dir).join("taisan-source-refresh.lock")
 }
 
 /// Hold the cross-process mirror lock on one open file description.
@@ -1616,10 +1634,35 @@ fn source_align_head_update_args(
             sha.to_string(),
         ]
     };
-    if let Some(expected) = expected {
-        args.push(expected.to_string());
+    match expected {
+        Some(expected) => args.push(expected.to_string()),
+        // An attached unborn branch can be created only if it is still
+        // absent: the all-zero old object is git's compare-and-swap
+        // sentinel for "must not exist".
+        None if attached_target => args.push("0000000000000000000000000000000000000000".into()),
+        None => {}
     }
     args
+}
+
+fn source_observed_head(dir: &Path) -> Result<Option<String>, PreparationError> {
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "HEAD"]).map_err(|_| {
+        PreparationError::MissingBase {
+            detail: "source mirror HEAD is unreadable".into(),
+        }
+    })?;
+    match code {
+        Some(0) => {
+            let sha = out.trim();
+            if !is_hex_sha1(sha) {
+                return Err(PreparationError::MissingBase {
+                    detail: "source mirror HEAD is unreadable".into(),
+                });
+            }
+            Ok(Some(sha.to_string()))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Advance the mirror's local `HEAD` to the resolved immutable target
@@ -1629,25 +1672,27 @@ fn source_align_head_update_args(
 /// otherwise move `HEAD` with a no-deref ref update. Neither path
 /// rewrites the recorded request base or workspace of any existing
 /// Work.
-fn source_align_head(dir: &Path, sha: &str, target_branch: &str) -> Result<(), PreparationError> {
+fn source_align_head(
+    dir: &Path,
+    sha: &str,
+    target_branch: &str,
+    observed_head: Option<&str>,
+) -> Result<(), PreparationError> {
     let fail = |detail: &str| PreparationError::MissingBase {
         detail: detail.to_string(),
     };
-    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "HEAD"])
-        .map_err(|_| fail("source mirror HEAD is unreadable"))?;
-    let current = (code == Some(0)).then(|| out.trim().to_string());
-    if current.as_deref() != Some(sha) {
+    if observed_head != Some(sha) {
         let attached_target = source_symbolic_branch(dir, "HEAD", "refs/heads/")
             .map_err(|_| fail("source mirror HEAD branch is unreadable"))?
             .is_some_and(|branch| branch == target_branch);
         let reference = format!("refs/heads/{target_branch}");
-        // Compare-and-swap against the value read above: if another
-        // writer advanced HEAD/branch between the read and this update
-        // (an external operator git command, or any path outside the
-        // refresh lock), git refuses the update and this resolver fails
-        // closed instead of regressing HEAD to a stale resolved commit.
-        let args =
-            source_align_head_update_args(attached_target, &reference, sha, current.as_deref());
+        // Compare-and-swap against the HEAD observed before the fetch /
+        // resolution window began: if an external writer advanced
+        // HEAD/branch during that window (outside the refresh lock), git
+        // refuses this update with the stale expected old value and the
+        // resolver fails closed instead of regressing HEAD to the older
+        // resolved commit.
+        let args = source_align_head_update_args(attached_target, &reference, sha, observed_head);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let (_, code) = source_local_run(dir, &arg_refs)
             .map_err(|_| fail("source mirror HEAD could not be advanced"))?;
@@ -1695,6 +1740,7 @@ pub fn resolve_coding_base(
     let Some(_guard) = acquire_refresh_lock(dir, &lock)? else {
         return Err(unavailable("source refresh lock wait timed out"));
     };
+    let observed_head = source_observed_head(dir)?;
     let remote = source_origin_configured(dir)?;
     if remote {
         source_fetch_checked(dir, SOURCE_TARGET_REFSPEC)?;
@@ -1711,7 +1757,7 @@ pub fn resolve_coding_base(
     }
     let sha = source_ref_commit(dir, &reference)?
         .ok_or_else(|| unavailable("source target ref does not resolve to a commit"))?;
-    source_align_head(dir, &sha, &branch)?;
+    source_align_head(dir, &sha, &branch, observed_head.as_deref())?;
     Ok(sha)
 }
 
@@ -2728,7 +2774,17 @@ mod tests {
         let detached = source_align_head_update_args(false, "refs/heads/main", "aa", Some("bb"));
         assert_eq!(detached, ["update-ref", "--no-deref", "HEAD", "aa", "bb"]);
         let unborn = source_align_head_update_args(true, "refs/heads/main", "aa", None);
-        assert_eq!(unborn, ["update-ref", "refs/heads/main", "aa"]);
+        assert_eq!(
+            unborn,
+            [
+                "update-ref",
+                "refs/heads/main",
+                "aa",
+                "0000000000000000000000000000000000000000"
+            ]
+        );
+        let detached_unborn = source_align_head_update_args(false, "refs/heads/main", "aa", None);
+        assert_eq!(detached_unborn, ["update-ref", "--no-deref", "HEAD", "aa"]);
     }
 
     #[test]
@@ -2812,6 +2868,91 @@ mod tests {
             "the lock is acquirable once the holding process releases it"
         );
         drop(reacquired);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_refresh_lock_path_resolves_a_gitfile_checkout() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-gitfile-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        test_git(&repo, &["init", "-b", "main"]);
+        test_git(&repo, &["config", "user.email", "t@t"]);
+        test_git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("seed.txt"), "base").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-m", "base"]);
+        let wt = root.join("worktree");
+        let wt_arg = wt.to_string_lossy().into_owned();
+        test_git(&repo, &["worktree", "add", "-b", "wt", &wt_arg]);
+        assert!(
+            wt.join(".git").is_file(),
+            "fixture: linked worktree has a gitfile, not a .git directory"
+        );
+        let lock_path = source_refresh_lock_path(&wt);
+        assert!(
+            lock_path.parent().is_some_and(|parent| parent.is_dir()),
+            "the lock file resolves into the worktree's real git dir: {lock_path:?}"
+        );
+        assert_ne!(lock_path, wt.join(".git/taisan-source-refresh.lock"));
+        let acquired =
+            acquire_refresh_file_lock(&wt, Instant::now() + Duration::from_secs(2)).unwrap();
+        assert!(
+            acquired.is_some(),
+            "the gitfile checkout's lock file opens and locks without ENOTDIR"
+        );
+        drop(acquired);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_align_head_refuses_a_stale_observed_head_compare_and_swap() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-align-cas-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        let mut shas = Vec::new();
+        for name in ["a", "b", "c"] {
+            std::fs::write(root.join(format!("{name}.txt")), name).unwrap();
+            test_git(&root, &["add", "."]);
+            test_git(&root, &["commit", "-m", name]);
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            shas.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        let (target, observed, current) = (&shas[0], &shas[1], &shas[2]);
+        let err = source_align_head(&root, target, "main", Some(observed))
+            .expect_err("a stale observed HEAD must fail the update-ref compare-and-swap");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+        let now = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&now.stdout).trim(), current);
         let _ = std::fs::remove_dir_all(&root);
     }
 
