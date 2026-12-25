@@ -32,6 +32,13 @@ pub const MAX_EXTEND_BUDGET_RATIONALE_BYTES: usize = 2048;
 /// decision.
 pub const MAX_BULK_ATTENTION_ACKS: usize = 256;
 
+/// The UTF-8 byte bound on a bulk acknowledgement's `reason` class
+/// (#806) — the same bound class as `resume --note` and the budget
+/// extension rationale, so an operator-supplied class string echoed
+/// into rejection evidence or the resolution-signal body is never
+/// unbounded.
+pub const MAX_ACKNOWLEDGE_REASON_BYTES: usize = 2048;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub actor: Actor,
@@ -194,9 +201,10 @@ pub enum CommandBody {
     AcknowledgeMany {
         work_id: Option<WorkId>,
         expected_work_version: Option<WorkVersion>,
-        /// The Attention reason class to retire; `None` retires every
-        /// currently derivable, unacknowledged item under the scope
-        /// (open and superseded-but-unretired versions alike).
+        /// The Attention reason class to retire (at most
+        /// [`MAX_ACKNOWLEDGE_REASON_BYTES`] UTF-8 bytes); `None`
+        /// retires every currently derivable, unacknowledged item under
+        /// the scope (open and superseded-but-unretired versions alike).
         reason: Option<String>,
     },
     JudgeFindings {

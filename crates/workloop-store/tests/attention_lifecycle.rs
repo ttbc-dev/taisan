@@ -1055,6 +1055,59 @@ fn a_bulk_acknowledge_retires_a_scope_class_in_one_decision() {
     );
 }
 
+/// Shadow review of #806: an oversized `reason` class string is refused
+/// as `invalid_request` naming only the exceeded length, never echoing
+/// the operator text into durable rejection evidence, and writes no
+/// acknowledgement.
+#[test]
+fn a_bulk_acknowledge_refuses_an_oversized_reason_without_echoing_it() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, eid) = submit(&store, "t-oversized-reason");
+    drop_decision(&store, "a-1", &work, &eid, "arm_bound");
+    let oversized = "x".repeat(MAX_ACKNOWLEDGE_REASON_BYTES + 1);
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "t-oversized-reason-ack".into(),
+            body: CommandBody::AcknowledgeMany {
+                work_id: Some(work.clone()),
+                expected_work_version: Some(1),
+                reason: Some(oversized.clone()),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Rejected {
+        reason: RejectionCode::InvalidRequest,
+        evidence,
+        ..
+    } = decision
+    else {
+        panic!("an oversized reason must be refused: {decision:?}")
+    };
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e.contains(&MAX_ACKNOWLEDGE_REASON_BYTES.to_string())),
+        "the refusal names the exceeded bound: {evidence:?}"
+    );
+    assert!(
+        evidence.iter().all(|e| !e.contains(&oversized)),
+        "the refusal never echoes the operator text: {evidence:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.attention_acks(&work))
+            .unwrap()
+            .is_empty(),
+        "the refused command writes no acknowledgement"
+    );
+}
+
 /// Shadow review of #806 (pi FIND-002): the bulk sweep's candidate set
 /// is every currently derivable, unacknowledged version — superseded
 /// versions the reconciler has not yet retired are candidates too, so

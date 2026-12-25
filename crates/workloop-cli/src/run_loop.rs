@@ -1112,14 +1112,12 @@ fn bounded_retire_pending(mut pending: Vec<WorkId>) -> Vec<WorkId> {
 /// `budget` superseded versions, rotated round-robin across each
 /// bound Work scope and one shared unbound pool so a deep backlog on
 /// one scope cannot starve another scope or the unbound dropped-arm
-/// records appended after the per-Work scan. The caller bounds active
-/// groups by construction — the 32-Work rotation window plus the
-/// bounded 32-scope pending carry plus the unbound pool, at most 65
-/// groups, well under `ATTENTION_RETIRES_PER_TICK` — and every active
-/// group gets a slot each pass; if a tighter budget has more groups
-/// than it can address, the unbound pool is served first and the bound
-/// groups rotate from the durable `retire_group_offset` so every scope
-/// gets a turn on subsequent passes instead of starving.
+/// records appended after the per-Work scan. In the within-budget
+/// rotation every active group gets a slot each pass with the unbound
+/// pool placed first. When a tighter budget has more active groups
+/// than it can address, all groups including the unbound pool rotate
+/// from the durable `retire_group_offset` so every group gets a turn
+/// on later passes instead of starving.
 fn retirement_batch<'a>(
     superseded: &'a [projection::SupersededAttention],
     budget: usize,
@@ -1145,15 +1143,15 @@ fn retirement_batch<'a>(
             unbound.push(entry);
         }
     }
-    let bound_count = bound_groups.len();
-    let total_groups = bound_count + usize::from(!unbound.is_empty());
+    let total_groups = bound_groups.len() + usize::from(!unbound.is_empty());
     if total_groups <= budget {
         // All active groups fit in a round: round-robin gives every
-        // group (including the shared unbound pool) a fair share and
-        // the offset is not needed.
+        // group a fair share and the offset is not needed. The shared
+        // unbound pool is placed first so it is never starved behind
+        // bound scopes.
         let mut groups = bound_groups;
         if !unbound.is_empty() {
-            groups.push(unbound);
+            groups.insert(0, unbound);
         }
         let mut out = Vec::with_capacity(budget);
         let mut index = 0usize;
@@ -1175,31 +1173,32 @@ fn retirement_batch<'a>(
         }
         return (out, 0);
     }
-    // More active groups than the budget can address: serve the shared
-    // unbound pool first, then rotate bound groups from the durable
-    // offset so every scope gets a turn on subsequent passes instead
-    // of waiting for earlier groups to drain.
-    let mut out = Vec::with_capacity(budget);
+    // More active groups than the budget can address: rotate every
+    // active group, including the shared unbound pool, from the durable
+    // offset, serving one item per visited group on each pass so every
+    // group gets a turn on subsequent passes instead of waiting for
+    // earlier groups to drain.
+    let mut groups = bound_groups;
     if !unbound.is_empty() {
-        out.push(unbound[0]);
+        groups.push(unbound);
     }
-    let remaining_budget = budget.saturating_sub(out.len());
-    let start = if bound_count == 0 {
+    let start = if total_groups == 0 {
         0
     } else {
-        group_offset % bound_count
+        group_offset % total_groups
     };
-    let selected_groups = remaining_budget.min(bound_count);
+    let selected_groups = budget.min(total_groups);
+    let mut out = Vec::with_capacity(budget);
     for step in 0..selected_groups {
-        let index = (start + step) % bound_count;
-        if let Some(entry) = bound_groups[index].first() {
+        let index = (start + step) % total_groups;
+        if let Some(entry) = groups[index].first() {
             out.push(*entry);
         }
     }
-    let next_offset = if bound_count == 0 {
+    let next_offset = if total_groups == 0 {
         0
     } else {
-        (start + selected_groups) % bound_count
+        (start + selected_groups) % total_groups
     };
     (out, next_offset)
 }
@@ -4281,11 +4280,10 @@ mod tests {
         );
     }
 
-    /// Shadow review of #806: when more bound scopes compete than a
-    /// tighter budget can address, the unbound pool is served first and
-    /// the durable group offset rotates bound scopes so every scope
-    /// gets a turn on subsequent passes without waiting for earlier
-    /// groups to drain completely.
+    /// Shadow review of #806: when more active groups compete than a
+    /// tighter budget can address, the durable group-rotation offset
+    /// serves every group (including the unbound pool) on subsequent
+    /// passes instead of waiting for earlier groups to drain.
     #[test]
     fn retirement_batch_rotates_overflow_groups_without_starvation() {
         let entry = |scope: &str, bound: bool, id: &str| projection::SupersededAttention {
@@ -4305,22 +4303,7 @@ mod tests {
 
         let (first, offset) = retirement_batch(&superseded, 3, 0);
         assert_eq!(first.len(), 3);
-        assert!(
-            first.iter().any(|s| !s.bound),
-            "the unbound pool is served first: {first:?}"
-        );
-        let first_scopes: std::collections::BTreeSet<&str> = first
-            .iter()
-            .filter(|s| s.bound)
-            .map(|s| s.scope.0.as_str())
-            .collect();
-        assert_eq!(
-            first_scopes.len(),
-            2,
-            "two bound scopes served first: {first:?}"
-        );
         assert_ne!(offset, 0, "the group rotation advances for the next pass");
-
         let retired: std::collections::BTreeSet<String> =
             first.iter().map(|s| s.attention_id.clone()).collect();
         let remaining: Vec<projection::SupersededAttention> = superseded
@@ -4329,24 +4312,51 @@ mod tests {
             .cloned()
             .collect();
         let (second, _) = retirement_batch(&remaining, 3, offset);
-        let second_scopes: std::collections::BTreeSet<&str> = second
-            .iter()
-            .filter(|s| s.bound)
-            .map(|s| s.scope.0.as_str())
-            .collect();
-        assert_eq!(
-            second_scopes.len(),
-            2,
-            "the rotated offset serves the other two scopes next: {second:?}"
-        );
-        assert!(
-            first_scopes.is_disjoint(&second_scopes),
-            "no scope waits for an earlier group to drain: first={first_scopes:?} second={second_scopes:?}"
-        );
+        assert_eq!(second.len(), 3);
         assert!(
             second.iter().any(|s| !s.bound),
-            "the unbound pool still progresses on the next pass: {second:?}"
+            "the unbound pool gets a turn on the rotated pass: {second:?}"
         );
+        assert!(
+            second
+                .iter()
+                .any(|s| !first.iter().any(|f| f.bound && f.scope == s.scope)),
+            "a bound scope that got no turn on the first pass is served next: {second:?}"
+        );
+    }
+
+    /// Shadow review of #806: a budget of one still alternates turns
+    /// between the unbound pool and bound scopes through the durable
+    /// group offset, so neither can permanently starve the other.
+    #[test]
+    fn retirement_batch_alternates_unbound_and_bound_at_budget_one() {
+        let entry = |scope: &str, bound: bool, id: &str| projection::SupersededAttention {
+            scope: WorkId(scope.into()),
+            attention_id: format!("att:{scope}:{id}"),
+            superseded: projection::AttentionSupersession::WorkTerminal,
+            bound,
+        };
+        let superseded = vec![
+            entry("w-1", true, "w-1-0"),
+            entry("w-2", true, "w-2-0"),
+            entry("arm-a", false, "arm-a-0"),
+        ];
+        let (first, offset) = retirement_batch(&superseded, 1, 0);
+        assert_eq!(first.len(), 1);
+        let retired: std::collections::BTreeSet<String> =
+            first.iter().map(|s| s.attention_id.clone()).collect();
+        let remaining: Vec<projection::SupersededAttention> = superseded
+            .iter()
+            .filter(|s| !retired.contains(&s.attention_id))
+            .cloned()
+            .collect();
+        let (second, offset2) = retirement_batch(&remaining, 1, offset);
+        assert_eq!(second.len(), 1);
+        assert_ne!(
+            second[0].scope, first[0].scope,
+            "the durable offset advances to a different group instead of starving it"
+        );
+        assert_ne!(offset, offset2, "the rotation keeps advancing");
     }
 
     /// Shadow review of #806: the caller's active groups stay within

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandId, CommandRequest,
-    FindingChoice, MAX_EXTEND_BUDGET_RATIONALE_BYTES, MAX_RESUME_NOTE_BYTES, RejectionCode,
-    WorkVersion, canonical_payload, payload_digest,
+    FindingChoice, MAX_ACKNOWLEDGE_REASON_BYTES, MAX_EXTEND_BUDGET_RATIONALE_BYTES,
+    MAX_RESUME_NOTE_BYTES, RejectionCode, WorkVersion, canonical_payload, payload_digest,
 };
 use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
@@ -4979,6 +4979,22 @@ fn decide_acknowledge_many(
     reason: Option<&str>,
     now_unix_seconds: i64,
 ) -> Verdict {
+    if let Some(reason) = reason
+        && reason.len() > MAX_ACKNOWLEDGE_REASON_BYTES
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                work_id.cloned(),
+                vec![format!(
+                    "acknowledgement reason exceeds {MAX_ACKNOWLEDGE_REASON_BYTES} UTF-8 bytes (got {})",
+                    reason.len()
+                )],
+            ),
+            vec![],
+        ));
+    }
     let (work, work_id, candidates) = match (work_id, expected_version) {
         (Some(w), Some(v)) => {
             let work = match check_work(tx, w, v)? {
