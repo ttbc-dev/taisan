@@ -1,12 +1,12 @@
 # Per-change security review — issue #871 (invariant evidence-reference validation)
 
-- **Reviewed head**: `c70a12c655a812386cbc8eba90c107fc414c78fa` — the branch
+- **Reviewed head**: `36e5598e4a8adc776d002f3da8127ab2d03d5b76` — the branch
   commit containing all reviewed code and regression tests for #871
   (validation, decision-time re-adjudication, retained-body root
   recording, bound-marker exclusions, mixed-claim settle, current-head
-  revalidation, relative-root resolution, and current-head unsubstantiated
-  violation recheck). This record lands in the follow-up record-only
-  commit.
+  revalidation, relative-root resolution, current-head unsubstantiated
+  violation recheck, and completion-gate re-adjudication). This record
+  lands in the follow-up record-only commit.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the diff
   touches.
@@ -94,8 +94,9 @@ be trusted once evidence changes.
   pending and current-head gates plus the standing-violation scope
   revalidate the retained report body/request/evidence inside the
   deciding transaction (`crates/workloop-core/src/work.rs:3019-3060`,
-  `:3148-3172`, `:3217-3230`, `:11557-11573`, `:11745-11790`). An
-  unavailable report body, malformed member set, or invalid `conforms`
+  `:3148-3172`, `:3217-3230`, `:11557-11573`, `:11745-11805`,
+  `:14323-14340`). An unavailable report body, malformed member set, or
+  invalid `conforms`
   reference is `unverifiable` and takes the bounded recheck; there is no
   wait for a fact that may never arrive, and a stale accepted-head
   `Assessment` cannot resurrect an invalidated standing violation. A
@@ -104,7 +105,7 @@ be trusted once evidence changes.
   settle (`crates/workloop-core/src/work.rs:11673-11716`). Bound-marker
   rows are ignored by the unjudged-evidence scan
   (`crates/workloop-core/src/work.rs:13349-13360`), completion evidence
-  (`:14715-14725`), and mechanical proof (`:10270-10290`), so placeholders
+  (`:14729-14739`), and mechanical proof (`:10270-10290`), so placeholders
   can never substantiate a verdict.
 - **Bind-time and collection-time parity.** Both paths invalidate the
   report to `report.unverifiable` on invalid `conforms` references
@@ -170,6 +171,13 @@ be trusted once evidence changes.
   claims once no substantiated violation remains, while a genuine
   substantiated violation still pauses; regression test
   `a_later_invalid_violation_evidence_rechecks_the_current_head`.
+- **Shadow-review verdict `65de7fb980a9`** — the completion gate trusted
+  a stored report class and bound Assessment on observation paths that
+  skipped `maybe_publish`'s CurrentHead recheck, letting invalidated
+  evidence settle a Succeeded outcome. **Resolved in-change** —
+  `assess_completion` re-adjudicates the retained report refs and refuses
+  completion on unverifiable or unsubstantiated claims
+  (`crates/workloop-core/src/work.rs:14323-14340`).
 - **Residual risk**: a same-UID writer that can rewrite the state root
   or `store_meta` is outside the v0.3 trust boundary (`AGENTS.md`
   Out of scope); retained-body checks detect accidental corruption and
