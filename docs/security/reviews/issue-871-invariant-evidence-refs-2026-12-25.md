@@ -1,17 +1,18 @@
 # Per-change security review — issue #871 (invariant evidence-reference validation)
 
-- **Reviewed head**: `b682015bf27c32f2f35b859c3df70d5b85ba3768` — the branch
+- **Reviewed head**: `de419362f5e2bcf162772170c4198997738da159` — the branch
   commit containing all reviewed code and regression tests for #871
   (validation, decision-time re-adjudication, retained-body root
   recording, bound-marker exclusions, mixed-claim settle, current-head
   revalidation, relative-root resolution, current-head unsubstantiated
   violation recheck, completion-gate re-adjudication, standing
-  suppression for unsubstantiated violates claims, the
-  `verification_result:` constructibility clarification, replay
-  idempotency across classification recomputation, non-destructive
-  default root recording, the `origin/main` merge (`01466059`, main
-  tip `5294e86a`), and the completion-gate/legacy-root regression
-  tests). This record lands in the follow-up record-only commit.
+  suppression for unsubstantiated violates claims gated on a valid
+  stored judgment class, the `verification_result:` constructibility
+  clarification, replay idempotency across classification recomputation,
+  non-destructive default root recording, the `origin/main` merge
+  (`01466059`, main tip `5294e86a`), and the
+  completion-gate/legacy-root/invalid-classification regression tests).
+  This record lands in the follow-up record-only commit.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the diff
   touches.
@@ -99,8 +100,8 @@ be trusted once evidence changes.
   pending and current-head gates plus the standing-violation scope
   revalidate the retained report body/request/evidence inside the
   deciding transaction (`crates/workloop-core/src/work.rs:3042-3081`,
-  `:3178-3201`, `:3247-3293`, `:11737-11928`, `:11929-11984`,
-  `:14494-14520`). An unavailable report body, malformed member set, or
+  `:3178-3201`, `:3247-3314`, `:11755-11946`, `:11947-12002`,
+  `:14512-14538`). An unavailable report body, malformed member set, or
   invalid `conforms` reference is `unverifiable` and takes the bounded
   recheck; there is no wait for a fact that may never arrive, and a
   stale accepted-head `Assessment` cannot resurrect an invalidated
@@ -109,15 +110,21 @@ be trusted once evidence changes.
   `violates` claim and an honest `inconclusive` sibling pauses only on
   an undisposed substantiated violation, then rechecks before the
   `invariant_unproven` settle
-  (`crates/workloop-core/src/work.rs:11839-11901`). Bound-marker rows
+  (`crates/workloop-core/src/work.rs:11857-11920`). Bound-marker rows
   are ignored by the unjudged-evidence scan
-  (`crates/workloop-core/src/work.rs:13533-13544`), completion evidence
-  (`:14915-14921`), and mechanical proof (`:10459-10475`), so placeholders
+  (`crates/workloop-core/src/work.rs:13551-13562`), completion evidence
+  (`:14933-14940`), and mechanical proof (`:10477-10493`), so placeholders
   can never substantiate a verdict.
-- **Bind-time and collection-time parity.** Both paths invalidate the
-  report to `report.unverifiable` on invalid `conforms` references
-  (`crates/workloop-exec/src/assessment_v2.rs:654-661`, `:926-934`),
-  so no invalid id leaks as honest unproven evidence into `Assessment`.
+- **Bind-time and collection-time parity.** Collection-time
+  adjudication invalidates the report to `report.unverifiable` on
+  invalid `conforms` references
+  (`crates/workloop-exec/src/assessment_v2.rs:654-661`); bind-time
+  validation never rewrites that stored `WorkerReport` classification —
+  it refuses every member verdict and emits an incomplete empty
+  `Assessment` (`crates/workloop-exec/src/assessment_v2.rs:926-934`), so
+  no invalid id leaks as honest unproven evidence into `Assessment`.
+  Decision-time gates therefore re-adjudicate the retained report refs
+  independently.
 - **No credential, mount, environment, frame, or containment change.**
   The diff adds no process spawn, env passthrough, mount plan, budget
   bound, or credential resolution; all new file reads are bounded
@@ -157,7 +164,7 @@ be trusted once evidence changes.
   sibling prematurely settling `invariant_unproven`. **Resolved** — this
   record and the recheck-first mixed-claim fix with regression
   `a_mixed_unsubstantiated_violation_and_unproven_sibling_rechecks`
-  (`crates/workloop-core/src/work.rs:11839-11880`).
+  (`crates/workloop-core/src/work.rs:11857-11898`).
 - **Shadow-review verdict `946d1f69ad17`** — standing violations
   resurrected stale accepted-head `Assessment` items after the fresh
   adjudication rejected them; decision-time validation missing on the
@@ -184,7 +191,7 @@ be trusted once evidence changes.
   evidence settle a Succeeded outcome. **Resolved in-change** —
   `assess_completion` re-adjudicates the retained report refs and refuses
   completion on unverifiable or unsubstantiated claims
-  (`crates/workloop-core/src/work.rs:14507-14520`).
+  (`crates/workloop-core/src/work.rs:14525-14538`).
 - **Shadow-review verdict `3afdc4779da7`** — stale accepted-head
   standing violations were resurrected by a bound `Assessment` when a
   `violates` claim became unsubstantiated; §6.1 overstated the
@@ -205,9 +212,9 @@ be trusted once evidence changes.
   comment names the coordinator-authored row form.
 - **Shadow-review verdict `9b53497ebb02`** — several review-record
   citations pointed at shifted lines. **Resolved in-change** — the
-  mechanical-proof guards cite `work.rs:10459-10475`, collection-time
+  mechanical-proof guards cite `work.rs:10477-10493`, collection-time
   invalidation cites `assessment_v2.rs:654-661` and bind-time `:926-934`,
-  and the completion gate cites `work.rs:14507-14520`.
+  and the completion gate cites `work.rs:14525-14538`.
 - **Shadow-review verdict `b5bc9b6d7986`** — replaying identical
   retained report bytes after evidence changed recomputed a different
   classification and emitted a spurious `WorkerReportConflict`;
@@ -235,6 +242,18 @@ be trusted once evidence changes.
   `opening_a_legacy_store_records_the_parent_default_body_root`
   (`crates/workloop-store/src/sqlite.rs:8833-8892`), and the
   `origin/main` merge (`01466059`).
+- **Shadow-review verdict `f05e5334a56b`** — `standing_violations` let
+  an `invalid`/failed report's retained bytes suppress a genuine bound
+  accepted-head `Assessment` violation whenever the raw report parsed
+  to an unverifiable or unsubstantiated adjudication; and the review
+  record overstated bind-time report invalidation as collection-time
+  parity. **Resolved in-change** — report suppression now requires the
+  check's stored `WorkerReport` classification to be a valid judgment
+  class (`crates/workloop-core/src/work.rs:3247-3314`), with regression
+  test `an_invalid_report_classification_never_suppresses_a_bound_violation`
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:23099-23255`),
+  and the parity wording now distinguishes collection-time report
+  invalidation from bind-time empty-Assessment refusal.
 - **Residual risk**: a same-UID writer that can rewrite the state root
   or `store_meta` is outside the v0.3 trust boundary (`AGENTS.md`
   Out of scope); retained-body checks detect accidental corruption and
