@@ -123,13 +123,15 @@ pub const ATTENTION_REPORT_DEFERRED_BOUND: usize = ATTENTION_WORKS_PER_TICK;
 
 /// Per-pass bound on the attention reconciler's durable retirements
 /// (#806): the scan's superseded set can hold a backlog thousands
-/// deep, so one pass retires at most this many versions. When a bound
-/// Work's retirement remains, the scan rotation holds its cursor on
-/// the same window so the next pass revisits and drains the remainder
-/// over successive bounded writes; within a pass, the batch rotates
-/// fairly across bound scopes and the unbound pool so one backlog
-/// cannot starve the others — the same amortization class as the
-/// derivation window itself.
+/// deep, so one pass retires at most this many versions. The scan
+/// rotation advances normally (so `deferred[0]` stays the next
+/// window's anchor); a bound Work's unretired remainder rides the
+/// phase report's `retire_pending` scopes and is rescanned on the next
+/// pass in addition to the rotation window, draining over successive
+/// bounded writes. Within a pass, the batch rotates fairly across
+/// bound scopes and the unbound pool so one backlog cannot starve the
+/// others — the same amortization class as the derivation window
+/// itself.
 pub const ATTENTION_RETIRES_PER_TICK: usize = 256;
 
 /// The recorded actor of reconciler-written `attention_acks` rows
@@ -255,6 +257,10 @@ impl AbortStreak {
 pub struct TickSchedule {
     deferrals: [u32; PHASES.len()],
     attention_cursor: usize,
+    /// Bound Work scopes whose retirement backlog the next unscoped
+    /// attention pass must rescan in addition to its rotation window
+    /// (#806); restored from the durable report's `retire_pending`.
+    attention_retire_pending: Vec<WorkId>,
 }
 
 impl TickSchedule {
@@ -320,6 +326,11 @@ impl TickSchedule {
                 && attention.status == "completed"
             {
                 cursor_open = false;
+                schedule.attention_retire_pending = attention
+                    .retire_pending
+                    .iter()
+                    .map(|work| WorkId(work.clone()))
+                    .collect();
                 if let Some(cursor) = attention.next_cursor {
                     // The durable cursor preserves a full-window
                     // rotation whose `deferred` remainder is empty.
@@ -447,6 +458,12 @@ pub struct PhaseReport {
     /// leaves `deferred` empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<usize>,
+    /// Bound Work scopes whose superseded-version retirement did not
+    /// fit this pass's bound and must be rescanned by the next
+    /// unscoped attention pass (#806). The rotation cursor still
+    /// advances; these scopes ride alongside the next window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retire_pending: Vec<String>,
     /// Items deliberately not acted on, with their recorded reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
@@ -462,6 +479,7 @@ impl PhaseReport {
             processed: 0,
             deferred: Vec::new(),
             next_cursor: None,
+            retire_pending: Vec::new(),
             held: Vec::new(),
             reason: None,
         }
@@ -1110,20 +1128,31 @@ fn retirement_batch<'a>(
     out
 }
 
+/// The result of one attention phase transaction: the scan plus the
+/// bound Work scopes whose retirement backlog is carried to the next
+/// unscoped pass.
+struct AttentionPassResult {
+    scan: QueryResult<projection::AttentionScan>,
+    retire_pending: Vec<WorkId>,
+}
+
 /// One Attention derivation pass plus the reconciler's bounded
 /// retirements (#806). This runs as an immediate transaction: the
 /// retirement writes share the transaction with the scan's reads, and a
 /// deferred transaction upgrading its read snapshot after another CLI
 /// writer commits would fail with `SQLITE_BUSY_SNAPSHOT` instead of
-/// waiting on the writer lock.
+/// waiting on the writer lock. `pending` names bound Work scopes whose
+/// retirement backlog from a prior pass is rescanned alongside the
+/// rotation window.
 fn attention_scan_and_retire(
     store: &SqliteStore,
     scope: Option<&WorkId>,
     now: i64,
     cursor: usize,
+    pending: &[WorkId],
     clock: &mut dyn FnMut() -> i64,
     deadline: Option<i64>,
-) -> Result<QueryResult<projection::AttentionScan>, StoreError> {
+) -> Result<AttentionPassResult, StoreError> {
     store.transact(|tx| {
         let scan = projection::attention_bounded(
             tx,
@@ -1134,6 +1163,67 @@ fn attention_scan_and_retire(
             clock,
             deadline,
         )?;
+        let QueryResult::Found {
+            mut value,
+            as_of,
+            sources,
+        } = scan
+        else {
+            return Ok(AttentionPassResult {
+                scan,
+                retire_pending: pending.to_vec(),
+            });
+        };
+        // The pending bound scopes ride on top of the rotation window
+        // (unscoped passes only — a scoped diagnostic scan never
+        // disturbs the unscoped backlog). A deadline cut leaves the
+        // unscanned pending scope for the next pass.
+        let mut superseded = value.superseded.clone();
+        let mut seen: std::collections::BTreeSet<(WorkId, String)> = superseded
+            .iter()
+            .map(|s| (s.scope.clone(), s.attention_id.clone()))
+            .collect();
+        let mut views = value.views.clone();
+        let mut seen_views: std::collections::BTreeSet<String> =
+            views.iter().map(|v| v.attention_id.clone()).collect();
+        let mut carried_pending: std::collections::BTreeSet<WorkId> =
+            std::collections::BTreeSet::new();
+        if scope.is_none() {
+            for work in pending {
+                match projection::attention_bounded(
+                    tx,
+                    Some(work),
+                    now,
+                    usize::MAX,
+                    cursor,
+                    &mut *clock,
+                    deadline,
+                )? {
+                    QueryResult::Found { value: scoped, .. } => {
+                        if scoped.window_cut {
+                            carried_pending.insert(work.clone());
+                        }
+                        for s in scoped.superseded {
+                            if seen.insert((s.scope.clone(), s.attention_id.clone())) {
+                                superseded.push(s);
+                            }
+                        }
+                        for v in scoped.views {
+                            if seen_views.insert(v.attention_id.clone()) {
+                                views.push(v);
+                            }
+                        }
+                    }
+                    QueryResult::NotFound | QueryResult::Forbidden => {}
+                    QueryResult::StoreUnavailable => {
+                        return Ok(AttentionPassResult {
+                            scan: QueryResult::StoreUnavailable,
+                            retire_pending: pending.to_vec(),
+                        });
+                    }
+                }
+            }
+        }
         // The attention reconciler (#806): versions the scan proved
         // superseded leave the actionable enumeration on read, and
         // retire durably here through the ordinary ack effect — bounded
@@ -1142,16 +1232,39 @@ fn attention_scan_and_retire(
         // event-log position before the effect's SQL runs, so the ack
         // row's `seq` (stamped from `last_seq`) is that effect's fresh
         // committed sequence; no separate `alloc_seq` is consumed.
-        if let QueryResult::Found { value, .. } = &scan {
-            for s in retirement_batch(&value.superseded, ATTENTION_RETIRES_PER_TICK) {
-                tx.apply(&Effect::InsertAttentionAck {
-                    work_id: s.scope.clone(),
-                    attention_id: s.attention_id.clone(),
-                    actor_id: ATTENTION_RECONCILER_ACTOR.into(),
-                })?;
-            }
+        let batch = retirement_batch(&superseded, ATTENTION_RETIRES_PER_TICK);
+        let retired: std::collections::BTreeSet<(WorkId, String)> = batch
+            .iter()
+            .map(|s| (s.scope.clone(), s.attention_id.clone()))
+            .collect();
+        for s in &batch {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id: s.scope.clone(),
+                attention_id: s.attention_id.clone(),
+                actor_id: ATTENTION_RECONCILER_ACTOR.into(),
+            })?;
         }
-        Ok(scan)
+        let retire_pending = if scope.is_none() {
+            let mut next = carried_pending;
+            for s in &superseded {
+                if s.bound && !retired.contains(&(s.scope.clone(), s.attention_id.clone())) {
+                    next.insert(s.scope.clone());
+                }
+            }
+            next.into_iter().collect()
+        } else {
+            pending.to_vec()
+        };
+        value.views = views;
+        value.superseded = superseded;
+        Ok(AttentionPassResult {
+            scan: QueryResult::Found {
+                value,
+                as_of,
+                sources,
+            },
+            retire_pending,
+        })
     })
 }
 
@@ -2026,29 +2139,27 @@ pub fn run_pass<H: HostDriver>(
                 scope,
                 now,
                 cursor,
+                &pass.schedule.attention_retire_pending,
                 &mut *clock,
                 attention_deadline,
             );
             push!(match result {
-                Ok(QueryResult::Found { value, .. }) => {
+                Ok(AttentionPassResult {
+                    scan: QueryResult::Found { value, .. },
+                    retire_pending,
+                }) => {
                     // The rotation commits only on a committed scan:
                     // a failed or rolled-back pass leaves the cursor
                     // where it was so the next pass retries the same
-                    // window instead of silently skipping it. A bound
-                    // Work's retirement remainder holds the cursor on
-                    // the same window so the next pass drains it
-                    // instead of rotating past it; the unbound pool is
-                    // global and drains on every pass.
-                    let selected = retirement_batch(&value.superseded, ATTENTION_RETIRES_PER_TICK);
-                    let bound_total = value.superseded.iter().filter(|s| s.bound).count();
-                    let bound_retired = selected.iter().filter(|s| s.bound).count();
-                    let hold_window = bound_retired < bound_total;
-                    let committed_cursor = if scope.is_none() && hold_window {
-                        cursor
-                    } else {
-                        value.next_cursor
-                    };
-                    pass.schedule.attention_cursor = committed_cursor;
+                    // window instead of silently skipping it. The
+                    // rotation advances normally; a bound Work's
+                    // retirement remainder rides `retire_pending` so
+                    // the next pass rescans it alongside the window
+                    // without breaking the deferred-prefix anchor.
+                    pass.schedule.attention_cursor = value.next_cursor;
+                    if scope.is_none() {
+                        pass.schedule.attention_retire_pending = retire_pending.clone();
+                    }
                     let mut p = PhaseReport::completed(name);
                     p.processed = value.views.len();
                     p.deferred = value
@@ -2058,9 +2169,11 @@ pub fn run_pass<H: HostDriver>(
                         .map(|w| w.0.clone())
                         .collect();
                     if scope.is_none() {
-                        // The rotation cursor is unscoped state; a
-                        // diagnostic `--work` pass carries none.
-                        p.next_cursor = Some(committed_cursor);
+                        // The rotation cursor and retirement carry are
+                        // unscoped state; a diagnostic `--work` pass
+                        // carries none.
+                        p.next_cursor = Some(value.next_cursor);
+                        p.retire_pending = retire_pending.iter().map(|w| w.0.clone()).collect();
                     }
                     let reason = format!(
                         "works_scanned={}/{} deferred={} retired={}/{}",
@@ -2079,12 +2192,14 @@ pub fn run_pass<H: HostDriver>(
                 }
                 // A scoped pass over an unknown Work: no Attention, no
                 // failure — distinct from an unreadable store.
-                Ok(QueryResult::NotFound | QueryResult::Forbidden) => {
-                    PhaseReport::completed(name)
-                }
-                Ok(QueryResult::StoreUnavailable) => {
-                    PhaseReport::failed(name, "store unavailable")
-                }
+                Ok(AttentionPassResult {
+                    scan: QueryResult::NotFound | QueryResult::Forbidden,
+                    ..
+                }) => PhaseReport::completed(name),
+                Ok(AttentionPassResult {
+                    scan: QueryResult::StoreUnavailable,
+                    ..
+                }) => PhaseReport::failed(name, "store unavailable"),
                 Err(e) => PhaseReport::failed(name, e),
             });
         }
@@ -3963,12 +4078,13 @@ mod tests {
         );
     }
 
-    /// Shadow review of #806: a bound Work's retirement remainder holds
-    /// the attention scan window on the same cursor so the next pass
-    /// revisits and drains it, instead of advancing past the window and
-    /// leaving the remainder unvisited across rotation cycles.
+    /// Shadow review of #806: a bound Work's retirement remainder rides
+    /// the report's `retire_pending` scopes into the next pass while the
+    /// rotation cursor advances normally — the next pass rescans the
+    /// carried scope and drains the remainder without delaying the
+    /// rotation or breaking the deferred-prefix anchor.
     #[test]
-    fn a_bound_retirement_remainder_holds_the_window_and_drains() {
+    fn a_bound_retirement_remainder_carries_pending_and_drains() {
         let store = SqliteStore::in_memory(2).unwrap();
         workloop_core::work::set_intake_settings(
             &store,
@@ -4061,21 +4177,35 @@ mod tests {
             report.phases[8]
         );
         assert_eq!(
-            schedule.attention_cursor, 0,
-            "a bound retirement remainder holds the window cursor"
+            schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,
+            "the rotation advances normally while the backlog rides retire_pending"
         );
         assert_eq!(
             report.phases[8].deferred,
             vec![deferred_work.0.clone()],
-            "the report keeps naming the actual unvisited deferred Work: {:?}",
-            report.phases[8].deferred
+            "the report names the actual unvisited deferred Work, headed by the next window anchor"
         );
         assert_eq!(
             report.phases[8].next_cursor,
-            Some(0),
-            "next_cursor, not deferred[0], is the held window anchor: {:?}",
-            report.phases[8]
+            Some(ATTENTION_WORKS_PER_TICK),
+            "next_cursor equals deferred[0]'s position"
         );
+        assert_eq!(
+            report.phases[8].retire_pending,
+            vec![work.0.clone()],
+            "the bound Work's retirement backlog is carried for the next pass"
+        );
+        assert_eq!(
+            schedule.attention_retire_pending,
+            vec![work.clone()],
+            "the unscheduled backlog rides the schedule"
+        );
+        store
+            .append_event("tick_report", &serde_json::to_string(&report).unwrap())
+            .unwrap();
+        let resumed = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(resumed.attention_cursor, ATTENTION_WORKS_PER_TICK);
+        assert_eq!(resumed.attention_retire_pending, vec![work.clone()]);
         let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
         assert_eq!(acks.len(), ATTENTION_RETIRES_PER_TICK);
 
@@ -4083,13 +4213,15 @@ mod tests {
         assert_eq!(
             report.phases[8].reason.as_deref(),
             Some("works_scanned=32/33 deferred=1 retired=44/44"),
-            "the next pass revisits the held window and drains the remainder: {:?}",
+            "the next pass rescans the carried backlog and drains the remainder: {:?}",
             report.phases[8]
         );
-        assert_eq!(
-            schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,
-            "once the bound remainder drains the rotation advances"
+        assert!(
+            report.phases[8].retire_pending.is_empty(),
+            "the drained backlog leaves nothing pending: {:?}",
+            report.phases[8]
         );
+        assert!(schedule.attention_retire_pending.is_empty());
         let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
         assert_eq!(
             acks.len(),
@@ -4161,9 +4293,10 @@ mod tests {
                 .expect("the concurrent writer commits");
         });
         locked_rx.recv().unwrap();
-        let result = attention_scan_and_retire(&store, None, NOW, 0, &mut || NOW, None);
+        let result = attention_scan_and_retire(&store, None, NOW, 0, &[], &mut || NOW, None);
         committing.join().unwrap();
-        let scan = result.expect("the attention phase waits out the writer and commits");
+        let AttentionPassResult { scan, .. } =
+            result.expect("the attention phase waits out the writer and commits");
         let projection::QueryResult::Found { value, .. } = scan else {
             panic!("the scan resolves")
         };
