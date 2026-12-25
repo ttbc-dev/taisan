@@ -21837,6 +21837,9 @@ fn pre_publication_invalid_conforms_evidence_rechecks_not_pause() {
         unreachable!()
     };
     assert_eq!(*classification, ReportClassification::Negative);
+    let check_id = invocation_for(&rig.store, &rid)
+        .expect("check invocation")
+        .id;
     assert_eq!(
         execution(&rig.store, &rig.execution_id).state,
         ExecutionState::Waiting,
@@ -21849,29 +21852,49 @@ fn pre_publication_invalid_conforms_evidence_rechecks_not_pause() {
             .join(format!("bodies/verification-evidence/{digest}")),
     )
     .unwrap();
-    rig.sup.run_once(&rig.store, NOW).unwrap();
+    // Bind the adjudication fact directly and deliver it with the test
+    // clock; a full pass could launch the freshly minted recheck and
+    // restore the removed evidence before this assertion.
+    let invocation = invocation_for(&rig.store, &rid).expect("check invocation");
+    let bodies = BodyStore::new(rig.state_root.clone());
+    let (request, fact) =
+        workloop_exec::assessment_v2::bind(&rig.store, Some(&bodies), &invocation)
+            .unwrap()
+            .expect("pre-publication adjudication fact");
+    let ObservationFact::InvariantReportAdjudication {
+        invocation_id,
+        unverifiable,
+        ..
+    } = &fact
+    else {
+        panic!("expected invariant report adjudication, got {fact:?}")
+    };
+    assert_eq!(invocation_id, &check_id);
+    assert!(
+        *unverifiable,
+        "the fresh adjudication marks the report unverifiable: {fact:?}"
+    );
     assert!(
         assessment_facts(&rig.store, &rig.work_id).is_empty(),
         "pre-publication validation binds no accepted-head Assessment"
     );
-    let adjudications: Vec<_> = rig
-        .store
-        .transact(|tx| tx.observations_for_execution(&rig.execution_id))
-        .unwrap()
-        .into_iter()
-        .filter_map(|o| match o.fact {
-            ObservationFact::InvariantReportAdjudication { unverifiable, .. } => Some(unverifiable),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        adjudications.last(),
-        Some(&true),
-        "the fresh adjudication marks the report unverifiable: {adjudications:?}"
-    );
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(request.work_id.clone()),
+            subject_execution_id: Some(request.execution_id.clone()),
+            fact,
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
     let e = execution(&rig.store, &rig.execution_id);
-    assert!(
-        !matches!(e.state, ExecutionState::Paused | ExecutionState::Failed),
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
         "the unverifiable pending report re-drives the bounded check: {e:?}"
     );
     assert_ne!(
@@ -21889,21 +21912,12 @@ fn pre_publication_invalid_conforms_evidence_rechecks_not_pause() {
             .any(|d| d.classification == "invariant_violation"),
         "the unverifiable pending report never pauses as a violation: {decisions:?}"
     );
-    let checks = rig
-        .store
-        .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
-        .unwrap()
-        .into_iter()
-        .filter(|i| i.role == InvocationRole::InvariantCheck)
-        .count();
-    let pending_check = rig
-        .store
-        .transact(|tx| tx.pending_requests())
-        .unwrap()
-        .iter()
-        .any(|r| r.role == InvocationRole::InvariantCheck);
     assert!(
-        checks > 1 || pending_check,
-        "a fresh check is minted or launched under the bounded recheck"
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
     );
 }
