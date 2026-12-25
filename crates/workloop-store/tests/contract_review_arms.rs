@@ -867,6 +867,43 @@ fn a_binding_unresolvable_drop_declines_the_unchanged_head() {
     );
 }
 
+/// An `attribute_change` fallback (a `change_head` observation naming
+/// a Work) resolves the binding just as a durable row does, so the
+/// decline lifts and the head re-arms instead of staying suppressed.
+#[test]
+fn a_binding_unresolvable_decline_lifts_on_attribute_change_fallback() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let cr = change("cr-1", 1);
+    let (work, _execution) = submit_work(&store, "k-binding-fallback");
+    let mut dropped = arm_row("arm-foreign", &cr, &rev("h-1"), ArmState::Dropped);
+    dropped.closed_reason = Some("binding_unresolvable".into());
+    dropped.hold_reason = Some(ArmHold::BindingUnresolvable);
+    insert_arm(&store, dropped);
+
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+    assert_eq!(report.armed, 0, "the unresolvable head is declined");
+    assert_eq!(
+        arms_of(&store, &cr).len(),
+        1,
+        "no arm minted while unresolvable"
+    );
+
+    attribute_change(&store, &work, &cr, &rev("h-1"));
+    let report = scan(&store, &repository, &[pull("cr-1", 1, "h-1")], 16, None);
+    assert_eq!(report.armed, 1, "the fallback binding un-declines the head");
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == cr)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Failed);
+    assert_eq!(
+        arms_of(&store, &cr).len(),
+        2,
+        "the un-declined head minted a fresh arm"
+    );
+}
+
 /// A `deferred` open arm retargeted by a newer head keeps its hold and
 /// revisit bookkeeping — only the target moves.
 #[test]
