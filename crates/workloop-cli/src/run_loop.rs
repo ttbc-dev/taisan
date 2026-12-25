@@ -27,7 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use workloop_config::{Installation, LoopConfig, ReconcileSettings, RetentionConfig};
+use workloop_config::{
+    Installation, LoopConfig, MaintenanceConfig, ReconcileSettings, RetentionConfig,
+};
 use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::domain::{ExecutionId, ExecutionState, WorkId};
 use workloop_core::observation::HostActionStatus;
@@ -89,6 +91,16 @@ fn starvation_bound(index: usize) -> u32 {
     } else {
         STARVATION_BOUND
     }
+}
+
+/// Whether the phase consults the deadline gate (`TickSchedule::gate`)
+/// before running. The timed sweep and the Attention derivation are
+/// never gated — the sweep is protective enforcement (#733) and the
+/// derivation is a read-only recomputation — so their `deferrals`
+/// slots are never consumed or reset by the gate, and nothing derived
+/// from deferral streaks (the stall markers) may name them.
+fn gated_phase(index: usize) -> bool {
+    !matches!(PHASES[index], "timed_sweep" | "attention_derivation")
 }
 
 /// Owner-approved per-pass bound on Attention derivation (#721): an
@@ -247,8 +259,11 @@ impl TickSchedule {
     /// the gate ran ends it, and a `skipped` phase the gate never
     /// consulted neither counts nor clears. The rotation re-anchors
     /// on the newest unscoped pass whose attention phase completed —
-    /// its `deferred` remainder is in service order, so the first
-    /// entry is exactly where the next window starts. The scan looks
+    /// its durable `next_cursor` carries the committed rotation
+    /// position (even when a full-window rotation leaves `deferred`
+    /// empty), and a legacy report without that field falls back to
+    /// its `deferred` remainder, whose first entry is the next
+    /// window's start. The scan looks
     /// past `skipped` tails up to [`RESUME_REPORT_SCAN_BOUND`]
     /// reports; a streak still open at the horizon restores as
     /// at-bound (escalating early is the safe direction for an
@@ -299,7 +314,13 @@ impl TickSchedule {
                 && attention.status == "completed"
             {
                 cursor_open = false;
-                if let Some(first) = attention.deferred.first() {
+                if let Some(cursor) = attention.next_cursor {
+                    // The durable cursor preserves a full-window
+                    // rotation whose `deferred` remainder is empty.
+                    schedule.attention_cursor = cursor;
+                } else if let Some(first) = attention.deferred.first() {
+                    // Legacy reports (written before the cursor field)
+                    // re-anchor on their deferred remainder.
                     let works = store.transact(|tx| tx.works())?;
                     schedule.attention_cursor =
                         works.iter().position(|w| &w.id.0 == first).unwrap_or(0);
@@ -414,6 +435,12 @@ pub struct PhaseReport {
     /// Items left for a later pass (tick deadline or pass bound).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred: Vec<String>,
+    /// The rotation cursor an unscoped `attention_derivation` pass
+    /// committed for the next window (#329). Durable so a restart
+    /// restores the exact position even when a full-window rotation
+    /// leaves `deferred` empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<usize>,
     /// Items deliberately not acted on, with their recorded reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
@@ -428,6 +455,7 @@ impl PhaseReport {
             status: status.to_string(),
             processed: 0,
             deferred: Vec::new(),
+            next_cursor: None,
             held: Vec::new(),
             reason: None,
         }
@@ -468,6 +496,14 @@ pub struct TickReport {
     pub deadline_unix_seconds: i64,
     pub deadline_exceeded: bool,
     pub aborted: bool,
+    /// Gated phases whose consecutive `tick.deadline` deferral streak
+    /// stands at their starvation bound when the report is written —
+    /// the durable stall marker (#329) the Attention derivation reads
+    /// for the next pass. The bound's own escalation resolves the
+    /// condition next pass, so a marker names a stall in progress, not
+    /// a failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stalls: Vec<String>,
     pub phases: Vec<PhaseReport>,
 }
 
@@ -498,6 +534,13 @@ pub struct PassSettings {
     /// unknown key is the deliberate exception — it refuses the whole
     /// config load, so a misspelled bound can never silently default.
     pub reconcile: Result<ReconcileSettings, String>,
+    /// Per-class maintenance sub-budgets (#329): the seconds of wall
+    /// clock one maintenance class may consume inside a pass before it
+    /// checkpoints and continues next pass. The ready-dispatch phases
+    /// are never sub-budgeted — maintenance work bounded this way can
+    /// never starve them. A scoped `--work` diagnostic pass does not
+    /// consult these: diagnostic work is not per-tick maintenance.
+    pub maintenance: MaintenanceConfig,
     /// The installation's own files — the live store, its SQLite
     /// sidecars and the config — that the retention sweep must never
     /// reclaim even though they live under the state root. Supplied by
@@ -534,12 +577,81 @@ impl PassSettings {
             );
         }
         let reconcile = installation.reconcile_settings();
+        let maintenance = installation.maintenance_settings()?;
         Ok(Self {
             loop_config,
             retention,
             reconcile,
+            maintenance,
             protected_paths,
         })
+    }
+}
+
+/// The deadline a maintenance class runs under this pass (#329): the
+/// tighter of its declared per-tick sub-budget — measured from the
+/// same clock read the gate consumed — and the slot the gate granted.
+/// An escalated slot (a gate deadline past the tick deadline) is
+/// exempt: re-bounding it would re-starve the phase the starvation
+/// bound just guaranteed. A scoped `--work` diagnostic pass never
+/// consults maintenance budgets.
+fn class_deadline(
+    budget_seconds: u64,
+    gate_now: i64,
+    phase_deadline: i64,
+    deadline: i64,
+    scoped: bool,
+) -> i64 {
+    if scoped || phase_deadline > deadline {
+        phase_deadline
+    } else {
+        phase_deadline.min(gate_now.saturating_add(budget_seconds as i64))
+    }
+}
+
+/// The cut label a phase report stamps when work deferred inside a
+/// completed phase: the class window's own name when the sub-budget
+/// was the tighter bound, `tick.deadline` otherwise — a sub-budget
+/// cut never masquerades as a gate deferral.
+fn cut_label(class_deadline: i64, phase_deadline: i64, class: &str) -> String {
+    if class_deadline < phase_deadline {
+        format!("maintenance.{class}")
+    } else {
+        "tick.deadline".to_string()
+    }
+}
+
+/// The deadline for `host_outbox`'s read-only reconcile leg inside
+/// the effective window ending at `class_deadline` (#329): the
+/// window's first half, except that a one-second window gives the
+/// reconcile leg the whole second. Flooring the half of a one-second
+/// window to `gate_now` would make the leg observe its deadline
+/// already expired and reconcile nothing before the drain; clamping
+/// the half to the window keeps a leg from ever extending past the
+/// effective deadline.
+fn outbox_reconcile_deadline(gate_now: i64, class_deadline: i64) -> i64 {
+    let window = class_deadline.saturating_sub(gate_now);
+    gate_now.saturating_add((window / 2).max(1).min(window))
+}
+
+/// The cut suffix `host_outbox` stamps from what actually stopped
+/// work: a reconcile stop at its leg-split boundary names that leg —
+/// never `tick.deadline`, and never the class window's name when the
+/// budget was not the binding bound (or the slot was exempt) — while
+/// the write drain names the outer window it stopped at. When both
+/// legs stop work the reason names both boundaries.
+fn outbox_cut_label(
+    class_deadline: i64,
+    phase_deadline: i64,
+    reconcile_cut: bool,
+    drain_cut: bool,
+) -> Option<String> {
+    let drain = || cut_label(class_deadline, phase_deadline, PHASES[4]);
+    match (reconcile_cut, drain_cut) {
+        (false, false) => None,
+        (true, false) => Some("host_outbox.reconcile".to_string()),
+        (false, true) => Some(drain()),
+        (true, true) => Some(format!("host_outbox.reconcile+{}", drain())),
     }
 }
 
@@ -551,6 +663,7 @@ pub trait HostDriver {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
     ) -> Result<SourceRefreshReport, StoreError>;
 
     fn reconcile_outbox_bounded(
@@ -576,12 +689,16 @@ pub trait HostDriver {
     /// The §6 coverage pass (`docs/review-arming.md`): enumerate open
     /// change requests in each configured repository and let Core
     /// classify/arm/record coverage — read-only toward the host.
+    /// `deadline` bounds servicing while `read_deadline` bounds the
+    /// enumeration's remote call — the bounds cap servicing, never
+    /// the listing.
     fn reconcile_review_coverage_bounded(
         &mut self,
         store: &SqliteStore,
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         reconcile: &ReconcileSettings,
     ) -> Result<CoverageReport, StoreError>;
 }
@@ -594,8 +711,11 @@ impl HostDriver for FixtureGithub {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
     ) -> Result<SourceRefreshReport, StoreError> {
-        FixtureGithub::refresh_sources(self, store, config, clock, deadline, scope)
+        FixtureGithub::refresh_sources_retaining(
+            self, store, config, clock, deadline, scope, retain,
+        )
     }
 
     fn reconcile_outbox_bounded(
@@ -630,6 +750,7 @@ impl HostDriver for FixtureGithub {
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         reconcile: &ReconcileSettings,
     ) -> Result<CoverageReport, StoreError> {
         FixtureGithub::reconcile_review_coverage(
@@ -638,6 +759,7 @@ impl HostDriver for FixtureGithub {
             config,
             clock,
             deadline,
+            read_deadline,
             &reconcile.repositories,
             &scan_bounds(reconcile),
         )
@@ -652,8 +774,11 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
     ) -> Result<SourceRefreshReport, StoreError> {
-        GitHubAdapter::refresh_sources(self, store, config, clock, deadline, scope)
+        GitHubAdapter::refresh_sources_retaining(
+            self, store, config, clock, deadline, scope, retain,
+        )
     }
 
     fn reconcile_outbox_bounded(
@@ -688,6 +813,7 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         reconcile: &ReconcileSettings,
     ) -> Result<CoverageReport, StoreError> {
         GitHubAdapter::reconcile_review_coverage(
@@ -696,6 +822,7 @@ impl<C: workloop_github::api::GitHubApi> HostDriver for GitHubAdapter<C> {
             config,
             clock,
             deadline,
+            read_deadline,
             &reconcile.repositories,
             &scan_bounds(reconcile),
         )
@@ -765,10 +892,27 @@ impl HostDriver for RunHost {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
         scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
     ) -> Result<SourceRefreshReport, StoreError> {
         match self {
-            Self::Fixture(host) => host.refresh_sources(store, config, clock, deadline, scope),
-            Self::Github(host) => host.refresh_sources(store, config, clock, deadline, scope),
+            Self::Fixture(host) => HostDriver::refresh_sources(
+                host.as_mut(),
+                store,
+                config,
+                clock,
+                deadline,
+                scope,
+                retain,
+            ),
+            Self::Github(host) => HostDriver::refresh_sources(
+                host.as_mut(),
+                store,
+                config,
+                clock,
+                deadline,
+                scope,
+                retain,
+            ),
         }
     }
 
@@ -816,15 +960,26 @@ impl HostDriver for RunHost {
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         reconcile: &ReconcileSettings,
     ) -> Result<CoverageReport, StoreError> {
         match self {
-            Self::Fixture(host) => {
-                host.reconcile_review_coverage_bounded(store, config, clock, deadline, reconcile)
-            }
-            Self::Github(host) => {
-                host.reconcile_review_coverage_bounded(store, config, clock, deadline, reconcile)
-            }
+            Self::Fixture(host) => host.reconcile_review_coverage_bounded(
+                store,
+                config,
+                clock,
+                deadline,
+                read_deadline,
+                reconcile,
+            ),
+            Self::Github(host) => host.reconcile_review_coverage_bounded(
+                store,
+                config,
+                clock,
+                deadline,
+                read_deadline,
+                reconcile,
+            ),
         }
     }
 }
@@ -846,7 +1001,7 @@ pub struct Pass<'a, H: HostDriver = FixtureGithub> {
     pub schedule: &'a mut TickSchedule,
 }
 
-/// Retain every issue snapshot a source refresh read as an immutable
+/// Retain one issue snapshot a source refresh read as an immutable
 /// CAS body (`docs/v0.3.md` §4): the envelope's canonical bytes land
 /// under the spec-bound lookup path, so the dispatch builder resolves
 /// the exact retained body without enumerating the catalogue and a
@@ -854,48 +1009,47 @@ pub struct Pass<'a, H: HostDriver = FixtureGithub> {
 /// horizon is the CAS category's documented age limit from now —
 /// re-observation on later passes extends it, so a body lives exactly
 /// as long as its source keeps being read plus the retention window.
-/// A retention fault fails the phase: an unretained read is not
-/// dispatchable material, and the next pass re-reads and retries.
-fn retain_issue_snapshots(
+/// The refresh adapter invokes this through the retention callback
+/// between a completed authoritative read and the ingest of that
+/// read's observation, so the class-window deadline check runs
+/// between complete items: a cut never leaves an ingested observation
+/// without its retained snapshot, and a retention fault fails the
+/// phase before the observation is recorded.
+fn retain_issue_snapshot(
     store: &SqliteStore,
     state_root: &Path,
-    snapshots: &[IssueSnapshotRead],
+    read: &IssueSnapshotRead,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
-    if snapshots.is_empty() {
-        return Ok(());
-    }
     let bodies = BodyStore::new(state_root.to_path_buf());
     let horizon = CategoryLimits::documented_default(CAS_CATEGORY)
         .and_then(|limits| limits.max_age)
         .map(|max_age| now_unix_seconds.saturating_add(max_age));
-    for read in snapshots {
-        let issue = &read.issue;
-        let snapshot = IssueSnapshotBody::new(
-            WireIssue {
-                host: issue.repository.host.as_str().to_string(),
-                repository: issue.repository.repository.as_str().to_string(),
-                issue: issue.issue.as_str().to_string(),
-            },
-            read.source_revision.clone(),
-            read.title.clone(),
-            read.body.clone(),
-            read.content_digest.clone(),
-        );
-        let bytes = snapshot.canonical_bytes();
-        bodies
-            .retain_at(
-                store,
-                CAS_CATEGORY,
-                &snapshot.retained_path(),
-                &bytes,
-                now_unix_seconds,
-                horizon,
-            )
-            .map_err(|e| StoreError::Internal {
-                detail: format!("retain issue snapshot {}: {e}", issue.issue.as_str()),
-            })?;
-    }
+    let issue = &read.issue;
+    let snapshot = IssueSnapshotBody::new(
+        WireIssue {
+            host: issue.repository.host.as_str().to_string(),
+            repository: issue.repository.repository.as_str().to_string(),
+            issue: issue.issue.as_str().to_string(),
+        },
+        read.source_revision.clone(),
+        read.title.clone(),
+        read.body.clone(),
+        read.content_digest.clone(),
+    );
+    let bytes = snapshot.canonical_bytes();
+    bodies
+        .retain_at(
+            store,
+            CAS_CATEGORY,
+            &snapshot.retained_path(),
+            &bytes,
+            now_unix_seconds,
+            horizon,
+        )
+        .map_err(|e| StoreError::Internal {
+            detail: format!("retain issue snapshot {}: {e}", issue.issue.as_str()),
+        })?;
     Ok(())
 }
 
@@ -910,9 +1064,19 @@ fn attention_scan_and_retire(
     scope: Option<&WorkId>,
     now: i64,
     cursor: usize,
+    clock: &mut dyn FnMut() -> i64,
+    deadline: Option<i64>,
 ) -> Result<QueryResult<projection::AttentionScan>, StoreError> {
     store.transact(|tx| {
-        let scan = projection::attention_bounded(tx, scope, now, ATTENTION_WORKS_PER_TICK, cursor)?;
+        let scan = projection::attention_bounded(
+            tx,
+            scope,
+            now,
+            ATTENTION_WORKS_PER_TICK,
+            cursor,
+            clock,
+            deadline,
+        )?;
         // The attention reconciler (#806): versions the scan proved
         // superseded leave the actionable enumeration on read, and
         // retire durably here through the ordinary ack effect — bounded
@@ -967,13 +1131,19 @@ pub fn run_pass<H: HostDriver>(
             } else if shutdown() {
                 phases.push(PhaseReport::skipped(name, "shutdown"));
                 None
-            } else if let Some(phase_deadline) =
-                pass.schedule.gate($index, clock(), deadline, tick_seconds)
-            {
-                Some(phase_deadline)
             } else {
-                phases.push(PhaseReport::deferred_phase(name));
-                None
+                // The gate's own clock read is also the maintenance
+                // class window's start (#329): a class budget measures
+                // from the same instant the gate evaluated, never a
+                // second read that could straddle the boundary.
+                let gate_now = clock();
+                match pass.schedule.gate($index, gate_now, deadline, tick_seconds) {
+                    Some(phase_deadline) => Some((phase_deadline, gate_now)),
+                    None => {
+                        phases.push(PhaseReport::deferred_phase(name));
+                        None
+                    }
+                }
             }
         }};
     }
@@ -993,7 +1163,7 @@ pub fn run_pass<H: HostDriver>(
     // refused when the run configures its host, so a pass never
     // fabricates reads or receipts for an adapter that does not own
     // them.
-    if let Some(phase_deadline) = gated!(0) {
+    if let Some((phase_deadline, gate_now)) = gated!(0) {
         // The per-source window is measured from pass start inside the
         // deadline; under starvation escalation that window already
         // elapsed, so the escalated slot gets a fresh source window
@@ -1007,31 +1177,60 @@ pub fn run_pass<H: HostDriver>(
         } else {
             source_deadline.min(phase_deadline)
         };
+        // The class sub-budget composes over the refresh window
+        // (#329): an escalated slot exempts itself, otherwise the
+        // class window binds whenever it is tighter than the source
+        // window and the tick deadline both.
+        let class_deadline = class_deadline(
+            pass.settings.maintenance.source_refresh_seconds,
+            gate_now,
+            phase_deadline,
+            deadline,
+            scope.is_some(),
+        );
+        let refresh_deadline = refresh_deadline.min(class_deadline);
+        let store = pass.store;
+        let config = pass.config;
+        let state_root = pass.state_root;
         let result = pass.host.refresh_sources(
-            pass.store,
-            pass.config,
+            store,
+            config,
             clock,
             Some(refresh_deadline),
             scope,
+            &mut |read, now| retain_issue_snapshot(store, state_root, &read, now),
         );
         push!(match result {
             Ok(r) => {
                 let mut p = PhaseReport::completed(PHASES[0]);
                 p.processed = r.unchanged + r.ingested;
                 p.deferred = r.deferred;
-                // Retain the immutable snapshot bodies the dispatch
-                // builder resolves — before the phase reports done, so
-                // a retained read is never lost between observation
-                // and request materialization.
-                match retain_issue_snapshots(
-                    pass.store,
-                    pass.state_root,
-                    &r.snapshots,
-                    r.now_unix_seconds,
-                ) {
-                    Ok(()) => p,
-                    Err(e) => PhaseReport::failed(PHASES[0], e),
+                // A cut label names only work a window actually
+                // stopped: the deferred list also carries items the
+                // per-pass merge/recheck bounds set aside (#329
+                // review) — those deferrals are honest remainder,
+                // never a window cut.
+                if r.deadline_cut {
+                    p.reason = Some(if refresh_deadline == class_deadline {
+                        format!(
+                            "cut={}",
+                            cut_label(class_deadline, phase_deadline, PHASES[0])
+                        )
+                    } else {
+                        // The phase's own read window
+                        // (`loop.source_refresh_timeout_seconds`)
+                        // bound tighter than the class and tick
+                        // windows.
+                        "cut=source_refresh.timeout".to_string()
+                    });
                 }
+                // The refresh adapter retained each completed read's
+                // immutable snapshot through the callback before
+                // ingesting its observation — before the phase reports
+                // done, so a retained read is never lost between
+                // observation and request materialization, and a class
+                // window cut lands between complete items.
+                p
             }
             Err(e) => PhaseReport::failed(PHASES[0], e),
         });
@@ -1057,41 +1256,73 @@ pub fn run_pass<H: HostDriver>(
             phases.push(PhaseReport::skipped(name, "shutdown"));
         } else if scope.is_some() {
             phases.push(PhaseReport::skipped(name, "work_scope"));
-        } else if let Some(phase_deadline) = pass.schedule.gate(1, clock(), deadline, tick_seconds)
-        {
-            push!(match &pass.settings.reconcile {
-                // A section that failed boundary validation is a
-                // bounded skip, not a `failed` phase — `failed`
-                // aborts the whole pass, and a reconcile/selector
-                // misconfiguration must not stop the lane's other
-                // phases every tick.
-                Err(e) => {
-                    let mut p = PhaseReport::skipped(name, "config_error");
-                    p.held.push(format!("reconcile_settings: {e}"));
-                    p
-                }
-                Ok(reconcile) => {
-                    let result = pass.host.reconcile_review_coverage_bounded(
-                        pass.store,
-                        pass.config,
-                        clock,
-                        Some(phase_deadline),
-                        reconcile,
+        } else {
+            let gate_now = clock();
+            match pass.schedule.gate(1, gate_now, deadline, tick_seconds) {
+                Some(phase_deadline) => {
+                    // The class sub-budget composes over the gate
+                    // slot (#329) — a scoped pass never reaches here,
+                    // and an escalated slot exempts itself.
+                    let class_deadline = class_deadline(
+                        pass.settings.maintenance.review_coverage_seconds,
+                        gate_now,
+                        phase_deadline,
+                        deadline,
+                        false,
                     );
-                    match result {
-                        Ok(r) => {
-                            let mut p = PhaseReport::completed(name);
-                            p.processed = r.scanned;
-                            p.deferred = r.deferred;
-                            p.held = r.held;
+                    push!(match &pass.settings.reconcile {
+                        // A section that failed boundary validation is a
+                        // bounded skip, not a `failed` phase — `failed`
+                        // aborts the whole pass, and a reconcile/selector
+                        // misconfiguration must not stop the lane's other
+                        // phases every tick.
+                        Err(e) => {
+                            let mut p = PhaseReport::skipped(name, "config_error");
+                            p.held.push(format!("reconcile_settings: {e}"));
                             p
                         }
-                        Err(e) => PhaseReport::failed(name, e),
-                    }
+                        Ok(reconcile) => {
+                            // The class window bounds servicing; the
+                            // enumeration's remote read stays under the
+                            // pass's own read deadline — the gate slot
+                            // — so a slow-but-finite listing is never
+                            // held back by the servicing bound.
+                            let result = pass.host.reconcile_review_coverage_bounded(
+                                pass.store,
+                                pass.config,
+                                clock,
+                                Some(class_deadline),
+                                Some(phase_deadline),
+                                reconcile,
+                            );
+                            match result {
+                                Ok(r) => {
+                                    let mut p = PhaseReport::completed(name);
+                                    p.processed = r.scanned;
+                                    p.deferred = r.deferred;
+                                    p.held = r.held;
+                                    if r.deadline_cut {
+                                        p.reason = Some(format!(
+                                            "cut={}",
+                                            cut_label(class_deadline, phase_deadline, PHASES[1])
+                                        ));
+                                    } else if r.gate_cut {
+                                        // The enumeration's exempt
+                                        // latency pushed the shifted
+                                        // servicing deadline onto the
+                                        // gate slot — the tick's own
+                                        // cut, never the class window's.
+                                        p.reason = Some("cut=tick.deadline".into());
+                                    }
+                                    p
+                                }
+                                Err(e) => PhaseReport::failed(name, e),
+                            }
+                        }
+                    });
                 }
-            });
-        } else {
-            phases.push(PhaseReport::deferred_phase(name));
+                None => phases.push(PhaseReport::deferred_phase(name)),
+            }
         }
     }
 
@@ -1108,7 +1339,7 @@ pub fn run_pass<H: HostDriver>(
     // nothing: no unbound request means no spawned worker. A probe that
     // does not answer leaves the requests unbound; the supervisor's
     // fail-closed selection handles them at consume.
-    if let Some(phase_deadline) = gated!(2) {
+    if let Some((phase_deadline, _gate_now)) = gated!(2) {
         let store = pass.store;
         let config = pass.config;
         let result = store.transact(|tx| {
@@ -1279,7 +1510,7 @@ pub fn run_pass<H: HostDriver>(
     // Every supervision item loop checks the tick deadline before it
     // starts new work; a pass cut short reports `tick.deadline` and the
     // untouched items wait, durable, for the next pass.
-    if let Some(phase_deadline) = gated!(3) {
+    if let Some((phase_deadline, _gate_now)) = gated!(3) {
         let result = (|| -> Result<(usize, bool), String> {
             let before = pass
                 .store
@@ -1319,15 +1550,36 @@ pub fn run_pass<H: HostDriver>(
     // past the deadline). A read-only reconcile pass runs first so a
     // receipt lost mid-flight settles from the remote's observed
     // state before any new attempt — never by replaying the write.
-    if let Some(phase_deadline) = gated!(4) {
+    if let Some((phase_deadline, gate_now)) = gated!(4) {
         {
+            // The class sub-budget composes over the gate slot (#329);
+            // an escalated slot exempts itself.
+            let class_deadline = class_deadline(
+                pass.settings.maintenance.host_outbox_seconds,
+                gate_now,
+                phase_deadline,
+                deadline,
+                scope.is_some(),
+            );
+            // The window's two legs each own a bounded share: the
+            // read-only reconcile pass ends by the midpoint of the
+            // effective window the legs share — the class window on a
+            // bounded pass, the granted slice on an exempt
+            // (escalated or scoped) pass — and the write drain keeps
+            // the remainder. The share is window-derived, never
+            // budget-derived, so an exempt slot is never re-bounded by
+            // the maintenance sub-budget; and a reconcile backlog —
+            // or one slow reconcile read — can never consume the
+            // drain's share, so outbox writes make bounded progress
+            // every pass.
+            let reconcile_deadline = outbox_reconcile_deadline(gate_now, class_deadline);
             let result = pass
                 .host
                 .reconcile_outbox_bounded(
                     pass.store,
                     pass.config,
                     clock,
-                    Some(phase_deadline),
+                    Some(reconcile_deadline),
                     scope,
                     OUTBOX_ITEMS_PER_TICK,
                 )
@@ -1337,7 +1589,7 @@ pub fn run_pass<H: HostDriver>(
                             pass.store,
                             pass.config,
                             clock,
-                            Some(phase_deadline),
+                            Some(class_deadline),
                             scope,
                             OUTBOX_ITEMS_PER_TICK,
                         )
@@ -1391,7 +1643,7 @@ pub fn run_pass<H: HostDriver>(
                     let (held, credential_blocked) = outbox_held(&reconciled, &r);
                     p.held = held;
                     p.reason = Some(format!(
-                        "reconciled(applied={} failed={} unknown={}) applied={} failed={} unknown={} unsupported={} credential_blocked={} skipped={}",
+                        "reconciled(applied={} failed={} unknown={}) applied={} failed={} unknown={} unsupported={} credential_blocked={} skipped={}{}",
                         reconciled.applied,
                         reconciled.failed,
                         reconciled.still_unknown,
@@ -1400,7 +1652,15 @@ pub fn run_pass<H: HostDriver>(
                         r.unknown,
                         r.unsupported,
                         credential_blocked,
-                        r.skipped.len()
+                        r.skipped.len(),
+                        outbox_cut_label(
+                            class_deadline,
+                            phase_deadline,
+                            reconciled.deadline_cut,
+                            r.deadline_cut,
+                        )
+                        .map(|label| format!(" cut={label}"))
+                        .unwrap_or_default()
                     ));
                     p
                 }
@@ -1423,19 +1683,28 @@ pub fn run_pass<H: HostDriver>(
             // The deferred-arm bounded revisit rides this phase (D4):
             // `service_review_arms` is the no-event fallback that
             // releases or drops deferrals the assessment path did not
-            // already re-evaluate this pass. The verdict-publication
-            // pass rides it too (#312): pending obligations re-mint
-            // their delivery vehicle under the next live Execution —
-            // and the head-signal pass follows it (#334): pending
-            // arm/launch/settle/status/resolution obligations re-mint
-            // by the same bound.
+            // already re-evaluate this pass. The protective sweep
+            // itself stays unbudgeted (#733); the revisit leg alone
+            // carries the arm_revisit sub-budget (#329), measured
+            // inside the tick from the phase's own start. The
+            // verdict-publication pass rides it too (#312): pending
+            // obligations re-mint their delivery vehicle under the next
+            // live Execution — and the head-signal pass follows it
+            // (#334): pending arm/launch/settle/status/resolution
+            // obligations re-mint by the same bound.
+            let arm_deadline = if scope.is_some() {
+                deadline
+            } else {
+                deadline
+                    .min(now.saturating_add(pass.settings.maintenance.arm_revisit_seconds as i64))
+            };
             let result = sweep_scoped(pass.store, pass.config, now, scope).and_then(|r| {
                 workloop_core::arm::service_review_arms(
                     pass.store,
                     pass.config,
                     now,
                     &mut *clock,
-                    Some(deadline),
+                    Some(arm_deadline),
                     scope,
                 )
                 .and_then(|arms| {
@@ -1499,9 +1768,9 @@ pub fn run_pass<H: HostDriver>(
                         arms.skipped,
                         arms.failed_ids.len(),
                         if arms.deferred_scan {
-                            " cut=tick.deadline"
+                            format!(" cut={}", cut_label(arm_deadline, deadline, "arm_revisit"))
                         } else {
-                            ""
+                            String::new()
                         },
                         publications.scanned,
                         publications.reissued,
@@ -1536,13 +1805,22 @@ pub fn run_pass<H: HostDriver>(
     // Phase 7 — recovery scheduling (due intents, revalidated, bounded;
     // every intent fires under its own transaction — a per-Work
     // conflict is recorded against that Work, never pass-fatal).
-    if let Some(phase_deadline) = gated!(6) {
+    if let Some((phase_deadline, gate_now)) = gated!(6) {
         let store = pass.store;
+        // The class sub-budget composes over the gate slot (#329);
+        // an escalated slot exempts itself.
+        let class_deadline = class_deadline(
+            pass.settings.maintenance.recovery_scheduling_seconds,
+            gate_now,
+            phase_deadline,
+            deadline,
+            scope.is_some(),
+        );
         let result = consume_due_recovery_intents(
             store,
             pass.config,
             clock,
-            Some(phase_deadline),
+            Some(class_deadline),
             scope,
             RECOVERY_ITEMS_PER_TICK,
         );
@@ -1557,8 +1835,18 @@ pub fn run_pass<H: HostDriver>(
                     .map(|(id, reason)| format!("{id}:{reason}"))
                     .collect();
                 p.reason = Some(format!(
-                    "requeued={} failed_terminal={} retired={}",
-                    scan.requeued, scan.failed_terminal, scan.retired
+                    "requeued={} failed_terminal={} retired={}{}",
+                    scan.requeued,
+                    scan.failed_terminal,
+                    scan.retired,
+                    if scan.deadline_cut {
+                        format!(
+                            " cut={}",
+                            cut_label(class_deadline, phase_deadline, PHASES[6])
+                        )
+                    } else {
+                        String::new()
+                    }
                 ));
                 p
             }
@@ -1576,49 +1864,68 @@ pub fn run_pass<H: HostDriver>(
             phases.push(PhaseReport::skipped(name, "shutdown"));
         } else if scope.is_some() {
             phases.push(PhaseReport::skipped(name, "work_scope"));
-        } else if pass
-            .schedule
-            .gate(7, clock(), deadline, tick_seconds)
-            .is_none()
-        {
-            phases.push(PhaseReport::deferred_phase(name));
-        } else if !pass.settings.retention.enabled {
-            phases.push(PhaseReport::skipped(name, "retention_disabled"));
         } else {
-            let now = clock();
-            // Single-owner maintenance: the sweep holds the same
-            // loop-independent installation maintenance lease as an
-            // explicit cleanup. A maintenance pass that loses the
-            // lease reports already_running instead of racing.
-            match RunLeaseGuard::acquire_maintenance(pass.store, now) {
-                Ok(_maintenance) => {
-                    let r = pass.settings.retention.clone();
-                    let params = SweepParams {
-                        interval_seconds: r.interval_seconds,
-                        max_bodies: r.max_bodies,
-                        max_bytes: r.max_bytes,
-                        delete_error_limit: r.delete_error_limit,
-                        protected: pass.settings.protected_paths.clone(),
-                    };
-                    let result = pass.store.retention_sweep(&params, pass.state_root, now);
-                    push!(match result {
-                        Ok(report) => retention_phase(report),
-                        Err(e) => PhaseReport::failed(name, e),
-                    });
+            let gate_now = clock();
+            match pass.schedule.gate(7, gate_now, deadline, tick_seconds) {
+                None => phases.push(PhaseReport::deferred_phase(name)),
+                Some(_) if !pass.settings.retention.enabled => {
+                    phases.push(PhaseReport::skipped(name, "retention_disabled"))
                 }
-                Err(e) => {
-                    let reason = match &e {
-                        workloop_store::sqlite::RunLeaseError::Held { .. } => {
-                            format!("already_running: {e}")
+                Some(phase_deadline) => {
+                    // The class sub-budget composes over the gate
+                    // slot (#329) — a scoped pass never reaches here,
+                    // and an escalated slot exempts itself.
+                    let class_deadline = class_deadline(
+                        pass.settings.maintenance.retention_sweep_seconds,
+                        gate_now,
+                        phase_deadline,
+                        deadline,
+                        false,
+                    );
+                    let now = clock();
+                    // Single-owner maintenance: the sweep holds the
+                    // same loop-independent installation maintenance
+                    // lease as an explicit cleanup. A maintenance
+                    // pass that loses the lease reports
+                    // already_running instead of racing.
+                    match RunLeaseGuard::acquire_maintenance(pass.store, now) {
+                        Ok(_maintenance) => {
+                            let r = pass.settings.retention.clone();
+                            let params = SweepParams {
+                                interval_seconds: r.interval_seconds,
+                                max_bodies: r.max_bodies,
+                                max_bytes: r.max_bytes,
+                                delete_error_limit: r.delete_error_limit,
+                                protected: pass.settings.protected_paths.clone(),
+                            };
+                            let result = pass.store.retention_sweep(
+                                &params,
+                                pass.state_root,
+                                now,
+                                Some(class_deadline),
+                                &mut *clock,
+                            );
+                            push!(match result {
+                                Ok(report) =>
+                                    retention_phase(report, class_deadline, phase_deadline),
+                                Err(e) => PhaseReport::failed(name, e),
+                            });
                         }
-                        workloop_store::sqlite::RunLeaseError::Unavailable { .. } => {
-                            format!("lock.unavailable: {e}")
+                        Err(e) => {
+                            let reason = match &e {
+                                workloop_store::sqlite::RunLeaseError::Held { .. } => {
+                                    format!("already_running: {e}")
+                                }
+                                workloop_store::sqlite::RunLeaseError::Unavailable { .. } => {
+                                    format!("lock.unavailable: {e}")
+                                }
+                                workloop_store::sqlite::RunLeaseError::Store(store_error) => {
+                                    format!("store_error: {store_error}")
+                                }
+                            };
+                            phases.push(PhaseReport::skipped(name, &reason))
                         }
-                        workloop_store::sqlite::RunLeaseError::Store(store_error) => {
-                            format!("store_error: {store_error}")
-                        }
-                    };
-                    phases.push(PhaseReport::skipped(name, &reason))
+                    }
                 }
             }
         }
@@ -1642,8 +1949,25 @@ pub fn run_pass<H: HostDriver>(
             phases.push(PhaseReport::skipped(name, "shutdown"));
         } else {
             let now = clock();
+            // The class sub-budget (#329) is a fresh slice measured
+            // from the phase's own start — the derivation always runs,
+            // so the window is bounded by its budget, not by the
+            // (possibly already-passed) tick deadline; a late pass
+            // still drains up to `ATTENTION_WORKS_PER_TICK` works
+            // inside the slice. A scoped diagnostic pass consults no
+            // budget at all.
+            let attention_deadline = scope.is_none().then(|| {
+                now.saturating_add(pass.settings.maintenance.attention_derivation_seconds as i64)
+            });
             let cursor = pass.schedule.attention_cursor;
-            let result = attention_scan_and_retire(pass.store, scope, now, cursor);
+            let result = attention_scan_and_retire(
+                pass.store,
+                scope,
+                now,
+                cursor,
+                &mut *clock,
+                attention_deadline,
+            );
             push!(match result {
                 Ok(QueryResult::Found { value, .. }) => {
                     // The rotation commits only on a committed scan:
@@ -1659,14 +1983,24 @@ pub fn run_pass<H: HostDriver>(
                         .take(ATTENTION_REPORT_DEFERRED_BOUND)
                         .map(|w| w.0.clone())
                         .collect();
-                    p.reason = Some(format!(
+                    if scope.is_none() {
+                        // The rotation cursor is unscoped state; a
+                        // diagnostic `--work` pass carries none.
+                        p.next_cursor = Some(value.next_cursor);
+                    }
+                    let reason = format!(
                         "works_scanned={}/{} deferred={} retired={}/{}",
                         value.works_scanned,
                         value.works_total,
                         value.deferred.len(),
                         value.superseded.len().min(ATTENTION_RETIRES_PER_TICK),
                         value.superseded.len()
-                    ));
+                    );
+                    p.reason = Some(if value.window_cut {
+                        format!("{reason} cut=maintenance.attention_derivation")
+                    } else {
+                        reason
+                    });
                     p
                 }
                 // A scoped pass over an unknown Work: no Attention, no
@@ -1692,6 +2026,23 @@ pub fn run_pass<H: HostDriver>(
         .iter()
         .any(|p| p.status == "deferred" && p.reason.as_deref() == Some("tick.deadline"))
         || clock() >= deadline;
+    // The durable stall markers (#329): a gated phase whose deferral
+    // streak stands at its starvation bound when the report is written
+    // is a stall in progress — the bound escalates it next pass, and
+    // the Attention derivation reads this list for the dispatch
+    // phase's consecutive full-skip signal.
+    let stalls: Vec<String> = PHASES
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            // Only a phase the gate can actually defer can stall: a
+            // non-gated index's deferral slot is write-only state —
+            // `resumed` may restore it at-bound, but the phase behind
+            // it can never report a gate deferral (#329 review).
+            gated_phase(*index) && pass.schedule.deferrals[*index] >= starvation_bound(*index)
+        })
+        .map(|(_, name)| name.to_string())
+        .collect();
     TickReport {
         schema_version: "1".into(),
         kind: "tick_report".into(),
@@ -1700,11 +2051,12 @@ pub fn run_pass<H: HostDriver>(
         deadline_unix_seconds: deadline,
         deadline_exceeded,
         aborted,
+        stalls,
         phases,
     }
 }
 
-fn retention_phase(report: SweepReport) -> PhaseReport {
+fn retention_phase(report: SweepReport, class_deadline: i64, phase_deadline: i64) -> PhaseReport {
     let mut p = PhaseReport::completed(PHASES[7]);
     if !report.ran {
         let reason = report.defer_reason.as_deref().unwrap_or("cadence");
@@ -1718,8 +2070,17 @@ fn retention_phase(report: SweepReport) -> PhaseReport {
         .map(|h| format!("{}:{}", h.body_id, h.reason))
         .collect();
     p.reason = Some(format!(
-        "bytes_reclaimed={} eligible_remaining={}",
-        report.bytes_reclaimed, report.eligible_remaining
+        "bytes_reclaimed={} eligible_remaining={}{}",
+        report.bytes_reclaimed,
+        report.eligible_remaining,
+        if report.deadline_cut {
+            format!(
+                " cut={}",
+                cut_label(class_deadline, phase_deadline, PHASES[7])
+            )
+        } else {
+            String::new()
+        }
     ));
     p
 }
@@ -1796,7 +2157,7 @@ impl<'a> RunLeaseGuard<'a> {
         let owner = workloop_store::sqlite::RunLeaseOwner {
             pid: identity.pid,
             started_at: identity.started_at,
-            nonce: format!("{lease_key}-{}", uuidish()),
+            nonce: uuidish(),
         };
         acquire(store, &owner, now_unix_seconds)?;
         Ok(Self {
@@ -1820,7 +2181,7 @@ fn uuidish() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .unwrap_or_else(|error| error.duration().as_nanos());
     format!("{nanos:x}-{}", std::process::id())
 }
 
@@ -1947,6 +2308,7 @@ mod tests {
                 max_repositories_per_tick: 4,
                 max_pulls_per_repository: 16,
             }),
+            maintenance: MaintenanceConfig::default(),
             protected_paths: Vec::new(),
         }
     }
@@ -2258,6 +2620,100 @@ mod tests {
         "completed",
     ];
 
+    /// One pass driven by the caller's clock script, sharing the
+    /// driver's scheduling state across passes the way the run loop
+    /// does — for tests whose script is not `run_blown_pass`'s
+    /// first-read-then-blown shape.
+    fn run_scripted<'a>(
+        store: &'a SqliteStore,
+        settings: &'a PassSettings,
+        schedule: &'a mut TickSchedule,
+        host: &'a mut FixtureGithub,
+        clock: &mut dyn FnMut() -> i64,
+    ) -> TickReport {
+        let state_root = pass_state_root();
+        run_pass(
+            &mut Pass {
+                store,
+                config: &config(),
+                settings,
+                supervisor: None,
+                host,
+                state_root: state_root.as_path(),
+                schedule,
+            },
+            None,
+            clock,
+            &|| false,
+        )
+    }
+
+    /// A durable `tick_report` carrying the given stall markers — the
+    /// record the Attention stall derivation reads (#329). `scope`
+    /// lets a test interleave a diagnostic pass's report, which the
+    /// derivation must skip.
+    fn append_stall_report(
+        store: &SqliteStore,
+        started: i64,
+        stalls: &[&str],
+        scope: Option<&str>,
+    ) {
+        let phases = PHASES
+            .iter()
+            .map(|name| PhaseReport::new(name, "completed"))
+            .collect();
+        let payload = serde_json::to_string(&TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: scope.map(str::to_string),
+            started_unix_seconds: started,
+            deadline_unix_seconds: started + TICK as i64,
+            deadline_exceeded: true,
+            aborted: false,
+            stalls: stalls.iter().map(|s| s.to_string()).collect(),
+            phases,
+        })
+        .unwrap();
+        store.append_event("tick_report", &payload).unwrap();
+    }
+
+    /// A durable `tick_report` for a pass that aborted before a
+    /// phase's gate — `skipped` entries from the failure down, the
+    /// `stalls` list still carrying whatever the streak stood at when
+    /// the report was written. The stall derivation must read it as
+    /// non-evidence, never a fresh observation (#329 review).
+    fn append_phased_stall_report(
+        store: &SqliteStore,
+        started: i64,
+        statuses: &[&str; 9],
+        stalls: &[&str],
+    ) {
+        let phases = PHASES
+            .iter()
+            .zip(statuses.iter())
+            .map(|(name, status)| {
+                let mut p = PhaseReport::new(name, status);
+                if *status == "skipped" {
+                    p.reason = Some("pass_aborted".into());
+                }
+                p
+            })
+            .collect();
+        let payload = serde_json::to_string(&TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: started,
+            deadline_unix_seconds: started + TICK as i64,
+            deadline_exceeded: false,
+            aborted: true,
+            stalls: stalls.iter().map(|s| s.to_string()).collect(),
+            phases,
+        })
+        .unwrap();
+        store.append_event("tick_report", &payload).unwrap();
+    }
+
     /// #721: a phase deferred its bound's worth of passes in a row is
     /// guaranteed the next slot — the gate escalates it to a fresh
     /// bounded slice instead of deferring forever, and the streak then
@@ -2321,6 +2777,664 @@ mod tests {
             "the streaks restart after escalation: {:?}",
             report.phases
         );
+    }
+
+    /// #329: a maintenance class's own sub-budget bounds its share of
+    /// a pass — the source refresh drains items only inside its
+    /// window, checkpoints the remainder as `deferred` under the
+    /// class's own cut label (never masquerading as a gate deferral),
+    /// and the next pass's fresh window drains the rest.
+    #[test]
+    fn a_maintenance_class_budget_cuts_and_the_next_window_resumes() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        submit_with_sources(
+            &store,
+            "k-refresh-budget",
+            (0..6).map(|n| source(100 + n, "rev-1", "d-1")).collect(),
+        );
+        let mut settings = settings();
+        // Call 1 is the pass start and call 2 the gate read the class
+        // window measures from, so the window closes at NOW + 5 while
+        // item i is checked at NOW + 3 + i — a four-second window
+        // admits exactly the first two items.
+        settings.maintenance.source_refresh_seconds = 4;
+        let mut t = NOW;
+        let report = run(&store, &settings, None, &mut || {
+            let v = t;
+            t += 1;
+            v
+        });
+        let refresh = &report.phases[0];
+        assert_eq!(refresh.status, "completed");
+        assert_eq!(
+            refresh.processed, 2,
+            "the window admitted two items: {refresh:?}"
+        );
+        assert_eq!(
+            refresh.deferred.len(),
+            4,
+            "the remainder is named for the next pass: {refresh:?}"
+        );
+        assert_eq!(
+            refresh.reason.as_deref(),
+            Some("cut=maintenance.source_refresh"),
+            "a class cut never masquerades as a gate deferral: {refresh:?}"
+        );
+        // The next pass's fresh window drains the remainder — a cut
+        // item is checkpointed, never dropped.
+        let report = run(&store, &settings, None, &mut || NOW);
+        let refresh = &report.phases[0];
+        assert_eq!(refresh.status, "completed");
+        assert_eq!(refresh.processed, 6);
+        assert!(refresh.deferred.is_empty(), "{refresh:?}");
+    }
+
+    /// #329's acceptance criterion: under a maximal maintenance
+    /// backlog the bounded classes cut at their windows, but the
+    /// never-sub-budgeted dispatch phases still run — the pass admits
+    /// every queued item instead of letting maintenance consume the
+    /// tick.
+    #[test]
+    fn maintenance_backlog_cannot_starve_ready_dispatch() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        let (_w1, e1) = submit(&store, "k-dispatch-1");
+        let (_w2, e2) = submit(&store, "k-dispatch-2");
+        // The maintenance backlog: twelve declared sources the
+        // refresh class can only partially drain under its window.
+        submit_with_sources(
+            &store,
+            "k-refresh-backlog",
+            (0..12).map(|n| source(200 + n, "rev-1", "d-1")).collect(),
+        );
+        let mut settings = settings();
+        settings.maintenance.source_refresh_seconds = 4;
+        // The coverage reconciler's one repository defers the moment
+        // its one-second class window has elapsed.
+        settings.maintenance.review_coverage_seconds = 1;
+        let mut t = NOW;
+        let report = run(&store, &settings, None, &mut || {
+            let v = t;
+            t += 1;
+            v
+        });
+        // The maintenance classes were bounded, not absent: the
+        // refresh cut at its window and the coverage scan deferred.
+        let refresh = &report.phases[0];
+        assert_eq!(refresh.deferred.len(), 10, "{refresh:?}");
+        assert_eq!(
+            refresh.reason.as_deref(),
+            Some("cut=maintenance.source_refresh")
+        );
+        let coverage = &report.phases[1];
+        assert_eq!(coverage.status, "completed");
+        assert!(!coverage.deferred.is_empty(), "{coverage:?}");
+        assert_eq!(
+            coverage.reason.as_deref(),
+            Some("cut=maintenance.review_coverage")
+        );
+        // The never-sub-budgeted dispatch phase still admitted every
+        // ready item in the same pass.
+        let dispatch = &report.phases[2];
+        assert_eq!(dispatch.status, "completed");
+        assert_eq!(
+            dispatch.processed, 2,
+            "ready dispatch is never starved by bounded maintenance: {dispatch:?}"
+        );
+        assert!(dispatch.deferred.is_empty(), "{dispatch:?}");
+        assert_eq!(execution(&store, &e1).state, ExecutionState::Ready);
+        assert_eq!(execution(&store, &e2).state, ExecutionState::Ready);
+        // No phase deferred at a gate — nothing stands at a
+        // starvation bound.
+        assert!(report.stalls.is_empty(), "{report:?}");
+    }
+
+    /// A `cut=maintenance.*` label is honest attribution: a remainder
+    /// the repository item bound produced — with the class window
+    /// never reached — is still named for the next pass but carries
+    /// no maintenance-cut reason.
+    #[test]
+    fn an_item_bound_deferral_carries_no_maintenance_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut settings = settings();
+        settings.reconcile = Ok(ReconcileSettings {
+            repositories: (0..5)
+                .map(|i| {
+                    RepositoryRef::new(
+                        config().host.repository.host.clone(),
+                        RepositoryId::trusted(format!("repo-{i}")),
+                    )
+                })
+                .collect(),
+            max_repositories_per_tick: 4,
+            max_pulls_per_repository: 16,
+        });
+        let report = run(&store, &settings, None, &mut || NOW);
+        let coverage = &report.phases[1];
+        assert_eq!(coverage.status, "completed");
+        assert_eq!(
+            coverage.deferred.len(),
+            1,
+            "the fifth repository is named for the next pass: {coverage:?}"
+        );
+        assert_eq!(
+            coverage.reason, None,
+            "an item-bound remainder never masquerades as a window cut: {coverage:?}"
+        );
+    }
+
+    /// The same attribution holds for the outbox: a drain remainder
+    /// the eight-item bound produced is named for the next pass and
+    /// carries no maintenance-cut label — the class window never
+    /// stopped it.
+    #[test]
+    fn an_outbox_item_bound_remainder_carries_no_maintenance_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-outbox-item-bound");
+        for i in 0..9 {
+            insert_outbox_intent(
+                &store,
+                &w,
+                push_intent(&format!("work/branch-{i}"), "head-1"),
+                HostActionStatus::Pending,
+            );
+        }
+        let settings = settings();
+        let report = run(&store, &settings, None, &mut || NOW);
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.phase, "host_outbox");
+        assert_eq!(outbox.status, "completed");
+        assert_eq!(
+            outbox.deferred.len(),
+            1,
+            "the ninth intent defers to the next pass: {outbox:?}"
+        );
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            !reason.contains("cut="),
+            "the item-bound remainder is not a window cut: {outbox:?}"
+        );
+    }
+
+    /// #329: an escalated slot is exempt from the class sub-budget —
+    /// re-bounding it would re-starve the phase the starvation bound
+    /// just guaranteed. The same one-second window that cuts the
+    /// refresh before its first item on an ordinary pass leaves the
+    /// escalated pass's whole slot to the backlog.
+    #[test]
+    fn an_escalated_slot_is_exempt_from_the_class_budget() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        submit_with_sources(
+            &store,
+            "k-refresh-escalated",
+            (0..6).map(|n| source(300 + n, "rev-1", "d-1")).collect(),
+        );
+        let mut settings = settings();
+        settings.maintenance.source_refresh_seconds = 1;
+        let mut host = FixtureGithub::new();
+        let mut schedule = TickSchedule::default();
+        // An ordinary pass: the one-second class window closes before
+        // the refresh runs — every item defers under the class label.
+        let mut calls = 0u32;
+        let report = run_scripted(&store, &settings, &mut schedule, &mut host, &mut || {
+            calls += 1;
+            if calls <= 2 { NOW } else { NOW + 5 }
+        });
+        let refresh = &report.phases[0];
+        assert_eq!(refresh.processed, 0);
+        assert_eq!(refresh.deferred.len(), 6, "{refresh:?}");
+        assert_eq!(
+            refresh.reason.as_deref(),
+            Some("cut=maintenance.source_refresh")
+        );
+        // Gate deferrals stand the refresh's streak at its bound.
+        let blown = std::cell::Cell::new(0u32);
+        for _ in 0..STARVATION_BOUND {
+            run_blown_pass(&store, &settings, &mut schedule, &mut host, &blown);
+        }
+        // The escalated pass: the gate grants a fresh tick slice
+        // measured from now; the reads inside it land past where the
+        // class window would have closed but inside the slot — the
+        // whole backlog drains because the slot is exempt.
+        let mut calls = 0u32;
+        let report = run_scripted(&store, &settings, &mut schedule, &mut host, &mut || {
+            calls += 1;
+            match calls {
+                1 => NOW,
+                2 => NOW + TICK as i64,
+                _ => NOW + TICK as i64 + 30,
+            }
+        });
+        let refresh = &report.phases[0];
+        assert_eq!(refresh.status, "completed");
+        assert_eq!(
+            refresh.processed, 6,
+            "the escalated slot is not re-bounded: {refresh:?}"
+        );
+        assert!(refresh.deferred.is_empty(), "{refresh:?}");
+    }
+
+    /// #329: the durable stall marker — the report names every gated
+    /// phase whose `tick.deadline` deferral streak stands at its
+    /// starvation bound when the report is written, in phase order.
+    /// The bound's own escalation resolves the condition next pass;
+    /// the marker names a stall in progress, not a failure.
+    #[test]
+    fn the_tick_report_marks_stalled_phases_at_their_bounds() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        // host_outbox's own bound (#744) is one deferral: the first
+        // blown pass already marks it.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert_eq!(report.stalls, vec!["host_outbox"]);
+        // Its bound escalates it next pass, so the second blown
+        // report marks nothing — the other streaks are still open but
+        // under the general bound.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert!(report.stalls.is_empty(), "{report:?}");
+        // The third blown pass stands every gated streak at its
+        // bound: host_outbox one deferral deep again, the rest at
+        // STARVATION_BOUND.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert_eq!(
+            report.stalls,
+            vec![
+                "source_refresh",
+                "review_coverage",
+                "dispatch_admission",
+                "in_flight_supervision",
+                "host_outbox",
+                "recovery_scheduling",
+                "retention_sweep",
+            ],
+            "{report:?}"
+        );
+        // The escalated pass clears every streak — no marker.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        assert!(report.stalls.is_empty(), "{report:?}");
+    }
+
+    /// #329's full-skip escalation: a `dispatch_admission` streak at
+    /// its starvation bound is a first-class stall — the durable
+    /// report carries the marker and the next Attention derivation
+    /// surfaces an actionable, acknowledgeable unbound item. A lone
+    /// deferral stays informational; a later unscoped report without
+    /// the marker closes the signal; a scoped report never closes it.
+    #[test]
+    fn a_stalled_dispatch_pass_escalates_to_attention() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        let attention = |store: &SqliteStore| match store
+            .transact(|tx| projection::attention(tx, None, NOW))
+            .unwrap()
+        {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("attention must resolve: {other:?}"),
+        };
+
+        // One blown pass: host_outbox is at its bound but dispatch's
+        // streak is still informational — no stall item.
+        let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        store
+            .append_event("tick_report", &serde_json::to_string(&report).unwrap())
+            .unwrap();
+        assert!(
+            attention(&store)
+                .iter()
+                .all(|v| v.reason != "dispatch_starved"),
+            "a lone deferral stays informational"
+        );
+        for _ in 0..STARVATION_BOUND - 1 {
+            let report = run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+            store
+                .append_event("tick_report", &serde_json::to_string(&report).unwrap())
+                .unwrap();
+        }
+        // The newest unscoped report names the stalled phase.
+        let views = attention(&store);
+        let stall = views
+            .iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("the stalled pass surfaces as Attention");
+        assert!(stall.work_id.is_none());
+        assert_eq!(stall.next_actor, "operator");
+        // A scoped report interleaved between the driver's passes
+        // neither opens nor closes the signal.
+        append_stall_report(&store, NOW + 1, &[], Some("w-scoped"));
+        assert!(
+            attention(&store)
+                .iter()
+                .any(|v| v.reason == "dispatch_starved"),
+            "a scoped report does not close the signal"
+        );
+        // The item is acknowledgeable under its own scope — the same
+        // derivable-only rule the arm-drop ack applies.
+        let d = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "k-ack-stall".into(),
+                body: CommandBody::Acknowledge {
+                    work_id: None,
+                    expected_work_version: None,
+                    attention_id: stall.attention_id.clone(),
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+        assert!(
+            attention(&store)
+                .iter()
+                .all(|v| v.reason != "dispatch_starved"),
+            "the acknowledged item is filtered"
+        );
+        // A resolved-and-restalled condition resurfaces under a fresh
+        // id anchored to the new stalled pass — the earlier ack does
+        // not hide it.
+        append_stall_report(&store, NOW + 5000, &["dispatch_admission"], None);
+        let views = attention(&store);
+        let restalled = views
+            .iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("a fresh stall episode resurfaces");
+        assert_ne!(restalled.attention_id, stall.attention_id);
+        // A later unscoped report without the marker closes the
+        // signal.
+        append_stall_report(&store, NOW + 6000, &[], None);
+        assert!(
+            attention(&store)
+                .iter()
+                .all(|v| v.reason != "dispatch_starved"),
+            "a clean unscoped report closes the signal"
+        );
+    }
+
+    /// #329 review: scoped diagnostic reports interleave with the
+    /// driver's passes in the same event log. However many land after
+    /// the deciding report, they can never push the newest unscoped
+    /// report out of the derivation's view — the scan's bound counts
+    /// unscoped reports only, so the signal stays open until a later
+    /// unscoped report resolves it.
+    #[test]
+    fn scoped_reports_cannot_displace_the_stall_deciding_report() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let attention = |store: &SqliteStore| match store
+            .transact(|tx| projection::attention(tx, None, NOW))
+            .unwrap()
+        {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("attention must resolve: {other:?}"),
+        };
+
+        // The stall-marked unscoped report opens the signal.
+        append_stall_report(&store, NOW, &["dispatch_admission"], None);
+        assert!(
+            attention(&store)
+                .iter()
+                .any(|v| v.reason == "dispatch_starved"),
+            "the stalled unscoped report opens the signal"
+        );
+        // Well past the scan bound's 32, a flood of scoped reports
+        // neither closes the signal nor hides the deciding report.
+        for index in 0..48i64 {
+            append_stall_report(&store, NOW + 1 + index, &[], Some("w-scoped"));
+        }
+        assert!(
+            attention(&store)
+                .iter()
+                .any(|v| v.reason == "dispatch_starved"),
+            "scoped reports can never close the signal"
+        );
+        // A later unscoped report without the marker still closes it.
+        append_stall_report(&store, NOW + 9000, &[], None);
+        assert!(
+            attention(&store)
+                .iter()
+                .all(|v| v.reason != "dispatch_starved"),
+            "a clean unscoped report closes the signal"
+        );
+    }
+
+    /// #329 review: a report whose pass never reached
+    /// `dispatch_admission`'s gate — every entry from the failure down
+    /// is `skipped` — carries no evidence either way. Its `stalls`
+    /// list is the streak's carried-over state, not a fresh
+    /// observation, so it neither re-anchors the open signal at its
+    /// own start nor closes it; the next gate-evaluated report decides.
+    #[test]
+    fn a_pre_gate_skipped_report_carries_no_stall_evidence() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let attention = |store: &SqliteStore| match store
+            .transact(|tx| projection::attention(tx, None, NOW))
+            .unwrap()
+        {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("attention must resolve: {other:?}"),
+        };
+
+        // The bound-hit pass opens the signal.
+        append_stall_report(&store, NOW, &["dispatch_admission"], None);
+        let opened = attention(&store)
+            .into_iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("the stalled report opens the signal");
+
+        // A pass that aborted before the gate still persists a
+        // marker — the at-bound streak is state at write time, not an
+        // observation. It cannot re-anchor the episode at its own
+        // (later) start.
+        let mut aborted: [&str; 9] = ["skipped"; 9];
+        aborted[0] = "completed";
+        aborted[1] = "failed";
+        append_phased_stall_report(&store, NOW + 5, &aborted, &["dispatch_admission"]);
+        let views = attention(&store);
+        let stall = views
+            .iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("a non-evidence report cannot close the signal either");
+        assert_eq!(
+            stall.attention_id, opened.attention_id,
+            "the carried-over marker cannot re-anchor the episode"
+        );
+
+        // Nor does a marker-less pre-gate report close the signal.
+        append_phased_stall_report(&store, NOW + 6, &aborted, &[]);
+        assert!(
+            attention(&store)
+                .iter()
+                .any(|v| v.reason == "dispatch_starved"),
+            "non-evidence counts neither toward opening nor closing"
+        );
+
+        // The next gate-evaluated report resolves the signal.
+        append_stall_report(&store, NOW + 9000, &[], None);
+        assert!(
+            attention(&store)
+                .iter()
+                .all(|v| v.reason != "dispatch_starved"),
+            "a clean gate-evaluated report closes the signal"
+        );
+    }
+
+    /// #329 review: the derivation's bounded scan counts evidence,
+    /// not rows. However many pre-gate-skipped unscoped reports land
+    /// after the deciding report, they can never push it out of the
+    /// scan's view — the same displacement rule the R4 seam already
+    /// gives scoped reports — so the signal stays open until a later
+    /// gate-evaluated report resolves it.
+    #[test]
+    fn pre_gate_skipped_reports_cannot_displace_the_stall_deciding_report() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let attention = |store: &SqliteStore| match store
+            .transact(|tx| projection::attention(tx, None, NOW))
+            .unwrap()
+        {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("attention must resolve: {other:?}"),
+        };
+
+        // The stall-marked unscoped report opens the signal.
+        append_stall_report(&store, NOW, &["dispatch_admission"], None);
+        let opened = attention(&store)
+            .into_iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("the stalled unscoped report opens the signal");
+
+        // Well past the scan bound's 32, a flood of unscoped reports
+        // that never reached `dispatch_admission`'s gate neither
+        // closes the signal nor pushes the deciding report out of
+        // the derivation's view.
+        let mut aborted: [&str; 9] = ["skipped"; 9];
+        aborted[0] = "completed";
+        aborted[1] = "failed";
+        for index in 0..48i64 {
+            append_phased_stall_report(&store, NOW + 1 + index, &aborted, &[]);
+        }
+        let views = attention(&store);
+        let stall = views
+            .iter()
+            .find(|v| v.reason == "dispatch_starved")
+            .expect("non-evidence reports can never displace the deciding report");
+        assert_eq!(
+            stall.attention_id, opened.attention_id,
+            "the open episode keeps its original anchor"
+        );
+
+        // A later gate-evaluated report without the marker still
+        // closes it.
+        append_stall_report(&store, NOW + 9000, &[], None);
+        assert!(
+            attention(&store)
+                .iter()
+                .all(|v| v.reason != "dispatch_starved"),
+            "a clean gate-evaluated report closes the signal"
+        );
+    }
+
+    /// A `tick_report` written before the `stalls` marker existed
+    /// still loads: the absent field defaults empty — the report
+    /// feeds the resumed deferral streaks exactly as before and
+    /// carries no stall signal.
+    #[test]
+    fn a_pre_stalls_tick_report_still_loads() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let phases = PHASES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut p = PhaseReport::new(name, DEFERRED_PASS[i]);
+                if DEFERRED_PASS[i] == "deferred" {
+                    p.reason = Some("tick.deadline".into());
+                }
+                p
+            })
+            .collect();
+        let mut payload = serde_json::to_value(&TickReport {
+            schema_version: "1".into(),
+            kind: "tick_report".into(),
+            scope: None,
+            started_unix_seconds: NOW,
+            deadline_unix_seconds: NOW + TICK as i64,
+            deadline_exceeded: true,
+            aborted: false,
+            stalls: vec!["dispatch_admission".into()],
+            phases,
+        })
+        .unwrap();
+        // The pre-#329 wire shape: no `stalls` key at all.
+        payload.as_object_mut().unwrap().remove("stalls");
+        let report: TickReport = serde_json::from_value(payload.clone()).unwrap();
+        assert!(report.stalls.is_empty(), "an absent marker reads as none");
+        store
+            .append_event("tick_report", &payload.to_string())
+            .unwrap();
+        // The legacy record still feeds the resumed streaks — a
+        // restarted lane counts the deferral it recorded.
+        let resumed = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(resumed.deferrals[2], 1);
+        // And the stall derivation reads the same shape: no marker,
+        // no signal.
+        let views = match store
+            .transact(|tx| projection::attention(tx, None, NOW))
+            .unwrap()
+        {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("{other:?}"),
+        };
+        assert!(views.iter().all(|v| v.reason != "dispatch_starved"));
+    }
+
+    /// #329: the retention sweep's own class window composes with the
+    /// gate slot — an exhausted window stops the sweep between
+    /// deletions and the phase report names the class's cut, never
+    /// the gate's.
+    #[test]
+    fn the_retention_sweep_reports_its_class_window_cut() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        let mut settings = settings();
+        // The window admits exactly the first candidate: the gate's
+        // clock read anchors the class window and each later read —
+        // the sweep start, then one per candidate — advances a second.
+        settings.maintenance.retention_sweep_seconds = 3;
+        let state_root = pass_state_root();
+        for n in 0..3 {
+            let rel = format!("bodies/cut-{n}");
+            let file = state_root.join(&rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"body").unwrap();
+            store
+                .register_body(&workloop_store::retention::CatalogBody {
+                    body_id: format!("cut-{n}"),
+                    category: "cas".into(),
+                    path: rel,
+                    bytes: 8,
+                    registered_unix_seconds: NOW - 100,
+                    eligible_after_unix_seconds: Some(NOW - 10),
+                    pinned: false,
+                })
+                .unwrap();
+        }
+        let mut host = FixtureGithub::new();
+        let mut t = NOW;
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &config(),
+                settings: &settings,
+                supervisor: None,
+                host: &mut host,
+                state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
+            },
+            None,
+            &mut || {
+                let v = t;
+                t += 1;
+                v
+            },
+            &|| false,
+        );
+        let retention = &report.phases[7];
+        assert_eq!(retention.status, "completed");
+        let reason = retention.reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("cut=maintenance.retention_sweep"),
+            "the sweep names its own window's cut: {reason}"
+        );
+        assert!(reason.contains("eligible_remaining=2"), "{reason}");
+        let _ = std::fs::remove_dir_all(&state_root);
     }
 
     /// #744's load-scale evidence: with an outstanding intent every
@@ -2609,7 +3723,9 @@ mod tests {
         let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
         assert_eq!(acks.len(), 1, "one retirement row: {acks:?}");
         let scan = store
-            .transact(|tx| projection::attention_bounded(tx, None, NOW, usize::MAX, 0))
+            .transact(|tx| {
+                projection::attention_bounded(tx, None, NOW, usize::MAX, 0, &mut || NOW, None)
+            })
             .unwrap();
         let projection::QueryResult::Found { value, .. } = scan else {
             panic!("the scan resolves")
@@ -2671,7 +3787,7 @@ mod tests {
                 .expect("the concurrent writer commits");
         });
         locked_rx.recv().unwrap();
-        let result = attention_scan_and_retire(&store, None, NOW, 0);
+        let result = attention_scan_and_retire(&store, None, NOW, 0, &mut || NOW, None);
         committing.join().unwrap();
         let scan = result.expect("the attention phase waits out the writer and commits");
         let projection::QueryResult::Found { value, .. } = scan else {
@@ -2689,7 +3805,9 @@ mod tests {
             "the retirement ack committed despite the concurrent writer: {acks:?}"
         );
         let after = store
-            .transact(|tx| projection::attention_bounded(tx, None, NOW, usize::MAX, 0))
+            .transact(|tx| {
+                projection::attention_bounded(tx, None, NOW, usize::MAX, 0, &mut || NOW, None)
+            })
             .unwrap();
         let projection::QueryResult::Found { value, .. } = after else {
             panic!("the rescan resolves")
@@ -2839,6 +3957,64 @@ mod tests {
             "still un-advanced while the fault persists"
         );
         let _ = report;
+    }
+
+    /// #329 review: the cursor is the resume anchor even when every
+    /// Work fits inside one window — a mid-scan deadline cut commits
+    /// `next_cursor`, and the next unscoped pass opens at it instead
+    /// of re-deriving the leading Works while the deferred tail
+    /// waits.
+    #[test]
+    fn the_attention_scan_resumes_from_its_cursor_when_everything_fits() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let total = 4; // below ATTENTION_WORKS_PER_TICK — the fits case
+        let mut works = Vec::new();
+        for n in 0..total {
+            works.push(submit(&store, &format!("k-att-fit-{n}")).0);
+        }
+        // A two-second attention budget plus a clock that advances one
+        // second per read derives exactly one Work per pass — the
+        // mid-scan cut's resume anchor is the committed cursor.
+        let mut settings = settings();
+        settings.maintenance.attention_derivation_seconds = 2;
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let ticks = std::cell::Cell::new(0i64);
+        let mut clock = move || {
+            let t = ticks.get() + 1;
+            ticks.set(t);
+            NOW + t
+        };
+        let first = run_scripted(&store, &settings, &mut schedule, &mut host, &mut clock);
+        assert_eq!(first.phases[8].status, "completed");
+        assert_eq!(
+            first.phases[8].deferred,
+            works[1..]
+                .iter()
+                .map(|w| w.0.clone())
+                .collect::<Vec<String>>(),
+            "the first pass derives only the leading Work: {:?}",
+            first.phases[8]
+        );
+        let second = run_scripted(&store, &settings, &mut schedule, &mut host, &mut clock);
+        assert_eq!(second.phases[8].status, "completed");
+        assert_eq!(
+            second.phases[8].deferred.first(),
+            Some(&works[2].0),
+            "the second pass resumes at the cursor — the previously \
+             deferred head is derived first: {:?}",
+            second.phases[8]
+        );
     }
 
     /// #721's evidence criterion at loaded-store scale: ~130 works and
@@ -2991,6 +4167,7 @@ mod tests {
             deadline_unix_seconds: NOW + TICK as i64,
             deadline_exceeded: true,
             aborted: false,
+            stalls: Vec::new(),
             phases,
         })
         .unwrap();
@@ -3264,6 +4441,68 @@ mod tests {
         // No reports: cold start, same as a first-ever run.
         let store2 = SqliteStore::in_memory(2).unwrap();
         assert_eq!(TickSchedule::resumed(&store2).unwrap().attention_cursor, 0);
+    }
+
+    /// #329 review: a completed full-window rotation commits its
+    /// cursor even though every Work was serviced and `deferred` is
+    /// empty. The durable report must carry that cursor so a restart
+    /// resumes at the committed position instead of resetting to 0.
+    #[test]
+    fn a_completed_full_attention_rotation_resumes_at_its_committed_cursor() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let total = 4usize; // fits in one window; a full rotation
+        for n in 0..total {
+            submit(&store, &format!("k-full-att-{n}"));
+        }
+        let settings = settings();
+        let mut host = FixtureGithub::new();
+        let state_root = pass_state_root();
+        let mut schedule = TickSchedule {
+            attention_cursor: 2,
+            ..TickSchedule::default()
+        };
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &config(),
+                settings: &settings,
+                supervisor: None,
+                host: &mut host,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            None,
+            &mut || NOW,
+            &|| false,
+        );
+        let attention = &report.phases[8];
+        assert_eq!(attention.status, "completed");
+        assert!(
+            attention.deferred.is_empty(),
+            "a full-window rotation leaves no deferred remainder: {attention:?}"
+        );
+        assert_eq!(
+            schedule.attention_cursor, 2,
+            "a full rotation preserves the committed cursor position"
+        );
+        store
+            .append_event("tick_report", &serde_json::to_string(&report).unwrap())
+            .unwrap();
+        let resumed = TickSchedule::resumed(&store).unwrap();
+        assert_eq!(
+            resumed.attention_cursor, 2,
+            "the durable report restores the committed cursor after restart: {attention:?}"
+        );
     }
 
     /// A scoped `--work` pass is a diagnostic detour — it derives the
@@ -3571,6 +4810,12 @@ mod tests {
             vec![action_id.clone()],
             "the untouched intent is reported for the next pass"
         );
+        assert!(
+            outbox.reason.as_deref().is_some_and(
+                |reason| reason.contains("cut=host_outbox.reconcile+maintenance.host_outbox")
+            ),
+            "a pass where both legs stopped work names both boundaries: {outbox:?}"
+        );
         assert!(report.deadline_exceeded);
         let intents = store.transact(|tx| tx.action_intents()).unwrap();
         assert_eq!(intents.len(), 1);
@@ -3682,6 +4927,139 @@ mod tests {
             "the unread intent stays outstanding: {:?}",
             intents[0].status
         );
+        assert!(
+            outbox
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("cut=host_outbox.reconcile")),
+            "the reconcile leg's split cut names its own leg: {outbox:?}"
+        );
+    }
+
+    /// #329 review regression: when the class budget is not tighter
+    /// than the granted slot (or the slot is escalated or scoped),
+    /// the reconcile leg still ends by the effective window's
+    /// midpoint, and a stop there is the internal leg split — never
+    /// misattributed as `cut=tick.deadline` or a maintenance window.
+    #[test]
+    fn a_reconcile_leg_split_cut_never_masquerades_as_the_tick_deadline() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-reconcile-leg-split");
+        let unknown_id = insert_outbox_intent(&store, &w, push_intent("work/unread", "head-1"), {
+            HostActionStatus::Unknown {
+                reason: "response lost".into(),
+            }
+        });
+        let mut settings = settings();
+        // The configured class budget is far wider than the tick slot:
+        // the effective window is the slot, not a maintenance budget.
+        settings.maintenance.host_outbox_seconds = 1000;
+        let mut calls = 0u32;
+        let report = run(&store, &settings, None, &mut || {
+            calls += 1;
+            if calls <= 10 { NOW } else { NOW + TICK as i64 }
+        });
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.phase, "host_outbox");
+        assert_eq!(outbox.status, "completed");
+        assert_eq!(outbox.processed, 0, "{outbox:?}");
+        assert_eq!(
+            outbox.deferred,
+            vec![unknown_id],
+            "the reconcile split stops the read before its first item: {outbox:?}"
+        );
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("cut=host_outbox.reconcile"),
+            "the reconcile leg's split cut names its own leg: {outbox:?}"
+        );
+        assert!(
+            !reason.contains("cut=tick.deadline"),
+            "the internal leg split is not a tick-deadline deferral: {outbox:?}"
+        );
+        assert!(
+            !reason.contains("cut=maintenance.host_outbox"),
+            "a stricter class window did not stop the reconcile leg: {outbox:?}"
+        );
+    }
+
+    /// The escalated outbox slot is exempt from the class budget, and
+    /// its split is still window-derived: a reconcile stop at the
+    /// granted slice's midpoint names the leg split, not
+    /// `cut=tick.deadline`.
+    #[test]
+    fn an_escalated_reconcile_leg_split_cut_names_the_leg_split() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-escalated-reconcile-split");
+        let unknown_id = insert_outbox_intent(&store, &w, push_intent("work/unread", "head-1"), {
+            HostActionStatus::Unknown {
+                reason: "response lost".into(),
+            }
+        });
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let calls = std::cell::Cell::new(0u32);
+        // The first blown pass spends host_outbox's single-deferral
+        // bound; the next pass escalates it under a fresh tick slice.
+        run_blown_pass(&store, &settings, &mut schedule, &mut host, &calls);
+        let mut calls = 0u32;
+        let report = run_scripted(&store, &settings, &mut schedule, &mut host, &mut || {
+            calls += 1;
+            if calls == 1 {
+                NOW
+            } else {
+                NOW + TICK as i64 + i64::from(calls - 2) * 30
+            }
+        });
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.status, "completed", "{outbox:?}");
+        assert_eq!(outbox.processed, 0, "{outbox:?}");
+        assert_eq!(
+            outbox.deferred,
+            vec![unknown_id],
+            "the escalated reconcile split stops the read: {outbox:?}"
+        );
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("cut=host_outbox.reconcile"),
+            "the escalated split names its own leg: {outbox:?}"
+        );
+        assert!(
+            !reason.contains("cut=tick.deadline"),
+            "the escalated leg split is not a tick-deadline cut: {outbox:?}"
+        );
+    }
+
+    /// The label matrix: the drain keeps the outer window's label and
+    /// a pass where both legs stop work names both boundaries.
+    #[test]
+    fn outbox_cut_labels_name_the_boundary_that_stopped_work() {
+        assert_eq!(
+            outbox_cut_label(NOW + 15, NOW + 120, true, false).as_deref(),
+            Some("host_outbox.reconcile")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 120, NOW + 120, true, false).as_deref(),
+            Some("host_outbox.reconcile")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 15, NOW + 120, false, true).as_deref(),
+            Some("maintenance.host_outbox")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 120, NOW + 120, false, true).as_deref(),
+            Some("tick.deadline")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 15, NOW + 120, true, true).as_deref(),
+            Some("host_outbox.reconcile+maintenance.host_outbox")
+        );
+        assert_eq!(
+            outbox_cut_label(NOW + 120, NOW + 120, true, true).as_deref(),
+            Some("host_outbox.reconcile+tick.deadline")
+        );
+        assert_eq!(outbox_cut_label(NOW + 15, NOW + 120, false, false), None);
     }
 
     /// The retention sweep starts inside the deadline but has no
@@ -4167,6 +5545,7 @@ mod tests {
             deadline_unix_seconds: NOW + TICK as i64,
             deadline_exceeded: false,
             aborted: false,
+            stalls: Vec::new(),
             phases: PHASES
                 .iter()
                 .map(|name| PhaseReport::skipped(name, "shutdown"))
@@ -4239,6 +5618,7 @@ mod tests {
             deadline_unix_seconds: NOW + TICK as i64,
             deadline_exceeded: false,
             aborted: false,
+            stalls: Vec::new(),
             phases: PHASES
                 .iter()
                 .map(|name| PhaseReport::skipped(name, "shutdown"))
@@ -4298,6 +5678,7 @@ mod tests {
             deadline_unix_seconds: NOW + TICK as i64,
             deadline_exceeded: false,
             aborted: true,
+            stalls: Vec::new(),
             phases: PHASES
                 .iter()
                 .enumerate()
@@ -4327,6 +5708,7 @@ mod tests {
             deadline_unix_seconds: NOW + TICK as i64,
             deadline_exceeded: false,
             aborted: false,
+            stalls: Vec::new(),
             phases: PHASES
                 .iter()
                 .map(|name| PhaseReport::skipped(name, "shutdown"))
@@ -4551,6 +5933,142 @@ mod tests {
             .expect("still retained");
         assert_eq!(entry2.body_id, entry.body_id);
         assert_eq!(entry2.bytes, entry.bytes);
+    }
+
+    /// #329 review: snapshot retention is charged to the refresh
+    /// item loop, before the read's observation is ingested. A slow
+    /// retention that consumes the remaining class window stops the
+    /// next source as deferred, and the ingested observation has its
+    /// snapshot already retained.
+    #[test]
+    fn source_refresh_charges_snapshot_retention_to_the_window_between_items() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        let (w, _e) = submit_with_sources(
+            &store,
+            "k-retain-window",
+            (0..3).map(|n| source(400 + n, "rev-1", "d-1")).collect(),
+        );
+        let mut host = FixtureGithub::new();
+        for n in 0..3 {
+            host.set_issue_content(&issue(400 + n), "rev-1", "title", "body", IssueState::Open);
+        }
+        let state_root = pass_state_root();
+        let now = std::cell::Cell::new(NOW);
+        let deadline = NOW + 4;
+        let mut retained = Vec::new();
+        let report = host
+            .refresh_sources_retaining(
+                &store,
+                &config(),
+                &mut || now.get(),
+                Some(deadline),
+                None,
+                &mut |read, timestamp| {
+                    retain_issue_snapshot(&store, &state_root, &read, timestamp)?;
+                    retained.push(read.issue.issue.as_str().to_string());
+                    // Retention consumed the remaining class window.
+                    now.set(deadline);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            retained,
+            vec!["issue-400".to_string()],
+            "only the read whose retention completed inside the window retained"
+        );
+        assert_eq!(
+            report.deferred.len(),
+            2,
+            "the next two sources defer after retention consumes the window: {report:?}"
+        );
+        assert!(report.deadline_cut, "{report:?}");
+        let observations = store.transact(|tx| tx.observations_for_work(&w)).unwrap();
+        let ingested_issues: Vec<String> = observations
+            .iter()
+            .filter_map(|o| match &o.fact {
+                ObservationFact::Issue { issue, .. } => Some(issue.issue.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ingested_issues,
+            vec!["issue-400".to_string()],
+            "no deferred source ingested an observation"
+        );
+        let retained_snapshot = IssueSnapshotBody::new(
+            WireIssue {
+                host: "host-local".into(),
+                repository: "local-repo".into(),
+                issue: "issue-400".into(),
+            },
+            "rev-1",
+            "title",
+            "body",
+            issue_content_digest("title", "body"),
+        );
+        assert!(
+            store
+                .catalogue_entry_at(CAS_CATEGORY, &retained_snapshot.retained_path())
+                .unwrap()
+                .is_some(),
+            "every ingested observation's snapshot is already retained"
+        );
+    }
+
+    /// A retention fault aborts the refresh before the read's
+    /// observation is ingested — an unretained read never becomes
+    /// dispatchable material.
+    #[test]
+    fn a_snapshot_retention_fault_aborts_before_ingesting_the_observation() {
+        let store = SqliteStore::in_memory(8).unwrap();
+        let (w, _e) = submit_with_sources(
+            &store,
+            "k-retain-fault",
+            (0..2).map(|n| source(410 + n, "rev-1", "d-1")).collect(),
+        );
+        let mut host = FixtureGithub::new();
+        for n in 0..2 {
+            host.set_issue_content(&issue(410 + n), "rev-1", "title", "body", IssueState::Open);
+        }
+        let state_root = pass_state_root();
+        let mut calls = 0usize;
+        let error = host
+            .refresh_sources_retaining(
+                &store,
+                &config(),
+                &mut || NOW,
+                None,
+                None,
+                &mut |read, timestamp| {
+                    calls += 1;
+                    if calls == 2 {
+                        return Err(StoreError::Internal {
+                            detail: "retention fault".into(),
+                        });
+                    }
+                    retain_issue_snapshot(&store, &state_root, &read, timestamp)
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("retention fault"),
+            "the retention fault surfaces: {error}"
+        );
+        assert_eq!(calls, 2, "the first snapshot retained, the second faulted");
+        let observations = store.transact(|tx| tx.observations_for_work(&w)).unwrap();
+        let ingested_issues: Vec<String> = observations
+            .iter()
+            .filter_map(|o| match &o.fact {
+                ObservationFact::Issue { issue, .. } => Some(issue.issue.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ingested_issues,
+            vec!["issue-410".to_string()],
+            "the faulted read's observation was never ingested without its snapshot"
+        );
     }
 
     /// A crash after the queued→ready commit replays the durable request
@@ -5537,7 +7055,7 @@ mod tests {
             .unwrap();
         assert!(
             err.contains("driver.host_unsupported"),
-            "a non-github.com host refuses before any run: {err}"
+            "a non-github.com host refuses before any run"
         );
         cfg.host.repository = RepositoryRef::new(
             HostInstanceId::trusted("ghe.corp.example"),
@@ -5548,7 +7066,7 @@ mod tests {
             .unwrap();
         assert!(
             err.contains("driver.host_unsupported"),
-            "an enterprise host refuses before any run: {err}"
+            "an enterprise host refuses before any run"
         );
         for alias in ["api.github.com", "https://github.com", "github.com/owner"] {
             cfg.host.repository = RepositoryRef::new(
@@ -5560,7 +7078,7 @@ mod tests {
                 .unwrap();
             assert!(
                 err.contains("driver.host_unsupported"),
-                "raw host {alias} must refuse rather than be remapped: {err}"
+                "raw host {alias} must refuse rather than be remapped"
             );
         }
         cfg.host.repository = RepositoryRef::new(
@@ -5581,7 +7099,7 @@ mod tests {
             .unwrap();
         assert!(
             err.contains("unsupported host adapter"),
-            "an unknown adapter is a visible config error: {err}"
+            "an unknown adapter is a visible config error"
         );
     }
 
@@ -6099,6 +7617,639 @@ mod tests {
             adapter.client_mut().deadlines.len(),
             1,
             "the adapter installs one absolute read deadline per refresh"
+        );
+    }
+
+    /// #329 regression: the coverage pass's servicing window bounds
+    /// repositories visited and pulls classified — never the
+    /// enumeration's remote read itself. A shrunken servicing window
+    /// still leaves the open-pull listing the pass's own read
+    /// deadline — the gate slot — so a slow-but-finite listing is
+    /// never refused by the servicing bound.
+    #[test]
+    fn the_coverage_listing_reads_under_the_gate_slot_not_the_class_window() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut settings = settings();
+        settings.maintenance.review_coverage_seconds = 5;
+        let mut adapter = production_adapter(FakeGitHub::new());
+        let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
+        assert_eq!(
+            report.phases[1].status, "completed",
+            "the coverage pass completes: {:?}",
+            report.phases[1]
+        );
+        // Read deadlines land in phase order: the refresh, the
+        // coverage enumeration, the outbox reconcile leg, the drain.
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(
+            deadlines.len(),
+            4,
+            "one read deadline per bounded remote leg: {deadlines:?}"
+        );
+        let listing = deadlines[1].expect("the enumeration installs an absolute read deadline");
+        // The servicing window was five seconds; the listing's bound
+        // is the whole gate slot — far past the window's end.
+        assert!(
+            listing > std::time::Instant::now() + std::time::Duration::from_secs(30),
+            "the listing reads under the gate slot, never the servicing window: {listing:?}"
+        );
+    }
+
+    /// #329 regression: the outbox class window splits between its
+    /// two legs — the read-only reconcile pass ends by the window's
+    /// first half while the write drain keeps the remainder — so a
+    /// reconcile backlog (or one slow reconcile read) can never
+    /// consume the drain's share and starve outbox writes. Each leg's
+    /// remote calls read under its own leg deadline.
+    #[test]
+    fn the_outbox_window_splits_between_reconcile_and_the_drain() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let mut adapter = production_adapter(FakeGitHub::new());
+        let report = run_production(&store, &settings, &mut adapter, &mut || NOW);
+        assert_eq!(
+            report.phases[4].status, "completed",
+            "the outbox phase completes: {:?}",
+            report.phases[4]
+        );
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(deadlines.len(), 4, "{deadlines:?}");
+        let reconcile = deadlines[2].expect("the reconcile leg installs its own read deadline");
+        let drain = deadlines[3].expect("the drain installs its own read deadline");
+        assert!(
+            reconcile < drain,
+            "the reconcile leg ends by the window's first half; the drain keeps the remainder"
+        );
+    }
+
+    /// #329 review: a one-second outbox window — a one-second class
+    /// budget or one second remaining before tick.deadline — must not
+    /// round the reconcile leg's midpoint to gate_now. A zero-length
+    /// reconcile slice always observes its deadline already expired
+    /// and reconciles nothing; instead the reconcile leg gets the
+    /// whole one-second window and settles outstanding work before
+    /// the drain.
+    #[test]
+    fn a_one_second_outbox_window_still_reconciles_before_the_drain() {
+        for one_second_tick in [false, true] {
+            let store = SqliteStore::in_memory(2).unwrap();
+            let key = if one_second_tick {
+                "k-one-sec-tick-window"
+            } else {
+                "k-one-sec-class-window"
+            };
+            let (w, _e) = submit(&store, key);
+            insert_outbox_intent(
+                &store,
+                &w,
+                push_intent("work/prod", "prod-head-1"),
+                HostActionStatus::Applied,
+            );
+            let mut fake = FakeGitHub::new();
+            fake.seed_branch_head(&config().host.repository, "work/prod", "prod-head-1");
+            let open_id = insert_outbox_intent(
+                &store,
+                &w,
+                HostAction::OpenChangeRequest {
+                    source_branch: "work/prod".into(),
+                    target_branch: "main".into(),
+                    title: "t".into(),
+                    body: String::new(),
+                },
+                HostActionStatus::Pending,
+            );
+            // The create lands but its response is lost: `unknown`,
+            // with the remote now holding one matching change.
+            fake.arm(
+                "open_pull",
+                ArmedFault::Lose(ApiError::Unknown {
+                    reason: "response lost".into(),
+                }),
+            );
+            let mut adapter = production_adapter(fake);
+            let wide = settings();
+            run_production(&store, &wide, &mut adapter, &mut || NOW);
+            assert!(
+                matches!(
+                    intent_status(&store, &open_id),
+                    HostActionStatus::Unknown { .. }
+                ),
+                "the lost response is unknown before the narrow pass"
+            );
+            let remote = adapter.client().clone();
+            let mut adapter = production_adapter(remote);
+            let mut narrow = settings();
+            if one_second_tick {
+                narrow.loop_config.tick_deadline_seconds = 1;
+            } else {
+                narrow.maintenance.host_outbox_seconds = 1;
+            }
+            let report = run_production(&store, &narrow, &mut adapter, &mut || NOW);
+            let outbox = &report.phases[4];
+            assert_eq!(outbox.status, "completed", "{outbox:?}");
+            assert_eq!(
+                intent_status(&store, &open_id),
+                HostActionStatus::Applied,
+                "a one-second window still reconciles the unknown intent first: {outbox:?}"
+            );
+            assert!(
+                !outbox.deferred.contains(&open_id),
+                "the reconciled intent is no longer deferred: {outbox:?}"
+            );
+            let reason = outbox.reason.as_deref().unwrap_or_default();
+            assert!(
+                !reason.contains("cut=host_outbox.reconcile"),
+                "a positive one-second slice did not cut the reconcile leg: {outbox:?}"
+            );
+            assert_eq!(
+                adapter.client().pull_seq,
+                1,
+                "reconciliation adopts the landed change instead of re-issuing it"
+            );
+        }
+    }
+
+    /// A pending write still drains inside a one-second outbox
+    /// window after the reconcile leg takes it: the static clock has
+    /// not crossed the shared one-second deadline, and the completed
+    /// pass stamps no false cut label.
+    #[test]
+    fn a_one_second_outbox_window_still_drains_a_pending_intent() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-one-sec-drain");
+        let push_id = insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/one-sec-drain", "h-1"),
+            HostActionStatus::Pending,
+        );
+        let mut fake = FakeGitHub::new();
+        fake.branches
+            .insert(cfg_key("work/one-sec-drain"), Ok(None));
+        let mut adapter = production_adapter(fake);
+        let mut narrow = settings();
+        narrow.maintenance.host_outbox_seconds = 1;
+        let report = run_production(&store, &narrow, &mut adapter, &mut || NOW);
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.status, "completed", "{outbox:?}");
+        assert_eq!(
+            intent_status(&store, &push_id),
+            HostActionStatus::Applied,
+            "the one-second window still drains the pending intent after reconcile: {outbox:?}"
+        );
+        assert!(outbox.deferred.is_empty(), "{outbox:?}");
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            !reason.contains("cut="),
+            "a completed one-second outbox pass stamps no cut: {outbox:?}"
+        );
+    }
+
+    /// A one-second outbox window consumed by the reconcile leg
+    /// leaves the drain at the shared deadline: the drain defers the
+    /// pending intent honestly under the outer bound, never stamping
+    /// a lone `cut=host_outbox.reconcile` for work that a later leg
+    /// stopped.
+    #[test]
+    fn a_one_second_outbox_window_defers_the_drain_honestly_when_reconcile_consumes_it() {
+        use std::cell::Cell as StdCell;
+        use std::rc::Rc;
+
+        struct ConsumingHost {
+            adapter: GitHubAdapter<FakeGitHub>,
+            reconcile_done: Rc<StdCell<bool>>,
+        }
+
+        impl HostDriver for ConsumingHost {
+            fn refresh_sources(
+                &mut self,
+                store: &SqliteStore,
+                config: &WorkloopConfig,
+                clock: &mut dyn FnMut() -> i64,
+                deadline: Option<i64>,
+                scope: Option<&WorkId>,
+                retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
+            ) -> Result<SourceRefreshReport, StoreError> {
+                HostDriver::refresh_sources(
+                    &mut self.adapter,
+                    store,
+                    config,
+                    clock,
+                    deadline,
+                    scope,
+                    retain,
+                )
+            }
+
+            fn reconcile_outbox_bounded(
+                &mut self,
+                store: &SqliteStore,
+                config: &WorkloopConfig,
+                clock: &mut dyn FnMut() -> i64,
+                deadline: Option<i64>,
+                scope: Option<&WorkId>,
+                max_items: usize,
+            ) -> Result<ReconcileReport, StoreError> {
+                let report = self
+                    .adapter
+                    .reconcile_outbox_bounded(store, config, clock, deadline, scope, max_items);
+                self.reconcile_done.set(true);
+                report
+            }
+
+            fn apply_outbox_bounded(
+                &mut self,
+                store: &SqliteStore,
+                config: &WorkloopConfig,
+                clock: &mut dyn FnMut() -> i64,
+                deadline: Option<i64>,
+                scope: Option<&WorkId>,
+                max_items: usize,
+            ) -> Result<OutboxReport, StoreError> {
+                self.adapter
+                    .apply_outbox_bounded(store, config, clock, deadline, scope, max_items)
+            }
+
+            fn reconcile_review_coverage_bounded(
+                &mut self,
+                store: &SqliteStore,
+                config: &WorkloopConfig,
+                clock: &mut dyn FnMut() -> i64,
+                deadline: Option<i64>,
+                read_deadline: Option<i64>,
+                reconcile: &ReconcileSettings,
+            ) -> Result<CoverageReport, StoreError> {
+                self.adapter.reconcile_review_coverage_bounded(
+                    store,
+                    config,
+                    clock,
+                    deadline,
+                    read_deadline,
+                    reconcile,
+                )
+            }
+        }
+
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-one-sec-consumed");
+        let push_id = insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/one-sec-consumed", "h-1"),
+            HostActionStatus::Pending,
+        );
+        let mut fake = FakeGitHub::new();
+        fake.branches
+            .insert(cfg_key("work/one-sec-consumed"), Ok(None));
+        let reconcile_done = Rc::new(StdCell::new(false));
+        let mut host = ConsumingHost {
+            adapter: production_adapter(fake),
+            reconcile_done: reconcile_done.clone(),
+        };
+        let mut narrow = settings();
+        narrow.maintenance.host_outbox_seconds = 1;
+        let cfg = config();
+        let state_root = pass_state_root();
+        let mut clock = || if reconcile_done.get() { NOW + 1 } else { NOW };
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &cfg,
+                settings: &narrow,
+                supervisor: None,
+                host: &mut host,
+                state_root: state_root.as_path(),
+                schedule: &mut TickSchedule::default(),
+            },
+            None,
+            &mut clock,
+            &|| false,
+        );
+        let outbox = &report.phases[4];
+        assert_eq!(outbox.status, "completed", "{outbox:?}");
+        assert_eq!(
+            intent_status(&store, &push_id),
+            HostActionStatus::Pending,
+            "the drain deferred the pending intent instead of applying it past the window: {outbox:?}"
+        );
+        assert_eq!(
+            outbox.deferred,
+            vec![push_id],
+            "the pending intent is named as the deferred remainder: {outbox:?}"
+        );
+        let reason = outbox.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("cut=maintenance.host_outbox"),
+            "the drain attributes its stop to the outer class window: {outbox:?}"
+        );
+        assert!(
+            !reason.contains("cut=host_outbox.reconcile"),
+            "a reconcile leg that consumed its window before the drain never stamps a lone reconcile cut: {outbox:?}"
+        );
+    }
+
+    /// A starvation-escalated outbox slot is exempt from the class
+    /// window — and the leg split is window-derived, not
+    /// budget-derived: the reconcile leg ends by the granted slice's
+    /// midpoint, never by `maintenance.host_outbox_seconds / 2`
+    /// (~7.5 s under the default 15 s budget), and the drain keeps
+    /// the rest (#329 review: re-bounding an escalated leg by the
+    /// configured budget would re-impose the window the escalation
+    /// just exempted).
+    #[test]
+    fn an_escalated_outbox_slot_splits_the_granted_slice_not_the_budget() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let cfg = config();
+        let mut adapter = production_adapter(FakeGitHub::new());
+        let mut schedule = TickSchedule::default();
+        let state_root = pass_state_root();
+        let calls = std::cell::Cell::new(0u32);
+        let mut blown = || {
+            let c = calls.get() + 1;
+            calls.set(c);
+            if c == 1 { NOW } else { NOW + TICK as i64 }
+        };
+        // The first blown pass defers every gated phase — host_outbox's
+        // single-deferral bound is spent.
+        run_pass(
+            &mut Pass {
+                store: &store,
+                config: &cfg,
+                settings: &settings,
+                supervisor: None,
+                host: &mut adapter,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            None,
+            &mut blown,
+            &|| false,
+        );
+        // The second pass escalates host_outbox under a fresh bounded
+        // slice of one tick while every other gated phase still defers.
+        calls.set(0);
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &cfg,
+                settings: &settings,
+                supervisor: None,
+                host: &mut adapter,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            None,
+            &mut blown,
+            &|| false,
+        );
+        assert_eq!(
+            report.phases[4].status, "completed",
+            "the escalated pass runs the outbox phase: {:?}",
+            report.phases[4]
+        );
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(
+            deadlines.len(),
+            2,
+            "only the escalated phase installed read deadlines: {deadlines:?}"
+        );
+        let reconcile = deadlines[0].expect("the reconcile leg installs its own deadline");
+        let drain = deadlines[1].expect("the drain installs its own deadline");
+        assert!(
+            reconcile > std::time::Instant::now() + std::time::Duration::from_secs(20),
+            "the escalated reconcile leg shares the granted slice (a full tick), \
+             not the maintenance half-budget: {reconcile:?}"
+        );
+        assert!(reconcile < drain, "the drain keeps the slice's remainder");
+    }
+
+    /// A deadline that trips at the loop head *after* the last intent
+    /// was drained stopped no work: the remainder is empty and the
+    /// report must not claim a window cut — otherwise the phase
+    /// stamps `cut=maintenance.host_outbox` for a drain that finished
+    /// everything in front of it (#329 review).
+    #[test]
+    fn an_empty_drain_remainder_stamps_no_deadline_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-empty-drain-cut");
+        insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/drained", "head-1"),
+            HostActionStatus::Pending,
+        );
+        let cfg = config();
+        let mut host = FixtureGithub::new();
+        let mut calls = 0u32;
+        let report = host
+            .apply_outbox_bounded(
+                &store,
+                &cfg,
+                &mut || {
+                    calls += 1;
+                    if calls <= 2 { NOW } else { NOW + 10_000 }
+                },
+                Some(NOW + 5),
+                None,
+                8,
+            )
+            .unwrap();
+        assert_eq!(report.attempted, 1, "the single intent drained: {report:?}");
+        assert!(report.deferred.is_empty(), "{report:?}");
+        assert!(
+            !report.deadline_cut,
+            "an empty remainder is not a window cut: {report:?}"
+        );
+    }
+
+    /// The same honesty holds on the read-only leg: a reconcile whose
+    /// deadline trips only after every outstanding intent was
+    /// examined carries an empty remainder and no cut flag.
+    #[test]
+    fn an_empty_reconcile_remainder_stamps_no_deadline_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-empty-reconcile-cut");
+        insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/examined", "head-1"),
+            HostActionStatus::Pending,
+        );
+        let cfg = config();
+        let host = FixtureGithub::new();
+        let mut calls = 0u32;
+        let report = host
+            .reconcile_outbox_bounded(
+                &store,
+                &cfg,
+                &mut || {
+                    calls += 1;
+                    if calls <= 2 { NOW } else { NOW + 10_000 }
+                },
+                Some(NOW + 5),
+                None,
+                8,
+            )
+            .unwrap();
+        assert_eq!(
+            report.examined, 1,
+            "the single intent was examined: {report:?}"
+        );
+        assert!(report.deferred.is_empty(), "{report:?}");
+        assert!(
+            !report.deadline_cut,
+            "an empty remainder is not a window cut: {report:?}"
+        );
+    }
+
+    /// The production adapter's drain follows the same rule.
+    #[test]
+    fn an_empty_production_drain_remainder_stamps_no_deadline_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-empty-prod-drain");
+        insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/prod-drained", "head-1"),
+            HostActionStatus::Pending,
+        );
+        let cfg = config();
+        let mut fake = FakeGitHub::new();
+        fake.branches.insert(cfg_key("work/prod-drained"), Ok(None));
+        let mut adapter = production_adapter(fake);
+        let mut calls = 0u32;
+        let report = adapter
+            .apply_outbox_bounded(
+                &store,
+                &cfg,
+                &mut || {
+                    calls += 1;
+                    if calls <= 2 { NOW } else { NOW + 10_000 }
+                },
+                Some(NOW + 5),
+                None,
+                8,
+            )
+            .unwrap();
+        assert_eq!(report.attempted, 1, "the single intent drained: {report:?}");
+        assert!(report.deferred.is_empty(), "{report:?}");
+        assert!(
+            !report.deadline_cut,
+            "an empty remainder is not a window cut: {report:?}"
+        );
+    }
+
+    /// And the production adapter's reconcile leg.
+    #[test]
+    fn an_empty_production_reconcile_remainder_stamps_no_deadline_cut() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (w, _e) = submit(&store, "k-empty-prod-reconcile");
+        insert_outbox_intent(
+            &store,
+            &w,
+            push_intent("work/prod-examined", "head-1"),
+            HostActionStatus::Pending,
+        );
+        let cfg = config();
+        let mut adapter = production_adapter(FakeGitHub::new());
+        let mut calls = 0u32;
+        let report = adapter
+            .reconcile_outbox_bounded(
+                &store,
+                &cfg,
+                &mut || {
+                    calls += 1;
+                    if calls <= 2 { NOW } else { NOW + 10_000 }
+                },
+                Some(NOW + 5),
+                None,
+                8,
+            )
+            .unwrap();
+        assert_eq!(
+            report.examined, 1,
+            "the single intent was examined: {report:?}"
+        );
+        assert!(report.deferred.is_empty(), "{report:?}");
+        assert!(
+            !report.deadline_cut,
+            "an empty remainder is not a window cut: {report:?}"
+        );
+    }
+
+    /// A bounded leg's read deadline never leaks into a later
+    /// unbounded call on the same sticky client: the install is
+    /// unconditional, so an unbounded call clears the slot instead of
+    /// inheriting a previous leg's bound (#329 review).
+    #[test]
+    fn an_unbounded_call_clears_a_stale_read_deadline() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let cfg = config();
+        let mut adapter = production_adapter(FakeGitHub::new());
+        adapter
+            .reconcile_outbox_bounded(&store, &cfg, &mut || NOW, Some(NOW + 30), None, 8)
+            .unwrap();
+        adapter
+            .reconcile_outbox_bounded(&store, &cfg, &mut || NOW, None, None, 8)
+            .unwrap();
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(deadlines.len(), 2, "{deadlines:?}");
+        assert!(
+            deadlines[0].is_some(),
+            "the bounded call installed its deadline"
+        );
+        assert!(
+            deadlines[1].is_none(),
+            "the unbounded call cleared the slot: {deadlines:?}"
+        );
+    }
+
+    /// The same unconditional-install rule holds on the drain leg's
+    /// `host_write`-denied early return (#329 review): a denied drain
+    /// makes no remote calls, but skipping the install would leave the
+    /// previous leg's deadline in the sticky slot — the slot must be
+    /// cleared (or set) before any early return.
+    #[test]
+    fn a_denied_drain_still_clears_the_sticky_read_deadline() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let mut denied = config();
+        denied.allowed_effects.host_write = false;
+        let mut adapter = production_adapter(FakeGitHub::new());
+        adapter
+            .reconcile_outbox_bounded(&store, &config(), &mut || NOW, Some(NOW + 30), None, 8)
+            .unwrap();
+        adapter
+            .apply_outbox_bounded(&store, &denied, &mut || NOW, None, None, 8)
+            .unwrap();
+        let deadlines = &adapter.client_mut().deadlines;
+        assert_eq!(deadlines.len(), 2, "{deadlines:?}");
+        assert!(
+            deadlines[1].is_none(),
+            "the denied drain still clears the leftover deadline: {deadlines:?}"
+        );
+    }
+
+    /// Stall markers name only gated phases: a `deferrals` slot
+    /// restored at-bound for a non-gated index (the timed sweep, the
+    /// Attention derivation) is inert state — that phase can never
+    /// report a gate deferral, so it can never stall (#329 review).
+    #[test]
+    fn a_non_gated_index_is_never_named_stalled() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let settings = settings();
+        let mut host = FixtureGithub::new();
+        let mut schedule = TickSchedule::default();
+        schedule.deferrals[5] = STARVATION_BOUND;
+        schedule.deferrals[8] = STARVATION_BOUND;
+        let report = run_scripted(&store, &settings, &mut schedule, &mut host, &mut || NOW);
+        assert!(
+            !report
+                .stalls
+                .iter()
+                .any(|s| s == "timed_sweep" || s == "attention_derivation"),
+            "non-gated phases are never named stalled: {:?}",
+            report.stalls
         );
     }
 

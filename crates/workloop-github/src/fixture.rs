@@ -33,7 +33,7 @@ use workloop_core::work::{
 };
 use workloop_selector::collect::{CollectedIssue, IssuePage, SourceReadError, SourceReader};
 
-use crate::api::RemoteIssueComment;
+use crate::api::{IssueSnapshotRead, RemoteIssueComment};
 use crate::credential::{
     CredentialError, CredentialProviders, ResolvedCredential, bind_credential,
     read_credential_file, run_credential_command,
@@ -483,12 +483,20 @@ pub struct SourceRefreshReport {
     pub merge_detections: usize,
     /// Every issue source whose authoritative read completed this
     /// pass, whether or not the recorded observation changed — the
-    /// retained body must exist even when the gate already matched.
+    /// inherent `refresh_sources` wrappers populate it for callers
+    /// that retain outside; `refresh_sources_retaining` hands each
+    /// read to its callback before observation ingest instead.
     pub snapshots: Vec<crate::api::IssueSnapshotRead>,
     /// The pass's own clock reading at refresh start — the timestamp
     /// retention stamps on the bodies this report's snapshots produce,
     /// so downstream work never needs a second clock call.
     pub now_unix_seconds: i64,
+    /// The read window actually stopped at least one item — a deferral
+    /// an item bound (`MAX_MERGE_CHECKS_PER_PASS`,
+    /// `MAX_MERGE_RECHECKS_PER_PASS`, `MAX_CONFLICT_RECHECKS_PER_PASS`)
+    /// produced pushes the same `deferred` list but stops no window,
+    /// so it never sets this flag.
+    pub deadline_cut: bool,
 }
 
 /// One merge-check/merge-scan candidate in the fixture: derived per
@@ -530,7 +538,6 @@ enum FixturePollTaskBody {
         change: ChangeRequestRef,
         head: String,
         work_id: WorkId,
-        live_members: Vec<WorkId>,
     },
     Merge {
         service: FixtureMergeService,
@@ -552,6 +559,11 @@ pub struct OutboxReport {
     /// Pending in-scope intents not attempted because the per-tick
     /// bound stopped the drain; they stay pending for the next pass.
     pub deferred: Vec<String>,
+    /// The deadline itself stopped the drain — the phase report names
+    /// its window's cut from this flag, so a `max_items` or
+    /// `attempt_crashed` remainder never masquerades as a window cut
+    /// (#329).
+    pub deadline_cut: bool,
     /// Intents whose credential binding failed resolution or actor
     /// verification during the pass; each stays `pending` with its
     /// `credential.*` class recorded for the repair path.
@@ -602,6 +614,10 @@ pub struct ReconcileReport {
     /// Outstanding in-scope intents not examined because the bound
     /// stopped the pass.
     pub deferred: Vec<String>,
+    /// The deadline itself stopped the pass — the phase report names
+    /// its window's cut from this flag, so a `max_items` remainder
+    /// never masquerades as a window cut (#329).
+    pub deadline_cut: bool,
     /// Intents whose recorded credential binding failed resolution or
     /// actor verification during the pass; each stays outstanding
     /// with its `credential.*` class recorded for the repair path.
@@ -1602,6 +1618,13 @@ impl FixtureGithub {
                     "deadline"
                 };
                 report.deferred = hold_deferred_outbox(store, &attempted, scope, reason)?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was attempted leaves an empty remainder
+                // and stamps no cut.
+                if reason == "deadline" {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
@@ -1734,6 +1757,7 @@ impl FixtureGithub {
         let mut examined = std::collections::HashSet::new();
         loop {
             if report.examined >= max_items || deadline.is_some_and(|d| clock() >= d) {
+                let by_deadline = report.examined < max_items;
                 report.deferred = store.transact(|tx| {
                     Ok(tx
                         .action_intents()?
@@ -1744,6 +1768,13 @@ impl FixtureGithub {
                         .map(|i| i.action_id)
                         .collect())
                 })?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was examined leaves an empty remainder
+                // and stamps no cut.
+                if by_deadline {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
@@ -2395,12 +2426,14 @@ impl FixtureGithub {
     /// enumerates from its model — open means registered and not
     /// merged — and a change id never registered with its scoped ref
     /// cannot be scoped to a repository, so it is skipped.
+    #[allow(clippy::too_many_arguments)]
     pub fn reconcile_review_coverage(
         &self,
         store: &impl Store,
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         repositories: &[RepositoryRef],
         bounds: &ScanBounds,
     ) -> Result<CoverageReport, StoreError> {
@@ -2411,6 +2444,7 @@ impl FixtureGithub {
             bounds,
             clock,
             deadline,
+            read_deadline,
             &mut |repository| {
                 let mut pulls = Vec::new();
                 for (change_id, head) in &self.changes {
@@ -2453,16 +2487,72 @@ impl FixtureGithub {
         deadline: Option<i64>,
         scope: Option<&WorkId>,
     ) -> Result<SourceRefreshReport, StoreError> {
+        let mut snapshots = Vec::new();
+        let mut report = self.refresh_sources_retaining(
+            store,
+            config,
+            clock,
+            deadline,
+            scope,
+            &mut |read, _now| {
+                snapshots.push(read);
+                Ok(())
+            },
+        )?;
+        report.snapshots = snapshots;
+        Ok(report)
+    }
+
+    /// Refresh with the retention callback invoked for each completed
+    /// authoritative issue read before its observation is ingested
+    /// (#329 review): snapshot persistence is charged to the same item
+    /// loop as the read, so a class-window cut lands between complete
+    /// items and never leaves an ingested observation without its
+    /// retained snapshot. The timestamp is the pass's own
+    /// refresh-start clock reading.
+    pub fn refresh_sources_retaining(
+        &self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(IssueSnapshotRead, i64) -> Result<(), StoreError>,
+    ) -> Result<SourceRefreshReport, StoreError> {
         let now = clock();
         let mut report = SourceRefreshReport {
             now_unix_seconds: now,
             ..SourceRefreshReport::default()
         };
+        // Authoritative reads of the declared issue sources feed the
+        // source gate: a matching read unblocks admission, a changed or
+        // closed source and an unreadable one both hold dispatch. Only
+        // declared sources are ever read — broader remote activity is
+        // never ingested as a substitute.
+        // The declared sources and owned change head polls form ONE
+        // worklist ordered least-recently-serviced — the same durable
+        // per-candidate cursor the production adapter stamps on each
+        // Work's usage row (#329 review): the shared class window is
+        // consumed in service order across both item kinds and the
+        // deferred tail leads the next pass instead of the leading set
+        // re-reading every pass.
         let mut deduped = BTreeSet::new();
         let mut tasks: Vec<FixturePollTask> = Vec::new();
         for (_position, work_id, execution_id, source) in
             declared_sources_with_position(store, scope)?
         {
+            // The same binding filter the production adapter applies:
+            // a source declared by a Work bound to another installation
+            // is never serviceable, so a window crossing over it stamps
+            // no cut (#329 review).
+            if !crate::adapter::work_bound_to_config(
+                store,
+                config,
+                self.bound_host.as_ref(),
+                &work_id,
+            )? {
+                continue;
+            }
             tasks.push(FixturePollTask {
                 position: (i64::MIN, 0),
                 live: true,
@@ -2477,11 +2567,29 @@ impl FixtureGithub {
         // Attribute each known change to the Work that recorded an
         // intent carrying it; an unattributable change is never read
         // into this installation's facts. `members` keeps every Work
-        // bound to the change: the production adapter's change-keyed
-        // worklist (#744) services all of them with one remote read,
-        // so the fixture records the same per-member evidence.
+        // bound to the change: the production adapter's per-(Work,
+        // change) worklist services every member, so the fixture
+        // records the same per-member evidence (#329 review).
         let mut owners: BTreeMap<String, (WorkId, ChangeRequestRef)> = BTreeMap::new();
         let mut members: BTreeMap<String, Vec<WorkId>> = BTreeMap::new();
+        // An adoption binding is the coordinator-authorized
+        // attribution: it exists before any intent or observation
+        // does — the same first source the production adapter's
+        // `attributed_change_pairs` reads (#382).
+        for work in store.transact(|tx| tx.works())? {
+            if let Some(binding) = &work.change_binding
+                && scope.is_none_or(|scoped| scoped == &work.id)
+            {
+                let key = binding.change.change_request.as_str().to_string();
+                owners
+                    .entry(key.clone())
+                    .or_insert((work.id.clone(), binding.change.clone()));
+                let bound = members.entry(key).or_default();
+                if !bound.contains(&work.id) {
+                    bound.push(work.id.clone());
+                }
+            }
+        }
         for intent in store.transact(|tx| tx.action_intents())? {
             if let Some(work_id) = scope
                 && intent.work_id != *work_id
@@ -2554,35 +2662,45 @@ impl FixtureGithub {
             let Some((_, change)) = owners.get(change_id) else {
                 continue;
             };
-            // A change whose bound Works are all terminal is never a
-            // head-poll subject: it holds no queue position and no
-            // deferred slot, exactly like the production adapter's
-            // active-execution scope. The merge services below still
-            // see it — a terminal Work's open change can still merge —
-            // deprioritized below every live-bound candidate (#794).
+            // Every bound member Work that belongs to this
+            // installation and still has an active Execution owes the
+            // change its own head poll — its own `ChangeHead` /
+            // `ChangeClosed` observation under its own Execution and
+            // its own durable change-poll cursor on its own usage row
+            // (#329 review). A change with no serviceable member never
+            // enters the worklist, so a window crossing over only
+            // unserviceable candidates stamps no cut and names no
+            // deferred remainder.
+            if change.repository != config.host.repository {
+                continue;
+            }
             let bound = members
                 .get(change_id)
                 .expect("every owned change carries its member list");
-            let live_members: Vec<WorkId> = bound
-                .iter()
-                .filter(|member| live.contains(*member))
-                .cloned()
-                .collect();
-            let Some(work_id) = live_members.first().cloned() else {
-                continue;
-            };
-            tasks.push(FixturePollTask {
-                position: (i64::MIN, 0),
-                live: true,
-                kind: 1,
-                body: FixturePollTaskBody::Change {
-                    change_id: change_id.clone(),
-                    change: change.clone(),
-                    head: head.clone(),
-                    work_id,
-                    live_members,
-                },
-            });
+            for member in bound {
+                if !live.contains(member) {
+                    continue;
+                }
+                if !crate::adapter::work_bound_to_config(
+                    store,
+                    config,
+                    self.bound_host.as_ref(),
+                    member,
+                )? {
+                    continue;
+                }
+                tasks.push(FixturePollTask {
+                    position: (i64::MIN, 0),
+                    live: true,
+                    kind: 1,
+                    body: FixturePollTaskBody::Change {
+                        change_id: change_id.clone(),
+                        change: change.clone(),
+                        head: head.clone(),
+                        work_id: member.clone(),
+                    },
+                });
+            }
         }
         // The same bound the production adapter applies to merge
         // detection and merge scans: merged and unmerged recorded
@@ -2592,9 +2710,32 @@ impl FixtureGithub {
         // reached on a later pass instead of the same leading set
         // re-scanning or re-reading every pass.
         for (change_id, (_, change)) in &owners {
-            let bound = members
+            // The same repo + binding filters the production merge
+            // leg applies to recorded pairs — terminal Works stay
+            // eligible here because a finished Work's change can
+            // still merge, but a change this installation's binding
+            // cannot serve never enters the service ordering and
+            // never arms the window (#329 review).
+            if change.repository != config.host.repository {
+                continue;
+            }
+            let mut bound = Vec::new();
+            for member in members
                 .get(change_id)
-                .expect("every owned change carries its member list");
+                .expect("every owned change carries its member list")
+            {
+                if crate::adapter::work_bound_to_config(
+                    store,
+                    config,
+                    self.bound_host.as_ref(),
+                    member,
+                )? {
+                    bound.push(member.clone());
+                }
+            }
+            if bound.is_empty() {
+                continue;
+            }
             let live_bound = bound.iter().any(|member| live.contains(member));
             tasks.push(FixturePollTask {
                 position: (i64::MIN, 0),
@@ -2627,14 +2768,9 @@ impl FixtureGithub {
                     } => registration
                         .push((work_id.clone(), PollTarget::Issue(source.issue.clone()))),
                     FixturePollTaskBody::Change {
-                        change,
-                        live_members,
-                        ..
+                        work_id, change, ..
                     } => {
-                        for member in live_members {
-                            registration
-                                .push((member.clone(), PollTarget::ChangePoll(change.clone())));
-                        }
+                        registration.push((work_id.clone(), PollTarget::ChangePoll(change.clone())))
                     }
                     FixturePollTaskBody::Merge { service } => {
                         for member in &service.members {
@@ -2695,6 +2831,7 @@ impl FixtureGithub {
                     if let Some(d) = deadline {
                         let tick_now = clock();
                         if tick_now >= d {
+                            report.deadline_cut = true;
                             report.deferred.push(key);
                             continue;
                         }
@@ -2709,13 +2846,20 @@ impl FixtureGithub {
                         None => (String::new(), String::new(), IssueState::Unavailable),
                     };
                     if let Some(read) = read {
-                        report.snapshots.push(crate::api::IssueSnapshotRead {
-                            issue: source.issue.clone(),
-                            source_revision: read.source_revision.clone(),
-                            content_digest: read.content_digest.clone(),
-                            title: read.title.clone(),
-                            body: read.body.clone(),
-                        });
+                        // Retain the snapshot here, before the observation
+                        // is emitted: a retention fault or a deadline cut
+                        // lands between complete items and never leaves an
+                        // ingested observation without its snapshot.
+                        retain(
+                            IssueSnapshotRead {
+                                issue: source.issue.clone(),
+                                source_revision: read.source_revision.clone(),
+                                content_digest: read.content_digest.clone(),
+                                title: read.title.clone(),
+                                body: read.body.clone(),
+                            },
+                            now,
+                        )?;
                     }
                     self.emit(
                         store,
@@ -2761,35 +2905,33 @@ impl FixtureGithub {
                     change,
                     head,
                     work_id,
-                    live_members,
                 } => {
                     if let Some(d) = deadline {
                         let tick_now = clock();
                         if tick_now >= d {
-                            report.deferred.push(change_id);
+                            report.deadline_cut = true;
+                            report.deferred.push(format!("{}:{change}", work_id.0));
                             continue;
                         }
                     }
-                    // The consumed slot stamps every bound live Work's
-                    // durable change-poll cursor — including a deduped
-                    // or closed head that appends no observation — so
+                    // The consumed slot stamps this Work's durable
+                    // change-poll cursor — including a deduped or
+                    // closed head that appends no observation — so
                     // the deferred tail rotates (#852).
-                    for member in &live_members {
-                        self.emit(
-                            store,
-                            config,
-                            Observation {
-                                delivery: None,
-                                subject_work_id: Some(member.clone()),
-                                subject_execution_id: None,
-                                fact: ObservationFact::ChangePoll {
-                                    change: change.clone(),
-                                },
-                                observed_unix_seconds: now,
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::ChangePoll {
+                                change: change.clone(),
                             },
-                            now,
-                        )?;
-                    }
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
                     let change_ref = &change;
                     // A closed-without-merge change is dead history for the
                     // lane: the close observation retires the bound open stage
@@ -2915,14 +3057,18 @@ impl FixtureGithub {
             if !merged {
                 // The bounded merge-detection mirror: the check runs in
                 // the shared key order, and the durable record it leaves
-                // is the ordering key the next pass reads.
-                if let Some(d) = deadline
-                    && clock() >= d
-                {
+                // is the ordering key the next pass reads. The item
+                // bound takes attribution precedence over the window —
+                // a clock crossing while deferring a bound remainder is
+                // never a cut (#329 review).
+                if *detections >= MAX_MERGE_CHECKS_PER_PASS {
                     report.deferred.push(format!("merge-check:{change_id}"));
                     continue;
                 }
-                if *detections >= MAX_MERGE_CHECKS_PER_PASS {
+                if let Some(d) = deadline
+                    && clock() >= d
+                {
+                    report.deadline_cut = true;
                     report.deferred.push(format!("merge-check:{change_id}"));
                     continue;
                 }
@@ -3089,13 +3235,17 @@ impl FixtureGithub {
                 }
                 continue;
             }
-            if let Some(d) = deadline
-                && clock() >= d
-            {
+            // The item bound takes attribution precedence over the
+            // window — a clock crossing while deferring a bound
+            // remainder is never a cut (#329 review).
+            if *merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
                 report.deferred.push(format!("merge:{change_id}"));
                 continue;
             }
-            if *merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
+            if let Some(d) = deadline
+                && clock() >= d
+            {
+                report.deadline_cut = true;
                 report.deferred.push(format!("merge:{change_id}"));
                 continue;
             }
@@ -3245,6 +3395,7 @@ impl FixtureGithub {
                 if let Some(d) = deadline
                     && clock() >= d
                 {
+                    report.deadline_cut = true;
                     report.deferred.push(format!("merge-siblings:{change_id}"));
                     break;
                 }

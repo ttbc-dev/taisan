@@ -3382,6 +3382,7 @@ mod tests {
                 max_repositories_per_tick: 4,
                 max_pulls_per_repository: 16,
             }),
+            maintenance: Default::default(),
             protected_paths: Vec::new(),
         };
         // Phase 1 retains issue snapshot bodies under

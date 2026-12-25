@@ -1175,30 +1175,40 @@ pub fn anomaly_census(
     // debris looking like open operator work. The unbounded scan is
     // deliberate here — the census is the inventory, and the per-pass
     // bounds belong to the run loop's pass, not to the anomaly count.
-    let (attention_items, attention_context) =
-        match crate::projection::attention_bounded(tx, None, now_unix_seconds, usize::MAX, 0)? {
-            crate::projection::QueryResult::Found { value, .. } => {
-                let open = value.views.len();
-                let items: Vec<AttentionAnomaly> = value
-                    .superseded
-                    .iter()
-                    .map(|s| AttentionAnomaly {
-                        scope: s.scope.clone(),
-                        attention_id: s.attention_id.clone(),
-                        superseded: s.superseded.as_str().into(),
-                        bound: s.bound,
-                    })
-                    .collect();
-                (
-                    items,
-                    serde_json::json!({
-                        "open": open,
-                        "superseded_unretired": value.superseded.len(),
-                    }),
-                )
-            }
-            _ => (Vec::new(), serde_json::json!({ "scan": "unavailable" })),
-        };
+    // An unreadable store record must not fail the whole census — the
+    // scan is reported unavailable and the underlying unreadable record
+    // surfaces in `judgment_waits` instead.
+    let (attention_items, attention_context) = match crate::projection::attention_bounded(
+        tx,
+        None,
+        now_unix_seconds,
+        usize::MAX,
+        0,
+        &mut || now_unix_seconds,
+        None,
+    ) {
+        Ok(crate::projection::QueryResult::Found { value, .. }) => {
+            let open = value.views.len();
+            let items: Vec<AttentionAnomaly> = value
+                .superseded
+                .iter()
+                .map(|s| AttentionAnomaly {
+                    scope: s.scope.clone(),
+                    attention_id: s.attention_id.clone(),
+                    superseded: s.superseded.as_str().into(),
+                    bound: s.bound,
+                })
+                .collect();
+            (
+                items,
+                serde_json::json!({
+                    "open": open,
+                    "superseded_unretired": value.superseded.len(),
+                }),
+            )
+        }
+        Ok(_) | Err(_) => (Vec::new(), serde_json::json!({ "scan": "unavailable" })),
+    };
     let attention = section(true, None, attention_items, limit, Some(attention_context));
 
     Ok(AnomalyCensus {

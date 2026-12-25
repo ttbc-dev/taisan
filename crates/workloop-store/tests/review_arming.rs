@@ -1671,6 +1671,45 @@ fn a_mid_scan_deadline_stops_the_arm_sweep() {
     );
 }
 
+/// #329 review: a window that expires while only arms the pass would
+/// skip remain has stopped no serviceable work — an arm still inside
+/// its quiet window must not arm the sweep deadline, so the report
+/// carries no cut (the same filter-before-arm rule the refresh and
+/// retention loops apply).
+#[test]
+fn a_non_due_arm_never_arms_the_sweep_window() {
+    let store = store();
+    // One open arm still inside its quiet window — nothing is due.
+    arm_review(&store, &config(), &request(Some("work/w-a"), "aaa"), NOW).unwrap();
+    // The deadline already passed before the pass ran: the non-due arm
+    // must not stamp a cut.
+    let report = service_review_arms(
+        &store,
+        &config(),
+        NOW,
+        &mut || NOW + 100,
+        Some(NOW + 50),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.scanned, 0, "{report:?}");
+    assert!(
+        !report.deferred_scan,
+        "an unserviceable arm arms no window cut: {report:?}"
+    );
+    // And a due arm still arms it — the ordering swap did not mute the
+    // real cut.
+    let base = NOW + DEBOUNCE as i64;
+    let mut ticks = [base + 100].into_iter();
+    let mut clock = move || ticks.next().unwrap_or(base + 100);
+    let report =
+        service_review_arms(&store, &config(), base, &mut clock, Some(base + 50), None).unwrap();
+    assert!(
+        report.deferred_scan,
+        "a due arm still arms the expired window: {report:?}"
+    );
+}
+
 // --- A failing arm cannot abort the timed sweep --------------------------
 
 #[test]

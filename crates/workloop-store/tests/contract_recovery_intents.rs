@@ -384,6 +384,43 @@ fn due_requeue_requeues_a_paused_execution_and_consumes_the_intent() {
     assert_eq!(again.requeued, 0);
 }
 
+/// The item bound takes attribution precedence: once the per-tick
+/// limit has bound the pass, a clock that later crosses the deadline
+/// names the remainder `recovery_limit`, never a window cut —
+/// `deadline_cut` stays clear and nothing is reported `deferred`
+/// (#329 review).
+#[test]
+fn an_item_bound_remainder_is_never_a_deadline_cut() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work_id, execution_id) = submit(&store, "k-limit-cut");
+    pause(&store, &execution_id, vec![]);
+    schedule(&store, &work_id, Some(&execution_id), "requeue", NOW - 1);
+    schedule(&store, &work_id, Some(&execution_id), "requeue", NOW - 1);
+
+    // The bound holds the second intent before the deadline check
+    // runs — a deadline read at that point returns far past the
+    // window, which under the wrong order would stamp a cut.
+    let mut calls = 0u32;
+    let scan = consume_due_recovery_intents(
+        &store,
+        &config(),
+        &mut || {
+            calls += 1;
+            if calls <= 2 { NOW } else { NOW + 10_000 }
+        },
+        Some(NOW + 5),
+        None,
+        1,
+    )
+    .unwrap();
+    assert!(!scan.deadline_cut, "{scan:?}");
+    assert!(scan.deferred.is_empty(), "no window deferral: {scan:?}");
+    assert!(
+        scan.held.iter().any(|(_, r)| r == "recovery_limit"),
+        "the bound-held remainder is named recovery_limit: {scan:?}"
+    );
+}
+
 #[test]
 fn a_future_intent_stays_pending() {
     let store = SqliteStore::in_memory(2).unwrap();

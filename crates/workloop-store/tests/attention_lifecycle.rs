@@ -265,7 +265,7 @@ fn open_attention(store: &SqliteStore) -> Vec<AttentionView> {
 fn scan(store: &SqliteStore) -> AttentionScan {
     found(
         store
-            .transact(|tx| attention_bounded(tx, None, NOW, usize::MAX, 0))
+            .transact(|tx| attention_bounded(tx, None, NOW, usize::MAX, 0, &mut || NOW, None))
             .unwrap(),
     )
 }
