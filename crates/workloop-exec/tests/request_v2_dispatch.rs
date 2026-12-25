@@ -50,7 +50,8 @@ use workloop_core::worker_v2::*;
 use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
 use workloop_exec::handoff::{HandoffLayout, artifact_ref};
 use workloop_exec::request_v2::{
-    InvariantSetConfig, V2BudgetBounds, V2Dispatch, build_request_body, invocation_io_root,
+    BuildError, InvariantSetConfig, V2BudgetBounds, V2Dispatch, build_request_body,
+    invocation_io_root,
 };
 use workloop_exec::supervisor::{PosixProcessControl, StopRecord, Supervisor};
 use workloop_exec::workspace::RepositorySource;
@@ -2131,6 +2132,264 @@ fn a_restart_preserves_the_recorded_base_and_resolves_the_next_work_fresh() {
     );
 }
 
+/// #869 shadow finding: retrying or re-admitting an existing Work's
+/// Coding request after the target moved must reuse the base frozen at
+/// the Work's first Coding dispatch — never re-resolve the moved target
+/// and contradict the live `ws-<work>` receipt, which would wedge the
+/// retry in `WorkspaceConflict`.
+#[test]
+fn a_retried_coding_request_reuses_the_existing_works_frozen_base() {
+    let root = tmp_root("coding-existing-work-retry-base");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (origin, mirror, old_base) = origin_and_mirror(&root);
+    let (w, e, rid1) = admit(&store, "v2-coding-existing-work-retry", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "exit-no-artifact", true);
+    sup.consume_requests(&store, NOW).unwrap();
+    let first = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(first.base.object, old_base);
+    drive_to_done(&sup, &store, &rid1);
+    for _ in 0..40 {
+        sup.run_once(&store, NOW).unwrap();
+        sweep(&store, &config(), NOW).unwrap();
+        if execution(&store, &e).state == ExecutionState::Failed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        execution(&store, &e).state,
+        ExecutionState::Failed,
+        "bounded artifact recovery fails the first Coding Execution"
+    );
+
+    let moved = commit_file(&origin, "moved.txt", "moved target", "moved target");
+    assert_ne!(old_base, moved);
+
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "v2-coding-existing-work-retry-1".into(),
+            body: CommandBody::Retry {
+                work_id: w.clone(),
+                expected_work_version: version,
+                expected_execution_id: e.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let e2 = match d {
+        CommandDecision::Accepted {
+            effect: CommandEffect::ExecutionCreated { execution_id },
+            ..
+        } => execution_id,
+        other => panic!("retry rejected: {other:?}"),
+    };
+    assert!(
+        store
+            .transact(|tx| admit_queued(tx, &config(), &e2, NOW))
+            .unwrap()
+            .is_some(),
+        "the retry successor admits"
+    );
+    let rid2 = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e2)
+        .expect("the retry minted a Coding request")
+        .request_id;
+    sup.consume_requests(&store, NOW + 1).unwrap();
+
+    let second = WorkerRequestV2::parse(&request_body(&store, &rid2).canonical_body).unwrap();
+    assert_eq!(
+        second.base.object, old_base,
+        "the retry reuses the existing Work's frozen base instead of pinning the moved target"
+    );
+    assert_eq!(second.base.object, first.base.object);
+    assert!(
+        launch_refusals(&store, &w).is_empty(),
+        "the retry is not refused by the existing workspace pin: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let invocation = invocation_for(&store, &rid2).expect("the retry invocation recorded");
+    assert_ne!(
+        invocation.state,
+        InvocationState::Abandoned,
+        "workspace preparation accepts the reused pin: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let ws = sup.workspace_of(&w);
+    assert_eq!(git(&ws, &["rev-parse", "refs/heads/taisan-base"]), old_base);
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        old_base,
+        "the reused-base retry does not advance the mirror to the moved target"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main"),
+        Some(old_base),
+        "the reused-base retry does not re-resolve the moved target ref"
+    );
+}
+
+/// Record a prior Coding Invocation together with its durable v2 body.
+fn record_prior_coding_body(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    invocation_id: &str,
+    body: WorkerRequestBody,
+) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody { body })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(invocation_id.into()),
+                    request_id: request_id.into(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A Work's prior Coding bodies are read newest-first by explicit
+/// execution ordinal and committed request order — never by storage
+/// iteration accident — and a newer bodyless Coding Invocation over an
+/// older v2 body faults instead of silently reusing or re-resolving.
+#[test]
+fn a_prior_coding_base_prefers_the_newest_body_and_faults_on_bodyless_shadowing() {
+    let root = tmp_root("prior-coding-body-order");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, older_base, newer_base) = git_source(&root);
+    let (w, e, _rid0) = admit(&store, "v2-prior-coding-order", vec![]);
+    let dispatch = dispatch_profile(&state_root, &src);
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-old",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req_old = store
+        .transact(|tx| tx.request("req-old"))
+        .unwrap()
+        .expect("req-old recorded");
+    let body_old = build_request_body(&store, &dispatch, &req_old, "inv-old", NOW).unwrap();
+    let wire_old = WorkerRequestV2::parse(&body_old.canonical_body).unwrap();
+    assert_eq!(wire_old.base.object, newer_base);
+    record_prior_coding_body(&store, &e, "req-old", "inv-old", body_old.clone());
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-new",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    // A divergent legacy-shaped body with a different base, recorded
+    // after req-old: the newest body must win.
+    let mut wire_new = WorkerRequestV2::parse(&body_old.canonical_body).unwrap();
+    wire_new.request_id = "req-new".into();
+    wire_new.invocation_id = "inv-new".into();
+    wire_new.base.object = older_base.clone();
+    wire_new.request_digest = wire_new.digest();
+    let body_new = WorkerRequestBody {
+        request_id: "req-new".into(),
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        canonical_body: wire_new.to_canonical_bytes(),
+        body_digest: wire_new.digest(),
+    };
+    assert!(body_new.verifies());
+    record_prior_coding_body(&store, &e, "req-new", "inv-new", body_new);
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-current",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req_current = store
+        .transact(|tx| tx.request("req-current"))
+        .unwrap()
+        .expect("req-current recorded");
+    let body_current =
+        build_request_body(&store, &dispatch, &req_current, "inv-current", NOW).unwrap();
+    let wire_current = WorkerRequestV2::parse(&body_current.canonical_body).unwrap();
+    assert_eq!(
+        wire_current.base.object, older_base,
+        "the newest prior Coding body wins, not the oldest recorded or a fresh target resolution"
+    );
+
+    // A newer invoked Coding request with no body shadows the older v2
+    // body: fail closed rather than resurrect the stale pin or re-resolve.
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-bodyless",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-bodyless".into()),
+                    request_id: "req-bodyless".into(),
+                    execution_id: e.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-after",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req_after = store
+        .transact(|tx| tx.request("req-after"))
+        .unwrap()
+        .expect("req-after recorded");
+    let err = build_request_body(&store, &dispatch, &req_after, "inv-after", NOW)
+        .expect_err("a bodyless Coding invocation shadowing an older v2 body faults");
+    assert!(
+        matches!(&err, BuildError::Fault(detail) if detail.contains("has no durable request body")),
+        "{err:?}"
+    );
+}
+
 /// #869: two concurrent Coding base resolutions on one mirror are
 /// serialized by the mirror refresh lock, and a target movement that
 /// lands while they run cannot produce a partial or non-target base:
@@ -2358,6 +2617,106 @@ fn a_deleted_target_branch_refuses_instead_of_pinning_the_cached_remote_ref() {
         git(&mirror, &["rev-parse", "HEAD"]),
         old,
         "the deleted target does not advance the mirror to a cached commit"
+    );
+}
+
+/// #869 shadow finding: a recorded target-branch hint must never be
+/// silently discarded. A git-valid branch name with `+` is honored (not
+/// replaced by `origin/HEAD`'s branch), and an unusable hint refuses
+/// instead of falling back to another branch.
+#[test]
+fn a_target_branch_hint_is_never_silently_discarded() {
+    let root = tmp_root("coding-target-branch-hint");
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    let main_sha = commit_file(&origin, "main.txt", "main", "main");
+    git(&origin, &["checkout", "-b", "release+1"]);
+    let release_sha = commit_file(&origin, "release.txt", "release", "release");
+    git(&origin, &["checkout", "-b", "fix@2"]);
+    let at_sha = commit_file(&origin, "at.txt", "at", "at");
+    git(&origin, &["checkout", "main"]);
+    let mirror = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+
+    let resolved = workloop_exec::workspace::resolve_coding_base(&mirror, Some("release+1"))
+        .expect("a git-valid recorded branch hint resolves");
+    assert_eq!(
+        resolved, release_sha,
+        "the recorded target branch is honored, not origin/HEAD's main"
+    );
+    assert_ne!(resolved, main_sha);
+
+    let at_resolved = workloop_exec::workspace::resolve_coding_base(&mirror, Some("fix@2"))
+        .expect("a git-valid branch hint containing @ resolves");
+    assert_eq!(at_resolved, at_sha, "the @ branch hint is honored");
+
+    git(
+        &mirror,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/release+1",
+        ],
+    );
+    let from_origin_head = workloop_exec::workspace::resolve_coding_base(&mirror, None)
+        .expect("a git-valid origin/HEAD branch resolves");
+    assert_eq!(
+        from_origin_head, release_sha,
+        "a git-valid origin/HEAD branch is not filtered out into the main fallback"
+    );
+
+    // Candidate resolution (no origin/HEAD, detached HEAD) must also
+    // accept a git-valid '+' branch as the sole declared target.
+    let candidate_origin = root.join("candidate-origin");
+    std::fs::create_dir_all(&candidate_origin).unwrap();
+    git(&candidate_origin, &["init", "-b", "topic+x"]);
+    git(&candidate_origin, &["config", "user.email", "t@t"]);
+    git(&candidate_origin, &["config", "user.name", "t"]);
+    let candidate_sha = commit_file(&candidate_origin, "c.txt", "candidate", "candidate");
+    let candidate_mirror = root.join("candidate-mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            candidate_origin.to_str().unwrap(),
+            candidate_mirror.to_str().unwrap(),
+        ],
+    );
+    git(
+        &candidate_mirror,
+        &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"],
+    );
+    git(&candidate_mirror, &["checkout", "--detach", "HEAD"]);
+    let candidate_resolved = workloop_exec::workspace::resolve_coding_base(&candidate_mirror, None)
+        .expect("a sole git-valid '+' candidate branch resolves");
+    assert_eq!(
+        candidate_resolved, candidate_sha,
+        "candidate resolution honors a '+' branch name"
+    );
+
+    let err = workloop_exec::workspace::resolve_coding_base(&mirror, Some("bad branch"))
+        .expect_err("an unusable hint refuses");
+    assert!(
+        err.to_string()
+            .contains("source target branch is not resolvable"),
+        "the refusal names the unresolvable target branch: {err}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        release_sha,
+        "a refused hint does not advance HEAD or fall back to another branch"
     );
 }
 

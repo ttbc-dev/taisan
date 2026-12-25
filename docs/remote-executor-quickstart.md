@@ -485,10 +485,11 @@ each):
   produced commit, or conflict target from the mirror's `origin`
   automatically (one bounded refresh pass: 30 s fetch ceiling, 95 s
   per-mirror lock wait, 5 s per local check, #848), so conflict-repair
-  Fix launches no longer need that manual fetch. A new Coding request
-  resolves its immutable base from the refreshed target ref and moves
-  the mirror `HEAD` to that commit (#869), so a stale detached mirror
-  no longer pins new works to an old commit; the remote
+  Fix launches no longer need that manual fetch. A Work's first Coding
+  request resolves its immutable base from the refreshed target ref and
+  moves the mirror `HEAD` to that commit (#869), and later Coding
+  requests for that Work reuse the recorded base, so a stale detached
+  mirror no longer pins new works to an old commit; the remote
   export/review mint path still requires the mirror to already carry
   the produced head.
 - On Endpoint A (the Lima guest) the executor is a manual process —

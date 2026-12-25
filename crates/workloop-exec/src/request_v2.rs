@@ -25,7 +25,7 @@ use workloop_core::command::FindingChoice;
 use workloop_core::domain::{
     ADOPTED_ARTIFACT_PREFIX, AdoptedArtifact, ArtifactHandoff, Execution, FindingOccurrence,
     InvocationRequest, InvocationRole, ReviewRound, RoundJudgment, SpecSnapshot,
-    VerificationOutcome, VerificationResult, Work, WorkProvenance, issue_content_digest,
+    VerificationOutcome, VerificationResult, Work, WorkId, WorkProvenance, issue_content_digest,
 };
 use workloop_core::identity::{
     CommitRevision, DiffSnapshot, DiffTarget as CoreDiffTarget, IssueRef, RepositoryRef,
@@ -756,6 +756,73 @@ struct Durable {
     /// report's CAS id, or `None` when the fact kept no bytes (the
     /// marker still forwards, its coordinates absent).
     refusal_evidence: Option<Option<String>>,
+    /// The base commit frozen by the Work's newest prior Coding request
+    /// body, if any. Later Coding requests of an existing Work (retry,
+    /// resume, empty-produce re-drive) reuse it so the live `ws-<work>`
+    /// receipt pin is never contradicted by a target ref that moved
+    /// after the Work's first Coding dispatch.
+    prior_coding_base: Option<String>,
+}
+
+/// Find the base commit frozen by the Work's newest prior Coding
+/// request body. Only the first Coding request of a Work resolves the
+/// target ref fresh; every later one reuses this recorded base.
+///
+/// Order is explicit, never storage-iteration dependent: Executions are
+/// ranked by their durable `ordinal`, and each Execution's requests are
+/// read in committed order (`requests_for_execution`) from newest to
+/// oldest. A legacy v1 Coding Invocation has no v2 body row; it may
+/// stand in front of the Work's first v2 Coding request (no prior v2
+/// body → resolve fresh), but a v2 body older than a newer bodyless
+/// Coding invocation is ambiguous and faults instead of silently
+/// reusing the stale pin or re-resolving the target.
+fn prior_coding_base(
+    tx: &dyn workloop_core::store::TxView,
+    work_id: &WorkId,
+) -> Result<Option<String>, BuildError> {
+    let mut executions = tx.executions_for_work(work_id)?;
+    executions.sort_by_key(|execution| execution.ordinal);
+    let mut bodyless_coding: Option<String> = None;
+    for execution in executions.iter().rev() {
+        let requests = tx.requests_for_execution(&execution.id)?;
+        for request in requests.iter().rev() {
+            if request.role != InvocationRole::Coding {
+                continue;
+            }
+            let invoked = tx.invocation_for_request(&request.request_id)?.is_some();
+            match tx.worker_request_body(&request.request_id)? {
+                Some(body) => {
+                    if let Some(bodyless) = &bodyless_coding {
+                        return Err(BuildError::Fault(format!(
+                            "recorded Coding invocation {bodyless} has no durable request body                              while an older Coding body {} exists",
+                            request.request_id
+                        )));
+                    }
+                    let wire = WorkerRequestV2::parse(&body.canonical_body).map_err(|e| {
+                        BuildError::Fault(format!(
+                            "recorded Coding request body for {} does not parse: {e}",
+                            request.request_id
+                        ))
+                    })?;
+                    if wire.work_id != work_id.0 || !is_hex_sha1(&wire.base.object) {
+                        return Err(BuildError::Fault(format!(
+                            "recorded Coding request body for {} does not bind this work's base",
+                            request.request_id
+                        )));
+                    }
+                    return Ok(Some(wire.base.object));
+                }
+                None if invoked => {
+                    bodyless_coding.get_or_insert_with(|| request.request_id.clone());
+                }
+                // A pending/unconsumed request (including this one) or a
+                // dispatch refused before a body was recorded carries no
+                // pinned base yet.
+                None => {}
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn gather(
@@ -824,6 +891,11 @@ fn gather(
             }
         }
     }
+    let prior_coding_base = if matches!(request.role, InvocationRole::Coding) {
+        prior_coding_base(tx, &work.id)?
+    } else {
+        None
+    };
     let effective_sources = spec
         .payload
         .sources
@@ -975,6 +1047,7 @@ fn gather(
         adopted_binding,
         effective_sources,
         refusal_evidence,
+        prior_coding_base,
     })
 }
 
@@ -1180,30 +1253,38 @@ pub fn build_request_body(
             }));
         }
     }
-    // Coding resolves the immutable target commit from the configured
-    // source mirror's target ref after a bounded refresh (#869) — never
-    // the mirror's mutable HEAD. The resolved SHA is frozen into this
-    // request body so a later target movement cannot rewrite it.
-    // Follow-on roles pin the acknowledged handoff's recorded base,
-    // which is the workspace's durable start and what
-    // `workspace::prepare` re-validates.
+    // A Work's first Coding request resolves the immutable target commit
+    // from the configured source mirror's target ref after a bounded
+    // refresh (#869) — never the mirror's mutable HEAD — and freezes it
+    // into this request body. Later Coding requests of the same Work
+    // (retry, resume, empty-produce re-drive) reuse the recorded base so
+    // a moved target ref cannot rewrite an existing Work or collide
+    // with its live `ws-<work>` receipt. Follow-on roles pin the
+    // acknowledged handoff's recorded base, which is the workspace's
+    // durable start and what `workspace::prepare` re-validates.
     let base_object = match request.role {
-        InvocationRole::Coding => {
-            let source = dispatch
-                .source_for(&durable.work.binding.repository)
-                .expect("writer source checked above");
-            let target_branch = durable
-                .work
-                .change_binding
-                .as_ref()
-                .map(|binding| binding.target_branch.as_str());
-            workspace::resolve_coding_base(&source.path, target_branch).map_err(|e| match e {
-                PreparationError::MissingBase { detail } | PreparationError::Git { detail } => {
-                    refusal(DispatchRefusal::BaseUnavailable { detail })
-                }
-                other => BuildError::Fault(other.to_string()),
-            })?
-        }
+        InvocationRole::Coding => match durable.prior_coding_base {
+            Some(base) => base,
+            None => {
+                let source = dispatch
+                    .source_for(&durable.work.binding.repository)
+                    .expect("writer source checked above");
+                let target_branch = durable
+                    .work
+                    .change_binding
+                    .as_ref()
+                    .map(|binding| binding.target_branch.as_str());
+                workspace::resolve_coding_base(&source.path, target_branch).map_err(
+                    |e| match e {
+                        PreparationError::MissingBase { detail }
+                        | PreparationError::Git { detail } => {
+                            refusal(DispatchRefusal::BaseUnavailable { detail })
+                        }
+                        other => BuildError::Fault(other.to_string()),
+                    },
+                )?
+            }
+        },
         _ => {
             if durable.work.provenance == WorkProvenance::Adopted {
                 // D2: the adopted (review-only) workspace pins at the

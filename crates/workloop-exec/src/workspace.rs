@@ -303,6 +303,32 @@ fn valid_ref_components(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && s.split('/').all(valid_component)
 }
 
+/// A target branch name this resolver will interpolate into a ref. It
+/// accepts the full git branch grammar adopted change bindings may
+/// carry (`+`, `@`, and other git-valid characters), unlike the
+/// stricter wire-identifier predicate, while still refusing every
+/// shape git itself rejects or that cannot name a branch (`HEAD`,
+/// `refs/…`, control/space/`~^:?*[`, backslash, `..`, `@{`, empty or
+/// `.lock` components, leading `-`, trailing `/` or `.`).
+fn valid_source_branch_name(s: &str) -> bool {
+    !s.is_empty()
+        && s != "HEAD"
+        && !s.starts_with('-')
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.ends_with('.')
+        && !s.starts_with("refs/")
+        && !s.contains("//")
+        && !s.contains("..")
+        && !s.contains("@{")
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        && s.split('/').all(|component| {
+            !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
+        })
+}
+
 fn check_ref(dir: &Path, reference: &str) -> Result<(), PreparationError> {
     let (_, code) = source_local_run(dir, &["check-ref-format", reference])?;
     if code == Some(0) {
@@ -1304,11 +1330,18 @@ fn source_commit_present(dir: &Path, object: &str) -> bool {
     )
 }
 
-fn source_origin_configured(dir: &Path) -> bool {
-    matches!(
-        source_local_run(dir, &["remote", "get-url", "origin"]),
-        Ok((_, Some(0)))
-    )
+fn source_origin_configured(dir: &Path) -> Result<bool, PreparationError> {
+    let fail = || PreparationError::MissingBase {
+        detail: "source origin probe failed".into(),
+    };
+    match source_local_run(dir, &["config", "--get", "remote.origin.url"]) {
+        Ok((_, Some(0))) => Ok(true),
+        // `git config --get` exits 1 only for an absent key (no `origin`
+        // remote); any other exit status or execution error is a probe
+        // failure, never "no remote".
+        Ok((_, Some(1))) => Ok(false),
+        Ok((_, _)) | Err(_) => Err(fail()),
+    }
 }
 
 #[cfg(test)]
@@ -1323,41 +1356,80 @@ fn source_local_run(dir: &Path, args: &[&str]) -> Result<(String, Option<i32>), 
     bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT)
 }
 
-fn source_ref_commit(dir: &Path, reference: &str) -> Option<String> {
+fn source_ref_commit(dir: &Path, reference: &str) -> Result<Option<String>, PreparationError> {
     let target = format!("{reference}^{{commit}}");
-    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", &target]).ok()?;
-    if code != Some(0) {
-        return None;
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "--quiet", &target])
+        .map_err(|_| PreparationError::MissingBase {
+            detail: "source target ref probe failed".into(),
+        })?;
+    match code {
+        Some(0) => {
+            let sha = out.trim();
+            if !is_hex_sha1(sha) {
+                return Err(PreparationError::MissingBase {
+                    detail: "source target ref does not resolve to a commit".into(),
+                });
+            }
+            Ok(Some(sha.to_string()))
+        }
+        // `rev-parse --verify --quiet` exits 1 for an absent or non-commit
+        // target; any other status is a failed probe, not an answer.
+        Some(1) => Ok(None),
+        _ => Err(PreparationError::MissingBase {
+            detail: "source target ref probe failed".into(),
+        }),
     }
-    let sha = out.trim();
-    is_hex_sha1(sha).then(|| sha.to_string())
 }
 
-fn source_symbolic_branch(dir: &Path, reference: &str, prefix: &str) -> Option<String> {
-    let (out, code) = source_local_run(dir, &["symbolic-ref", "--quiet", reference]).ok()?;
-    if code != Some(0) {
-        return None;
+fn source_symbolic_branch(
+    dir: &Path,
+    reference: &str,
+    prefix: &str,
+) -> Result<Option<String>, PreparationError> {
+    let (out, code) =
+        source_local_run(dir, &["symbolic-ref", "--quiet", reference]).map_err(|_| {
+            PreparationError::MissingBase {
+                detail: "source branch probe failed".into(),
+            }
+        })?;
+    match code {
+        Some(0) => {
+            let Some(branch) = out.trim().strip_prefix(prefix) else {
+                return Ok(None);
+            };
+            Ok(valid_source_branch_name(branch).then(|| branch.to_string()))
+        }
+        // `symbolic-ref --quiet` exits 1 when the ref is not symbolic.
+        Some(1) => Ok(None),
+        _ => Err(PreparationError::MissingBase {
+            detail: "source branch probe failed".into(),
+        }),
     }
-    let branch = out.trim().strip_prefix(prefix)?;
-    (!branch.is_empty() && branch != "HEAD" && valid_ref_components(branch))
-        .then(|| branch.to_string())
 }
 
-fn source_branch_candidates(dir: &Path, remote: bool) -> Vec<String> {
+fn source_branch_candidates(dir: &Path, remote: bool) -> Result<Vec<String>, PreparationError> {
     let prefix = if remote {
         "refs/remotes/origin/"
     } else {
         "refs/heads/"
     };
     let format = "--format=%(refname)";
-    let Ok((out, Some(0))) = source_local_run(dir, &["for-each-ref", format, prefix]) else {
-        return Vec::new();
-    };
-    out.lines()
+    let (out, code) = source_local_run(dir, &["for-each-ref", format, prefix]).map_err(|_| {
+        PreparationError::MissingBase {
+            detail: "source branch candidates probe failed".into(),
+        }
+    })?;
+    if code != Some(0) {
+        return Err(PreparationError::MissingBase {
+            detail: "source branch candidates probe failed".into(),
+        });
+    }
+    Ok(out
+        .lines()
         .filter_map(|line| line.strip_prefix(prefix))
-        .filter(|branch| *branch != "HEAD" && !branch.is_empty() && valid_ref_components(branch))
+        .filter(|branch| valid_source_branch_name(branch))
         .map(str::to_string)
-        .collect()
+        .collect())
 }
 
 /// Resolve the target branch name for a Coding base read. The caller
@@ -1366,38 +1438,46 @@ fn source_branch_candidates(dir: &Path, remote: bool) -> Vec<String> {
 /// branch, or unambiguous declared branch names the target. A detached
 /// mirror with neither `origin/HEAD` nor a single remote branch fails
 /// closed rather than guessing from mutable `HEAD`.
-fn source_target_branch(dir: &Path, hint: Option<&str>, remote: bool) -> Option<String> {
-    if let Some(hint) = hint
-        .map(str::trim)
-        .filter(|hint| !hint.is_empty() && *hint != "HEAD" && valid_ref_components(hint))
-    {
-        return Some(hint.to_string());
+fn source_target_branch(
+    dir: &Path,
+    hint: Option<&str>,
+    remote: bool,
+) -> Result<Option<String>, PreparationError> {
+    if let Some(hint) = hint {
+        let hint = hint.trim();
+        if valid_source_branch_name(hint) {
+            return Ok(Some(hint.to_string()));
+        }
+        // A supplied hint that cannot name a branch is a refusal — never
+        // silently fall back to origin/HEAD, HEAD, or the main heuristic
+        // and pin a different branch.
+        return Ok(None);
     }
     if remote
         && let Some(branch) =
-            source_symbolic_branch(dir, "refs/remotes/origin/HEAD", "refs/remotes/origin/")
-        && source_ref_commit(dir, &format!("refs/remotes/origin/{branch}")).is_some()
+            source_symbolic_branch(dir, "refs/remotes/origin/HEAD", "refs/remotes/origin/")?
+        && source_ref_commit(dir, &format!("refs/remotes/origin/{branch}"))?.is_some()
     {
-        return Some(branch);
+        return Ok(Some(branch));
     }
-    if let Some(branch) = source_symbolic_branch(dir, "HEAD", "refs/heads/") {
+    if let Some(branch) = source_symbolic_branch(dir, "HEAD", "refs/heads/")? {
         let reference = if remote {
             format!("refs/remotes/origin/{branch}")
         } else {
             format!("refs/heads/{branch}")
         };
-        if source_ref_commit(dir, &reference).is_some() {
-            return Some(branch);
+        if source_ref_commit(dir, &reference)?.is_some() {
+            return Ok(Some(branch));
         }
     }
-    let candidates = source_branch_candidates(dir, remote);
+    let candidates = source_branch_candidates(dir, remote)?;
     if candidates.iter().any(|branch| branch == "main") {
-        return Some("main".into());
+        return Ok(Some("main".into()));
     }
     if candidates.len() == 1 {
-        return Some(candidates[0].clone());
+        return Ok(Some(candidates[0].clone()));
     }
-    None
+    Ok(None)
 }
 
 const SOURCE_TARGET_REFSPEC: &str = "+refs/heads/*:refs/remotes/origin/*";
@@ -1452,6 +1532,7 @@ fn source_align_head(dir: &Path, sha: &str, target_branch: &str) -> Result<(), P
     let current = (code == Some(0)).then(|| out.trim().to_string());
     if current.as_deref() != Some(sha) {
         let attached_target = source_symbolic_branch(dir, "HEAD", "refs/heads/")
+            .map_err(|_| fail("source mirror HEAD branch is unreadable"))?
             .is_some_and(|branch| branch == target_branch);
         let reference = format!("refs/heads/{target_branch}");
         let args: &[&str] = if attached_target {
@@ -1505,11 +1586,11 @@ pub fn resolve_coding_base(
     let Some(_guard) = acquire_refresh_lock(&lock) else {
         return Err(unavailable("source refresh lock wait timed out"));
     };
-    let remote = source_origin_configured(dir);
+    let remote = source_origin_configured(dir)?;
     if remote {
         source_fetch_checked(dir, SOURCE_TARGET_REFSPEC)?;
     }
-    let branch = source_target_branch(dir, target_branch_hint, remote)
+    let branch = source_target_branch(dir, target_branch_hint, remote)?
         .ok_or_else(|| unavailable("source target branch is not resolvable"))?;
     let reference = if remote {
         format!("refs/remotes/origin/{branch}")
@@ -1519,7 +1600,7 @@ pub fn resolve_coding_base(
     if check_ref(dir, &reference).is_err() {
         return Err(unavailable("source target ref is not a valid git ref"));
     }
-    let sha = source_ref_commit(dir, &reference)
+    let sha = source_ref_commit(dir, &reference)?
         .ok_or_else(|| unavailable("source target ref does not resolve to a commit"))?;
     source_align_head(dir, &sha, &branch)?;
     Ok(sha)
@@ -1579,9 +1660,10 @@ impl<'a> SourceRefresh<'a> {
         if source_commit_present(&self.source.path, object) {
             return;
         }
-        // A mirror with no configured `origin` cannot refresh; keep the
-        // caller's refusal without spawning a doomed fetch.
-        if !source_origin_configured(&self.source.path) {
+        // A mirror with no configured `origin` cannot refresh; an origin
+        // probe failure likewise leaves the caller's missing-object
+        // refusal without spawning a doomed fetch.
+        if !matches!(source_origin_configured(&self.source.path), Ok(true)) {
             return;
         }
         // The fetch ceiling starts after the lock is held, so waiting
@@ -2448,6 +2530,86 @@ mod tests {
         assert_eq!(declared_porcelain_path("/abs.json"), None);
         assert_eq!(declared_porcelain_path("../escape.json"), None);
         assert_eq!(declared_porcelain_path("a/../../escape"), None);
+    }
+
+    #[test]
+    fn source_origin_probe_failure_refuses_and_absent_origin_is_distinct() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-origin-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        assert!(
+            !source_origin_configured(&root).expect("probe succeeds"),
+            "a repo with no origin remote is the only absent-origin answer"
+        );
+        test_git(&root, &["remote", "add", "origin", "/tmp/example-origin"]);
+        assert!(source_origin_configured(&root).expect("probe succeeds"));
+        let config = root.join(".git/config");
+        let mut bytes = std::fs::read(&config).unwrap();
+        bytes.extend_from_slice(b"\n[bad]\ninvalid config line\n");
+        std::fs::write(&config, bytes).unwrap();
+        let err = source_origin_configured(&root)
+            .expect_err("a failed origin probe must refuse, never read as no remote");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_probe_failures_propagate_instead_of_falling_back() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-branch-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("seed.txt"), "base").unwrap();
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-m", "base"]);
+
+        let origin_head = root.join(".git/refs/remotes/origin/HEAD");
+        std::fs::create_dir_all(origin_head.parent().unwrap()).unwrap();
+        std::fs::write(&origin_head, "garbage\n").unwrap();
+        let err = source_symbolic_branch(&root, "refs/remotes/origin/HEAD", "refs/remotes/origin/")
+            .expect_err("a corrupt symref probe is an error, not an absent branch");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+        let err = source_target_branch(&root, None, true)
+            .expect_err("a failed branch probe refuses instead of falling back to main");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+
+        let config = root.join(".git/config");
+        let mut bytes = std::fs::read(&config).unwrap();
+        bytes.extend_from_slice(b"\n[bad]\ninvalid config line\n");
+        std::fs::write(&config, bytes).unwrap();
+        assert!(matches!(
+            source_ref_commit(&root, "refs/heads/main"),
+            Err(PreparationError::MissingBase { .. })
+        ));
+        assert!(matches!(
+            source_branch_candidates(&root, false),
+            Err(PreparationError::MissingBase { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

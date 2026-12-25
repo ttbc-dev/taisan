@@ -45,7 +45,11 @@
   exit, timeout, missing status, or launch failure refuses
   `request.base_unavailable` before the request body is frozen
   (`crates/workloop-exec/src/workspace.rs:1411-1437`,
-  `crates/workloop-exec/src/request_v2.rs:1193-1207`). The test
+  `crates/workloop-exec/src/request_v2.rs:1193-1207`). Every origin,
+  branch, and ref probe distinguishes its documented absent answer
+  from a git execution/probe failure, and a probe failure refuses with
+  a fixed bounded diagnostic instead of reading as "no origin" or
+  falling back to another branch. The test
   verifies the cached old remote ref is not silently chosen, no
   workspace is created, and the mirror `HEAD` stays unadvanced
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:1961-2000`).
@@ -56,9 +60,12 @@
   is frozen into the durable `WorkerRequestV2` body, prepared
   workspace reuse binds the body's base, and `build_staging` verifies
   `refs/heads/taisan-base` equals the pinned base
-  (`crates/workloop-exec/src/workspace.rs:1939-1947`). A later target
-  move changes only the resolution for a new Work; the existing
-  Work's body and workspace stay at the old commit
+  (`crates/workloop-exec/src/workspace.rs:1939-1947`). Only the
+  Work's first Coding request resolves the target; later Coding
+  requests for the same Work (retry, resume, empty-produce re-drive)
+  reuse the recorded base, so a later target move changes only the
+  resolution for a new Work and the existing Work's body and workspace
+  stay at the old commit
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2007-2066`).
   Restart replays the recorded body without re-resolving
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2068-2138`).
@@ -110,6 +117,11 @@
   A detached mirror with no `origin/HEAD` prefers `main` among multiple
   branches and fails closed when the remaining branches are ambiguous
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2255-2314`).
+  Git-valid branch names carrying characters such as `+` or `@` are
+  accepted across the hint, `origin/HEAD`, and candidate paths, and an
+  unusable supplied target-branch hint fails closed rather than
+  silently falling back to another branch
+  (`crates/workloop-exec/src/workspace.rs`).
 
 ## Findings and dispositions
 
@@ -158,12 +170,63 @@
     remote ref and the resolver refuses
     (`crates/workloop-exec/tests/request_v2_dispatch.rs:2320-2362`),
     and recorded `--prune` in the manifest behavior changes.
+- **Shadow review on `71bd860d` — two candidate findings, both real
+  and resolved:**
+  - *Retried Coding request re-resolved the moved target*: every Coding
+    request called `resolve_coding_base`, so a retry/re-admission of an
+    existing Work after target movement froze a different base than the
+    live `ws-<work>` receipt and `workspace::prepare` refused
+    `WorkspaceConflict`. `build_request_body` now reads the newest prior
+    Coding request body for the Work and reuses its recorded base; only
+    the Work's first Coding request resolves the target fresh
+    (`crates/workloop-exec/src/request_v2.rs`; regression
+    `a_retried_coding_request_reuses_the_existing_works_frozen_base`).
+  - *Target-branch hint silently discarded*: `source_target_branch`
+    validated hints with the stricter wire predicate, dropping valid
+    adopted branch names such as `release+1` and falling back to
+    `origin/HEAD`/`main`; an unusable hint now fails closed and
+    git-valid branch-name grammar is honored across hint, symbolic, and
+    candidate paths (`crates/workloop-exec/src/workspace.rs`; regression
+    `a_target_branch_hint_is_never_silently_discarded`).
 - **Pi invariant review round 2 — CONVERGED.** No findings; the
   remaining "needs context" notes were checked against the local tree
   (the wait bound covers one holder; the call-count test bounds the
   real path; `build_request_body` and the missing-object refresh path
   keep their existing transaction/timeout placement; no stale 45 s
   doc references remain).
+- **Pi invariant review round 3 — four findings (one critical, three
+  consider), all real and resolved:**
+  - *Origin probe failure read as "no origin"* (`INV-003`):
+    `source_origin_configured` mapped every error/non-zero exit of
+    `git remote get-url origin` to `false`, skipping the required fetch
+    and resolving a stale local ref on a mirror whose probe failed.
+    It now reads `remote.origin.url` via `git config --get`, treats only
+    exit 1 as an absent remote, and refuses every other status or
+    execution error as `source origin probe failed`
+    (`crates/workloop-exec/src/workspace.rs`; unit regression
+    `source_origin_probe_failure_refuses_and_absent_origin_is_distinct`).
+  - *Branch/ref probe failures fell through to another branch*
+    (`INV-003`): `source_symbolic_branch`, `source_ref_commit`, and
+    `source_branch_candidates` collapsed `Err` and unexpected exit
+    statuses into `None`/empty, allowing a timed-out `origin/HEAD`
+    probe to pin `HEAD` or `main` instead. Each now propagates a bounded
+    `MissingBase` refusal and treats only its documented absent status
+    (`symbolic-ref`/`rev-parse --quiet` exit 1) as absent
+    (`crates/workloop-exec/src/workspace.rs`; unit regression
+    `source_probe_failures_propagate_instead_of_falling_back`).
+  - *Prior Coding base selection relied on iteration order and skipped
+    shadowing bodyless invocations* (`INV-005`): `prior_coding_base`
+    now sorts executions by durable `ordinal` and reads each
+    execution's requests newest-first via the committed-order
+    `requests_for_execution`; a newer invoked Coding request with no v2
+    body over an older v2 body faults instead of resurrecting the stale
+    pin or re-resolving, while a Work whose only Coding invocations are
+    bodyless legacy v1 rows still resolves its first v2 base fresh
+    (`crates/workloop-exec/src/request_v2.rs`; regression
+    `a_prior_coding_base_prefers_the_newest_body_and_faults_on_bodyless_shadowing`).
+  - *Target-branch grammar coverage gaps* (`INV-006`): added `@` hint,
+    detached candidate, and probe-failure coverage to the branch-hint
+    regression (`a_target_branch_hint_is_never_silently_discarded`).
 - **Accepted residual risks.** Cross-process contention on one
   mirror relies on git's own ref locks and fails closed into the same
   refusal. The per-waiter 95 s lock wait covers one healthy holder;
