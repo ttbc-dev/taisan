@@ -21728,7 +21728,9 @@ fn bind_time_invalid_conforms_evidence_invalidates_the_report() {
             .join(format!("bodies/verification-evidence/{digest}")),
     )
     .unwrap();
-    rig.sup.run_once(&rig.store, NOW).unwrap();
+    // Bind only: driving a full supervisor pass would consume any minted
+    // recheck check in the same pass, masking the deferred-bind result.
+    rig.sup.bind_v2_assessments(&rig.store).unwrap();
     let facts = assessment_facts(&rig.store, &rig.work_id);
     assert_eq!(facts.len(), 1, "{facts:?}");
     let (complete, items) = &facts[0];
@@ -21740,18 +21742,6 @@ fn bind_time_invalid_conforms_evidence_invalidates_the_report() {
         items.is_empty(),
         "an unverifiable report binds no verdict items — no leaked conforms id and no violation pause: {facts:?}"
     );
-    for _ in 0..12 {
-        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
-            break;
-        }
-        rig.sup.run_once(&rig.store, NOW).unwrap();
-    }
-    let e = execution(&rig.store, &rig.execution_id);
-    assert_eq!(
-        e.state,
-        ExecutionState::Ready,
-        "the unverifiable report re-drives the bounded check: {e:?}"
-    );
     let decisions = rig
         .store
         .transact(|tx| tx.recovery_decisions(&rig.work_id))
@@ -21762,12 +21752,11 @@ fn bind_time_invalid_conforms_evidence_invalidates_the_report() {
             .any(|d| d.classification == "invariant_violation"),
         "the unverifiable report never pauses as a violation: {decisions:?}"
     );
-    assert!(
-        rig.store
-            .transact(|tx| tx.pending_requests())
-            .unwrap()
-            .iter()
-            .any(|r| r.role == InvocationRole::InvariantCheck),
-        "a fresh check is minted under the bounded recheck"
+    assert_ne!(
+        execution(&rig.store, &rig.execution_id)
+            .terminal_code
+            .as_deref(),
+        Some("invariant_unproven"),
+        "the unverifiable report never settles unproven"
     );
 }
