@@ -105,6 +105,10 @@ const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// healthy holder finishes and re-checks the fetched object.
 const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(45);
 
+/// Rendered byte ceiling for a refresh/import diagnostic's git stderr
+/// excerpt (#867), matching the 200-byte probe-detail convention.
+const REFRESH_DIAGNOSTIC_EXCERPT_BYTES: usize = 200;
+
 const GIT_BOUNDS: ExchangeBounds = ExchangeBounds {
     max_stdin: 0,
     max_stdout: 4 * 1024 * 1024,
@@ -1279,8 +1283,8 @@ fn source_refresh_lock(path: &Path) -> Arc<Mutex<()>> {
 /// is itself bounded by the local-check and fetch ceilings, and a
 /// waiter that cannot acquire in time fails closed without spending
 /// its fetch budget on the wait.
-fn acquire_refresh_lock(lock: &Mutex<()>) -> Option<std::sync::MutexGuard<'_, ()>> {
-    let deadline = Instant::now() + SOURCE_REFRESH_LOCK_WAIT;
+fn acquire_refresh_lock(lock: &Mutex<()>, wait: Duration) -> Option<std::sync::MutexGuard<'_, ()>> {
+    let deadline = Instant::now() + wait;
     loop {
         match lock.try_lock() {
             Ok(guard) => return Some(guard),
@@ -1303,20 +1307,346 @@ fn source_commit_present(dir: &Path, object: &str) -> bool {
     )
 }
 
-fn source_origin_configured(dir: &Path) -> bool {
-    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["remote", "get-url", "origin"]);
-    matches!(
-        bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT),
-        Ok((_, Some(0)))
-    )
+/// The mirror's configured `origin` URL as a bounded local git read:
+/// `Absent` is a genuinely unconfigured remote, `Failed` a bounded
+/// local-check failure (timeout, overflow, non-git repo) that must not
+/// be misreported as a missing object (#867).
+enum OriginCheck {
+    Configured(String),
+    Absent,
+    Failed(String),
 }
 
-fn source_fetch(dir: &Path, args: &[&str], timeout: Duration) {
+fn source_origin(dir: &Path) -> OriginCheck {
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["remote", "get-url", "origin"]);
+    match bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT) {
+        Ok((url, Some(0))) => {
+            let url = url.trim();
+            if url.is_empty() {
+                OriginCheck::Absent
+            } else {
+                OriginCheck::Configured(url.to_string())
+            }
+        }
+        Ok((_, Some(_))) => OriginCheck::Absent,
+        Ok((_, None)) => OriginCheck::Failed("origin check terminated by signal".into()),
+        Err(PreparationError::Git { detail }) => {
+            OriginCheck::Failed(format!("origin check failed: {detail}"))
+        }
+        Err(e) => OriginCheck::Failed(format!("origin check unavailable: {e}")),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshOutcome {
+    /// The refresh fetches completed successfully but the object is
+    /// genuinely absent from origin.
+    Absent,
+    Skipped,
+    Failed,
+}
+
+/// A bounded, credential-free diagnostic for one refresh attempt
+/// (#867): the stage reached and either the git error excerpt or why
+/// the refresh could not run. Rendered into both the preparation
+/// refusal and the durable `LaunchRefused` observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefreshDiagnostic {
+    outcome: RefreshOutcome,
+    stage: &'static str,
+    detail: String,
+}
+
+impl RefreshDiagnostic {
+    fn absent() -> Self {
+        Self {
+            outcome: RefreshOutcome::Absent,
+            stage: "object",
+            detail: "object not on origin".into(),
+        }
+    }
+
+    fn skipped(stage: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            outcome: RefreshOutcome::Skipped,
+            stage,
+            detail: detail.into(),
+        }
+    }
+
+    fn failed(stage: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            outcome: RefreshOutcome::Failed,
+            stage,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for RefreshDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.outcome {
+            RefreshOutcome::Absent => write!(f, "object not on origin"),
+            RefreshOutcome::Skipped => {
+                write!(f, "refresh skipped at {}: {}", self.stage, self.detail)
+            }
+            RefreshOutcome::Failed => {
+                write!(f, "refresh failed at {}: {}", self.stage, self.detail)
+            }
+        }
+    }
+}
+
+/// A bounded git failure classification for refresh fetches and
+/// workspace-import fetches (#867). Every variant renders a short
+/// credential-free detail; partial output from an untrusted stream is
+/// never carried beyond the bounded, sanitized excerpt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefreshFetchFailure {
+    Exit {
+        exit_code: Option<i32>,
+        excerpt: String,
+    },
+    TimedOut,
+    OutputOverflow,
+    StderrOverflow,
+    Launch,
+    Uncertain,
+}
+
+impl RefreshFetchFailure {
+    fn from_exchange(error: ExchangeError) -> Self {
+        match error {
+            ExchangeError::Exit { exit_code } => Self::Exit {
+                exit_code,
+                excerpt: String::new(),
+            },
+            ExchangeError::Deadline { .. } => Self::TimedOut,
+            ExchangeError::OutputOverflow => Self::OutputOverflow,
+            ExchangeError::StderrOverflow => Self::StderrOverflow,
+            ExchangeError::Launch { .. } => Self::Launch,
+            ExchangeError::Unknown { .. } => Self::Uncertain,
+        }
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Self::Exit {
+                exit_code: Some(code),
+                excerpt,
+            } if !excerpt.is_empty() => format!("exit {code}: {excerpt}"),
+            Self::Exit {
+                exit_code: Some(code),
+                ..
+            } => format!("exit {code}"),
+            Self::Exit {
+                exit_code: None,
+                excerpt,
+            } if !excerpt.is_empty() => format!("terminated by signal: {excerpt}"),
+            Self::Exit {
+                exit_code: None, ..
+            } => "terminated by signal".into(),
+            Self::TimedOut => "timed out".into(),
+            Self::OutputOverflow => "stdout overflow".into(),
+            Self::StderrOverflow => "stderr overflow".into(),
+            Self::Launch => "could not launch git".into(),
+            Self::Uncertain => "uncertain outcome".into(),
+        }
+    }
+}
+
+/// Characters that continue a filesystem path/URL token when matching a
+/// known origin path for redaction.
+fn is_path_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '+' | '@' | '%')
+}
+
+/// Replace boundary-matched occurrences of a known path/URL (which may
+/// contain whitespace) and any `/`-continuation with `<origin>`, without
+/// touching substrings inside unrelated words or longer path components.
+fn redact_known(text: &str, needle: &str) -> String {
+    if needle.len() <= 1 || !needle.contains('/') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(needle) {
+        let before = rest[..pos].chars().next_back();
+        let after = &rest[pos + needle.len()..];
+        let after_first = after.chars().next();
+        let left_ok = before.is_none_or(|c| !is_path_char(c));
+        // A path prefix of a longer component (`/app` in `/application`)
+        // is a different path; only a `/` continuation is ours.
+        let prefix_of_longer = after_first.is_some_and(|c| is_path_char(c) && c != '/');
+        if !left_ok || prefix_of_longer {
+            let cut = pos + needle.len();
+            out.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        out.push_str("<origin>");
+        let consumed = if after_first == Some('/') {
+            after
+                .chars()
+                .take_while(|c| is_path_char(*c))
+                .map(char::len_utf8)
+                .sum()
+        } else {
+            0
+        };
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Redact URL-shaped tokens and the mirror's own origin URL/path from
+/// git's diagnostic text before bounding it (#867). Git errors often
+/// echo a remote URL verbatim — including embedded credentials — or the
+/// file URL's bare path; neither may reach a durable refusal record.
+/// Known paths are matched at path boundaries (not as arbitrary
+/// substrings), so a short single-component path such as `/app` or
+/// `/git` cannot corrupt ordinary diagnostic words like "appear" or
+/// "git", while paths containing whitespace or trailing subpaths are
+/// still fully redacted.
+fn redact_git_diagnostic(raw: &[u8], origin_url: Option<&str>) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let origin = origin_url.map(str::trim).filter(|u| !u.is_empty());
+    let origin_path: Option<String> = origin.and_then(|url| {
+        let path = if let Some((_, rest)) = url.split_once("://") {
+            rest.find('/').map(|i| rest[i..].to_string())
+        } else if let Some((_, path)) = url.rsplit_once(':').filter(|(host, _)| !host.contains('/'))
+        {
+            Some(path.to_string())
+        } else {
+            // A plain local filesystem path (e.g. a source mirror or
+            // handoff repository) is its own redaction path.
+            Some(url.to_string())
+        };
+        path.map(|p| {
+            if p.len() > 1 {
+                p.trim_end_matches('/').to_string()
+            } else {
+                p
+            }
+        })
+        .filter(|p| p.len() > 1)
+    });
+    let origin_bare_path: Option<String> = origin_path
+        .as_deref()
+        .map(|path| path.trim_start_matches('/').to_string())
+        .filter(|path| path.contains('/'));
+    let mut cleaned = text.into_owned();
+    if let Some(url) = origin {
+        cleaned = redact_known(&cleaned, url);
+    }
+    if let Some(path) = origin_path.as_deref() {
+        cleaned = redact_known(&cleaned, path);
+    }
+    if let Some(path) = origin_bare_path.as_deref() {
+        cleaned = redact_known(&cleaned, path);
+    }
+    let path_matches = |core: &str, path: &str| {
+        if path.len() <= 1 {
+            return false;
+        }
+        core == path || ((path.starts_with('/') || path.contains('/')) && core.ends_with(path))
+    };
+    cleaned
+        .split_whitespace()
+        .map(|token| {
+            let core = token.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '.'
+                )
+            });
+            let looks_like_url = token.contains("://")
+                || (core.contains('@') && core.contains(':'))
+                || core.starts_with("git@");
+            let is_origin_url = origin.is_some_and(|url| core == url);
+            let is_origin_path = origin_path
+                .as_deref()
+                .is_some_and(|path| path_matches(core, path));
+            let is_origin_bare_path = origin_bare_path
+                .as_deref()
+                .is_some_and(|path| path_matches(core, path));
+            if looks_like_url || is_origin_url || is_origin_path || is_origin_bare_path {
+                "<origin>".to_string()
+            } else {
+                token.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn bounded_git_excerpt(raw: &[u8], origin_url: Option<&str>) -> String {
+    let redacted = redact_git_diagnostic(raw, origin_url);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (excerpt, clipped) =
+        crate::adapter::single_line_bounded(trimmed, REFRESH_DIAGNOSTIC_EXCERPT_BYTES);
+    if clipped {
+        let marker = " [stderr truncated]";
+        let head_budget = REFRESH_DIAGNOSTIC_EXCERPT_BYTES.saturating_sub(marker.len());
+        let (head, _) = crate::adapter::single_line_bounded(&excerpt, head_budget);
+        format!("{head}{marker}")
+    } else {
+        excerpt
+    }
+}
+
+fn source_fetch(
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    origin_url: Option<&str>,
+) -> Result<(), RefreshFetchFailure> {
     if timeout.is_zero() {
-        return;
+        return Err(RefreshFetchFailure::TimedOut);
     }
     let argv = git_argv(dir, SOURCE_REFRESH_GIT_CONFIG_ARGS, args);
-    let _ = bounded_run_with_env(&argv, dir, &source_refresh_env(), timeout);
+    match bounded::exchange_capturing_stderr(
+        &argv,
+        dir,
+        &source_refresh_env(),
+        &[],
+        &GIT_BOUNDS,
+        timeout,
+    ) {
+        Ok(out) => match out.exit_code {
+            Some(0) => Ok(()),
+            exit_code => Err(RefreshFetchFailure::Exit {
+                exit_code,
+                excerpt: bounded_git_excerpt(&out.stderr, origin_url),
+            }),
+        },
+        Err(error) => Err(RefreshFetchFailure::from_exchange(error)),
+    }
+}
+
+/// Run one trusted local git invocation while retaining a bounded
+/// stderr excerpt on failure (#867). Used by the staging import fetches
+/// so a failure is reported with git's own error rather than only the
+/// generic import detail.
+fn git_import(dir: &Path, args: &[&str], source_path: &str) -> Result<(), String> {
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, args);
+    match bounded::exchange_capturing_stderr(&argv, dir, &git_env(), &[], &GIT_BOUNDS, GIT_TIMEOUT)
+    {
+        Ok(out) => match out.exit_code {
+            Some(0) => Ok(()),
+            exit_code => Err(RefreshFetchFailure::Exit {
+                exit_code,
+                excerpt: bounded_git_excerpt(&out.stderr, Some(source_path)),
+            }
+            .render()),
+        },
+        Err(error) => Err(RefreshFetchFailure::from_exchange(error).render()),
+    }
 }
 
 /// Bounded fetch-on-missing-object for the configured source mirror
@@ -1325,11 +1655,14 @@ fn source_fetch(dir: &Path, args: &[&str], timeout: Duration) {
 /// `origin` first, then one raw-object fetch for the specific commit
 /// (a PR head not on a branch), then the caller re-checks presence
 /// once. Any failure falls back to the caller's original fail-closed
-/// `MissingBase` refusal — never a retry loop.
+/// `MissingBase` refusal — never a retry loop — carrying the bounded
+/// stage diagnostic into the refusal (#867).
 struct SourceRefresh<'a> {
     source: &'a RepositorySource,
     deadline: Option<Instant>,
     fetched_refs: bool,
+    lock_wait: Duration,
+    diagnostic: Option<RefreshDiagnostic>,
 }
 
 impl<'a> SourceRefresh<'a> {
@@ -1338,10 +1671,13 @@ impl<'a> SourceRefresh<'a> {
             source,
             deadline: None,
             fetched_refs: false,
+            lock_wait: SOURCE_REFRESH_LOCK_WAIT,
+            diagnostic: None,
         }
     }
 
     fn ensure_commit(&mut self, object: &str) -> bool {
+        self.diagnostic = None;
         if source_commit_present(&self.source.path, object) {
             return true;
         }
@@ -1349,15 +1685,30 @@ impl<'a> SourceRefresh<'a> {
         source_commit_present(&self.source.path, object)
     }
 
+    fn failure_detail(&self, base: &str) -> String {
+        match &self.diagnostic {
+            Some(diagnostic) => format!("{base}; {diagnostic}"),
+            None => base.to_string(),
+        }
+    }
+
     fn refresh(&mut self, object: &str) {
         // Only a validated object id may reach the fetch argument list;
         // the object comes from the durable request, never a remote URL
         // or refspec.
         if !is_hex_sha1(object) {
+            self.diagnostic = Some(RefreshDiagnostic::skipped("object", "invalid object id"));
             return;
         }
         let lock = source_refresh_lock(&self.source.path);
-        let Some(_guard) = acquire_refresh_lock(&lock) else {
+        let Some(_guard) = acquire_refresh_lock(&lock, self.lock_wait) else {
+            self.diagnostic = Some(RefreshDiagnostic::skipped(
+                "lock",
+                format!(
+                    "refresh lock not acquired within {}s",
+                    self.lock_wait.as_secs()
+                ),
+            ));
             return;
         };
         // Re-check under the lock: a concurrent preparation may already
@@ -1365,21 +1716,39 @@ impl<'a> SourceRefresh<'a> {
         if source_commit_present(&self.source.path, object) {
             return;
         }
-        // A mirror with no configured `origin` cannot refresh; keep the
-        // caller's refusal without spawning a doomed fetch.
-        if !source_origin_configured(&self.source.path) {
-            return;
-        }
+        let origin_url = match source_origin(&self.source.path) {
+            OriginCheck::Configured(url) => url,
+            OriginCheck::Absent => {
+                // A mirror with no configured `origin` cannot refresh;
+                // keep the caller's refusal without spawning a doomed
+                // fetch, but say why the refresh was skipped (#867).
+                self.diagnostic = Some(RefreshDiagnostic::skipped(
+                    "origin",
+                    "origin remote is not configured",
+                ));
+                return;
+            }
+            OriginCheck::Failed(detail) => {
+                self.diagnostic = Some(RefreshDiagnostic::failed("origin", detail));
+                return;
+            }
+        };
         // The fetch ceiling starts after the lock is held, so waiting
         // for a same-mirror preparation never consumes this fetch's
         // budget.
         let deadline = *self
             .deadline
             .get_or_insert_with(|| Instant::now() + SOURCE_REFRESH_TIMEOUT);
+        let mut first_failure: Option<RefreshDiagnostic> = None;
         if !self.fetched_refs {
             self.fetched_refs = true;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            source_fetch(
+            if remaining.is_zero() {
+                first_failure = Some(RefreshDiagnostic::failed(
+                    "fetch_refs",
+                    "refresh deadline expired",
+                ));
+            } else if let Err(failure) = source_fetch(
                 &self.source.path,
                 &[
                     "fetch",
@@ -1389,13 +1758,25 @@ impl<'a> SourceRefresh<'a> {
                     "origin",
                 ],
                 remaining,
-            );
+                Some(&origin_url),
+            ) {
+                first_failure = Some(RefreshDiagnostic::failed("fetch_refs", failure.render()));
+            }
         }
         if source_commit_present(&self.source.path, object) {
             return;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        source_fetch(
+        if remaining.is_zero() {
+            self.diagnostic = first_failure.or_else(|| {
+                Some(RefreshDiagnostic::failed(
+                    "fetch_object",
+                    "refresh deadline expired",
+                ))
+            });
+            return;
+        }
+        let failure = match source_fetch(
             &self.source.path,
             &[
                 "fetch",
@@ -1406,7 +1787,19 @@ impl<'a> SourceRefresh<'a> {
                 object,
             ],
             remaining,
-        );
+            Some(&origin_url),
+        ) {
+            Ok(()) => None,
+            Err(failure) => Some(RefreshDiagnostic::failed("fetch_object", failure.render())),
+        };
+        if failure.is_none() && source_commit_present(&self.source.path, object) {
+            return;
+        }
+        self.diagnostic = match (first_failure, failure) {
+            (Some(first), _) => Some(first),
+            (None, Some(object_failure)) => Some(object_failure),
+            (None, None) => Some(RefreshDiagnostic::absent()),
+        };
     }
 }
 
@@ -1427,7 +1820,7 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
         None => {
             if !refresh.ensure_commit(&gate.base) {
                 return Err(PreparationError::MissingBase {
-                    detail: "base object is not present in the source".into(),
+                    detail: refresh.failure_detail("base object is not present in the source"),
                 });
             }
         }
@@ -1461,7 +1854,8 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
                 // from its configured origin once before refusing.
                 if !refresh.ensure_commit(target) {
                     return Err(PreparationError::MissingBase {
-                        detail: "conflict target is not present in the source".into(),
+                        detail: refresh
+                            .failure_detail("conflict target is not present in the source"),
                     });
                 }
             }
@@ -1472,12 +1866,12 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
             // applies, read against the mirror instead of the bare.
             if !refresh.ensure_commit(&gate.head) {
                 return Err(PreparationError::MissingBase {
-                    detail: "produced object is not present in the source".into(),
+                    detail: refresh.failure_detail("produced object is not present in the source"),
                 });
             }
             if !refresh.ensure_commit(&gate.base) {
                 return Err(PreparationError::MissingBase {
-                    detail: "base object is not present in the source".into(),
+                    detail: refresh.failure_detail("base object is not present in the source"),
                 });
             }
             if !is_ancestor(&source.path, &gate.base, &gate.head)? {
@@ -1489,7 +1883,7 @@ fn validate_git_gate(gate: &Gate, source: &RepositorySource) -> Result<(), Prepa
                 && !refresh.ensure_commit(target)
             {
                 return Err(PreparationError::MissingBase {
-                    detail: "conflict target is not present in the source".into(),
+                    detail: refresh.failure_detail("conflict target is not present in the source"),
                 });
             }
         }
@@ -1561,7 +1955,7 @@ fn import_conflict_target(
     target: &str,
 ) -> Result<(), PreparationError> {
     let src = source.path.to_string_lossy().into_owned();
-    git(
+    git_import(
         repo_dir,
         &[
             "fetch",
@@ -1571,9 +1965,10 @@ fn import_conflict_target(
             &src,
             &format!("+{target}"),
         ],
+        &src,
     )
-    .map_err(|_| PreparationError::MissingBase {
-        detail: "conflict target could not be imported".into(),
+    .map_err(|failure| PreparationError::MissingBase {
+        detail: format!("conflict target could not be imported: {failure}"),
     })?;
     if git(repo_dir, &["cat-file", "-t", target])? != "commit" {
         return Err(PreparationError::MissingBase {
@@ -1612,7 +2007,7 @@ fn build_staging(
             // and the untrusted worker workspace is never a fetch
             // source.
             let src = source.path.to_string_lossy().into_owned();
-            git(
+            git_import(
                 staging,
                 &[
                     "fetch",
@@ -1622,9 +2017,10 @@ fn build_staging(
                     &src,
                     base,
                 ],
+                &src,
             )
-            .map_err(|_| PreparationError::MissingBase {
-                detail: "base object could not be imported".into(),
+            .map_err(|failure| PreparationError::MissingBase {
+                detail: format!("base object could not be imported: {failure}"),
             })?;
             if git(staging, &["cat-file", "-t", base])? != "commit" {
                 return Err(PreparationError::MissingBase {
@@ -1647,7 +2043,7 @@ fn build_staging(
             // is never a fetch source.
             let src = handoff_repo.to_string_lossy().into_owned();
             let reference = handoff::artifact_ref(artifact_id);
-            git(
+            git_import(
                 staging,
                 &[
                     "fetch",
@@ -1657,9 +2053,10 @@ fn build_staging(
                     &src,
                     &format!("+{reference}"),
                 ],
+                &src,
             )
-            .map_err(|_| PreparationError::InvalidPredecessor {
-                detail: "predecessor objects could not be imported".into(),
+            .map_err(|failure| PreparationError::InvalidPredecessor {
+                detail: format!("predecessor objects could not be imported: {failure}"),
             })?;
             if git(staging, &["cat-file", "-t", head])? != "commit" {
                 return Err(PreparationError::InvalidPredecessor {
@@ -1686,7 +2083,7 @@ fn build_staging(
             // same upload-pack allowance the Coding arm's base fetch
             // relies on.
             let src = source.path.to_string_lossy().into_owned();
-            git(
+            git_import(
                 staging,
                 &[
                     "fetch",
@@ -1696,9 +2093,10 @@ fn build_staging(
                     &src,
                     &format!("+{head}"),
                 ],
+                &src,
             )
-            .map_err(|_| PreparationError::InvalidPredecessor {
-                detail: "predecessor objects could not be imported".into(),
+            .map_err(|failure| PreparationError::InvalidPredecessor {
+                detail: format!("predecessor objects could not be imported: {failure}"),
             })?;
             if git(staging, &["cat-file", "-t", head])? != "commit" {
                 return Err(PreparationError::InvalidPredecessor {
@@ -2201,6 +2599,242 @@ mod tests {
         let dir = std::env::temp_dir();
         let err = bounded_run(&argv("sleep 30"), &dir, Duration::from_millis(200)).unwrap_err();
         assert!(matches!(err, PreparationError::Git { .. }), "{err:?}");
+    }
+
+    fn temp_repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "workloop-ws-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init for unit fixture");
+        dir
+    }
+
+    fn fixture_source(path: &Path) -> RepositorySource {
+        use workloop_core::identity::{HostInstanceId, RepositoryId};
+        RepositorySource {
+            repository: RepositoryRef {
+                host: HostInstanceId::trusted("fixture"),
+                repository: RepositoryId::trusted("repo"),
+            },
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// #867: a waiter that cannot acquire the mirror refresh lock
+    /// inside the bound reports the skip with its stage instead of
+    /// falling through to the generic missing-base detail.
+    #[test]
+    fn issue_867_lock_contention_is_reported_as_a_skipped_refresh_stage() {
+        let dir = temp_repo("lock-contention");
+        let source = fixture_source(&dir);
+        let lock = source_refresh_lock(&source.path);
+        let held = Arc::clone(&lock);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            let _ = ready_tx.send(());
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        ready_rx.recv().unwrap();
+        let mut refresh = SourceRefresh::new(&source);
+        refresh.lock_wait = Duration::from_millis(5);
+        let object = "1".repeat(40);
+        assert!(!refresh.ensure_commit(&object));
+        let detail = refresh.failure_detail("conflict target is not present in the source");
+        assert!(
+            detail.contains("refresh skipped at lock:"),
+            "lock contention names the skipped stage: {detail}"
+        );
+        assert_ne!(detail, "conflict target is not present in the source");
+        holder.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #867: an expired refresh deadline is reported at the fetch
+    /// stage (not swallowed into the generic missing-base detail).
+    #[test]
+    fn issue_867_expired_refresh_deadline_is_reported_at_the_fetch_stage() {
+        let dir = temp_repo("deadline");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "file:///nonexistent/workloop-origin-deadline",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let source = fixture_source(&dir);
+        let mut refresh = SourceRefresh::new(&source);
+        refresh.deadline = Some(Instant::now());
+        let object = "1".repeat(40);
+        assert!(!refresh.ensure_commit(&object));
+        let detail = refresh.failure_detail("base object is not present in the source");
+        assert!(
+            detail.contains("refresh failed at fetch_refs: refresh deadline expired"),
+            "deadline expiry names the fetch stage: {detail}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #867: timeout rendering and bounded credential-free excerpts
+    /// hold for URL-shaped tokens, userinfo, and the mirror's own URL
+    /// path — with every secret inside the first 200 bytes so each
+    /// redaction branch is non-vacuously exercised, and control-heavy
+    /// output flattened and bounded.
+    #[test]
+    fn issue_867_timeout_renders_and_excerpts_are_bounded_and_redacted() {
+        assert_eq!(
+            RefreshFetchFailure::from_exchange(ExchangeError::Deadline {
+                reason: "elapsed".into()
+            })
+            .render(),
+            "timed out"
+        );
+        assert_eq!(
+            RefreshDiagnostic::absent().to_string(),
+            "object not on origin"
+        );
+        let origin = "https://user:secret-pass@example.invalid/secret-org/secret-repo.git";
+        let raw = format!(
+            "fatal: unable to access '{origin}': user:secret-pass@example.invalid:secret-org {}",
+            "control\u{1}\u{2028}text ".repeat(80)
+        );
+        let excerpt = bounded_git_excerpt(raw.as_bytes(), Some(origin));
+        assert!(
+            excerpt.len() <= REFRESH_DIAGNOSTIC_EXCERPT_BYTES,
+            "excerpt bounded to {REFRESH_DIAGNOSTIC_EXCERPT_BYTES}: {} bytes",
+            excerpt.len()
+        );
+        assert!(
+            excerpt.starts_with("fatal: unable to access"),
+            "the excerpt still carries git's error: {excerpt}"
+        );
+        assert!(
+            excerpt.contains("[stderr truncated]"),
+            "long output is clipped and flagged: {excerpt}"
+        );
+        assert!(!excerpt.contains("secret-pass"), "{excerpt}");
+        assert!(!excerpt.contains("secret-org"), "{excerpt}");
+        assert!(!excerpt.contains("secret-repo"), "{excerpt}");
+        assert!(!excerpt.contains("\u{1}") && !excerpt.contains('\u{2028}'));
+
+        let slashless = bounded_git_excerpt(
+            b"fatal: unable to access 'secret-org/secret-repo.git': failed",
+            Some(origin),
+        );
+        assert!(!slashless.contains("secret-org"), "{slashless}");
+        assert!(!slashless.contains("secret-repo"), "{slashless}");
+        assert!(slashless.contains("<origin>"), "{slashless}");
+
+        // Short single-component paths must not rewrite unrelated
+        // diagnostic words as substrings.
+        assert_eq!(
+            redact_git_diagnostic(b"does not appear: git failed", Some("file:///app")),
+            "does not appear: git failed"
+        );
+        assert_eq!(
+            redact_git_diagnostic(b"fatal: git upload-pack: not our ref", Some("file:///git")),
+            "fatal: git upload-pack: not our ref"
+        );
+        assert_eq!(
+            redact_git_diagnostic(b"fatal: '/app' missing", Some("file:///app")),
+            "fatal: '<origin>' missing"
+        );
+
+        // Paths containing whitespace and path continuations still
+        // redact, while a longer unrelated component is untouched.
+        let spaced = redact_git_diagnostic(
+            b"fatal: '/tmp/my mirror/secret repo' missing",
+            Some("/tmp/my mirror/secret repo"),
+        );
+        assert!(!spaced.contains("my mirror"), "{spaced}");
+        assert!(!spaced.contains("secret repo"), "{spaced}");
+        assert!(spaced.contains("<origin>"), "{spaced}");
+        let subpath = redact_git_diagnostic(
+            b"fatal: '/tmp/source/sub/file' missing",
+            Some("/tmp/source"),
+        );
+        assert!(!subpath.contains("/tmp/source"), "{subpath}");
+        assert!(subpath.contains("<origin>"), "{subpath}");
+        let trailing = redact_git_diagnostic(b"fatal: '/tmp/source/' missing", Some("/tmp/source"));
+        assert!(!trailing.contains("/tmp/source"), "{trailing}");
+        assert_eq!(
+            redact_git_diagnostic(b"fatal: '/tmp/source2' unrelated", Some("/tmp/source")),
+            "fatal: '/tmp/source2' unrelated"
+        );
+    }
+
+    /// #867: the diagnostic capture path keeps the bounded-exchange
+    /// overflow classification and renders it as a refresh failure.
+    #[test]
+    fn issue_867_stderr_overflow_is_a_bounded_fetch_failure() {
+        let argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "head -c 20000 /dev/zero >&2".into(),
+        ];
+        let env = WorkerEnv {
+            vars: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        };
+        let error = bounded::exchange_capturing_stderr(
+            &argv,
+            Path::new("/tmp"),
+            &env,
+            &[],
+            &GIT_BOUNDS,
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ExchangeError::StderrOverflow),
+            "stderr over the drain bound is a typed overflow: {error:?}"
+        );
+        assert_eq!(
+            RefreshFetchFailure::from_exchange(error).render(),
+            "stderr overflow"
+        );
+    }
+
+    /// #867: a staging import fetch failure carries the bounded git
+    /// exit/excerpt detail instead of only the generic import message.
+    #[test]
+    fn issue_867_staging_import_fetch_failure_carries_bounded_git_excerpt() {
+        let dir = temp_repo("import-failure");
+        let source = fixture_source(&dir.join("missing-source"));
+        let target = "1".repeat(40);
+        let err = import_conflict_target(&dir, &source, &target).unwrap_err();
+        let detail = err.to_string();
+        assert!(
+            detail.starts_with("missing base: conflict target could not be imported: exit "),
+            "staging import failure names git exit: {detail}"
+        );
+        assert!(
+            detail.contains("does not appear to be a git repository")
+                || detail.contains("No such file or directory"),
+            "staging import failure carries a git excerpt: {detail}"
+        );
+        assert!(
+            !detail.contains("missing-source"),
+            "the staging import detail redacts the source repository path: {detail}"
+        );
+        assert!(detail.len() < 700, "detail stays bounded: {}", detail.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
