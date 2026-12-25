@@ -94,7 +94,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Ceiling for the local git checks a refresh runs under its mirror
-/// lock (`cat-file`, `remote get-url`, ref probes, `check-ref-format`,
+/// lock (`cat-file`, `config --get`, ref probes, `check-ref-format`,
 /// `update-ref`): they touch only the local mirror, so a hung git must
 /// not hold the lock for the general 120 s git ceiling.
 const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -782,6 +782,7 @@ fn acquire_flock(path: &Path) -> Result<std::fs::File, PreparationError> {
     }
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -1287,11 +1288,13 @@ fn gates(
     })
 }
 
-/// Per-mirror in-process serialization of source-mirror refreshes:
-/// two concurrent preparations on one mirror must not race `origin`
-/// ref/object updates, while an unrelated mirror never waits on a slow
-/// one. Multi-process contention remains git's own lock problem — the
-/// losing refresh fails closed into the existing refusal.
+/// Per-mirror serialization of source-mirror refreshes: two concurrent
+/// preparations on one mirror (in this process or another coordinator
+/// process) must not race `origin` ref/object updates or mirror `HEAD`
+/// alignment, while an unrelated mirror never waits on a slow one.
+/// The process-local mutex avoids same-process file-lock contention;
+/// the cross-process side is an exclusive `flock` on a lock file in
+/// the mirror's git dir, bounded by the same wait deadline.
 fn source_refresh_lock(path: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let locks = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -1302,24 +1305,101 @@ fn source_refresh_lock(path: &Path) -> Arc<Mutex<()>> {
     Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
+fn source_refresh_lock_path(dir: &Path) -> PathBuf {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        dot_git.join("taisan-source-refresh.lock")
+    } else if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+        dir.join("taisan-source-refresh.lock")
+    } else {
+        dot_git.join("taisan-source-refresh.lock")
+    }
+}
+
+/// Hold the cross-process mirror lock on one open file description.
+/// The descriptor is opened `O_NOFOLLOW` (a symlink at the lock path is
+/// refused) and the exclusive `flock` is polled until `deadline`, so a
+/// waiter fails closed without spending its fetch budget on the wait.
+fn acquire_refresh_file_lock(
+    dir: &Path,
+    deadline: Instant,
+) -> Result<Option<std::fs::File>, PreparationError> {
+    let path = source_refresh_lock_path(dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(PreparationError::WorkspaceConflict {
+                detail: "source refresh lock path is a symlink".into(),
+            });
+        }
+        _ => {}
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                PreparationError::WorkspaceConflict {
+                    detail: "source refresh lock path is a symlink".into(),
+                }
+            } else {
+                PreparationError::Io(e)
+            }
+        })?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(PreparationError::Io(error));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+struct SourceRefreshLock<'a> {
+    _local: std::sync::MutexGuard<'a, ()>,
+    _file: std::fs::File,
+}
+
 /// Acquire one mirror's refresh lock within a bounded wait — a holder
 /// is itself bounded by the local-check and fetch ceilings, and a
 /// waiter that cannot acquire in time fails closed without spending
-/// its fetch budget on the wait.
-fn acquire_refresh_lock(lock: &Mutex<()>) -> Option<std::sync::MutexGuard<'_, ()>> {
+/// its fetch budget on the wait. The process-local mutex and the
+/// cross-process `flock` share one deadline, so a same-host contender
+/// never waits twice the declared bound.
+fn acquire_refresh_lock<'a>(
+    dir: &Path,
+    lock: &'a Mutex<()>,
+) -> Result<Option<SourceRefreshLock<'a>>, PreparationError> {
     let deadline = Instant::now() + SOURCE_REFRESH_LOCK_WAIT;
-    loop {
+    let local = loop {
         match lock.try_lock() {
-            Ok(guard) => return Some(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
-                    return None;
+                    return Ok(None);
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
-    }
+    };
+    let Some(file) = acquire_refresh_file_lock(dir, deadline)? else {
+        return Ok(None);
+    };
+    Ok(Some(SourceRefreshLock {
+        _local: local,
+        _file: file,
+    }))
 }
 
 fn source_commit_present(dir: &Path, object: &str) -> bool {
@@ -1516,6 +1596,32 @@ fn source_fetch_checked(dir: &Path, refspec: &str) -> Result<(), PreparationErro
     }
 }
 
+fn source_align_head_update_args(
+    attached_target: bool,
+    reference: &str,
+    sha: &str,
+    expected: Option<&str>,
+) -> Vec<String> {
+    let mut args = if attached_target {
+        vec![
+            "update-ref".to_string(),
+            reference.to_string(),
+            sha.to_string(),
+        ]
+    } else {
+        vec![
+            "update-ref".to_string(),
+            "--no-deref".to_string(),
+            "HEAD".to_string(),
+            sha.to_string(),
+        ]
+    };
+    if let Some(expected) = expected {
+        args.push(expected.to_string());
+    }
+    args
+}
+
 /// Advance the mirror's local `HEAD` to the resolved immutable target
 /// SHA and read it back. When `HEAD` is attached to the resolved
 /// target branch, advance that branch ref so `HEAD` stays symbolic and
@@ -1535,12 +1641,15 @@ fn source_align_head(dir: &Path, sha: &str, target_branch: &str) -> Result<(), P
             .map_err(|_| fail("source mirror HEAD branch is unreadable"))?
             .is_some_and(|branch| branch == target_branch);
         let reference = format!("refs/heads/{target_branch}");
-        let args: &[&str] = if attached_target {
-            &["update-ref", &reference, sha]
-        } else {
-            &["update-ref", "--no-deref", "HEAD", sha]
-        };
-        let (_, code) = source_local_run(dir, args)
+        // Compare-and-swap against the value read above: if another
+        // writer advanced HEAD/branch between the read and this update
+        // (an external operator git command, or any path outside the
+        // refresh lock), git refuses the update and this resolver fails
+        // closed instead of regressing HEAD to a stale resolved commit.
+        let args =
+            source_align_head_update_args(attached_target, &reference, sha, current.as_deref());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (_, code) = source_local_run(dir, &arg_refs)
             .map_err(|_| fail("source mirror HEAD could not be advanced"))?;
         if code != Some(0) {
             return Err(fail("source mirror HEAD could not be advanced"));
@@ -1583,7 +1692,7 @@ pub fn resolve_coding_base(
         return Err(unavailable("repository source is not a git repository"));
     }
     let lock = source_refresh_lock(dir);
-    let Some(_guard) = acquire_refresh_lock(&lock) else {
+    let Some(_guard) = acquire_refresh_lock(dir, &lock)? else {
         return Err(unavailable("source refresh lock wait timed out"));
     };
     let remote = source_origin_configured(dir)?;
@@ -1652,7 +1761,7 @@ impl<'a> SourceRefresh<'a> {
             return;
         }
         let lock = source_refresh_lock(&self.source.path);
-        let Some(_guard) = acquire_refresh_lock(&lock) else {
+        let Ok(Some(_guard)) = acquire_refresh_lock(&self.source.path, &lock) else {
             return;
         };
         // Re-check under the lock: a concurrent preparation may already
@@ -2609,6 +2718,100 @@ mod tests {
             source_branch_candidates(&root, false),
             Err(PreparationError::MissingBase { .. })
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_align_head_update_args_carry_the_expected_old_value() {
+        let attached = source_align_head_update_args(true, "refs/heads/main", "aa", Some("bb"));
+        assert_eq!(attached, ["update-ref", "refs/heads/main", "aa", "bb"]);
+        let detached = source_align_head_update_args(false, "refs/heads/main", "aa", Some("bb"));
+        assert_eq!(detached, ["update-ref", "--no-deref", "HEAD", "aa", "bb"]);
+        let unborn = source_align_head_update_args(true, "refs/heads/main", "aa", None);
+        assert_eq!(unborn, ["update-ref", "refs/heads/main", "aa"]);
+    }
+
+    #[test]
+    fn source_refresh_lock_child_holder() {
+        let Ok(lock_path) = std::env::var("WORKLOOP_TEST_REFRESH_LOCK_PATH") else {
+            return;
+        };
+        let ready = std::env::var("WORKLOOP_TEST_REFRESH_LOCK_READY").unwrap();
+        let release = std::env::var("WORKLOOP_TEST_REFRESH_LOCK_RELEASE").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        std::fs::write(&ready, "ready").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !Path::new(&release).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn cross_process_refresh_lock_contention_fails_closed_within_the_wait() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-refresh-flock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        let lock_path = source_refresh_lock_path(&root);
+        assert_eq!(
+            lock_path,
+            root.join(".git/taisan-source-refresh.lock"),
+            "the cross-process lock lives in the mirror's git dir"
+        );
+        let ready = root.join("ready");
+        let release = root.join("release");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "workspace::tests::source_refresh_lock_child_holder",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("WORKLOOP_TEST_REFRESH_LOCK_PATH", &lock_path)
+            .env("WORKLOOP_TEST_REFRESH_LOCK_READY", &ready)
+            .env("WORKLOOP_TEST_REFRESH_LOCK_RELEASE", &release)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..500 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            ready.exists(),
+            "child holder acquired the cross-process lock"
+        );
+        let contended =
+            acquire_refresh_file_lock(&root, Instant::now() + Duration::from_millis(200)).unwrap();
+        assert!(
+            contended.is_none(),
+            "a second process fails closed within the bounded wait while the child holds the flock"
+        );
+        std::fs::write(&release, "go").unwrap();
+        assert!(child.wait().unwrap().success());
+        let reacquired =
+            acquire_refresh_file_lock(&root, Instant::now() + Duration::from_secs(2)).unwrap();
+        assert!(
+            reacquired.is_some(),
+            "the lock is acquirable once the holding process releases it"
+        );
+        drop(reacquired);
         let _ = std::fs::remove_dir_all(&root);
     }
 
