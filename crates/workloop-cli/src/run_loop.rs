@@ -268,6 +268,10 @@ pub struct TickSchedule {
     /// attention pass must rescan in addition to its rotation window
     /// (#806); restored from the durable report's `retire_pending`.
     attention_retire_pending: Vec<WorkId>,
+    /// Rotation offset for the bound retirement groups when more groups
+    /// compete than the per-pass budget can address, restored from the
+    /// durable report's `retire_group_offset` (#806).
+    attention_retire_group_offset: usize,
 }
 
 impl TickSchedule {
@@ -341,6 +345,7 @@ impl TickSchedule {
                         .map(|work| WorkId(work.clone()))
                         .collect(),
                 );
+                schedule.attention_retire_group_offset = attention.retire_group_offset.unwrap_or(0);
                 if let Some(cursor) = attention.next_cursor {
                     // The durable cursor preserves a full-window
                     // rotation whose `deferred` remainder is empty.
@@ -468,6 +473,11 @@ pub struct PhaseReport {
     /// leaves `deferred` empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<usize>,
+    /// Bound retirement group-rotation offset when more active bound
+    /// groups compete than the per-pass budget can address (#806);
+    /// restored into the schedule so every scope gets a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_group_offset: Option<usize>,
     /// A bounded rotation prefix (at most
     /// `ATTENTION_REPORT_PENDING_BOUND`, the same per-tick report limit
     /// as `deferred`) of bound Work scopes whose superseded-version
@@ -491,6 +501,7 @@ impl PhaseReport {
             processed: 0,
             deferred: Vec::new(),
             next_cursor: None,
+            retire_group_offset: None,
             retire_pending: Vec::new(),
             held: Vec::new(),
             reason: None,
@@ -1104,62 +1115,93 @@ fn bounded_retire_pending(mut pending: Vec<WorkId>) -> Vec<WorkId> {
 /// records appended after the per-Work scan. The caller bounds active
 /// groups by construction — the 32-Work rotation window plus the
 /// bounded 32-scope pending carry plus the unbound pool, at most 65
-/// groups, well under `ATTENTION_RETIRES_PER_TICK` — so the first
-/// round serves every group once per pass; the unbound pool is placed
-/// first so it is never starved behind bound scopes, and active groups
-/// are bounded by the caller's rotation window plus carried prefix.
+/// groups, well under `ATTENTION_RETIRES_PER_TICK` — and every active
+/// group gets a slot each pass; if a tighter budget has more groups
+/// than it can address, the unbound pool is served first and the bound
+/// groups rotate from the durable `retire_group_offset` so every scope
+/// gets a turn on subsequent passes instead of starving.
 fn retirement_batch<'a>(
     superseded: &'a [projection::SupersededAttention],
     budget: usize,
-) -> Vec<&'a projection::SupersededAttention> {
+    group_offset: usize,
+) -> (Vec<&'a projection::SupersededAttention>, usize) {
     if superseded.len() <= budget {
-        return superseded.iter().collect();
+        return (superseded.iter().collect(), 0);
     }
-    let mut bound_groups: Vec<(WorkId, Vec<&'a projection::SupersededAttention>)> = Vec::new();
+    let mut bound_groups: Vec<Vec<&'a projection::SupersededAttention>> = Vec::new();
     let mut group_index: std::collections::HashMap<WorkId, usize> =
         std::collections::HashMap::new();
     let mut unbound: Vec<&'a projection::SupersededAttention> = Vec::new();
     for entry in superseded {
         if entry.bound {
             if let Some(&index) = group_index.get(&entry.scope) {
-                bound_groups[index].1.push(entry);
+                bound_groups[index].push(entry);
             } else {
                 let index = bound_groups.len();
                 group_index.insert(entry.scope.clone(), index);
-                bound_groups.push((entry.scope.clone(), vec![entry]));
+                bound_groups.push(vec![entry]);
             }
         } else {
             unbound.push(entry);
         }
     }
-    let mut groups: Vec<Vec<&projection::SupersededAttention>> =
-        bound_groups.into_iter().map(|(_, group)| group).collect();
-    if !unbound.is_empty() {
-        // The shared unbound pool is served first so dropped-arm
-        // retirement is never starved behind bound scopes; with the
-        // caller's bounded active group set the first round visits
-        // every group once.
-        groups.insert(0, unbound);
-    }
-    let mut out = Vec::with_capacity(budget);
-    let mut index = 0usize;
-    while out.len() < budget {
-        let mut progressed = false;
-        for group in &groups {
-            if let Some(entry) = group.get(index) {
-                out.push(*entry);
-                progressed = true;
-                if out.len() == budget {
-                    break;
+    let bound_count = bound_groups.len();
+    let total_groups = bound_count + usize::from(!unbound.is_empty());
+    if total_groups <= budget {
+        // All active groups fit in a round: round-robin gives every
+        // group (including the shared unbound pool) a fair share and
+        // the offset is not needed.
+        let mut groups = bound_groups;
+        if !unbound.is_empty() {
+            groups.push(unbound);
+        }
+        let mut out = Vec::with_capacity(budget);
+        let mut index = 0usize;
+        while out.len() < budget {
+            let mut progressed = false;
+            for group in &groups {
+                if let Some(entry) = group.get(index) {
+                    out.push(*entry);
+                    progressed = true;
+                    if out.len() == budget {
+                        break;
+                    }
                 }
             }
+            if !progressed {
+                break;
+            }
+            index += 1;
         }
-        if !progressed {
-            break;
-        }
-        index += 1;
+        return (out, 0);
     }
-    out
+    // More active groups than the budget can address: serve the shared
+    // unbound pool first, then rotate bound groups from the durable
+    // offset so every scope gets a turn on subsequent passes instead
+    // of waiting for earlier groups to drain.
+    let mut out = Vec::with_capacity(budget);
+    if !unbound.is_empty() {
+        out.push(unbound[0]);
+    }
+    let remaining_budget = budget.saturating_sub(out.len());
+    let start = if bound_count == 0 {
+        0
+    } else {
+        group_offset % bound_count
+    };
+    let selected_groups = remaining_budget.min(bound_count);
+    for step in 0..selected_groups {
+        let index = (start + step) % bound_count;
+        if let Some(entry) = bound_groups[index].first() {
+            out.push(*entry);
+        }
+    }
+    let next_offset = if bound_count == 0 {
+        0
+    } else {
+        (start + selected_groups) % bound_count
+    };
+    (out, next_offset)
 }
 
 /// The result of one attention phase transaction: the scan plus the
@@ -1173,6 +1215,16 @@ struct AttentionPassResult {
     retired: usize,
     /// Superseded versions the scan found outstanding before retiring.
     superseded_total: usize,
+    /// Next rotation offset for overflowed bound retirement groups.
+    retire_group_offset: usize,
+}
+
+/// The carried retirement state an unscoped attention pass resumes
+/// from (#806): pending bound Work scopes to rescan and the bound-group
+/// rotation offset for budgets tighter than the active group count.
+struct AttentionRetireCarry<'a> {
+    pending: &'a [WorkId],
+    group_offset: usize,
 }
 
 /// One Attention derivation pass plus the reconciler's bounded
@@ -1189,11 +1241,12 @@ fn attention_scan_and_retire(
     scope: Option<&WorkId>,
     now: i64,
     cursor: usize,
-    pending: &[WorkId],
+    carry: AttentionRetireCarry<'_>,
     clock: &mut dyn FnMut() -> i64,
     deadline: Option<i64>,
 ) -> Result<AttentionPassResult, StoreError> {
-    let pending = &pending[..pending.len().min(ATTENTION_REPORT_PENDING_BOUND)];
+    let retire_group_offset = carry.group_offset;
+    let pending = &carry.pending[..carry.pending.len().min(ATTENTION_REPORT_PENDING_BOUND)];
     store.transact(|tx| {
         let scan = projection::attention_bounded(
             tx,
@@ -1215,6 +1268,7 @@ fn attention_scan_and_retire(
                 retire_pending: pending.to_vec(),
                 retired: 0,
                 superseded_total: 0,
+                retire_group_offset,
             });
         };
         if scope.is_some() {
@@ -1232,6 +1286,7 @@ fn attention_scan_and_retire(
                 retire_pending: Vec::new(),
                 retired: 0,
                 superseded_total,
+                retire_group_offset,
             });
         }
         // The pending bound scopes ride on top of the unscoped rotation
@@ -1279,6 +1334,7 @@ fn attention_scan_and_retire(
                         retire_pending: pending.to_vec(),
                         retired: 0,
                         superseded_total: 0,
+                        retire_group_offset,
                     });
                 }
             }
@@ -1323,7 +1379,8 @@ fn attention_scan_and_retire(
         // before the effect's SQL runs, so the ack row's `seq` is that
         // effect's fresh committed sequence.
         let superseded_total = superseded.len();
-        let batch = retirement_batch(&superseded, ATTENTION_RETIRES_PER_TICK);
+        let (batch, next_retire_group_offset) =
+            retirement_batch(&superseded, ATTENTION_RETIRES_PER_TICK, retire_group_offset);
         let retired_count = batch.len();
         let retired: std::collections::BTreeSet<(WorkId, String)> = batch
             .iter()
@@ -1394,6 +1451,7 @@ fn attention_scan_and_retire(
             retire_pending,
             retired: retired_count,
             superseded_total,
+            retire_group_offset: next_retire_group_offset,
         })
     })
 }
@@ -2269,7 +2327,10 @@ pub fn run_pass<H: HostDriver>(
                 scope,
                 now,
                 cursor,
-                &pass.schedule.attention_retire_pending,
+                AttentionRetireCarry {
+                    pending: &pass.schedule.attention_retire_pending,
+                    group_offset: pass.schedule.attention_retire_group_offset,
+                },
                 &mut *clock,
                 attention_deadline,
             );
@@ -2279,6 +2340,7 @@ pub fn run_pass<H: HostDriver>(
                     retire_pending,
                     retired,
                     superseded_total,
+                    retire_group_offset,
                 }) => {
                     // The rotation commits only on a committed scan:
                     // a failed or rolled-back pass leaves the cursor
@@ -2291,6 +2353,7 @@ pub fn run_pass<H: HostDriver>(
                     pass.schedule.attention_cursor = value.next_cursor;
                     if scope.is_none() {
                         pass.schedule.attention_retire_pending = retire_pending.clone();
+                        pass.schedule.attention_retire_group_offset = retire_group_offset;
                     }
                     let mut p = PhaseReport::completed(name);
                     p.processed = value.views.len();
@@ -2310,6 +2373,9 @@ pub fn run_pass<H: HostDriver>(
                             .take(ATTENTION_REPORT_PENDING_BOUND)
                             .map(|w| w.0.clone())
                             .collect();
+                        if retire_group_offset != 0 {
+                            p.retire_group_offset = Some(retire_group_offset);
+                        }
                     }
                     let reason = format!(
                         "works_scanned={}/{} deferred={} retired={}/{}",
@@ -4196,8 +4262,9 @@ mod tests {
             superseded.push(entry("w-2", true, &format!("w2-{i}")));
             superseded.push(entry(&format!("arm-{i}"), false, &format!("arm-{i}")));
         }
-        let batch = retirement_batch(&superseded, 6);
+        let (batch, offset) = retirement_batch(&superseded, 6, 0);
         assert_eq!(batch.len(), 6);
+        assert_eq!(offset, 0);
         let w1 = batch
             .iter()
             .filter(|s| s.bound && s.scope == WorkId("w-1".into()))
@@ -4211,6 +4278,74 @@ mod tests {
             (w1, w2, unbound),
             (2, 2, 2),
             "round-robin gives every active scope and the unbound pool a share: {batch:?}"
+        );
+    }
+
+    /// Shadow review of #806: when more bound scopes compete than a
+    /// tighter budget can address, the unbound pool is served first and
+    /// the durable group offset rotates bound scopes so every scope
+    /// gets a turn on subsequent passes without waiting for earlier
+    /// groups to drain completely.
+    #[test]
+    fn retirement_batch_rotates_overflow_groups_without_starvation() {
+        let entry = |scope: &str, bound: bool, id: &str| projection::SupersededAttention {
+            scope: WorkId(scope.into()),
+            attention_id: format!("att:{scope}:{id}"),
+            superseded: projection::AttentionSupersession::WorkTerminal,
+            bound,
+        };
+        let mut superseded = Vec::new();
+        for scope in ["w-1", "w-2", "w-3", "w-4"] {
+            for n in 0..2 {
+                superseded.push(entry(scope, true, &format!("{scope}-{n}")));
+            }
+        }
+        superseded.push(entry("arm-a", false, "arm-a-0"));
+        superseded.push(entry("arm-b", false, "arm-b-0"));
+
+        let (first, offset) = retirement_batch(&superseded, 3, 0);
+        assert_eq!(first.len(), 3);
+        assert!(
+            first.iter().any(|s| !s.bound),
+            "the unbound pool is served first: {first:?}"
+        );
+        let first_scopes: std::collections::BTreeSet<&str> = first
+            .iter()
+            .filter(|s| s.bound)
+            .map(|s| s.scope.0.as_str())
+            .collect();
+        assert_eq!(
+            first_scopes.len(),
+            2,
+            "two bound scopes served first: {first:?}"
+        );
+        assert_ne!(offset, 0, "the group rotation advances for the next pass");
+
+        let retired: std::collections::BTreeSet<String> =
+            first.iter().map(|s| s.attention_id.clone()).collect();
+        let remaining: Vec<projection::SupersededAttention> = superseded
+            .iter()
+            .filter(|s| !retired.contains(&s.attention_id))
+            .cloned()
+            .collect();
+        let (second, _) = retirement_batch(&remaining, 3, offset);
+        let second_scopes: std::collections::BTreeSet<&str> = second
+            .iter()
+            .filter(|s| s.bound)
+            .map(|s| s.scope.0.as_str())
+            .collect();
+        assert_eq!(
+            second_scopes.len(),
+            2,
+            "the rotated offset serves the other two scopes next: {second:?}"
+        );
+        assert!(
+            first_scopes.is_disjoint(&second_scopes),
+            "no scope waits for an earlier group to drain: first={first_scopes:?} second={second_scopes:?}"
+        );
+        assert!(
+            second.iter().any(|s| !s.bound),
+            "the unbound pool still progresses on the next pass: {second:?}"
         );
     }
 
@@ -4235,8 +4370,9 @@ mod tests {
         superseded.push(entry("arm-a", false, "arm-a-0"));
         superseded.push(entry("arm-b", false, "arm-b-0"));
 
-        let batch = retirement_batch(&superseded, 3);
+        let (batch, offset) = retirement_batch(&superseded, 3, 0);
         assert_eq!(batch.len(), 3);
+        assert_eq!(offset, 0);
         let w1 = batch
             .iter()
             .filter(|s| s.bound && s.scope == WorkId("w-1".into()))
@@ -4600,7 +4736,10 @@ mod tests {
             None,
             NOW,
             0,
-            std::slice::from_ref(&pending_work),
+            AttentionRetireCarry {
+                pending: std::slice::from_ref(&pending_work),
+                group_offset: 0,
+            },
             &mut clock,
             Some(NOW + 1),
         )
@@ -4689,7 +4828,18 @@ mod tests {
                 .expect("the concurrent writer commits");
         });
         locked_rx.recv().unwrap();
-        let result = attention_scan_and_retire(&store, None, NOW, 0, &[], &mut || NOW, None);
+        let result = attention_scan_and_retire(
+            &store,
+            None,
+            NOW,
+            0,
+            AttentionRetireCarry {
+                pending: &[],
+                group_offset: 0,
+            },
+            &mut || NOW,
+            None,
+        );
         committing.join().unwrap();
         let AttentionPassResult {
             scan,
