@@ -1090,22 +1090,36 @@ fn retirement_batch<'a>(
     if superseded.len() <= budget {
         return superseded.iter().collect();
     }
-    let mut bound_groups: std::collections::BTreeMap<
-        &WorkId,
-        Vec<&'a projection::SupersededAttention>,
-    > = std::collections::BTreeMap::new();
+    let mut bound_groups: Vec<(WorkId, Vec<&'a projection::SupersededAttention>)> = Vec::new();
+    let mut group_index: std::collections::HashMap<WorkId, usize> =
+        std::collections::HashMap::new();
     let mut unbound: Vec<&'a projection::SupersededAttention> = Vec::new();
     for entry in superseded {
         if entry.bound {
-            bound_groups.entry(&entry.scope).or_default().push(entry);
+            if let Some(&index) = group_index.get(&entry.scope) {
+                bound_groups[index].1.push(entry);
+            } else {
+                let index = bound_groups.len();
+                group_index.insert(entry.scope.clone(), index);
+                bound_groups.push((entry.scope.clone(), vec![entry]));
+            }
         } else {
             unbound.push(entry);
         }
     }
     let mut groups: Vec<Vec<&projection::SupersededAttention>> =
-        bound_groups.into_values().collect();
+        bound_groups.into_iter().map(|(_, group)| group).collect();
     if !unbound.is_empty() {
-        groups.push(unbound);
+        if groups.len() >= budget {
+            // More active bound groups than the budget can touch:
+            // put the shared unbound pool first so dropped-arm
+            // retirement is never starved behind bound scopes. The
+            // unserved bound groups move to the front of the next
+            // pass's carried order, so every scope gets a turn.
+            groups.insert(0, unbound);
+        } else {
+            groups.push(unbound);
+        }
     }
     let mut out = Vec::with_capacity(budget);
     let mut index = 0usize;
@@ -1224,6 +1238,27 @@ fn attention_scan_and_retire(
                 }
             }
         }
+        // Put the carried pending scopes first so the batch's group
+        // rotation starts with the backlog that did not get a turn on
+        // the previous pass (the unserved-first order written below).
+        if scope.is_none() && !pending.is_empty() {
+            let pending_index: std::collections::HashMap<&str, usize> = pending
+                .iter()
+                .enumerate()
+                .map(|(index, work)| (work.0.as_str(), index))
+                .collect();
+            let mut buckets: Vec<Vec<projection::SupersededAttention>> =
+                (0..pending.len()).map(|_| Vec::new()).collect();
+            let mut rest = Vec::new();
+            for entry in std::mem::take(&mut superseded) {
+                if let Some(&index) = pending_index.get(entry.scope.0.as_str()) {
+                    buckets[index].push(entry);
+                } else {
+                    rest.push(entry);
+                }
+            }
+            superseded = buckets.into_iter().flatten().chain(rest).collect();
+        }
         // The attention reconciler (#806): versions the scan proved
         // superseded leave the actionable enumeration on read, and
         // retire durably here through the ordinary ack effect — bounded
@@ -1237,6 +1272,11 @@ fn attention_scan_and_retire(
             .iter()
             .map(|s| (s.scope.clone(), s.attention_id.clone()))
             .collect();
+        let retired_scopes: std::collections::BTreeSet<WorkId> = batch
+            .iter()
+            .filter(|s| s.bound)
+            .map(|s| s.scope.clone())
+            .collect();
         for s in &batch {
             tx.apply(&Effect::InsertAttentionAck {
                 work_id: s.scope.clone(),
@@ -1245,13 +1285,45 @@ fn attention_scan_and_retire(
             })?;
         }
         let retire_pending = if scope.is_none() {
-            let mut next = carried_pending;
-            for s in &superseded {
-                if s.bound && !retired.contains(&(s.scope.clone(), s.attention_id.clone())) {
-                    next.insert(s.scope.clone());
+            // Order next pass's carry: deadline-skipped scopes first,
+            // then bound scopes that got no turn at all this pass
+            // (unserved), then scopes that were partly served and whose
+            // backlog remains. That rotation keeps every active group
+            // making progress when more scopes compete than the batch
+            // budget can touch.
+            let mut next = Vec::new();
+            let mut seen_pending = std::collections::BTreeSet::new();
+            for work in carried_pending.into_iter() {
+                if seen_pending.insert(work.clone()) {
+                    next.push(work);
                 }
             }
-            next.into_iter().collect()
+            let mut unserved = Vec::new();
+            let mut remaining = Vec::new();
+            for s in &superseded {
+                if !s.bound || retired.contains(&(s.scope.clone(), s.attention_id.clone())) {
+                    continue;
+                }
+                if retired_scopes.contains(&s.scope) {
+                    if seen_pending.insert(s.scope.clone()) {
+                        remaining.push(s.scope.clone());
+                    }
+                } else if seen_pending.insert(s.scope.clone()) {
+                    unserved.push(s.scope.clone());
+                }
+            }
+            let mut ordered = Vec::new();
+            // carried pending (previously unserved due deadline/order)
+            for work in next {
+                ordered.push(work);
+            }
+            for work in unserved {
+                ordered.push(work);
+            }
+            for work in remaining {
+                ordered.push(work);
+            }
+            ordered
         } else {
             pending.to_vec()
         };
@@ -4075,6 +4147,75 @@ mod tests {
             (w1, w2, unbound),
             (2, 2, 2),
             "round-robin gives every active scope and the unbound pool a share: {batch:?}"
+        );
+    }
+
+    /// Shadow review of #806: when more active scopes compete than the
+    /// retirement budget can touch, the shared unbound pool still gets
+    /// a slot and unserved bound scopes rotate to the front of the next
+    /// carried order rather than starving behind the first budget of
+    /// groups.
+    #[test]
+    fn retirement_batch_reserves_unbound_and_rotates_overflow_groups() {
+        let entry = |scope: &str, bound: bool, id: &str| projection::SupersededAttention {
+            scope: WorkId(scope.into()),
+            attention_id: format!("att:{scope}:{id}"),
+            superseded: projection::AttentionSupersession::WorkTerminal,
+            bound,
+        };
+        let mut superseded = Vec::new();
+        for scope in ["w-1", "w-2", "w-3", "w-4"] {
+            for n in 0..2 {
+                superseded.push(entry(scope, true, &format!("{scope}-{n}")));
+            }
+        }
+        superseded.push(entry("arm-a", false, "arm-a-0"));
+        superseded.push(entry("arm-b", false, "arm-b-0"));
+
+        let first = retirement_batch(&superseded, 3);
+        assert_eq!(first.len(), 3);
+        assert!(
+            first.iter().any(|s| !s.bound),
+            "the shared unbound pool gets a slot even when bound groups exceed the budget: {first:?}"
+        );
+        let served: std::collections::BTreeSet<&str> = first
+            .iter()
+            .filter(|s| s.bound)
+            .map(|s| s.scope.0.as_str())
+            .collect();
+        let unserved: Vec<&str> = ["w-1", "w-2", "w-3", "w-4"]
+            .into_iter()
+            .filter(|scope| !served.contains(scope))
+            .collect();
+        assert_eq!(unserved.len(), 2, "two bound scopes wait for the next pass");
+
+        // The driver orders unserved scopes first for the next pass's
+        // carried backlog; that rotation serves the previously starved
+        // scopes on the next batch.
+        let mut reordered: Vec<projection::SupersededAttention> = superseded.clone();
+        reordered.sort_by_key(|s| {
+            if s.bound {
+                unserved
+                    .iter()
+                    .position(|scope| *scope == s.scope.0.as_str())
+                    .unwrap_or(2)
+            } else {
+                3
+            }
+        });
+        let second = retirement_batch(&reordered, 3);
+        let second_served: std::collections::BTreeSet<&str> = second
+            .iter()
+            .filter(|s| s.bound)
+            .map(|s| s.scope.0.as_str())
+            .collect();
+        assert!(
+            unserved.iter().all(|scope| second_served.contains(scope)),
+            "the carried unserved scopes move to the front and are served next: {second:?}"
+        );
+        assert!(
+            second.iter().any(|s| !s.bound),
+            "the unbound pool still progresses on the rotated pass: {second:?}"
         );
     }
 

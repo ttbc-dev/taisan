@@ -1558,16 +1558,16 @@ pub struct AttentionScan {
     /// not yet durably retired — the attention reconciler's work list.
     /// An already-acked version never appears here.
     pub superseded: Vec<SupersededAttention>,
-    /// Works the pass serviced / Works in the store — equal unless
-    /// the bound cut the window.
+    /// Works the rotation window serviced / Works in the store —
+    /// equal unless the bound cut the window. Carried retirement
+    /// rescans in the driver are outside the rotation window and not
+    /// counted here.
     pub works_scanned: usize,
     pub works_total: usize,
     /// Works the per-pass bound or the caller's maintenance window
     /// left unvisited, in service order — the first entry is the Work
-    /// the next window starts at when the rotation advances, so a
-    /// caller persisting a bounded prefix keeps the resume anchor.
-    /// When a retirement backlog holds the window, `next_cursor` is
-    /// the window anchor and this remains the unvisited tail.
+    /// the next window starts at, so a caller persisting a bounded
+    /// prefix keeps the resume anchor.
     pub deferred: Vec<WorkId>,
     /// Where the next unscoped window starts — the caller owns
     /// committing it, so a scan whose reads fail never consumes a
