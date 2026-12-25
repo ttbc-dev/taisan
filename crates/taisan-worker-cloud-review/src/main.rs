@@ -55,7 +55,11 @@ use std::{
 };
 
 use serde_json::json;
-use workloop_core::describe_budget::DESCRIBE_INNER_BUDGET;
+use workloop_core::describe_budget::{
+    DELEGATE_DESCRIBE_ATTEMPTS, DELEGATE_DESCRIBE_MAX_RETRY_DELAY_MILLIS,
+    DELEGATE_DESCRIBE_MIN_ATTEMPT_MILLIS, DELEGATE_DESCRIBE_RETRY_DELAY_MILLIS,
+    DESCRIBE_INNER_BUDGET,
+};
 use workloop_core::worker_v2::{
     TaskBody, WORKER_DECLARATION_V1_FORMAT, WORKER_REPORT_V2_FORMAT, WORKER_REQUEST_V2_FORMAT,
     WorkerRequestV2,
@@ -218,28 +222,113 @@ fn cmd_version(cfg: &Config) -> i32 {
 
 /// Bounded probe of the delegate's own `describe` — its declared role
 /// set is unioned into ours so the endpoint keeps serving non-review
-/// roles through delegation. A failed probe degrades to a review-only
-/// declaration: the launch's binding check then fails closed on other
-/// roles anyway, which is the honest capability claim. The probe draws
-/// its bound from the same shared inner describe deadline that bounds
-/// the cwctl probe, so the two sub-probes can never outrun the
-/// endpoint's outer bound (#862).
-fn probe_delegate_declaration(cfg: &Config, deadline: Instant) -> Option<serde_json::Value> {
+/// roles through delegation. Capability and readiness are separate: no
+/// configured delegate is a genuine review-only capability
+/// (`Ok(None)`), while a configured delegate that cannot answer is
+/// `Err` (`adapter.declaration_unavailable`) — never a fabricated
+/// reduced declaration that looks like a real capability shrink (#870).
+/// A fast transient failure is retried with bounded backoff; a
+/// timeout has consumed the shared inner deadline and is reported
+/// without a retry (#862 outer-bound accounting is unchanged).
+fn probe_delegate_declaration(
+    cfg: &Config,
+    deadline: Instant,
+) -> Result<Option<serde_json::Value>, String> {
     if cfg.delegate.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let out = procutil::run_with_env_deadline(
-        &cfg.delegate,
-        &["describe".to_string()],
-        &[],
-        Some(deadline),
-        64 * 1024,
-    )
-    .ok()?;
-    if !out.success {
-        return None;
+    let mut failures: Vec<String> = Vec::new();
+    let mut delay_ms = DELEGATE_DESCRIBE_RETRY_DELAY_MILLIS;
+    loop {
+        let attempt = failures.len() + 1;
+        let budget = deadline.saturating_duration_since(Instant::now());
+        let failure = match procutil::run_with_env_deadline(
+            &cfg.delegate,
+            &["describe".to_string()],
+            &[],
+            Some(deadline),
+            64 * 1024,
+        ) {
+            Ok(out) if out.timed_out => {
+                format!("delegate describe did not answer within {budget:?}")
+            }
+            Ok(out) if !out.success => {
+                format!("delegate describe exited {}", out.status_text())
+            }
+            Ok(out) => match serde_json::from_str::<serde_json::Value>(out.stdout_text().trim()) {
+                Ok(value) => match validate_delegate_declaration(value) {
+                    Ok(value) => return Ok(Some(value)),
+                    Err(why) => format!("delegate describe declaration invalid: {why}"),
+                },
+                Err(e) => format!("delegate describe output is not JSON: {e}"),
+            },
+            Err(e) => format!("delegate describe spawn failed: {e}"),
+        };
+        failures.push(failure);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let backoff = Duration::from_millis(delay_ms);
+        let retry_fits = remaining > backoff
+            && remaining - backoff >= Duration::from_millis(DELEGATE_DESCRIBE_MIN_ATTEMPT_MILLIS);
+        if attempt >= DELEGATE_DESCRIBE_ATTEMPTS || !retry_fits {
+            return Err(delegate_attempts_exhausted(&failures));
+        }
+        std::thread::sleep(backoff);
+        delay_ms = delay_ms
+            .saturating_mul(2)
+            .min(DELEGATE_DESCRIBE_MAX_RETRY_DELAY_MILLIS);
     }
-    serde_json::from_str(out.stdout_text().trim()).ok()
+}
+
+/// A configured delegate must answer with a JSON object declaring at
+/// least one role (and string arrays for the other merged members). A
+/// syntactically valid but role-less body is a parse/shape failure, not
+/// a silent review-only degrade.
+fn validate_delegate_declaration(value: serde_json::Value) -> Result<serde_json::Value, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "output is not a JSON object".to_string())?;
+    let roles = object
+        .get("roles")
+        .ok_or_else(|| "declaration omitted roles".to_string())?
+        .as_array()
+        .ok_or_else(|| "roles is not an array".to_string())?;
+    if roles.is_empty()
+        || roles
+            .iter()
+            .any(|v| v.as_str().is_none_or(|s| s.is_empty()))
+    {
+        return Err("roles is empty or contains a non-string".to_string());
+    }
+    for member in ["capabilities", "protocol_versions"] {
+        if let Some(arr) = object.get(member) {
+            let arr = arr
+                .as_array()
+                .ok_or_else(|| format!("{member} is not an array"))?;
+            if arr.iter().any(|v| v.as_str().is_none()) {
+                return Err(format!("{member} contains a non-string"));
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// The refusal reason once bounded delegate attempts are spent: a
+/// repeated failure reads as one failure with the attempt count; mixed
+/// failures name each bounded attempt's outcome.
+fn delegate_attempts_exhausted(failures: &[String]) -> String {
+    let attempts = failures.len();
+    let last = failures.last().map(String::as_str).unwrap_or_default();
+    if attempts == 1 {
+        return last.to_string();
+    }
+    if failures.iter().all(|f| f == last) {
+        format!("{last} ({attempts} delegate describe attempts exhausted)")
+    } else {
+        format!(
+            "delegate describe failed {attempts}/{DELEGATE_DESCRIBE_ATTEMPTS} bounded attempts: {}",
+            failures.join("; ")
+        )
+    }
 }
 
 fn build_declaration(cfg: &Config) -> Result<serde_json::Value, String> {
@@ -264,7 +353,9 @@ fn build_declaration_within(cfg: &Config, deadline: Instant) -> Result<serde_jso
         WORKER_REQUEST_V2_FORMAT.into(),
         WORKER_REPORT_V2_FORMAT.into(),
     ];
-    if let Some(delegate) = probe_delegate_declaration(cfg, deadline) {
+    if let Some(delegate) = probe_delegate_declaration(cfg, deadline)
+        .map_err(|e| format!("adapter.declaration_unavailable: {e}"))?
+    {
         let merge = |member: &str, into: &mut Vec<String>| {
             if let Some(arr) = delegate.get(member).and_then(|v| v.as_array()) {
                 for v in arr.iter().filter_map(|v| v.as_str()) {
@@ -790,9 +881,12 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    /// INV-010: describe probes cwctl, unions the delegate's declared
-    /// surface, degrades to review-only when the delegate fails, and
-    /// fails closed when the cwctl probe fails.
+    /// #870: capability and readiness are separate. With no delegate
+    /// configured the review-only capability is genuine; a configured
+    /// delegate that cannot answer is `adapter.declaration_unavailable`
+    /// rather than a silently reduced review-only declaration.
+    /// INV-010: a healthy delegate unions its declared surface, and a
+    /// failed cwctl probe still fails closed.
     #[cfg(unix)]
     #[test]
     fn describe_unions_delegate_and_fails_closed() {
@@ -831,14 +925,173 @@ mod tests {
         assert_eq!(decl["runtime"]["product"], "cwctl-review-pilot");
         assert_eq!(decl["format_version"], WORKER_DECLARATION_V1_FORMAT);
 
-        // A failed delegate probe degrades to the review-only surface.
+        // A configured delegate that fails is declaration-unavailable,
+        // never a review-only success.
         cfg.delegate = vec!["/bin/sh".into(), dead_delegate.to_string_lossy().into()];
+        let why =
+            build_declaration(&cfg).expect_err("a failed configured delegate has no declaration");
+        assert!(why.contains("adapter.declaration_unavailable"), "{why}");
+        assert!(why.contains("delegate describe exited exit 3"), "{why}");
+
+        // No configured delegate is a genuine review-only capability.
+        cfg.delegate.clear();
         let decl = build_declaration(&cfg).unwrap();
         assert_eq!(decl["roles"], json!(["review"]));
 
         // A failed cwctl probe fails closed — no fabricated declaration.
         cfg.cwctl = "definitely-not-cwctl".into();
         assert!(build_declaration(&cfg).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #870: non-zero exit, invalid JSON, and a role-less/malformed
+    /// delegate declaration all yield the explicit
+    /// `adapter.declaration_unavailable` outcome — never a review-only
+    /// success and never a stored degraded binding.
+    #[cfg(unix)]
+    #[test]
+    fn issue_870_delegate_nonzero_parse_and_shape_failures_are_unavailable() {
+        let tmp = env::temp_dir().join(format!("cr-870-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let nonzero = make(
+            "nonzero.sh",
+            "#!/bin/sh\necho 'delegate down' >&2\nexit 3\n",
+        );
+        let not_json = make("not-json.sh", "#!/bin/sh\necho 'not-json'\n");
+        let no_roles = make("no-roles.sh", "#!/bin/sh\necho '{}'\n");
+        let malformed = make("malformed.sh", "#!/bin/sh\necho '{\"roles\":\"coding\"}'\n");
+
+        for (script, want) in [
+            (nonzero, "delegate describe exited exit 3"),
+            (not_json, "delegate describe output is not JSON"),
+            (no_roles, "declaration omitted roles"),
+            (malformed, "roles is not an array"),
+        ] {
+            let mut cfg = test_cfg(&tmp);
+            cfg.cwctl = cwctl.to_string_lossy().into();
+            cfg.delegate = vec!["/bin/sh".into(), script.to_string_lossy().into()];
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let why = build_declaration_within(&cfg, deadline)
+                .expect_err("a broken configured delegate has no declaration");
+            assert!(why.contains("adapter.declaration_unavailable"), "{why}");
+            assert!(why.contains(want), "expected {want:?} in {why}");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #870: a fast transient delegate failure is retried with bounded
+    /// backoff inside the shared inner budget and still declares — the
+    /// retry is a fresh probe, not a cached or reduced surface.
+    #[cfg(unix)]
+    #[test]
+    fn issue_870_transient_delegate_failure_is_retried_with_bounded_backoff() {
+        let tmp = env::temp_dir().join(format!("cr-870-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let flag = tmp.join("flaked");
+        let flaky = make(
+            "flaky-delegate.sh",
+            &format!(
+                "#!/bin/sh\nif [ ! -f '{flag}' ]; then touch '{flag}'; exit 7; fi\necho '{{\"roles\":[\"review\",\"coding\",\"fix\"],\"capabilities\":[\"report_json\",\"workspace_write\"],\"protocol_versions\":[\"taisan.worker.request/2\"]}}'\n",
+                flag = flag.display()
+            ),
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec!["/bin/sh".into(), flaky.to_string_lossy().into()];
+        let started = Instant::now();
+        let decl = build_declaration_within(&cfg, Instant::now() + Duration::from_secs(10))
+            .expect("a transient delegate failure is retried to a declaration");
+        assert!(flag.exists(), "the first probe failed as scripted");
+        assert!(
+            started.elapsed()
+                >= Duration::from_millis(
+                    workloop_core::describe_budget::DELEGATE_DESCRIBE_RETRY_DELAY_MILLIS
+                ),
+            "the bounded backoff elapsed before the retry: {:?}",
+            started.elapsed()
+        );
+        let roles = decl["roles"].as_array().unwrap();
+        for role in ["review", "coding", "fix"] {
+            assert!(
+                roles.iter().any(|v| v == role),
+                "missing role {role}: {roles:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #870: a genuine delegate capability change is reflected verbatim
+    /// on the next fresh `describe`, and the unchanged negotiation still
+    /// refuses a request whose role the changed declaration lacks — no
+    /// gate bypass and no silent flattening.
+    #[cfg(unix)]
+    #[test]
+    fn issue_870_genuine_capability_change_is_reflected_and_still_refused() {
+        let tmp = env::temp_dir().join(format!("cr-870-change-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let decl_file = tmp.join("delegate-decl.json");
+        let healthy = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
+        fs::write(&decl_file, healthy).unwrap();
+        let delegate = make(
+            "delegate.sh",
+            &format!("#!/bin/sh\ncat '{}'\n", decl_file.display()),
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec!["/bin/sh".into(), delegate.to_string_lossy().into()];
+
+        let request = WorkerRequestV2::parse(&request_json("coding", coding_task())).unwrap();
+        let declared = build_declaration(&cfg).unwrap();
+        let parsed = workloop_core::worker_v2::WorkerDeclarationV1::parse(
+            &serde_json::to_vec(&declared).unwrap(),
+        )
+        .unwrap();
+        assert!(parsed.negotiate_v2(&request).is_ok());
+
+        // A genuine capability change: the delegate now declares only
+        // review. Each describe is fresh, and validation refuses the
+        // coding request instead of bypassing the gate.
+        fs::write(&decl_file, r#"{"roles":["review"]}"#).unwrap();
+        let changed = build_declaration(&cfg).unwrap();
+        assert_eq!(changed["roles"], json!(["review"]));
+        let parsed = workloop_core::worker_v2::WorkerDeclarationV1::parse(
+            &serde_json::to_vec(&changed).unwrap(),
+        )
+        .unwrap();
+        let refusal = parsed
+            .negotiate_v2(&request)
+            .expect_err("a genuinely missing role must still refuse");
+        assert!(
+            refusal.to_string().contains("adapter.role_mismatch"),
+            "{refusal}"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -926,10 +1179,11 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    /// #862: a describe process that overruns the inner sub-probe
+    /// #862/#870: a describe process that overruns the inner sub-probe
     /// budget but finishes inside the outer bound reports the specific
-    /// sub-probe failure (cwctl) or a degraded review-only success
-    /// (delegate) — never an opaque whole-describe timeout.
+    /// sub-probe failure (cwctl or delegate) — never an opaque
+    /// whole-describe timeout and never a silently degraded review-only
+    /// declaration.
     #[cfg(unix)]
     #[test]
     fn describe_subprobe_timeout_is_specific_not_opaque() {
@@ -968,17 +1222,22 @@ mod tests {
             started.elapsed()
         );
 
-        // The delegate overruns the remaining inner budget → a degraded
-        // review-only declaration still succeeds, never an opaque kill.
+        // The delegate overruns the remaining inner budget → the
+        // explicit declaration-unavailable outcome, never a fabricated
+        // review-only declaration and never an opaque kill.
         cfg.cwctl = cwctl.to_string_lossy().into();
         cfg.delegate = vec!["/bin/sh".into(), slow.to_string_lossy().into()];
         let started = Instant::now();
-        let decl = build_declaration_within(&cfg, Instant::now() + budget)
-            .expect("a delegate timeout degrades to review-only");
-        assert_eq!(decl["roles"], json!(["review"]));
+        let why = build_declaration_within(&cfg, Instant::now() + budget)
+            .expect_err("a timed-out delegate sub-probe has no declaration");
+        assert!(why.contains("adapter.declaration_unavailable"), "{why}");
+        assert!(
+            why.contains("delegate describe did not answer within"),
+            "{why}"
+        );
         assert!(
             started.elapsed() < DESCRIBE_INNER_BUDGET,
-            "the degraded declaration answered inside the inner budget: {:?}",
+            "the delegate timeout was reported inside the inner budget: {:?}",
             started.elapsed()
         );
         let _ = fs::remove_dir_all(&tmp);
@@ -1058,9 +1317,14 @@ mod tests {
             p
         };
         let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let declaration = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
+        let fast_delegate = make(
+            "fast-delegate.sh",
+            &format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", declaration),
+        );
         let slow_delegate = make(
             "slow-delegate.sh",
-            "#!/bin/sh\nsleep 5.2\necho '{\"roles\":[\"review\",\"coding\"],\"capabilities\":[\"report_json\"],\"protocol_versions\":[\"taisan.worker.request/2\"]}'\n",
+            &format!("#!/bin/sh\nsleep 5.2\nprintf '%s\\n' '{}'\n", declaration),
         );
         let mut cfg = test_cfg(&tmp);
         cfg.cwctl = cwctl.to_string_lossy().into();
@@ -1077,8 +1341,24 @@ mod tests {
             "the declaration must land inside the endpoint outer bound: {elapsed:?}"
         );
         let roles = decl["roles"].as_array().unwrap();
-        assert!(roles.iter().any(|v| v == "coding"), "{roles:?}");
+        for role in ["review", "coding", "fix"] {
+            assert!(
+                roles.iter().any(|v| v == role),
+                "missing role {role}: {roles:?}"
+            );
+        }
         assert_eq!(decl["runtime"]["version"], "cwctl 1.2.3");
+
+        // #870: the delayed delegate yields the same declaration — the
+        // same capability surface and therefore the same binding digest
+        // — as the fast one, so a launch-time re-probe records no
+        // role/digest mismatch.
+        cfg.delegate = vec!["/bin/sh".into(), fast_delegate.to_string_lossy().into()];
+        let baseline = build_declaration(&cfg).expect("a fast delegate declares");
+        assert_eq!(
+            decl, baseline,
+            "a delayed delegate must not shrink capability"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }
