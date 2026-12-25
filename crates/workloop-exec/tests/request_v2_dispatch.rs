@@ -21761,6 +21761,134 @@ fn bind_time_invalid_conforms_evidence_invalidates_the_report() {
     );
 }
 
+/// Shadow review round 4 (#871): a bound-marker verification row is a
+/// placeholder, never run evidence — the InvariantCheck request never
+/// stages its body as `verification_evidence`.
+#[test]
+fn bound_marker_verification_rows_are_not_staged_as_evidence() {
+    let dir = tmp_root("ic-871-marker-stage-items");
+    let items_path = dir.join("items.json");
+    let rig = started_rig_with_items_file("ic-871-marker-stage", &items_path, false);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-marker".into(),
+                    artifact_id: rig.artifact_id.clone(),
+                    requirement: "verification_argv[2]".into(),
+                    argv: vec!["cargo".into(), "doc".into()],
+                    produced: rig.produced.clone(),
+                    environment_digest: deadline_bound_marker(),
+                    result: VerificationOutcome::Inconclusive,
+                    output: "deadline bound marker".into(),
+                    recorded_seq: seq,
+                },
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let wire = preview_wire_request(&rig, &rid);
+    let TaskBody::InvariantCheck {
+        verification_evidence,
+        ..
+    } = &wire.task
+    else {
+        unreachable!("invariant check request")
+    };
+    assert!(
+        verification_evidence
+            .iter()
+            .all(|e| e.evidence_id != "vr-marker"),
+        "a bound-marker row is never staged as check evidence: {verification_evidence:?}"
+    );
+    assert_eq!(
+        verification_evidence
+            .iter()
+            .filter(|e| e.evidence_id == "vr-b" || e.evidence_id == "vr-a")
+            .count(),
+        2,
+        "the real recorded rows still stage: {verification_evidence:?}"
+    );
+}
+
+/// Shadow review round 4 (#871): a `verification_evidence:` reference
+/// whose backing `VerificationResult` row became a bound marker before
+/// collection is unsubstantiated — it never substantiates a violation
+/// or conforms claim, and the lane rechecks.
+#[test]
+fn a_bound_marker_verification_evidence_ref_does_not_substantiate_a_violation() {
+    let dir = tmp_root("ic-871-marker-ref-items");
+    let items_path = dir.join("items.json");
+    let rig = started_rig_with_items_file("ic-871-marker-ref", &items_path, false);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let wire = preview_wire_request(&rig, &rid);
+    let TaskBody::InvariantCheck {
+        verification_evidence,
+        ..
+    } = &wire.task
+    else {
+        unreachable!("invariant check request")
+    };
+    let entry = verification_evidence
+        .iter()
+        .find(|e| e.evidence_id == "vr-b")
+        .expect("bound verification evidence");
+    let digest = entry.digest.clone();
+    std::fs::write(
+        &items_path,
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#
+        ),
+    )
+    .unwrap();
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    // The request was built while vr-b was a real run; the backing row
+    // becomes a deadline bound marker before report collection.
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-b".into(),
+                    artifact_id: rig.artifact_id.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: vec!["cargo".into(), "test".into()],
+                    produced: rig.produced.clone(),
+                    environment_digest: deadline_bound_marker(),
+                    result: VerificationOutcome::Pass,
+                    output: "test result: ok. 4 passed".into(),
+                    recorded_seq: seq,
+                },
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    drive_to_done(&rig.sup, &rig.store, &rid);
+    assert_unsubstantiated_recheck(&rig);
+}
+
 /// Shadow review round 3 (#871): the pre-publication lane gate must
 /// re-adjudicate a retained report's evidence references against
 /// current durable evidence instead of trusting the stored claim id

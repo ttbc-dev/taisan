@@ -15,7 +15,7 @@
 //! | --- | --- | --- |
 //! | `artifact:<artifact_id>` | no manifest re-read | the cited `id`/`digest` equal the request artifact's `artifact_id`/`manifest_digest`, and the owning acknowledged handoff or adopted-head row binds the exact work, produced revision, and manifest digest |
 //! | `verification_result:<id>` | `canonical_json(VerificationResult)` as recorded for the artifact | recomputed `sha256("verification-result-v1", bytes)` |
-//! | `verification_evidence:<evidence_id>` | `VerificationEvidenceBody::canonical_bytes()` | `VerificationEvidenceBody::wire_digest()` (`verification-evidence-v1`) |
+//! | `verification_evidence:<evidence_id>` | `VerificationEvidenceBody::canonical_bytes()` | `VerificationEvidenceBody::wire_digest()` (`verification-evidence-v1`) backed by a non-bound-marker `VerificationResult` row |
 //! | `invariant_set:<id>@<revision>` | `InvariantSetBody::canonical_bytes()` | `InvariantSetBody::wire_digest()` (`invariant-set-v1`) |
 //!
 //! The artifact manifest is coordinator-derived and already digest-
@@ -237,6 +237,29 @@ impl<'a, S: Store + ?Sized> InvariantEvidenceResolver<'a, S> {
             return false;
         };
         if entry.digest != digest {
+            return false;
+        }
+        // The body must still be backed by the artifact's recorded
+        // verification result row; a bound-marker placeholder (deadline,
+        // deferred, conflict, operational) is never authority (#871).
+        if self.results.is_none() {
+            let loaded = self
+                .store
+                .transact(|tx| tx.verification_results(&self.artifact.artifact_id));
+            self.results = Some(loaded);
+        }
+        let row_standing = match self.results.as_ref() {
+            Some(Ok(rows)) => rows
+                .iter()
+                .find(|row| row.id == evidence_id)
+                .is_some_and(|row| {
+                    row.artifact_id == self.artifact.artifact_id
+                        && row.produced == self.artifact.produced
+                        && !is_bound_marker(&row.environment_digest)
+                }),
+            _ => false,
+        };
+        if !row_standing {
             return false;
         }
         let path = format!("bodies/verification-evidence/{}", entry.digest);
