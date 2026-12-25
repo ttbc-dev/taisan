@@ -285,7 +285,11 @@ session handle.
   stands on in `refs`: a violation claim carrying no `refs`
   adjudicates `inconclusive` at the supervisor (v0.3 §6.1, #793) — it
   still classifies the report `negative`, but it can never pause the
-  lane as a violation or be discharged as one.
+  lane as a violation or be discharged as one. Non-empty `refs` are
+  validated per evidence type against the request-bound durable
+  evidence — canonical bytes, digest, and reviewed revision (#871,
+  v0.3 §6.1) — so a fabricated digest, missing record, wrong
+  revision, or faulted body is unsubstantiated rather than authority.
 - **Claims are mechanical.** `claimed_head` is `git rev-parse HEAD`
   read by the shim, `claimed_checks` are the declared
   `verification_argv` commands **run by the shim itself** (argv, exit

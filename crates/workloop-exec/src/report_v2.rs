@@ -31,10 +31,7 @@ use workloop_core::observation::{
     ObservationFact, ReportCollectionGate, WorkerReportEvidence, report_collection_gate,
 };
 use workloop_core::store::{BodyCatalog, Store, StoreError};
-use workloop_core::worker_v2::{
-    ReportClassification, ReportItemVerdict, WorkerReportV2, WorkerRequestV2,
-    parse_invariant_members,
-};
+use workloop_core::worker_v2::{ReportClassification, WorkerRequestV2};
 use workloop_store::retention::CategoryLimits;
 
 use crate::bodies::{BodyStore, CAS_CATEGORY};
@@ -320,13 +317,20 @@ pub fn collect(
                     // approved set only for judgment statuses — a set fault
                     // records `report.unverifiable`, never an abort that
                     // wedges the pass behind one invocation's CAS state.
-                    let classified = crate::assessment_v2::classify_collected_report(
+                    let mut classified = crate::assessment_v2::classify_collected_report(
                         store,
                         bodies,
                         &wire,
                         &invocation.id.0,
                         &bytes,
                     )?;
+                    let (violated_ids, inconclusive_ids) =
+                        crate::assessment_v2::adjudicate_collected_report(
+                            store,
+                            bodies,
+                            &wire,
+                            &mut classified,
+                        )?;
                     let evidence =
                         retain_evidence(bodies, catalog, &retained, truncated, now_unix_seconds)?;
                     // The envelope's own reason code rides the fact: the
@@ -341,14 +345,6 @@ pub fn collect(
                     // adopts them — a report judged
                     // `unavailable`/`failure`/`invalid` never
                     // contributed a durable claim set (#772 review).
-                    let (violated_ids, inconclusive_ids) =
-                        match (&classified.classification, &classified.report) {
-                            (
-                                ReportClassification::Negative | ReportClassification::Unproven,
-                                Some(report),
-                            ) => (violated_ids_of(report), inconclusive_ids_of(report)),
-                            _ => (vec![], vec![]),
-                        };
                     (
                         classified.classification,
                         Some(evidence),
@@ -442,49 +438,6 @@ pub fn collect(
         violated_ids,
         inconclusive_ids,
     }))
-}
-
-/// The approved-set ids a parsed report claimed `violates` (#772) —
-/// parsed under the same closed member grammar the classifier applies,
-/// so the durable fact enumerates exactly the items a negative
-/// judgment claims. Malformed member sets enumerate nothing. The ids
-/// are claims, not adjudicated verdicts: a `violates` claim citing no
-/// `refs` also lands in `inconclusive_ids` (#793) — the intersection
-/// marks the unsubstantiated claims, and only
-/// `violated_ids − inconclusive_ids` is a violation the lane can
-/// pause or discharge on.
-pub(crate) fn violated_ids_of(report: &WorkerReportV2) -> Vec<String> {
-    parse_invariant_members(&report.invariant_items)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|i| i.verdict == ReportItemVerdict::Violates)
-                .map(|i| i.id.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The approved-set ids a parsed report settles as unproven evidence
-/// (#772, #793): every `inconclusive` member — the sibling "could not
-/// prove" items a discharged violation leaves standing — plus every
-/// `violates` member citing no `refs`, an unsubstantiated violation
-/// claim the lane adjudicates inconclusive rather than pausing on.
-/// The pending-publish gate settles these `unproven` rather than
-/// publishing on the discharge alone.
-pub(crate) fn inconclusive_ids_of(report: &WorkerReportV2) -> Vec<String> {
-    parse_invariant_members(&report.invariant_items)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|i| {
-                    i.verdict == ReportItemVerdict::Inconclusive
-                        || (i.verdict == ReportItemVerdict::Violates && i.refs.is_empty())
-                })
-                .map(|i| i.id.clone())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

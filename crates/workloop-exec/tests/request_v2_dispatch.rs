@@ -7699,7 +7699,7 @@ fn invariant_item_verdicts_map_to_assessment_verdicts() {
     let rig = assess_rig_cfg(
         "ic-verdicts",
         ic_argv(
-            r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+            r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
         ),
         true,
         &stamped_cfg(&["no-todo".into(), "tests-pass".into()]),
@@ -7789,16 +7789,18 @@ fn a_mechanically_proven_item_is_positive_without_a_member_claim() {
 }
 
 /// A semantic claim's supporting `refs` resolve and retain verbatim
-/// on the bound assessment item (#660 M13): the mechanical evidence
-/// path adds `verification:*` refs for proven items and never relaxes
-/// or displaces the references a semantic claim carries.
+/// on the bound assessment item (#660 M13, #871): the mechanical
+/// evidence path adds proven evidence refs and never relaxes or
+/// displaces the references a semantic claim carries. The cited
+/// artifact evidence resolves to the request's acknowledged handoff.
 #[test]
 fn a_semantic_claims_supporting_refs_bind_verbatim() {
+    let valid = r#"{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}"#;
     let rig = assess_rig(
         "ic-refs",
-        ic_argv(
-            r#"[{"id":"no-todo","verdict":"conforms","refs":[{"id":"log:stdout","digest":"d1"},{"id":"artifact:manifest","digest":"d2"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
-        ),
+        ic_argv(&format!(
+            r#"[{{"id":"no-todo","verdict":"conforms","refs":[{valid}]}},{{"id":"tests-pass","verdict":"inconclusive"}}]"#
+        )),
         true,
     );
     run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
@@ -7822,9 +7824,13 @@ fn a_semantic_claims_supporting_refs_bind_verbatim() {
             .iter()
             .map(|r| (r.id.as_str(), r.digest.as_str()))
             .collect::<Vec<_>>(),
-        [("log:stdout", "d1"), ("artifact:manifest", "d2")],
+        [(
+            "artifact:inv-prev/artifact.json",
+            "abababababababababababababababababababababababababababababababab"
+        )],
         "claim refs bind verbatim"
     );
+    assert_eq!(item.verdict, AssessmentVerdict::Positive);
 }
 
 /// A declared binding with no bound `pass` — a `fail` record, or no
@@ -12262,7 +12268,7 @@ fn an_inconclusive_report_carrying_a_violation_is_contradictory() {
                 "--report-mode",
                 "inconclusive",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
             ],
         ),
         true,
@@ -12417,7 +12423,7 @@ fn a_pending_inconclusive_check_carrying_a_violation_pauses_invariant_violation(
                 "--report-mode",
                 "inconclusive",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#,
             ],
         ),
         false,
@@ -12667,7 +12673,7 @@ fn a_partially_substantiated_violation_still_pauses() {
                 "--report-mode",
                 "violated",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]}]"#,
+                r#"[{"id":"no-todo","verdict":"violates"},{"id":"tests-pass","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]}]"#,
             ],
         ),
         false,
@@ -12711,7 +12717,7 @@ fn an_override_with_only_refs_empty_residuals_redrives_the_check() {
     cfg.allowed_effects.host_write = true;
     let rig = violating_rig(
         "ic-override-noref",
-        r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates"}]"#,
+        r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"violates"}]"#,
         false,
         &cfg,
     );
@@ -13114,7 +13120,7 @@ fn a_pending_success_report_with_a_violation_never_publishes() {
                 "--report-mode",
                 "success",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"conforms"}]"#,
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"conforms"}]"#,
             ],
         ),
         false,
@@ -19140,10 +19146,10 @@ fn a_marker_bound_fail_binds_no_negative_item() {
 // the termination disposition.
 // ------------------------------------------------------------------
 
-const IC_ONE_VIOLATION: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"conforms"}]"#;
-const IC_TWO_VIOLATIONS: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates","refs":[{"id":"ev-2","digest":"cd34"}]}]"#;
-const IC_VIOLATION_AND_INCONCLUSIVE: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#;
-const IC_VIOLATION_AND_UNSUBSTANTIATED: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates"}]"#;
+const IC_ONE_VIOLATION: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"conforms"}]"#;
+const IC_TWO_VIOLATIONS: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]}]"#;
+const IC_VIOLATION_AND_INCONCLUSIVE: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"inconclusive"}]"#;
+const IC_VIOLATION_AND_UNSUBSTANTIATED: &str = r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"violates"}]"#;
 
 /// The `success` report carrying `items` — member verification makes
 /// a `violates` member the confirmed `negative` class (#660).
@@ -19664,7 +19670,7 @@ fn an_override_answer_refuses_ineligible_and_malformed_shapes() {
                 "--report-mode",
                 "success",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]},{"id":"tests-pass","verdict":"violates","refs":[{"id":"ev-2","digest":"cd34"}]},{"id":"lint-clean","verdict":"conforms"}]"#,
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"lint-clean","verdict":"conforms"}]"#,
             ],
         ),
         false,
@@ -19853,7 +19859,7 @@ fn a_proof_bound_invariant_refuses_the_override() {
                 "--report-mode",
                 "success",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]}]"#,
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]}]"#,
             ],
         ),
         false,
@@ -20572,7 +20578,7 @@ fn a_standing_mechanical_negative_keeps_the_discharged_lane_paused() {
                 "--report-mode",
                 "success",
                 "--invariant-items",
-                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"ev-1","digest":"ab12"}]}]"#,
+                r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]}]"#,
             ],
         ),
         false,
@@ -21066,5 +21072,425 @@ fn an_unenumerable_violation_pause_resume_rechecks_the_check() {
         e.next_role,
         Some(InvocationRole::InvariantCheck),
         "unenumerable evidence re-judges the lane, never a Fix that refuses evidence_missing: {e:?}"
+    );
+}
+
+// ------------------------------------------------------------------
+// #871 — invariant evidence refs are resolved per evidence type:
+// existence, canonical digest, and binding to the reviewed revision.
+// A fabricated, missing, stale, or faulted reference never
+// substantiates a violation and never conforms; a genuinely bound
+// violation still pauses.
+// ------------------------------------------------------------------
+
+/// The single `negative` report fact's `(violated_ids, inconclusive_ids)`.
+fn started_rig_with_items_file(tag: &str, items_path: &Path, with_target: bool) -> AssessRig {
+    assess_rig_cfg(
+        tag,
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "success",
+                "--invariant-items-file",
+                items_path.to_str().unwrap(),
+            ],
+        ),
+        with_target,
+        &config(),
+    )
+}
+
+/// Insert one `VerificationResult` row with the given produced
+/// revision and return the stored row (its `recorded_seq` is part of
+/// the canonical evidence digest).
+fn insert_verification_row(
+    rig: &AssessRig,
+    id: &str,
+    produced: &str,
+    outcome: VerificationOutcome,
+) -> VerificationResult {
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let row = VerificationResult {
+                id: id.into(),
+                artifact_id: rig.artifact_id.clone(),
+                requirement: "verification_argv[0]".into(),
+                argv: vec!["cargo".into(), "test".into()],
+                produced: produced.into(),
+                environment_digest: "env-1".into(),
+                result: outcome,
+                output: "recorded evidence".into(),
+                recorded_seq: seq,
+            };
+            tx.apply(&Effect::InsertVerificationResult {
+                result: row.clone(),
+            })?;
+            Ok::<_, StoreError>(row)
+        })
+        .unwrap()
+}
+
+fn verification_result_ref(row: &VerificationResult) -> String {
+    let digest = sha256_hex(
+        "verification-result-v1",
+        &canonical_json(&serde_json::to_value(row).unwrap()),
+    );
+    format!(
+        r#"{{"id":"verification_result:{}","digest":"{digest}"}}"#,
+        row.id
+    )
+}
+
+/// Dispatch one InvariantCheck request and let the caller write the
+/// claimed members before the launch consumes the request.
+fn run_invariant_check_with_items(
+    rig: &AssessRig,
+    seq: u64,
+    items_path: &Path,
+    prepare: impl FnOnce(&AssessRig, &str) -> String,
+) -> String {
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let rid = format!("{}:inv:{seq}", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let items = prepare(rig, &rid);
+    std::fs::write(items_path, items).unwrap();
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    drive_to_done(&rig.sup, &rig.store, &rid);
+    rid
+}
+
+/// Preview the request body the pending InvariantCheck request will
+/// carry, before the launch consumes it — the evidence digest a
+/// worker cites is the retained request binding.
+fn preview_wire_request(rig: &AssessRig, rid: &str) -> WorkerRequestV2 {
+    let request = rig
+        .store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid)
+        .expect("pending invariant check request");
+    let body = build_request_body(
+        &rig.store,
+        &dispatch_profile(&rig.state_root, Path::new("unused-source")),
+        &request,
+        "inv-preview",
+        NOW,
+    )
+    .expect("invariant check request body preview");
+    WorkerRequestV2::parse(&body.canonical_body).unwrap()
+}
+
+/// Drive the pending lane until it leaves `Waiting`, then assert the
+/// unsubstantiated claim took the bounded recheck — never the
+/// operator-decision `invariant_violation` pause.
+fn assert_unsubstantiated_recheck(rig: &AssessRig) {
+    let (violated_ids, inconclusive_ids) = negative_report_sets(rig);
+    assert_eq!(violated_ids.as_slice(), ["no-todo"]);
+    assert_eq!(
+        inconclusive_ids.as_slice(),
+        ["no-todo"],
+        "an unresolved reference is unsubstantiated"
+    );
+    for _ in 0..12 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Ready,
+        "the unsubstantiated negative re-drives the bounded check"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "unsubstantiated evidence never pauses as a violation: {decisions:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
+    );
+}
+
+/// A fabricated digest — the exact production shape `sha256("abc")`
+/// — is not authority: the claim lands under both `violated_ids` and
+/// `inconclusive_ids`, binds no Negative assessment, and takes the
+/// bounded recheck rather than pausing `invariant_violation`.
+#[test]
+fn a_fabricated_evidence_digest_does_not_substantiate_a_violation() {
+    let fabricated = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let rig = assess_rig(
+        "ic-871-fab",
+        ic_argv(&format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{{"id":"artifact:inv-prev/artifact.json","digest":"{fabricated}"}}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#
+        )),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    assert_unsubstantiated_recheck(&rig);
+}
+
+/// Missing evidence — a cited record the reviewed artifact has no
+/// row for — is unsubstantiated and rechecks, never pauses.
+#[test]
+fn a_missing_evidence_record_does_not_substantiate_a_violation() {
+    let rig = assess_rig(
+        "ic-871-missing",
+        ic_argv(
+            r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"verification_result:vr-missing","digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]},{"id":"tests-pass","verdict":"conforms"}]"#,
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    assert_unsubstantiated_recheck(&rig);
+}
+
+/// Wrong revision — the cited verification row exists on the same
+/// artifact id but was recorded for a different produced commit —
+/// does not bind the reviewed revision and rechecks.
+#[test]
+fn a_wrong_revision_evidence_record_does_not_substantiate_a_violation() {
+    let dir = tmp_root("ic-871-stale-items");
+    let items_path = dir.join("items.json");
+    let rig = started_rig_with_items_file("ic-871-stale", &items_path, false);
+    let stale =
+        insert_verification_row(&rig, "vr-stale", &"1".repeat(40), VerificationOutcome::Fail);
+    let evidence = verification_result_ref(&stale);
+    run_invariant_check_with_items(&rig, 1, &items_path, move |_, _| {
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{evidence}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#
+        )
+    });
+    assert_unsubstantiated_recheck(&rig);
+}
+
+/// A cited `verification_result` resolves its canonical bytes and
+/// recomputed digest on the reviewed artifact revision: the genuine
+/// violation still binds Negative and pauses the lane.
+#[test]
+fn a_bound_verification_result_substantiates_a_genuine_violation() {
+    let dir = tmp_root("ic-871-result-items");
+    let items_path = dir.join("items.json");
+    let rig = started_rig_with_items_file("ic-871-result", &items_path, true);
+    let result =
+        insert_verification_row(&rig, "vr-genuine", &rig.produced, VerificationOutcome::Fail);
+    let evidence = verification_result_ref(&result);
+    run_invariant_check_with_items(&rig, 1, &items_path, move |_, _| {
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{evidence}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#
+        )
+    });
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(_, items)| items
+            .iter()
+            .any(|(id, v)| id == "no-todo" && *v == AssessmentVerdict::Negative)),
+        "the bound verification result substantiates the violation: {facts:?}"
+    );
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the genuine violation still pauses: {decisions:?}"
+    );
+}
+
+/// A cited `verification_evidence` body resolves from the CAS at its
+/// retained path and recomputes to the declared request digest: the
+/// genuine violation still pauses.
+#[test]
+fn a_bound_verification_evidence_body_substantiates_a_genuine_violation() {
+    let dir = tmp_root("ic-871-evidence-items");
+    let items_path = dir.join("items.json");
+    let rig = started_rig_with_items_file("ic-871-evidence", &items_path, false);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    run_invariant_check_with_items(&rig, 1, &items_path, |rig, rid| {
+        let wire = preview_wire_request(rig, rid);
+        let TaskBody::InvariantCheck {
+            verification_evidence,
+            ..
+        } = &wire.task
+        else {
+            unreachable!("invariant check request")
+        };
+        let entry = verification_evidence
+            .iter()
+            .find(|e| e.evidence_id == "vr-b")
+            .expect("bound verification evidence");
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{{"id":"verification_evidence:vr-b","digest":"{}"}}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#,
+            entry.digest
+        )
+    });
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the genuine violation still pauses: {decisions:?}"
+    );
+}
+
+/// An evidence body fault (a retained CAS body whose bytes no longer
+/// verify) degrades its claim to unsubstantiated and rechecks — never
+/// a wedge, never a pause.
+#[test]
+fn a_faulted_evidence_body_does_not_substantiate_a_violation() {
+    let dir = tmp_root("ic-871-fault-items");
+    let items_path = dir.join("items.json");
+    let rig = started_rig_with_items_file("ic-871-fault", &items_path, false);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let wire = preview_wire_request(&rig, &rid);
+    let TaskBody::InvariantCheck {
+        verification_evidence,
+        ..
+    } = &wire.task
+    else {
+        unreachable!("invariant check request")
+    };
+    let entry = verification_evidence
+        .iter()
+        .find(|e| e.evidence_id == "vr-b")
+        .expect("bound verification evidence");
+    let digest = entry.digest.clone();
+    std::fs::write(
+        &items_path,
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#
+        ),
+    )
+    .unwrap();
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    // Simulate a corrupt retained body after the request launched: the
+    // catalogue row still points at bytes that no longer recompute to
+    // the identity.
+    let path = rig
+        .state_root
+        .join(format!("bodies/verification-evidence/{digest}"));
+    std::fs::write(&path, b"corrupt evidence bytes").unwrap();
+    drive_to_done(&rig.sup, &rig.store, &rid);
+    assert_unsubstantiated_recheck(&rig);
+}
+
+/// The approved invariant-set body resolves from its CAS path and
+/// verifies id/revision/wire digest; the genuine violation still
+/// pauses.
+#[test]
+fn a_bound_invariant_set_ref_substantiates_a_genuine_violation() {
+    let set = InvariantSetBody::new(
+        "invariants-1",
+        1,
+        vec![
+            InvariantItem::Id("no-todo".into()),
+            InvariantItem::Id("tests-pass".into()),
+        ],
+    );
+    let rig = assess_rig(
+        "ic-871-set",
+        ic_argv(&format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{{"id":"invariant_set:invariants-1@1","digest":"{}"}}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#,
+            set.wire_digest()
+        )),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Paused
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the genuine violation still pauses: {decisions:?}"
+    );
+}
+
+/// Invalid evidence on a `conforms` claim never certifies a passing
+/// invariant check: the report is unverifiable and no positive
+/// Assessment binds.
+#[test]
+fn invalid_conforming_evidence_never_binds_a_positive_assessment() {
+    let fabricated = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let rig = assess_rig(
+        "ic-871-invalid-conforms",
+        ic_argv(&format!(
+            r#"[{{"id":"no-todo","verdict":"conforms","refs":[{{"id":"artifact:inv-prev/artifact.json","digest":"{fabricated}"}}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#
+        )),
+        true,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+        unreachable!()
+    };
+    let ReportClassification::Invalid { reasons } = classification else {
+        panic!("invalid evidence on conforms must be unverifiable, got {classification:?}")
+    };
+    assert!(
+        reasons.iter().any(|r| r.starts_with("report.unverifiable")),
+        "reason names the unverifiable report: {reasons:?}"
+    );
+    assert!(
+        assessment_facts(&rig.store, &rig.work_id).is_empty(),
+        "an unverifiable conforms report binds no positive assessment"
     );
 }
