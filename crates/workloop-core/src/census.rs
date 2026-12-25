@@ -23,6 +23,7 @@
 //! | `stale_spec_halts` | `not_applicable_v0.1` — no spec-halt record exists in v0.1; reported explicitly, never dropped |
 //! | `source_gate_holds` | `works.source_gate` ∈ {changed, needs_check}; Executions `waiting` with `waiting_reason = human_judgment` |
 //! | `outbox_holds` | `outbox_holds` rows: pending intents the last drain pass recorded a `skipped`/`credential_blocked`/`deferred` verdict for (#516) |
+//! | `attention` | derivable Attention versions the current state supersedes with no `attention_acks` retirement row — the attention reconciler's outstanding set (#806); a persisting item names a reconciler that is not draining |
 //!
 //! Orphaned-finding ownership resolves the durable chain
 //! occurrence → `review_rounds` → `works` → `works.binding`. `proven`
@@ -137,6 +138,11 @@ pub struct AnomalyCensus {
     /// Pending outbox intents the last drain pass did not attempt,
     /// each with the recorded hold verdict (#516).
     pub outbox_holds: DetectorSection<HeldOutboxIntent>,
+    /// Superseded Attention versions still awaiting the attention
+    /// reconciler's durable retirement (#806) — the reconciler's
+    /// outstanding set, covered by the run loop's bounded attention
+    /// pass rather than an operator action.
+    pub attention: DetectorSection<AttentionAnomaly>,
 }
 
 /// One `judgment_waits` finding.
@@ -186,7 +192,8 @@ pub enum JudgmentWaitItem {
     /// A durable record the census could not decode; reported instead
     /// of guessing clean state. `record` names the table-level read
     /// (`executions`, `review_rounds`, `finding_occurrences`,
-    /// `round_judgments`, `attention_acks`, `invocations`).
+    /// `round_judgments`, `attention_acks`, `invocations`,
+    /// `attention_derivation`).
     UnreadableRecord {
         work_id: Option<WorkId>,
         record: String,
@@ -219,8 +226,8 @@ pub struct ReleasedWaitBlock {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused_since_unix_seconds: Option<i64>,
     pub enqueued_seq: EventSequence,
-    /// Attention ids recorded as acknowledged for this Execution's
-    /// wait (structural match — see [`ack_matches`]).
+    /// Wait-condition Attention ids recorded as acknowledged for this
+    /// Execution (structural match — see [`wait_ack_matches`]).
     pub acked_attention_ids: Vec<String>,
     /// Release-path Commands seen for this Work/Execution — accepted
     /// and rejected alike — so the operator sees what was tried.
@@ -300,6 +307,24 @@ pub struct HeldOutboxIntent {
     pub age_events: i64,
     /// `age_events` exceeds the census threshold.
     pub stale: bool,
+}
+
+/// One `attention` item (#806): a derivable Attention version the
+/// current state supersedes that no `attention_acks` row has retired
+/// yet. The item itself is the anomaly class — supersession proved
+/// the decision is no longer owed, so a version that persists across
+/// passes names a reconciler that is not draining.
+#[derive(Debug, Clone, Serialize)]
+pub struct AttentionAnomaly {
+    /// The scope the retirement records under — the Work for bound
+    /// items, the arm id for `att:arm:` items.
+    pub scope: WorkId,
+    pub attention_id: String,
+    /// The proved supersession (`work_terminal` / `arm_superseded` /
+    /// `binding_resolved` / `subject_terminal`).
+    pub superseded: String,
+    /// `true` for a Work-bound version, `false` for an `att:arm:` item.
+    pub bound: bool,
 }
 
 /// One `source_gate_holds` item.
@@ -394,10 +419,25 @@ fn ack_matches(ack: &str, work_id: &WorkId, reason: &str, execution: &Execution)
         && ack_names_current_wait(ack, execution)
 }
 
-/// Any recorded ack naming this Execution under any Attention reason —
-/// the "the wait was seen" signal for the released-wait detector.
-fn any_ack_matches(ack: &str, work_id: &WorkId, execution: &Execution) -> bool {
-    ack.starts_with(&format!("att:{}:", work_id.0)) && ack_names_current_wait(ack, execution)
+/// Whether `ack` acknowledges the Execution's own wait condition —
+/// the only acknowledgements that mean "the wait was seen" for the
+/// released-wait detector. Lifecycle acknowledgements such as the
+/// attention reconciler's automatic `review_arm_dropped` retirement
+/// name a different condition and never clear the wait.
+fn wait_ack_matches(ack: &str, work_id: &WorkId, execution: &Execution) -> bool {
+    let reasons: &[&str] = match execution.state {
+        ExecutionState::Paused => &[
+            "paused_judgment",
+            "conflict_unresolvable",
+            "requeue_pin_moved",
+            "remote_fence",
+        ],
+        ExecutionState::Waiting => &["no_progress", "progress_unknown", "remote_fence"],
+        _ => &[],
+    };
+    reasons
+        .iter()
+        .any(|reason| ack_matches(ack, work_id, reason, execution))
 }
 
 /// Judgment coverage: a `round_judgments` row exists for the round and
@@ -534,10 +574,13 @@ fn live_arm_present(
 /// Run the bounded read-only census inside the caller's transaction.
 /// `installation_host` is this installation's host identity — the
 /// ownership boundary for `proven`/`foreign` classification.
+/// `now_unix_seconds` stamps the Attention derivation the `attention`
+/// detector reads.
 pub fn anomaly_census(
     tx: &dyn ReadView,
     bounds: &CensusBounds,
     installation_host: &HostInstanceId,
+    now_unix_seconds: i64,
 ) -> Result<AnomalyCensus, StoreError> {
     let limit = bounds.item_limit;
     let as_of = tx.last_seq()?;
@@ -876,6 +919,72 @@ pub fn anomaly_census(
             }
         }
     }
+    // --- Detector 8 scan: attention reconciler coverage (#806) ---------
+    // The run loop's attention pass owns the durable retirement of
+    // superseded Attention versions; the census lists its outstanding
+    // set so a reconciler that falls behind is visible instead of the
+    // debris looking like open operator work. The unbounded scan is
+    // deliberate here — the census is the inventory, and the per-pass
+    // bounds belong to the run loop's pass, not to the anomaly count.
+    // The attention derivation reads recovery decisions and the arm
+    // ledger as well as the per-Work families above, so a corrupt
+    // record there surfaces only through this scan. An unreadable
+    // store record must not fail the whole census: it is reported as
+    // an unreadable record leading `judgment_waits`, and the detector
+    // names the scan unavailable instead of presenting an applicable
+    // empty section as a clean bill.
+    let mut attention_note: Option<String> = None;
+    let (attention_items, attention_context) = match crate::projection::attention_bounded(
+        tx,
+        None,
+        now_unix_seconds,
+        usize::MAX,
+        0,
+        &mut || now_unix_seconds,
+        None,
+    ) {
+        Ok(crate::projection::QueryResult::Found { value, .. }) => {
+            let open = value.views.len();
+            let items: Vec<AttentionAnomaly> = value
+                .superseded
+                .iter()
+                .map(|s| AttentionAnomaly {
+                    scope: s.scope.clone(),
+                    attention_id: s.attention_id.clone(),
+                    superseded: s.superseded.as_str().into(),
+                    bound: s.bound,
+                })
+                .collect();
+            (
+                items,
+                serde_json::json!({
+                    "open": open,
+                    "superseded_unretired": value.superseded.len(),
+                }),
+            )
+        }
+        Ok(_) => {
+            let detail = "attention scan did not resolve".to_string();
+            attention_note = Some(format!("attention scan unavailable: {detail}"));
+            unreadable.push(JudgmentWaitItem::UnreadableRecord {
+                work_id: None,
+                record: "attention_derivation".into(),
+                detail,
+            });
+            (Vec::new(), serde_json::json!({ "scan": "unavailable" }))
+        }
+        Err(e) => {
+            let detail = e.to_string();
+            attention_note = Some(format!("attention scan unavailable: {detail}"));
+            unreadable.push(JudgmentWaitItem::UnreadableRecord {
+                work_id: None,
+                record: "attention_derivation".into(),
+                detail,
+            });
+            (Vec::new(), serde_json::json!({ "scan": "unavailable" }))
+        }
+    };
+
     let mut judgment_items = unreadable;
     judgment_items.append(&mut detector_items);
     let judgment_waits = section(
@@ -911,7 +1020,7 @@ pub fn anomaly_census(
         }) {
             let acked: Vec<String> = acks
                 .iter()
-                .filter(|a| any_ack_matches(a, work_id, e))
+                .filter(|a| wait_ack_matches(a, work_id, e))
                 .cloned()
                 .collect();
             if acked.is_empty() {
@@ -1141,6 +1250,20 @@ pub fn anomaly_census(
     });
     let outbox_holds = section(true, None, hold_items, limit, Some(hold_context));
 
+    // --- Detector 8: attention reconciler coverage (#806) -------------
+    // An unavailable scan is not a clean bill: `applicable: false`
+    // with the unavailable note, matching the census contract's
+    // explicit-not-applicable convention, while the read failure
+    // itself leads `judgment_waits` as an unreadable record.
+    let attention_applicable = attention_note.is_none();
+    let attention = section(
+        attention_applicable,
+        attention_note,
+        attention_items,
+        limit,
+        Some(attention_context),
+    );
+
     Ok(AnomalyCensus {
         as_of,
         judgment_waits,
@@ -1150,5 +1273,6 @@ pub fn anomaly_census(
         stale_spec_halts,
         source_gate_holds,
         outbox_holds,
+        attention,
     })
 }

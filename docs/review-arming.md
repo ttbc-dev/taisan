@@ -521,7 +521,13 @@ drop); `producer_live` still unknown past the bound means the
 liveness evidence itself is missing — surfacing it as Attention is
 the honest outcome. Arm-anyway was rejected (violates invariant 1 on
 unknown-but-unproven-dead producers); hold-forever was rejected (the
-observed wedge, #311).
+observed wedge, #311). The drop records are append-only, so the
+Attention surface aggregates them per (bound Execution, drop reason)
+and retires them under the attention lifecycle (#806 —
+docs/lifecycle.md): arm drops recorded before a decided Work's
+terminal transition, a re-armed change, a landed binding, or a dead
+bound subject supersedes the standing record; a fresh drop recorded
+after a terminal outcome surfaces as a new obligation.
 
 **D5 — Reconciler placement and scope → ninth bounded phase
 `review_coverage` of `run_pass` (after `source_refresh`), repository

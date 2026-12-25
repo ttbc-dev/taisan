@@ -150,7 +150,7 @@ fn census(store: &SqliteStore) -> AnomalyCensus {
 
 fn census_with(store: &SqliteStore, bounds: &CensusBounds) -> AnomalyCensus {
     store
-        .transact_deferred(|tx| anomaly_census(tx, bounds, &host()))
+        .transact_deferred(|tx| anomaly_census(tx, bounds, &host(), NOW))
         .unwrap()
 }
 
@@ -717,6 +717,75 @@ fn released_wait_blocked_needs_ack_and_no_accepted_release() {
     assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
     let c = census(&store);
     assert!(c.released_wait_blocked.items.is_empty(), "{c:?}");
+}
+
+/// Shadow review of #806: the reconciler's automatic retirement ack
+/// for a superseded `review_arm_dropped` item is not an operator wait
+/// acknowledgement — the released-wait detector only counts acks for
+/// the Execution's own wait-condition reasons, so an unacknowledged
+/// `paused_judgment` wait still surfaces and a waiting Execution with
+/// only a lifecycle ack is not reported as released-wait blocked.
+#[test]
+fn a_non_wait_attention_ack_does_not_release_a_wait() {
+    // Paused: an auto-retired review_arm_dropped ack must not hide the
+    // unacknowledged paused_judgment wait or report it as released.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "c3-auto-paused");
+    pause_execution(&store, &eid, "repair: needs human");
+    let arm_ack = attention_id_for(
+        &store,
+        &work_id,
+        "review_arm_dropped",
+        "arm_bound:rd-1",
+        &eid,
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id: work_id.clone(),
+                attention_id: arm_ack.clone(),
+                actor_id: "attention-reconciler".into(),
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert!(
+        c.released_wait_blocked.items.is_empty(),
+        "a lifecycle ack must not read as wait acknowledgement: {c:?}"
+    );
+    assert!(
+        c.judgment_waits
+            .items
+            .iter()
+            .any(|i| matches!(i, JudgmentWaitItem::UnackedPausedJudgment { .. })),
+        "the paused_judgment wait remains unacknowledged: {c:?}"
+    );
+
+    // Waiting: a lifecycle ack alone does not mark the wait acknowledged.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "c3-auto-waiting");
+    set_waiting(&store, &eid, WaitingReason::Ci);
+    let arm_ack = attention_id_for(
+        &store,
+        &work_id,
+        "review_arm_dropped",
+        "arm_bound:rd-2",
+        &eid,
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id: work_id.clone(),
+                attention_id: arm_ack.clone(),
+                actor_id: "attention-reconciler".into(),
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert!(
+        c.released_wait_blocked.items.is_empty(),
+        "a waiting Execution's lifecycle ack is not a wait acknowledgement: {c:?}"
+    );
 }
 
 #[test]
@@ -2003,4 +2072,188 @@ fn census_is_read_only() {
         .unwrap();
     assert_eq!(before, after, "census must not allocate sequence");
     assert_eq!(commands_before, commands_after, "census records nothing");
+}
+
+/// #806: the census lists attention as a covered class — a derivable
+/// Attention version the current state supersedes (a decided Work's
+/// recorded arm drop) is the attention reconciler's outstanding set,
+/// reported by item and counted in context, bounded like every other
+/// section.
+#[test]
+fn the_attention_detector_lists_unretired_superseded_versions() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "att-1");
+    // A bound arm drop's durable record on the Work's ledger.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-1".into(),
+                    work_id: work_id.clone(),
+                    execution_id: Some(eid.clone()),
+                    classification: "review_arm_dropped:arm_bound".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "review arm a-1 dropped: arm_bound".into(),
+                    usage_after: serde_json::to_value(WorkUsage::new(&work_id)).unwrap_or_default(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+
+    // Live: the item is open — actionable, not an anomaly.
+    let c = census(&store);
+    assert!(
+        c.attention.items.is_empty() && c.attention.total == 0,
+        "an open item is not a reconciler anomaly: {:?}",
+        c.attention
+    );
+    assert_eq!(
+        c.attention.context.as_ref().and_then(|v| v.get("open")),
+        Some(&serde_json::json!(1)),
+        "the open count is reported: {:?}",
+        c.attention
+    );
+
+    // The outcome is decided — the drop is now the reconciler's
+    // outstanding retirement.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut e = tx.execution(&eid)?.unwrap();
+            e.state = ExecutionState::Succeeded;
+            e.terminal_code = Some("succeeded".into());
+            e.outcome = Some(Outcome {
+                state: ExecutionState::Succeeded,
+                code: Some("succeeded".into()),
+                detail: None,
+                evidence_refs: vec![],
+                recorded_seq: seq,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert_eq!(c.attention.total, 1, "{:?}", c.attention);
+    let item = &c.attention.items[0];
+    assert_eq!(item.scope, work_id);
+    assert_eq!(item.superseded, "work_terminal");
+    assert!(item.bound);
+
+    // The reconciler's ordinary ack effect retires it — the anomaly
+    // drains without any census mutation.
+    let attention_id = item.attention_id.clone();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id,
+                attention_id,
+                actor_id: "attention-reconciler".into(),
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert!(
+        c.attention.items.is_empty() && c.attention.total == 0,
+        "a retired version leaves the outstanding set: {:?}",
+        c.attention
+    );
+}
+
+/// Shadow review of #806: a corrupt Attention-derivation record
+/// (`recovery_decisions` is read only by the attention scan, not the
+/// earlier census WorkScan) must surface as an unreadable record
+/// leading `judgment_waits` — never be swallowed into an applicable
+/// empty detector section that reads as a clean bill.
+#[test]
+fn an_unreadable_attention_derivation_record_is_reported_not_swallowed() {
+    let unique = format!(
+        "taisan-census-attention-corrupt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work_id, eid) = submit(&store, "att-corrupt");
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-corrupt".into(),
+                    work_id: work_id.clone(),
+                    execution_id: Some(eid.clone()),
+                    classification: "review_arm_dropped:arm_bound".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "review arm a-1 dropped: arm_bound".into(),
+                    usage_after: serde_json::to_value(WorkUsage::new(&work_id)).unwrap_or_default(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE recovery_decisions SET usage_after = 'not-json' WHERE work_id = ?1",
+            rusqlite::params![work_id.0],
+        )
+        .unwrap();
+    }
+    let bounds = CensusBounds {
+        item_limit: 1,
+        deferral_age_events: 256,
+    };
+    let c = census_with(&store, &bounds);
+    assert_eq!(
+        c.judgment_waits.items.len(),
+        1,
+        "the unreadable record leads under the item cap: {:?}",
+        c.judgment_waits
+    );
+    assert!(
+        matches!(
+            &c.judgment_waits.items[0],
+            JudgmentWaitItem::UnreadableRecord { record, .. }
+                if record == "attention_derivation"
+        ),
+        "the corrupt Attention derivation read must surface: {:?}",
+        c.judgment_waits
+    );
+    assert!(
+        !c.attention.applicable,
+        "an unavailable scan must not carry the applicable:true clean-bill shape: {:?}",
+        c.attention
+    );
+    assert!(
+        c.attention
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("unavailable")),
+        "an unavailable scan must not read as a clean bill: {:?}",
+        c.attention
+    );
+    assert_eq!(
+        c.attention
+            .context
+            .as_ref()
+            .and_then(|v| v.get("scan"))
+            .and_then(|v| v.as_str()),
+        Some("unavailable"),
+        "the detector context names the unavailable scan: {:?}",
+        c.attention
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
 }

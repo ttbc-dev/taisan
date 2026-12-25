@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandId, CommandRequest,
-    FindingChoice, MAX_EXTEND_BUDGET_RATIONALE_BYTES, MAX_RESUME_NOTE_BYTES, RejectionCode,
-    WorkVersion, canonical_payload, payload_digest,
+    FindingChoice, MAX_ACKNOWLEDGE_REASON_BYTES, MAX_EXTEND_BUDGET_RATIONALE_BYTES,
+    MAX_RESUME_NOTE_BYTES, RejectionCode, WorkVersion, canonical_payload, payload_digest,
 };
 use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
@@ -478,6 +478,24 @@ fn emit_resolution_signal(
             "acknowledge",
             "attention acknowledged",
             &format!("attention {attention_id}"),
+        )?,
+        // Work-scoped bulk acknowledgement resolves the same Work
+        // surface as the single-item form and owes the same head-bound
+        // resolution signal; the work-less scope has no Work to bind
+        // an obligation to, matching the single-item path.
+        CommandBody::AcknowledgeMany {
+            work_id: Some(work_id),
+            reason,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "acknowledge_many",
+            "attention acknowledged",
+            &match reason {
+                Some(reason) => format!("attention class {reason} under work {}", work_id.0),
+                None => format!("attention under work {}", work_id.0),
+            },
         )?,
         _ => None,
     };
@@ -1321,6 +1339,18 @@ fn decide(
             work_id.as_ref(),
             *expected_work_version,
             attention_id,
+            now_unix_seconds,
+        ),
+        CommandBody::AcknowledgeMany {
+            work_id,
+            expected_work_version,
+            reason,
+        } => decide_acknowledge_many(
+            tx,
+            req,
+            work_id.as_ref(),
+            *expected_work_version,
+            reason.as_deref(),
             now_unix_seconds,
         ),
         CommandBody::JudgeFindings {
@@ -4933,9 +4963,136 @@ fn decide_acknowledge(
     ))
 }
 
-/// The work-less half of `acknowledge`: an unbound Attention — today the
-/// `att:arm:` review-arm drop — records its ack against the arm's own
-/// scope, the same row shape the Work path writes.
+/// Bulk acknowledgement by scope and class (#806): retires every
+/// currently derivable, unacknowledged Attention matching `reason`
+/// under the scope in one accepted command — open versions plus
+/// superseded-but-unretired versions, which are candidates too — bounded
+/// by `MAX_BULK_ATTENTION_ACKS`. The derivable-only rule is the
+/// single-item acknowledge's, applied per written row; each retirement
+/// is an ordinary `attention_acks` row, so a re-issue after the bound
+/// drains the remainder. A `reason` class string longer than
+/// `MAX_ACKNOWLEDGE_REASON_BYTES` refuses `invalid_request` naming only
+/// its length — the operator text is never echoed into durable
+/// evidence or a resolution-signal body.
+fn decide_acknowledge_many(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work_id: Option<&WorkId>,
+    expected_version: Option<WorkVersion>,
+    reason: Option<&str>,
+    now_unix_seconds: i64,
+) -> Verdict {
+    if let Some(reason) = reason
+        && reason.len() > MAX_ACKNOWLEDGE_REASON_BYTES
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                work_id.cloned(),
+                vec![format!(
+                    "acknowledgement reason exceeds {MAX_ACKNOWLEDGE_REASON_BYTES} UTF-8 bytes (got {})",
+                    reason.len()
+                )],
+            ),
+            vec![],
+        ));
+    }
+    let (work, work_id, candidates) = match (work_id, expected_version) {
+        (Some(w), Some(v)) => {
+            let work = match check_work(tx, w, v)? {
+                Ok(work) => work,
+                Err(mut d) => {
+                    fix_command_id(tx, &mut d);
+                    return Ok((d, vec![]));
+                }
+            };
+            let acked = tx.attention_acks(w)?;
+            let candidates =
+                crate::projection::derivable_attention_entries(tx, w, now_unix_seconds)?
+                    .into_iter()
+                    .filter(|entry| {
+                        reason.is_none_or(|r| entry.view.reason == r)
+                            && !entry.is_acknowledged(&acked)
+                    })
+                    .map(|entry| (w.clone(), entry.view.attention_id))
+                    .collect();
+            (Some(work.version), Some(w.clone()), candidates)
+        }
+        (None, None) => {
+            let mut candidates = Vec::new();
+            for (scope, view) in crate::projection::derivable_unbound_attention_views(tx)? {
+                if reason.is_none_or(|r| view.reason == r)
+                    && !tx.attention_acks(&scope)?.contains(&view.attention_id)
+                {
+                    candidates.push((scope, view.attention_id));
+                }
+            }
+            (None, None, candidates)
+        }
+        _ => {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::InvalidRequest,
+                    work_id.cloned(),
+                    vec!["work_id and expected_work_version must be given together".into()],
+                ),
+                vec![],
+            ));
+        }
+    };
+    if candidates.is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                work_id.clone(),
+                vec![match reason {
+                    Some(_) => {
+                        "no open derivable Attention versions of the requested class under the scope"
+                            .into()
+                    }
+                    None => "no open derivable Attention versions under the scope".into(),
+                }],
+            ),
+            vec![],
+        ));
+    }
+    let acknowledged = candidates
+        .len()
+        .min(crate::command::MAX_BULK_ATTENTION_ACKS) as u32;
+    let remaining = candidates.len() as u32 - acknowledged;
+    let seq = tx.alloc_seq()?;
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    let effects = candidates
+        .into_iter()
+        .take(acknowledged as usize)
+        .map(|(scope, attention_id)| Effect::InsertAttentionAck {
+            work_id: scope,
+            attention_id,
+            actor_id: req.actor.external_id.clone(),
+        })
+        .collect();
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id,
+            work_version: work,
+            effect: CommandEffect::BulkAttentionAcknowledged {
+                acknowledged,
+                remaining,
+            },
+            committed_at: seq,
+        },
+        effects,
+    ))
+}
+
+/// The work-less half of `acknowledge`: an unbound Attention — the
+/// `att:arm:` review-arm drop or the `dispatch_starved` stall — records
+/// its ack against that item's own scope, the same row shape the Work
+/// path writes.
 fn decide_acknowledge_unbound(
     tx: &mut dyn TxView,
     req: &CommandRequest,
