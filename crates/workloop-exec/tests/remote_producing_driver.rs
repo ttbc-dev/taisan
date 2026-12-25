@@ -272,6 +272,7 @@ fn remote_supervisor(rig: &Rig, driver: Arc<ProtocolDriver>) -> Supervisor<Posix
         remote_verify: None,
     })
     .with_v2_dispatch(V2Dispatch {
+        workspace_root: None,
         bodies: rig.bodies.clone(),
         sources: vec![RepositorySource {
             repository: repo(),

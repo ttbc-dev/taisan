@@ -3020,6 +3020,7 @@ fn build_supervisor(
                 ));
             }
             let dispatch = workloop_exec::request_v2::V2Dispatch {
+                workspace_root: None,
                 bodies: workloop_exec::bodies::BodyStore::new(state_root.to_path_buf()),
                 sources: vec![workloop_exec::workspace::RepositorySource {
                     repository: config.host.repository.clone(),
@@ -3367,6 +3368,7 @@ mod tests {
                 max_repositories_per_tick: 4,
                 max_pulls_per_repository: 16,
             }),
+            maintenance: Default::default(),
             protected_paths: Vec::new(),
         };
         // Phase 1 retains issue snapshot bodies under

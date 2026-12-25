@@ -129,6 +129,12 @@ pub struct V2Dispatch {
     /// resolution and workspace preparation. The Worker never sees
     /// these paths.
     pub sources: Vec<RepositorySource>,
+    /// The managed workspace root holding per-Work `ws-<work>` trees
+    /// and their `.prepare` receipts. The supervisor fills this from
+    /// its own `workspace_root` when installing the dispatch profile;
+    /// `None` (direct unit/integration dispatch) skips receipt-backed
+    /// legacy-base recovery.
+    pub workspace_root: Option<PathBuf>,
     /// The approved invariant set; `None` refuses every
     /// InvariantCheck dispatch as `request.invariant_set_missing`.
     pub invariant_set: Option<InvariantSetConfig>,
@@ -771,14 +777,17 @@ struct Durable {
 /// Order is explicit, never storage-iteration dependent: Executions are
 /// ranked by their durable `ordinal`, and each Execution's requests are
 /// read in committed order (`requests_for_execution`) from newest to
-/// oldest. A legacy v1 Coding Invocation has no v2 body row; it may
-/// stand in front of the Work's first v2 Coding request (no prior v2
-/// body → resolve fresh), but a v2 body older than a newer bodyless
+/// oldest. When a Work's only prior Coding invocations are bodyless
+/// legacy v1 rows, the live `ws-<work>` prepare receipt's base (or the
+/// newest acknowledged handoff base) is reused instead of resolving a
+/// moved target fresh; with no recorded workspace pin the first v2
+/// Coding request resolves fresh. A v2 body older than a newer bodyless
 /// Coding invocation is ambiguous and faults instead of silently
 /// reusing the stale pin or re-resolving the target.
 fn prior_coding_base(
     tx: &dyn workloop_core::store::TxView,
     work_id: &WorkId,
+    workspace_root: Option<&Path>,
 ) -> Result<Option<String>, BuildError> {
     let mut executions = tx.executions_for_work(work_id)?;
     executions.sort_by_key(|execution| execution.ordinal);
@@ -823,12 +832,32 @@ fn prior_coding_base(
             }
         }
     }
+    if bodyless_coding.is_some() {
+        // A legacy v1 Coding invocation has no v2 request body; its
+        // workspace pin can still live in the live `ws-<work>` prepare
+        // receipt (or the newest acknowledged handoff's base). Reuse
+        // that recorded base instead of resolving a moved target fresh
+        // and contradicting the existing workspace pin.
+        if let Some(workspace_root) = workspace_root
+            && let Some(base) = workspace::live_receipt_base(workspace_root, &work_id.0)
+                .map_err(|e| BuildError::Fault(e.to_string()))?
+        {
+            return Ok(Some(base));
+        }
+        if let Some(base) = workloop_core::work::latest_acknowledged_handoff(tx, work_id)?
+            .map(|handoff| handoff.base)
+            .filter(|base| is_hex_sha1(base))
+        {
+            return Ok(Some(base));
+        }
+    }
     Ok(None)
 }
 
 fn gather(
     tx: &mut dyn workloop_core::store::TxView,
     request: &InvocationRequest,
+    workspace_root: Option<&Path>,
 ) -> Result<Durable, BuildError> {
     let store_id = tx.store_id()?;
     let work = tx
@@ -893,7 +922,7 @@ fn gather(
         }
     }
     let prior_coding_base = if matches!(request.role, InvocationRole::Coding) {
-        prior_coding_base(tx, &work.id)?
+        prior_coding_base(tx, &work.id, workspace_root)?
     } else {
         None
     };
@@ -1136,8 +1165,9 @@ pub fn build_request_body(
     // closure may only fail with `StoreError`. The transaction is
     // read-only, so committing after a refusal writes nothing.
     let mut gathered: Option<Result<Durable, BuildError>> = None;
+    let workspace_root = dispatch.workspace_root.as_deref();
     store.transact(|tx| {
-        gathered = Some(gather(tx, request));
+        gathered = Some(gather(tx, request, workspace_root));
         Ok(())
     })?;
     let durable = mint_adopted_artifact(

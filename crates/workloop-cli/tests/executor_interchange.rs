@@ -749,6 +749,7 @@ impl RemoteTransport for UnixTransport {
 
 fn v2_dispatch(rig: &Rig) -> V2Dispatch {
     V2Dispatch {
+        workspace_root: None,
         bodies: rig.bodies.clone(),
         sources: vec![RepositorySource {
             repository: repo(),

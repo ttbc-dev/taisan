@@ -45,11 +45,15 @@ pub enum CoverageClass {
     /// The newest arm for the head dropped
     /// `automatic_time_exhausted` and the bound Work's automatic-time
     /// ceiling is still spent — or dropped `arm_bound` while the
-    /// change's armed count still meets the D7 bound — the re-arm
-    /// outcome is already decided (a fresh arm could only drop the
-    /// same way), so the scan records the decline instead of
-    /// emitting. The exhausted condition is re-evaluated each scan,
-    /// so a raised budget or bound un-declines the head (#694, #815).
+    /// change's armed count still meets the D7 bound, or dropped
+    /// `binding_unresolvable` while no binding resolves to a live Work
+    /// and bound Execution (unresolved, lane-plausible, missing Work, or
+    /// Work without an Execution) — the re-arm outcome is already
+    /// decided (a fresh arm could only drop the same way), so the scan
+    /// records the decline instead of emitting. The exhausted condition
+    /// is re-evaluated each scan, so a raised budget or bound, or a
+    /// binding/Work/Execution write, un-declines the head (#694, #815,
+    /// #872).
     Declined,
 }
 
@@ -81,8 +85,9 @@ pub struct ReviewCoverage {
     /// refused the emit outright), `rejected:<reason>` (boundary
     /// validation refused it before any write), `declined:<id>` (the
     /// newest arm for the head dropped `automatic_time_exhausted` and
-    /// the ceiling is still spent, or dropped `arm_bound` and the D7
-    /// bound is still met — no emit).
+    /// the ceiling is still spent, dropped `arm_bound` and the D7
+    /// bound is still met, or dropped `binding_unresolvable` and no
+    /// binding resolves to a live Work and bound Execution — no emit).
     pub decision: String,
     /// The Work the change attributes to, when resolvable — evidence
     /// for the arm's downstream binding, not a gate.
@@ -246,13 +251,15 @@ pub fn classify_coverage(
         .filter(|arm| &arm.event_head == head)
         .max_by_key(|arm| arm.recorded_seq);
     // A `dropped{automatic_time_exhausted}` arm whose bound Work's
-    // ceiling is still spent, or a `dropped{arm_bound}` arm while the
-    // change's armed count still meets the D7 bound, is a decided
-    // verdict for this head: re-arming mints a copy that can only drop
-    // the same way — an unbounded ledger of arm rows and recovery
-    // decisions for one exhausted obligation (#694, #815). The
-    // exhausted condition is re-evaluated each scan, so a raised
-    // budget or bound un-declines the head.
+    // ceiling is still spent, a `dropped{arm_bound}` arm while the
+    // change's armed count still meets the D7 bound, or a
+    // `dropped{binding_unresolvable}` arm while no binding resolves to
+    // a live Work and bound Execution, is a decided verdict for this
+    // head: re-arming mints a copy that can only drop the same way —
+    // an unbounded ledger of arm rows and recovery decisions for one
+    // exhausted obligation (#694, #815, #872). The exhausted condition
+    // is re-evaluated each scan, so a raised budget or bound, or a
+    // binding/Work/Execution write, un-declines the head.
     if let Some(arm) = latest
         && arm.state == ArmState::Dropped
     {
@@ -261,6 +268,7 @@ pub fn classify_coverage(
                 automatic_ceiling_still_spent(tx, arm, now_unix_seconds)?
             }
             Some("arm_bound") => arm_bound_still_exhausted(&arms, config),
+            Some("binding_unresolvable") => crate::arm::binding_unresolvable_still_holds(tx, arm)?,
             _ => false,
         };
         if decided {
@@ -346,6 +354,11 @@ pub struct CoverageScanReport {
     /// Pulls the bound or deadline left unserviced — stable
     /// `change_request` ids for the phase's deferred list.
     pub deferred: Vec<String>,
+    /// The servicing deadline itself stopped at least one pull —
+    /// the phase report names its window's cut from this flag, so an
+    /// item-bound or arm-outcome deferral never masquerades as a
+    /// window cut (#329).
+    pub deadline_cut: bool,
 }
 
 /// What the whole `review_coverage` phase decided — the union of the
@@ -367,6 +380,17 @@ pub struct CoverageReport {
     /// reason; their service position is untouched so a later pass
     /// retries them.
     pub held: Vec<String>,
+    /// The servicing deadline itself stopped at least one repository
+    /// or pull — the phase report names its window's cut from this
+    /// flag, so an item-bound or arm-outcome deferral never
+    /// masquerades as a window cut (#329).
+    pub deadline_cut: bool,
+    /// The gate slot — not the servicing window — stopped at least
+    /// one repository or pull: the enumeration's exempt latency
+    /// shifted the servicing deadline onto the pass's own deadline
+    /// cap (#329 review). Named separately so the phase report can
+    /// label it the tick's cut, never the class window's.
+    pub gate_cut: bool,
 }
 
 /// Order the configured repository scope least-recently-serviced
@@ -461,9 +485,14 @@ pub fn scan_repository_coverage(
     });
     for pull in candidates {
         let key = pull.change.change_request.as_str().to_string();
-        if report.scanned >= bounds.max_pulls_per_repository
-            || deadline.is_some_and(|d| clock() >= d)
-        {
+        // The item bound is checked before the clock read so a
+        // cap-stopped pass never spends a clock call on the deadline.
+        if report.scanned >= bounds.max_pulls_per_repository {
+            report.deferred.push(key);
+            continue;
+        }
+        if deadline.is_some_and(|d| clock() >= d) {
+            report.deadline_cut = true;
             report.deferred.push(key);
             continue;
         }
