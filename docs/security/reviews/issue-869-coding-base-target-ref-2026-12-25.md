@@ -54,9 +54,14 @@
   verifies the cached old remote ref is not silently chosen, no
   workspace is created, and the mirror `HEAD` stays unadvanced
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2144-2199`).
-  A target branch deleted from `origin` is also refused: the refresh's
-  `--prune` drops the cached remote-tracking ref instead of pinning its
-  last commit (`crates/workloop-exec/tests/request_v2_dispatch.rs:3007-3049`).
+  An explicitly supplied target branch (adopted binding/hint path)
+  deleted from `origin` is also refused: the refresh's `--prune` drops
+  the cached remote-tracking ref instead of pinning its last commit
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:3007-3049`, which
+  exercises the explicit `Some("main")` hint path). Without a hint,
+  resolution falls through the normal `origin/HEAD`, checked-out, or
+  unambiguous candidate selection rather than treating that deleted
+  hinted branch as authoritative.
 - **The base is immutable once recorded.** The resolved 40-hex commit
   is frozen into the durable `WorkerRequestV2` body, prepared
   workspace reuse binds the body's base, and `build_staging` verifies
@@ -107,14 +112,14 @@
   processes, not just threads: the in-process mutex plus an exclusive
   `flock` on `taisan-source-refresh.lock` in the mirror's git dir share
   the same 150 s deadline, opened `O_NOFOLLOW` and refusing a symlink
-  lock path (`crates/workloop-exec/src/workspace.rs:1314-1461`). The
-  lock path resolves a gitfile checkout (linked worktree, submodule, or
-  `--separate-git-dir`) to its real git dir instead of assuming `.git`
-  is a directory, covered by
-  `source_refresh_lock_path_resolves_a_gitfile_checkout` resolves a
-  linked worktree's `commondir` pointer and locks the shared common git
-  dir so all worktree views of one mirror share one lock
-  (`crates/workloop-exec/src/workspace.rs:1324-1374`,
+  lock path (`crates/workloop-exec/src/workspace.rs:1314-1461`).
+  `source_git_dir` resolves a gitfile checkout (linked worktree,
+  submodule, or `--separate-git-dir`) to its real git dir instead of
+  assuming `.git` is a directory, `source_common_git_dir` follows its
+  `commondir` pointer, and
+  `source_refresh_lock_path_resolves_a_gitfile_checkout` covers locking
+  the shared common git dir so all worktree views of one mirror share
+  one lock (`crates/workloop-exec/src/workspace.rs:1324-1374`,
   `crates/workloop-exec/src/workspace.rs:3641-3684`). The
   cross-process regression spawns a separate process holding the flock
   and proves the second acquire times out within its bounded deadline
