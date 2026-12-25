@@ -1562,17 +1562,13 @@ pub struct AttentionScan {
     /// the bound cut the window.
     pub works_scanned: usize,
     pub works_total: usize,
-    /// Works deferred to a later pass by the per-pass bound or the
-    /// caller's maintenance window, in service order — the first
-    /// entry is the Work the next window starts at, so a caller
-    /// persisting a bounded prefix keeps the resume anchor.
+    /// Works the per-pass bound or the caller's maintenance window
+    /// left unvisited, in service order — the first entry is the Work
+    /// the next window starts at when the rotation advances, so a
+    /// caller persisting a bounded prefix keeps the resume anchor.
+    /// When a retirement backlog holds the window, `next_cursor` is
+    /// the window anchor and this remains the unvisited tail.
     pub deferred: Vec<WorkId>,
-    /// The service-order prefix (bounded by `max_works`) of the
-    /// rotation remainder when the caller holds `cursor` on the same
-    /// window for a retirement backlog: its first entry is the Work
-    /// the held window opens at. Empty on a scoped scan or when no
-    /// Work is deferred.
-    pub deferred_from_cursor: Vec<WorkId>,
     /// Where the next unscoped window starts — the caller owns
     /// committing it, so a scan whose reads fail never consumes a
     /// rotation window: the caller leaves its cursor where it was.
@@ -1657,12 +1653,12 @@ pub fn attention_bounded(
         derived += 1;
     }
     let works_scanned = derived;
-    let (deferred, next_cursor, deferred_from_cursor) = if work_id.is_some() {
+    let (deferred, next_cursor) = if work_id.is_some() {
         // A scoped scan is a diagnostic detour: the rotation cursor
         // tracks unscoped windows only, so it is left untouched.
-        (Vec::new(), cursor, Vec::new())
+        (Vec::new(), cursor)
     } else if works_total == 0 {
-        (Vec::new(), 0, Vec::new())
+        (Vec::new(), 0)
     } else {
         // The remainder in service order — wrapping from the window
         // the next pass opens at — so the first entry is itself the
@@ -1675,21 +1671,7 @@ pub fn attention_bounded(
             .take(works_total - derived)
             .cloned()
             .collect();
-        // If the caller holds the cursor on this window (a bound
-        // retirement backlog), its report must name the Work that
-        // held window opens at as the deferred prefix's head.
-        let deferred_from_cursor = if works_total > derived {
-            works
-                .iter()
-                .cycle()
-                .skip(start)
-                .take((works_total - derived).min(max_works))
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        (deferred, next_cursor, deferred_from_cursor)
+        (deferred, next_cursor)
     };
 
     // D4's unbound half: a dropped review arm with no live bound Work
@@ -1743,7 +1725,6 @@ pub fn attention_bounded(
             works_scanned,
             works_total,
             deferred,
-            deferred_from_cursor,
             next_cursor,
             window_cut,
         },

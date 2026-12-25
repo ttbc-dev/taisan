@@ -11,8 +11,8 @@
 //!   arm drops recorded at or before its terminal transition — those
 //!   versions leave the actionable enumeration as `work_terminal`
 //!   supersessions, while a fresh drop recorded after the terminal
-//!   outcome surfaces as a new obligation and a `Failed` Execution's
-//!   stay actionable;
+//!   outcome is a new obligation that surfaces unless the change's own
+//!   proof supersedes it, and a `Failed` Execution's stay actionable;
 //! - per-(Execution, drop-reason) fan-out aggregates to one open item —
 //!   the newest decision anchors the version so a fresh drop resurfaces
 //!   it instead of multiplying it;

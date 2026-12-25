@@ -2051,12 +2051,8 @@ pub fn run_pass<H: HostDriver>(
                     pass.schedule.attention_cursor = committed_cursor;
                     let mut p = PhaseReport::completed(name);
                     p.processed = value.views.len();
-                    let deferred_prefix = if hold_window {
-                        &value.deferred_from_cursor
-                    } else {
-                        &value.deferred
-                    };
-                    p.deferred = deferred_prefix
+                    p.deferred = value
+                        .deferred
                         .iter()
                         .take(ATTENTION_REPORT_DEFERRED_BOUND)
                         .map(|w| w.0.clone())
@@ -3985,9 +3981,15 @@ mod tests {
         )
         .unwrap();
         let (work, eid) = submit(&store, "k-retire-backlog");
+        let mut deferred_work = None;
         for n in 1..=ATTENTION_WORKS_PER_TICK {
-            submit(&store, &format!("k-retire-backlog-{n}"));
+            let (other, _) = submit(&store, &format!("k-retire-backlog-{n}"));
+            if n == ATTENTION_WORKS_PER_TICK {
+                deferred_work = Some(other);
+            }
         }
+        let deferred_work =
+            deferred_work.expect("the last submitted Work is outside the first window");
         let total_retirements = ATTENTION_RETIRES_PER_TICK + 44;
         store
             .transact(|tx| -> Result<(), StoreError> {
@@ -4063,10 +4065,16 @@ mod tests {
             "a bound retirement remainder holds the window cursor"
         );
         assert_eq!(
-            report.phases[8].deferred.first().map(String::as_str),
-            Some(work.0.as_str()),
-            "the held-window report heads deferred with the Work the next window opens at: {:?}",
+            report.phases[8].deferred,
+            vec![deferred_work.0.clone()],
+            "the report keeps naming the actual unvisited deferred Work: {:?}",
             report.phases[8].deferred
+        );
+        assert_eq!(
+            report.phases[8].next_cursor,
+            Some(0),
+            "next_cursor, not deferred[0], is the held window anchor: {:?}",
+            report.phases[8]
         );
         let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
         assert_eq!(acks.len(), ATTENTION_RETIRES_PER_TICK);
