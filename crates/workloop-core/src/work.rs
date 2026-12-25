@@ -11650,20 +11650,44 @@ fn invariant_lane_gate(
                                 // Every substantiated violated item is
                                 // discharged — or there is none. What
                                 // remains inconclusive splits two ways
-                                // (#772 vs #793): an honest
-                                // `inconclusive` member is settled
-                                // "could not prove" evidence on this
-                                // revision — the lane settles the
-                                // `invariant_unproven` terminal a
-                                // completed-unproven report takes
-                                // rather than publishing a revision the
-                                // set never proved. A `violates` claim
-                                // citing no `refs` is unfalsifiable
-                                // (#793): it re-drives the bounded
-                                // recheck like any unsettled judgment,
-                                // and bound exhaustion names the
-                                // assessment disposition, never
-                                // `invariant_violation`.
+                                // (#772 vs #793): a `violates` claim
+                                // whose cited evidence refs did not
+                                // resolve (#871) — or cites none
+                                // (#793) — is unfalsifiable and always
+                                // re-drives the bounded recheck, even
+                                // when an honest `inconclusive` sibling
+                                // also remains; bound exhaustion names
+                                // the assessment disposition, never
+                                // `invariant_violation` or
+                                // `invariant_unproven`. Only when no
+                                // unsubstantiated violation remains
+                                // does an honest `inconclusive` member
+                                // settle "could not prove" evidence on
+                                // the pending revision.
+                                let unsubstantiated_claims: Vec<String> = violated
+                                    .iter()
+                                    .filter(|id| inconclusive_set.contains(id.as_str()))
+                                    .cloned()
+                                    .collect();
+                                if !unsubstantiated_claims.is_empty() {
+                                    if evidence_pending {
+                                        return Ok(false);
+                                    }
+                                    return recheck_invariant_lane(
+                                        tx,
+                                        config,
+                                        work,
+                                        execution,
+                                        producing,
+                                        trailing,
+                                        "invariant_assessment_incomplete",
+                                        &format!(
+                                            "invariant check report classified negative with unsubstantiated claims; unsubstantiated items: {}",
+                                            unsubstantiated_claims.join(", ")
+                                        ),
+                                        now_unix_seconds,
+                                    );
+                                }
                                 let unproven_members: Vec<String> = inconclusive
                                     .iter()
                                     .filter(|id| !violated_set.contains(id.as_str()))
@@ -11684,25 +11708,6 @@ fn invariant_lane_gate(
                                         now_unix_seconds,
                                     )?;
                                     return Ok(false);
-                                }
-                                if !inconclusive.is_empty() {
-                                    if evidence_pending {
-                                        return Ok(false);
-                                    }
-                                    return recheck_invariant_lane(
-                                        tx,
-                                        config,
-                                        work,
-                                        execution,
-                                        producing,
-                                        trailing,
-                                        "invariant_assessment_incomplete",
-                                        &format!(
-                                            "invariant check report classified negative without evidence refs; unsubstantiated items: {}",
-                                            inconclusive.join(", ")
-                                        ),
-                                        now_unix_seconds,
-                                    );
                                 }
                                 return Ok(true);
                             }

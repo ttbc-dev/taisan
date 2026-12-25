@@ -12539,6 +12539,73 @@ fn a_refs_empty_violation_rechecks_the_pending_revision() {
     );
 }
 
+/// Shadow review round 10 (#871): a mixed Negative report with an
+/// unsubstantiated `violates` claim (unresolved refs) and an honest
+/// `inconclusive` sibling takes the bounded recheck — the honest
+/// sibling never prematurely settles `invariant_unproven` while the
+/// invalid reference still owes re-driving.
+#[test]
+fn a_mixed_unsubstantiated_violation_and_unproven_sibling_rechecks() {
+    let fabricated = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let rig = assess_rig(
+        "ic-pend-mixed-invalid",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items",
+                &format!(
+                    r#"[{{"id":"no-todo","verdict":"violates","refs":[{{"id":"artifact:inv-prev/artifact.json","digest":"{fabricated}"}}]}},{{"id":"tests-pass","verdict":"inconclusive"}}]"#
+                ),
+            ],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let (violated_ids, inconclusive_ids) = negative_report_sets(&rig);
+    assert_eq!(violated_ids.as_slice(), ["no-todo"]);
+    assert_eq!(
+        inconclusive_ids.as_slice(),
+        ["no-todo", "tests-pass"],
+        "both the unresolved violation and the honest inconclusive sibling are unproven"
+    );
+    for _ in 0..10 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the unsubstantiated claim re-drives the bounded check: {e:?}"
+    );
+    assert!(
+        e.terminal_code.is_none(),
+        "the mixed unsubstantiated report never settles a terminal: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "an unsubstantiated claim never pauses as a violation: {decisions:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
+    );
+}
+
 /// #793 pending shape, bound exhaustion: the same unfalsifiable
 /// report on every minted check spends the per-subject recheck bound
 /// and the exhaustion hold names the assessment disposition —
