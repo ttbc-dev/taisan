@@ -2724,6 +2724,20 @@ fn a_bodyless_legacy_coding_row_without_recorded_base_fails_closed() {
             if detail.contains("legacy coding history has no recorded workspace base")),
         "{err:?}"
     );
+
+    // An unreadable workspace root (metadata probe failure) also fails
+    // closed as request.base_unavailable instead of resolving fresh.
+    let bad_root = root.join("bad-workspace-root");
+    std::fs::write(&bad_root, "not a directory").unwrap();
+    let mut bad_dispatch = dispatch.clone();
+    bad_dispatch.workspace_root = Some(bad_root);
+    let err = build_request_body(&store, &bad_dispatch, &req, "inv-v2-retry-bad-probe", NOW)
+        .expect_err("unreadable workspace state must fail closed");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::BaseUnavailable { detail })
+            if detail.contains("legacy coding history workspace state is unreadable")),
+        "{err:?}"
+    );
 }
 
 /// The prior Coding base is chosen by explicit execution ordinal, not

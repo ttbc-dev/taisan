@@ -3031,14 +3031,18 @@ pub(crate) fn live_receipt_base(
 /// directory. Used to fail closed when a bodyless legacy Coding history
 /// has an existing workspace but neither its receipt nor a handoff
 /// records the pinned base.
-pub(crate) fn live_workspace_has_content(workspace_root: &Path, work_id: &str) -> bool {
+pub(crate) fn live_workspace_has_content(
+    workspace_root: &Path,
+    work_id: &str,
+) -> Result<bool, PreparationError> {
     let path = workspace_root.join(format!("ws-{work_id}"));
     match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => true,
-        Ok(_) => std::fs::read_dir(&path)
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Ok(true),
+        Ok(_) => Ok(std::fs::read_dir(&path)
             .map(|mut entries| entries.next().is_some())
-            .unwrap_or(true),
-        Err(_) => false,
+            .unwrap_or(true)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(PreparationError::Io(error)),
     }
 }
 
@@ -3422,6 +3426,29 @@ mod tests {
         assert_eq!(declared_porcelain_path("/abs.json"), None);
         assert_eq!(declared_porcelain_path("../escape.json"), None);
         assert_eq!(declared_porcelain_path("a/../../escape"), None);
+    }
+
+    #[test]
+    fn live_workspace_content_probe_propagates_non_notfound_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-ws-content-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            !live_workspace_has_content(&root, "w-none").unwrap(),
+            "a missing ws-<work> is the only absent answer"
+        );
+        let not_a_dir = root.join("not-a-dir");
+        std::fs::write(&not_a_dir, "x").unwrap();
+        let err = live_workspace_has_content(&not_a_dir, "w-1")
+            .expect_err("non-NotFound metadata errors must propagate, never read as no content");
+        assert!(matches!(err, PreparationError::Io(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3938,9 +3965,10 @@ mod tests {
         let resolved = resolve_coding_base(&mirror, None).expect("resolution succeeds");
         let calls = SOURCE_LOCAL_RUN_CALLS.with(|calls| calls.get());
         assert_eq!(resolved, expected);
-        assert!(
-            calls <= SOURCE_RESOLVE_LOCAL_CHECKS + 1,
-            "resolution ran {calls} local git calls (one pre-lock git-dir probe plus at most {SOURCE_RESOLVE_LOCAL_CHECKS} under lock)"
+        assert_eq!(
+            calls,
+            SOURCE_RESOLVE_LOCAL_CHECKS + 1,
+            "resolution must run exactly the pre-lock git-dir probe plus all {SOURCE_RESOLVE_LOCAL_CHECKS} declared under-lock local git calls (source_origin is counted via source_local_run)"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -844,11 +844,16 @@ fn prior_coding_base(
         // receipt (or the newest acknowledged handoff's base). Reuse
         // that recorded base instead of resolving a moved target fresh
         // and contradicting the existing workspace pin.
-        if let Some(workspace_root) = workspace_root
-            && let Some(base) = workspace::live_receipt_base(workspace_root, &work_id.0)
-                .map_err(|e| BuildError::Fault(e.to_string()))?
-        {
-            return Ok(Some(base));
+        if let Some(workspace_root) = workspace_root {
+            let receipt_base =
+                workspace::live_receipt_base(workspace_root, &work_id.0).map_err(|_| {
+                    refusal(DispatchRefusal::BaseUnavailable {
+                        detail: "legacy coding history workspace state is unreadable".into(),
+                    })
+                })?;
+            if let Some(base) = receipt_base {
+                return Ok(Some(base));
+            }
         }
         if let Some(base) = workloop_core::work::latest_acknowledged_handoff(tx, work_id)?
             .map(|handoff| handoff.base)
@@ -856,12 +861,20 @@ fn prior_coding_base(
         {
             return Ok(Some(base));
         }
-        if workspace_root
-            .is_some_and(|root| workspace::live_workspace_has_content(root, &work_id.0))
-        {
-            return Err(refusal(DispatchRefusal::BaseUnavailable {
-                detail: "legacy coding history has no recorded workspace base".into(),
-            }));
+        if let Some(root) = workspace_root {
+            let has_content = match workspace::live_workspace_has_content(root, &work_id.0) {
+                Ok(has_content) => has_content,
+                Err(_) => {
+                    return Err(refusal(DispatchRefusal::BaseUnavailable {
+                        detail: "legacy coding history workspace state is unreadable".into(),
+                    }));
+                }
+            };
+            if has_content {
+                return Err(refusal(DispatchRefusal::BaseUnavailable {
+                    detail: "legacy coding history has no recorded workspace base".into(),
+                }));
+            }
         }
     }
     Ok(None)

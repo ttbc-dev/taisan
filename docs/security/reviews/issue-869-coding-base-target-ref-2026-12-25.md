@@ -20,7 +20,7 @@
 
 - **Only the operator-configured mirror and its own `origin` are
   touched.** The base source is `V2Dispatch::source_for`, matched to
-  the Work's repository binding (`crates/workloop-exec/src/request_v2.rs:1286-1299`).
+  the Work's repository binding (`crates/workloop-exec/src/request_v2.rs:1299-1312`).
   The fetch target is the literal `origin` remote with a fixed
   refspec (`crates/workloop-exec/src/workspace.rs:1615-1642`); no
   request-supplied URL, path, refspec, or `HEAD` reaches git argv.
@@ -46,7 +46,7 @@
   exit, timeout, missing status, or launch failure refuses
   `request.base_unavailable` before the request body is frozen
   (`crates/workloop-exec/src/workspace.rs:1615-1642`,
-  `crates/workloop-exec/src/request_v2.rs:1309-1329`). Every origin,
+  `crates/workloop-exec/src/request_v2.rs:1322-1342`). Every origin,
   branch, and ref probe distinguishes its documented absent answer
   from a git execution/probe failure, and a probe failure refuses with
   a fixed bounded diagnostic instead of reading as "no origin" or
@@ -57,7 +57,7 @@
   An explicitly supplied target branch (adopted binding/hint path)
   deleted from `origin` is also refused: the refresh's `--prune` drops
   the cached remote-tracking ref instead of pinning its last commit
-  (`crates/workloop-exec/tests/request_v2_dispatch.rs:3007-3049`, which
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:3021-3063`, which
   exercises the explicit `Some("main")` hint path). Without a hint,
   resolution falls through the normal `origin/HEAD`, checked-out, or
   unambiguous candidate selection rather than treating that deleted
@@ -89,7 +89,7 @@
   Worker-writable space. The attached-mirror regression covers a
   mirror without `origin/HEAD`, multiple remote branches, and
   repeated resolutions as the target branch advances
-  (`crates/workloop-exec/tests/request_v2_dispatch.rs:2872-2935`).
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:2886-2949`).
 - **Concurrency is per-mirror and bounded.** Resolution runs under
   the existing per-mirror lock (`crates/workloop-exec/src/workspace.rs:1314-1461`).
   Every git invocation under the lock is bounded either by the 30 s
@@ -107,8 +107,8 @@
   the constant-bound test and the real-path invocation-count test
   (thread-local counter over the longest branch path, bounded by the
   declared under-lock checks plus the one pre-lock probe) pin that
-  relation (`crates/workloop-exec/src/workspace.rs:3850-3858`,
-  `crates/workloop-exec/src/workspace.rs:3879-3946`). The lock spans
+  relation (`crates/workloop-exec/src/workspace.rs:3877-3885`,
+  `crates/workloop-exec/src/workspace.rs:3906-3974`). The lock spans
   processes, not just threads: the in-process mutex plus an exclusive
   `flock` on `taisan-source-refresh.lock` in the mirror's git dir share
   the same 150 s deadline, opened `O_NOFOLLOW` and refusing a symlink
@@ -120,11 +120,11 @@
   `source_refresh_lock_path_resolves_a_gitfile_checkout` covers locking
   the shared common git dir so all worktree views of one mirror share
   one lock (`crates/workloop-exec/src/workspace.rs:1324-1374`,
-  `crates/workloop-exec/src/workspace.rs:3640-3683`). The
+  `crates/workloop-exec/src/workspace.rs:3667-3710`). The
   cross-process regression spawns a separate process holding the flock
   and proves the second acquire times out within its bounded deadline
   and succeeds after release
-  (`crates/workloop-exec/src/workspace.rs:3578-3637`). Mirror HEAD is
+  (`crates/workloop-exec/src/workspace.rs:3605-3664`). Mirror HEAD is
   observed under the lock before the fetch/resolution window and
   `update-ref` compare-and-swaps against that pre-resolution value, so
   an external advancement during the window or outside the lock refuses
@@ -134,12 +134,12 @@
   has no comparable old object refuses alignment rather than issuing an
   unguarded `update-ref`
   (`crates/workloop-exec/src/workspace.rs:1649-1750`,
-  `crates/workloop-exec/src/workspace.rs:3530-3553`,
-  `crates/workloop-exec/src/workspace.rs:3686-3727`,
-  `crates/workloop-exec/src/workspace.rs:3730-3847`). Concurrent
+  `crates/workloop-exec/src/workspace.rs:3557-3580`,
+  `crates/workloop-exec/src/workspace.rs:3713-3754`,
+  `crates/workloop-exec/src/workspace.rs:3757-3874`). Concurrent
   resolutions on one mirror and a moving target pin complete target
   commits and converge on the later target
-  (`crates/workloop-exec/tests/request_v2_dispatch.rs:2827-2864`).
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:2841-2878`).
 - **Detached stale `HEAD` cannot pin a new Work.** The target branch
   is resolved from the adopted change binding, `origin/HEAD` (only
   when its target ref resolves), the checked-out branch when a
@@ -152,7 +152,7 @@
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2047-2087`).
   A detached mirror with no `origin/HEAD` prefers `main` among multiple
   branches and fails closed when the remaining branches are ambiguous
-  (`crates/workloop-exec/tests/request_v2_dispatch.rs:2942-3001`).
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:2956-3015`).
   Git-valid branch names carrying characters such as `+` or `@` are
   accepted across the hint, `origin/HEAD`, and candidate paths, and an
   unusable supplied target-branch hint fails closed rather than
@@ -177,7 +177,7 @@
     5 s local checks) by
     `source_refresh_lock_wait_exceeds_resolution_holder_bound`
     (`crates/workloop-exec/src/workspace.rs:92-118`,
-    `crates/workloop-exec/src/workspace.rs:3850-3858`); the latest
+    `crates/workloop-exec/src/workspace.rs:3877-3885`); the latest
     bound now includes `bounded::exchange`'s two sequential 2 s
     teardown waits per invocation, so the wait is 150 s above the
     142 s worst case.
@@ -190,7 +190,7 @@
     symbolic) and detaches only otherwise; the attached-mirror
     regression resolves twice across target movement
     (`crates/workloop-exec/src/workspace.rs:1649-1750`,
-    `crates/workloop-exec/tests/request_v2_dispatch.rs:2872-2935`).
+    `crates/workloop-exec/tests/request_v2_dispatch.rs:2886-2949`).
 - **Pi invariant review round on the shadow-fix working tree — three
   candidate findings, all real coverage gaps and resolved:**
   - *Lock-wait test only compared constants*: added a cfg(test)
@@ -199,15 +199,15 @@
     the test asserts actual calls stay within the declared under-lock
     bound plus the one pre-lock probe
     (`crates/workloop-exec/src/workspace.rs:1476-1557`,
-    `crates/workloop-exec/src/workspace.rs:3879-3946`).
+    `crates/workloop-exec/src/workspace.rs:3906-3974`).
   - *Detached candidate-resolution branches untested*: added the
     detached no-origin/HEAD regression covering main preference and
     ambiguous fail-closed
-    (`crates/workloop-exec/tests/request_v2_dispatch.rs:2942-3001`).
+    (`crates/workloop-exec/tests/request_v2_dispatch.rs:2956-3015`).
   - *Deleted target branch prune path untested*: added the deleted
     target-branch regression proving `--prune` drops the cached
     remote ref and the resolver refuses
-    (`crates/workloop-exec/tests/request_v2_dispatch.rs:3007-3049`),
+    (`crates/workloop-exec/tests/request_v2_dispatch.rs:3021-3063`),
     and recorded `--prune` in the manifest behavior changes.
 - **Shadow review on `71bd860d` — two candidate findings, both real
   and resolved:**
@@ -349,13 +349,13 @@
     live prepare receipt's base (via `V2Dispatch::workspace_root` and
     `workspace::live_receipt_base`) when a receipt exists, otherwise the
     newest acknowledged handoff base; when neither records a base and a
-    non-empty managed ws-<work> exists it fails closed
+    non-empty or unreadable managed ws-<work> exists it fails closed
     `request.base_unavailable`, and only with no recorded base plus
     absent or empty workspace content (or an unavailable workspace root)
     does the first v2 base resolve fresh — it never resolves fresh over
     an existing non-empty workspace
-    (`crates/workloop-exec/src/request_v2.rs:793-868`,
-    `crates/workloop-exec/src/workspace.rs:3017-3043`; regressions
+    (`crates/workloop-exec/src/request_v2.rs:793-881`,
+    `crates/workloop-exec/src/workspace.rs:3017-3047`; regressions
     `a_bodyless_legacy_coding_row_reuses_the_live_workspace_receipt_base`
     and
     `a_bodyless_legacy_coding_row_without_recorded_base_fails_closed`).
@@ -366,7 +366,7 @@
     is now 150 s and the bound test reads `bounded::DRAIN_GRACE`
     directly; normative docs and installation notes were updated
     (`crates/workloop-exec/src/workspace.rs:92-118`,
-    `crates/workloop-exec/src/workspace.rs:3850-3858`).
+    `crates/workloop-exec/src/workspace.rs:3877-3885`).
 - **Pi invariant review round 7 — no critical findings; four consider
   and three minor items, all addressed:**
   - *Git-valid branch grammar gaps* (`INV-006`): removed the leading `-`
@@ -375,7 +375,7 @@
     prefix before git argv, and the target-branch regression now covers
     an `origin/HEAD` branch named `refs/alias`
     (`crates/workloop-exec/src/workspace.rs:323-338`,
-    `crates/workloop-exec/tests/request_v2_dispatch.rs:3056-3184`).
+    `crates/workloop-exec/tests/request_v2_dispatch.rs:3070-3198`).
   - *Manifest test evidence mismatch*: `cargo test -p
     workloop-exec --test request_v2_dispatch` was run (281 passed) and
     recorded in `tests.executed`; `--lib` count corrected to 227.
@@ -399,12 +399,12 @@
     `a_prior_coding_base_prefers_the_newer_execution_ordinal`, which
     records divergent Coding bodies on two Executions and proves the
     higher-ordinal Execution's base wins
-    (`crates/workloop-exec/tests/request_v2_dispatch.rs:2730-2819`).
+    (`crates/workloop-exec/tests/request_v2_dispatch.rs:2744-2833`).
   - *Dash-leading and refs-looking branch coverage* (`INV-006`): the
     target-branch regression now exercises a `-topic` hint, a
     `refs/alias` hint and `origin/HEAD`, and candidate resolution over
     `topic+x`, `-solo`, and `refs/cand`
-    (`crates/workloop-exec/tests/request_v2_dispatch.rs:3056-3184`).
+    (`crates/workloop-exec/tests/request_v2_dispatch.rs:3070-3198`).
   - *Minor*: manifest `unknowns` test count aligned to 227; normative
     `docs/worker-protocol.md` and `docs/v0.3-installation.md` now name
     the resolved common git dir (`gitdir:` plus `commondir`).
@@ -413,6 +413,24 @@
     (`crates/workloop-exec/src/workspace.rs:340-357`), with the probe
     failure covered in
     `source_probe_failures_propagate_instead_of_falling_back`.
+- **Shadow reviews on `45733bfc`–`a7a804fb` — follow-up findings,
+  all real and resolved:**
+  - Stale legacy-retry comment, fail-closed wording (non-empty *or
+    unreadable* managed workspace), deleted-branch hint caveat, and
+    lock-path wording were corrected across normative docs and the
+    security-review record.
+  - `source_origin` now calls `source_local_run` so its probe is counted,
+    and `resolve_coding_base_local_check_count_within_declared_bound`
+    asserts the exact `SOURCE_RESOLVE_LOCAL_CHECKS + 1` total rather than
+    an upper bound (`crates/workloop-exec/src/workspace.rs:3968-3972`).
+  - `live_workspace_has_content` now maps only `NotFound` to "no
+    content" and propagates every other metadata error;
+    `prior_coding_base` maps receipt and content probe I/O failures to
+    the bounded `request.base_unavailable` refusal instead of resolving
+    fresh (`crates/workloop-exec/src/workspace.rs:3034-3047`,
+    `crates/workloop-exec/src/request_v2.rs:846-877`; regressions
+    `live_workspace_content_probe_propagates_non_notfound_errors` and
+    `a_bodyless_legacy_coding_row_without_recorded_base_fails_closed`).
 - **Accepted residual risks.** Cross-process contention between
   coordinator processes on one mirror is serialized by the
   `taisan-source-refresh.lock` `flock` under the same 150 s per-waiter
