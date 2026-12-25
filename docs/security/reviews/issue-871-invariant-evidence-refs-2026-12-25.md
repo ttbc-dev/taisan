@@ -1,14 +1,16 @@
 # Per-change security review — issue #871 (invariant evidence-reference validation)
 
-- **Reviewed head**: `be1016a98f962863ba481f8b0430d4297e364441` — the branch
+- **Reviewed head**: `18daed0393e683d04ec8e2868f021bca8fe229f3` — the branch
   commit containing all reviewed code and regression tests for #871
   (validation, decision-time re-adjudication, retained-body root
   recording, bound-marker exclusions, mixed-claim settle, current-head
   revalidation, relative-root resolution, current-head unsubstantiated
   violation recheck, completion-gate re-adjudication, standing
-  suppression for unsubstantiated violates claims, and the
-  `verification_result:` constructibility clarification). This record
-  lands in the follow-up record-only commit.
+  suppression for unsubstantiated violates claims, the
+  `verification_result:` constructibility clarification, replay
+  idempotency across classification recomputation, and non-destructive
+  default root recording). This record lands in the follow-up
+  record-only commit.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the diff
   touches.
@@ -89,7 +91,7 @@ be trusted once evidence changes.
   supervisor before reporting/binding
   (`crates/workloop-exec/src/supervisor.rs:2862`, `:7236-7248`,
   `:7261`), and on `BodyStore::retain` including the existing-present
-  early return (`crates/workloop-exec/src/bodies.rs:186-203`,
+  early return (`crates/workloop-exec/src/bodies.rs:270-283`,
   `crates/workloop-store/src/retention.rs:3137-3146`). Missing or
   corrupt roots fail closed as absent, never as authority.
 - **Decision-time re-adjudication removes stale verdict trust.** The
@@ -205,6 +207,18 @@ be trusted once evidence changes.
   mechanical-proof guards cite `work.rs:10299-10314`, collection-time
   invalidation cites `assessment_v2.rs:655-661` and bind-time `:926-933`,
   and the completion gate cites `work.rs:14347-14360`.
+- **Shadow-review verdict `b5bc9b6d7986`** — replaying identical
+  retained report bytes after evidence changed recomputed a different
+  classification and emitted a spurious `WorkerReportConflict`;
+  `SqliteStore::open` overwrote an explicit bodies root with the DB
+  parent; one review-record citation pointed at `write_at`. **Resolved
+  in-change** — shared `report_replay_matches` replays identical
+  retained bytes across classification recomputation, store open
+  records the default root with `INSERT OR IGNORE`, retaining an
+  explicit `BodyStore` root across reopen, and the citation now names
+  `bodies.rs:270-283`. Unit tests
+  `report_v2::tests::report_replay_matches_identical_bytes_across_classification_changes`
+  and `sqlite::tests::reopening_a_store_preserves_its_recorded_managed_body_root`.
 - **Residual risk**: a same-UID writer that can rewrite the state root
   or `store_meta` is outside the v0.3 trust boundary (`AGENTS.md`
   Out of scope); retained-body checks detect accidental corruption and
