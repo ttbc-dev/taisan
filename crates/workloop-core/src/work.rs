@@ -3214,7 +3214,13 @@ fn standing_violations(
             Some(c) if tx.worker_request_body(&c.request_id)?.is_some() => Some(c.id.clone()),
             _ => None,
         };
+        let report_unverifiable = match &check {
+            Some(c) => check_report_ref_adjudication(tx, &execution.id, c)?
+                .is_some_and(|adjudication| adjudication.unverifiable),
+            None => false,
+        };
         if head_is_live
+            && !report_unverifiable
             && let Some(ObservationFact::Assessment { items, .. }) = lane_assessment(
                 &tx.observations_for_work(&work.id)?,
                 &target,
@@ -11736,7 +11742,25 @@ fn invariant_lane_gate(
                         }
                         return Ok(false);
                     }
-                    CheckSubject::CurrentHead => {}
+                    CheckSubject::CurrentHead => {
+                        let adjudication = check_report_ref_adjudication(tx, &execution.id, check)?;
+                        if adjudication.as_ref().is_some_and(|a| a.unverifiable) {
+                            if hold {
+                                return Ok(false);
+                            }
+                            return recheck_invariant_lane(
+                                tx,
+                                config,
+                                work,
+                                execution,
+                                producing,
+                                trailing,
+                                "invariant_check_unsatisfied",
+                                "invariant check report unverifiable: invariant item evidence refs do not resolve",
+                                now_unix_seconds,
+                            );
+                        }
+                    }
                 }
             }
         }

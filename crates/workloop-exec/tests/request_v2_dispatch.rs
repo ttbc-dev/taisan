@@ -21840,6 +21840,87 @@ fn bind_time_invalid_conforms_evidence_invalidates_the_report() {
     );
 }
 
+/// Shadow review round 11 (#871): a previously bound accepted-head
+/// Negative Assessment must not keep standing after the cited evidence
+/// becomes invalid — decision-time re-adjudication drops the standing
+/// violation for override eligibility and Fix scope.
+#[test]
+fn a_later_invalidated_evidence_drops_current_head_standing_violation() {
+    let dir = tmp_root("ic-871-stale-standing-items");
+    let items_path = dir.join("items.json");
+    let rig = assess_rig_cfg(
+        "ic-871-stale-standing",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items-file",
+                items_path.to_str().unwrap(),
+            ],
+        ),
+        true,
+        &config(),
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    let mut digest = String::new();
+    run_invariant_check_with_items(&rig, 1, &items_path, |rig, rid| {
+        let wire = preview_wire_request(rig, rid);
+        let TaskBody::InvariantCheck {
+            verification_evidence,
+            ..
+        } = &wire.task
+        else {
+            unreachable!("invariant check request")
+        };
+        let entry = verification_evidence
+            .iter()
+            .find(|e| e.evidence_id == "vr-b")
+            .expect("bound verification evidence");
+        digest = entry.digest.clone();
+        let valid = r#"{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}"#;
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{valid}]}},{{"id":"tests-pass","verdict":"conforms","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}}]"#
+        )
+    });
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(_, items)| items
+            .iter()
+            .any(|(id, v)| id == "no-todo" && *v == AssessmentVerdict::Negative)),
+        "the valid report binds a Negative assessment first: {facts:?}"
+    );
+    let before = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+            workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+        })
+        .unwrap();
+    assert!(
+        !before.is_empty(),
+        "the valid binding stands before the evidence changes: {before:?}"
+    );
+    std::fs::remove_file(
+        rig.state_root
+            .join(format!("bodies/verification-evidence/{digest}")),
+    )
+    .unwrap();
+    let after = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+            workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+        })
+        .unwrap();
+    assert!(
+        after.is_empty(),
+        "invalidated evidence drops the stale standing violation: {after:?}"
+    );
+}
+
 /// Shadow review round 8 (#871): a bound-marker Failed row is a
 /// placeholder, never repair evidence — a Fix request cannot bind it and
 /// must fail closed `evidence_missing`.

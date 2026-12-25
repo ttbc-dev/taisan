@@ -510,6 +510,18 @@ pub enum StoreProbe {
     Unreadable,
 }
 
+/// The managed bodies root beside a store file: the absolute parent of
+/// the database path, resolving a bare relative filename (`workloop.db`)
+/// against the current directory rather than skipping root recording.
+fn managed_body_root_for(db_path: &std::path::Path) -> std::path::PathBuf {
+    let absolute = std::path::absolute(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    absolute
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
 impl SqliteStore {
     pub fn open(path: &std::path::Path, capacity: u32) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(internal)?;
@@ -522,14 +534,7 @@ impl SqliteStore {
     /// transaction-level readers resolve retained bodies even for a
     /// store populated before that metadata existed (#871).
     fn record_managed_root(store: &Self, db_path: &std::path::Path) -> Result<(), StoreError> {
-        let Some(parent) = db_path.parent() else {
-            return Ok(());
-        };
-        if parent.as_os_str().is_empty() {
-            return Ok(());
-        }
-        let root = std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf());
-        store.record_body_root(&root.to_string_lossy())
+        store.record_body_root(&managed_body_root_for(db_path).to_string_lossy())
     }
 
     /// Open with an explicit writer-lock wait budget. Mutating operator
@@ -8735,6 +8740,13 @@ mod tests {
             SCHEMA.contains(&format!("user_version = {FORMAT_VERSION}")),
             "schema.sql pragma comment drifted from FORMAT_VERSION"
         );
+    }
+
+    #[test]
+    fn a_relative_db_basename_resolves_to_the_absolute_current_directory() {
+        let root = managed_body_root_for(std::path::Path::new("workloop.db"));
+        assert!(root.is_absolute(), "{root:?}");
+        assert_eq!(root, std::env::current_dir().unwrap());
     }
 
     #[test]
