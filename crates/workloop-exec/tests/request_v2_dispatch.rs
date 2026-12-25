@@ -21878,9 +21878,8 @@ fn a_later_invalidated_evidence_drops_current_head_standing_violation() {
             .find(|e| e.evidence_id == "vr-b")
             .expect("bound verification evidence");
         digest = entry.digest.clone();
-        let valid = r#"{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}"#;
         format!(
-            r#"[{{"id":"no-todo","verdict":"violates","refs":[{valid}]}},{{"id":"tests-pass","verdict":"conforms","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}}]"#
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#
         )
     });
     let facts = assessment_facts(&rig.store, &rig.work_id);

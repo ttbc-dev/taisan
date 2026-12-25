@@ -3214,13 +3214,37 @@ fn standing_violations(
             Some(c) if tx.worker_request_body(&c.request_id)?.is_some() => Some(c.id.clone()),
             _ => None,
         };
-        let report_unverifiable = match &check {
-            Some(c) => check_report_ref_adjudication(tx, &execution.id, c)?
-                .is_some_and(|adjudication| adjudication.unverifiable),
+        let report_suppressed = match &check {
+            Some(c) => match check_report_ref_adjudication(tx, &execution.id, c)? {
+                Some(adjudication) if adjudication.unverifiable => true,
+                Some(adjudication) => {
+                    let inconclusive: BTreeSet<&str> = adjudication
+                        .inconclusive_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let unsubstantiated = adjudication
+                        .violated_ids
+                        .iter()
+                        .any(|id| inconclusive.contains(id.as_str()));
+                    unsubstantiated
+                        && matches!(
+                            check_subject(
+                                tx,
+                                work,
+                                &execution.id,
+                                producing_pos.map(|p| &invocations[p]),
+                                c,
+                            )?,
+                            CheckSubject::CurrentHead
+                        )
+                }
+                None => false,
+            },
             None => false,
         };
         if head_is_live
-            && !report_unverifiable
+            && !report_suppressed
             && let Some(ObservationFact::Assessment { items, .. }) = lane_assessment(
                 &tx.observations_for_work(&work.id)?,
                 &target,
