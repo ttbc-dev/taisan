@@ -38,6 +38,50 @@ pub const DESCRIBE_INNER_BUDGET_SECONDS: u64 = 10;
 /// is the first probe plus two retries.
 pub const DESCRIBE_PROBE_ATTEMPTS: usize = 3;
 
+/// Bounded attempts of the cloud-review shim's delegate `describe`
+/// sub-probe inside one shared inner budget (#870). A transient fast
+/// failure (non-zero exit, unparseable declaration) is retried with
+/// bounded backoff; a timed-out attempt has spent the shared inner
+/// deadline and is reported as `adapter.declaration_unavailable`
+/// without a retry.
+pub const DELEGATE_DESCRIBE_ATTEMPTS: usize = 3;
+
+/// Initial pause before retrying a fast delegate `describe` failure;
+/// the pause doubles per retry (200 ms, 400 ms) and stays inside the
+/// shared inner budget.
+pub const DELEGATE_DESCRIBE_RETRY_DELAY_MILLIS: u64 = 200;
+
+/// Ceiling on the delegate retry backoff.
+pub const DELEGATE_DESCRIBE_MAX_RETRY_DELAY_MILLIS: u64 = 800;
+
+/// Minimum remaining inner budget required to start another delegate
+/// probe after the backoff pause — a retry that cannot get a real
+/// probe window is not started.
+pub const DELEGATE_DESCRIBE_MIN_ATTEMPT_MILLIS: u64 = 500;
+
+/// Total pause budget of the bounded delegate retry backoff
+/// (200 ms + 400 ms for the default three attempts).
+const fn delegate_backoff_total_millis() -> u64 {
+    let mut total = 0u64;
+    let mut delay = DELEGATE_DESCRIBE_RETRY_DELAY_MILLIS;
+    let mut pauses = DELEGATE_DESCRIBE_ATTEMPTS as u64 - 1;
+    while pauses > 0 {
+        let pause = if delay > DELEGATE_DESCRIBE_MAX_RETRY_DELAY_MILLIS {
+            DELEGATE_DESCRIBE_MAX_RETRY_DELAY_MILLIS
+        } else {
+            delay
+        };
+        total += pause;
+        delay = delay.saturating_mul(2);
+        pauses -= 1;
+    }
+    total
+}
+
+/// Total pause budget of the bounded delegate retry backoff
+/// (200 ms + 400 ms for the default three attempts).
+pub const DELEGATE_DESCRIBE_BACKOFF_TOTAL_MILLIS: u64 = delegate_backoff_total_millis();
+
 /// The fixed pause between describe-probe attempts — the crate's
 /// bounded-retry shape (named count, named delay).
 pub const DESCRIBE_PROBE_RETRY_DELAY_MILLIS: u64 = 200;
@@ -124,6 +168,23 @@ pub const DESCRIBE_PROBE_TIMEOUT: Duration = Duration::from_millis(DESCRIBE_PROB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #870: the delegate retry/backoff schedule is bounded and fits
+    /// inside the shim's shared inner describe budget — the outer
+    /// bound accounting from #862 is unchanged.
+    #[test]
+    fn issue_870_delegate_retry_backoff_fits_inside_inner_budget() {
+        const { assert!(DELEGATE_DESCRIBE_ATTEMPTS >= 2) };
+        const { assert!(DELEGATE_DESCRIBE_BACKOFF_TOTAL_MILLIS <= DESCRIBE_INNER_BUDGET_SECONDS * 1000) };
+        assert_eq!(DELEGATE_DESCRIBE_BACKOFF_TOTAL_MILLIS, 600);
+        const { assert!(DELEGATE_DESCRIBE_MIN_ATTEMPT_MILLIS <= DESCRIBE_INNER_BUDGET_SECONDS * 1000) };
+        assert!(
+            Duration::from_millis(DELEGATE_DESCRIBE_BACKOFF_TOTAL_MILLIS) <= DESCRIBE_INNER_BUDGET,
+            "delegate backoff {} ms must fit inside inner budget {:?}",
+            DELEGATE_DESCRIBE_BACKOFF_TOTAL_MILLIS,
+            DESCRIBE_INNER_BUDGET
+        );
+    }
 
     /// #862: bound accounting is single-sourced — the endpoint's outer
     /// bound covers the shim's declared inner sub-probe budget plus the
