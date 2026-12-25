@@ -758,6 +758,39 @@ fn an_unbound_drop_supersedes_when_the_change_re_arms() {
     );
 }
 
+/// Shadow review of #806: a newer arm row that was merely skipped
+/// (`reviewer_axis` or missing capability) never re-armed a review
+/// obligation, so it is not proof the older drop's question resolved —
+/// the standing arm-drop Attention stays actionable instead of being
+/// classified `arm_superseded` and auto-acknowledged.
+#[test]
+fn a_skipped_newer_arm_does_not_supersede_a_drop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let c = change("cr-skipped-rearm", 1);
+    insert_arm(
+        &store,
+        arm_row("arm-drop-old", &c, ArmState::Dropped, "producer_unknown"),
+    );
+    let mut skipped = arm_row("arm-skipped-new", &c, ArmState::Skipped, "");
+    skipped.closed_reason = Some("reviewer_axis".into());
+    insert_arm(&store, skipped);
+
+    let views = open_attention(&store);
+    assert!(
+        views
+            .iter()
+            .any(|v| v.attention_id.contains("arm-drop-old")),
+        "a skipped newer arm is not a re-arm: the drop stays actionable: {views:?}"
+    );
+    let superseded = scan(&store).superseded;
+    assert!(
+        !superseded
+            .iter()
+            .any(|s| s.attention_id.contains("arm-drop-old")),
+        "the skipped arm must not classify the drop arm_superseded: {superseded:?}"
+    );
+}
+
 /// A `binding_unresolvable` drop whose change now carries a durable
 /// change→Work binding resolved elsewhere — the bound Work's own
 /// lifecycle owns the surface.

@@ -512,13 +512,15 @@ fn arm_supersession_for_change(
     arm: &crate::arm::ReviewArm,
 ) -> Result<Option<AttentionSupersession>, StoreError> {
     // The change's review obligation was picked up again after this
-    // drop — the newest arm's own lifecycle owns the surface, so every
-    // earlier dropped arm for the same change is debris regardless of
-    // what the newer arm went on to do.
+    // drop — a newer non-skipped arm row proves the change re-armed, so
+    // the earlier dropped arm is debris regardless of what the newer
+    // arm went on to do. A skipped arm (`reviewer_axis`, missing
+    // capability, covered) never dispatched a review obligation and is
+    // no proof the drop's question resolved.
     let superseded = tx
         .arms_for_change(&arm.change.repository, arm.change.change_request.as_str())?
         .iter()
-        .any(|a| a.recorded_seq > arm.recorded_seq);
+        .any(|a| a.recorded_seq > arm.recorded_seq && a.state != crate::arm::ArmState::Skipped);
     if superseded {
         return Ok(Some(AttentionSupersession::ArmSuperseded));
     }

@@ -1242,9 +1242,6 @@ fn attention_scan_and_retire(
             .iter()
             .map(|s| (s.scope.clone(), s.attention_id.clone()))
             .collect();
-        let mut views = value.views.clone();
-        let mut seen_views: std::collections::BTreeSet<String> =
-            views.iter().map(|v| v.attention_id.clone()).collect();
         let mut carried_pending: std::collections::BTreeSet<WorkId> =
             std::collections::BTreeSet::new();
         for work in pending {
@@ -1271,11 +1268,9 @@ fn attention_scan_and_retire(
                             superseded.push(s);
                         }
                     }
-                    for v in scoped.views {
-                        if seen_views.insert(v.attention_id.clone()) {
-                            views.push(v);
-                        }
-                    }
+                    // Carried rescans are retirement-only: their open
+                    // Attention views are not merged into the rotation
+                    // scan or its processed accounting.
                 }
                 QueryResult::NotFound | QueryResult::Forbidden => {}
                 QueryResult::StoreUnavailable => {
@@ -1389,7 +1384,6 @@ fn attention_scan_and_retire(
         // just-retired batch is filtered out and the pass report gets
         // the retired/total counts from this transaction explicitly.
         superseded.retain(|s| !retired.contains(&(s.scope.clone(), s.attention_id.clone())));
-        value.views = views;
         value.superseded = superseded;
         Ok(AttentionPassResult {
             scan: QueryResult::Found {
