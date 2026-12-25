@@ -333,11 +333,13 @@ impl TickSchedule {
                 && attention.status == "completed"
             {
                 cursor_open = false;
-                schedule.attention_retire_pending = attention
-                    .retire_pending
-                    .iter()
-                    .map(|work| WorkId(work.clone()))
-                    .collect();
+                schedule.attention_retire_pending = bounded_retire_pending(
+                    attention
+                        .retire_pending
+                        .iter()
+                        .map(|work| WorkId(work.clone()))
+                        .collect(),
+                );
                 if let Some(cursor) = attention.next_cursor {
                     // The durable cursor preserves a full-window
                     // rotation whose `deferred` remainder is empty.
@@ -1096,8 +1098,10 @@ fn bounded_retire_pending(mut pending: Vec<WorkId>) -> Vec<WorkId> {
 /// `budget` superseded versions, rotated round-robin across each
 /// bound Work scope and one shared unbound pool so a deep backlog on
 /// one scope cannot starve another scope or the unbound dropped-arm
-/// records appended after the per-Work scan. Every active group makes
-/// progress on every pass until it drains.
+/// records appended after the per-Work scan. The caller's active
+/// groups are bounded to the carried pending prefix plus the rotation
+/// window plus the unbound pool (well under the retirement budget), so
+/// every active group makes progress on every pass until it drains.
 fn retirement_batch<'a>(
     superseded: &'a [projection::SupersededAttention],
     budget: usize,
@@ -1183,6 +1187,7 @@ fn attention_scan_and_retire(
     clock: &mut dyn FnMut() -> i64,
     deadline: Option<i64>,
 ) -> Result<AttentionPassResult, StoreError> {
+    let pending = &pending[..pending.len().min(ATTENTION_REPORT_PENDING_BOUND)];
     store.transact(|tx| {
         let scan = projection::attention_bounded(
             tx,
