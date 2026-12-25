@@ -14320,6 +14320,20 @@ fn assess_completion(
             if !report_ready {
                 return Ok(());
             }
+            if let Some(adjudication) = check_report_ref_adjudication(tx, &execution.id, check)? {
+                let inconclusive: BTreeSet<&str> = adjudication
+                    .inconclusive_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let unsubstantiated = adjudication
+                    .violated_ids
+                    .iter()
+                    .any(|id| inconclusive.contains(id.as_str()));
+                if adjudication.unverifiable || unsubstantiated {
+                    return Ok(());
+                }
+            }
             match lane_assessment(&observations, &target, Some(&check.id)) {
                 Some(ObservationFact::Assessment {
                     complete, items, ..
