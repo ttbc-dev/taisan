@@ -101,21 +101,23 @@ const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum number of local git invocations the Coding base resolution
 /// path can run while holding the per-mirror refresh lock (origin
-/// probe, target-branch probes, ref-format validation, commit
-/// resolution, HEAD alignment and readback). Together with the fetch
-/// ceiling it bounds the holder; the unit test pins the wait above it.
+/// probe including the fallback `remote.origin.url` check when
+/// `get-url` returns the literal remote name `origin`, target-branch
+/// probes, ref-format validation, commit resolution, HEAD alignment
+/// and readback). Together with the fetch ceiling it bounds the
+/// holder; the unit test pins the wait above it.
 #[cfg(test)]
-const SOURCE_RESOLVE_LOCAL_CHECKS: u32 = 12;
+const SOURCE_RESOLVE_LOCAL_CHECKS: u32 = 13;
 
 /// Bounded wait for one mirror's refresh lock. It exceeds the lock
 /// holder's worst-case hold time — one 30 s fetch ceiling plus at most
 /// `SOURCE_RESOLVE_LOCAL_CHECKS` bounded 5 s local git checks on the
 /// resolution path, each invocation also bounded by `bounded::exchange`'s
 /// two sequential `DRAIN_GRACE` teardown waits after its deadline
-/// ((30 + 2×2) + 12×(5 + 2×2) = 142 s; the missing-object refresh path
+/// ((30 + 2×2) + 13×(5 + 2×2) = 151 s; the missing-object refresh path
 /// runs fewer) — so a waiter never times out before a healthy holder
 /// finishes and re-checks the fetched object.
-const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(150);
+const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(160);
 
 /// Rendered byte ceiling for a refresh/import diagnostic's git stderr
 /// excerpt (#867), matching the 200-byte probe-detail convention.
@@ -4033,6 +4035,12 @@ mod tests {
                 "refs/remotes/origin/missing",
             ],
         );
+        // Exercise the longest origin probe too: `remote get-url origin`
+        // returns the literal remote name when the configured URL is the
+        // relative path `origin`, which triggers the second
+        // `remote.origin.url` confirmation probe before normal resolution.
+        std::os::unix::fs::symlink(&origin, mirror.join("origin")).unwrap();
+        test_git(&mirror, &["remote", "set-url", "origin", "origin"]);
         test_git(&mirror, &["checkout", "-b", "local"]);
         std::fs::write(origin.join("fresh.txt"), "fresh").unwrap();
         test_git(&origin, &["add", "."]);
@@ -4054,7 +4062,7 @@ mod tests {
         assert_eq!(
             calls,
             SOURCE_RESOLVE_LOCAL_CHECKS + 1,
-            "resolution must run exactly the pre-lock git-dir probe plus all {SOURCE_RESOLVE_LOCAL_CHECKS} declared under-lock local git calls (source_origin is counted via source_local_run)"
+            "resolution must run exactly the pre-lock git-dir probe plus all {SOURCE_RESOLVE_LOCAL_CHECKS} declared under-lock local git calls, including source_origin's literal `origin` second URL probe"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
