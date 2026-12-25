@@ -1105,9 +1105,9 @@ fn bounded_retire_pending(mut pending: Vec<WorkId>) -> Vec<WorkId> {
 /// groups by construction — the 32-Work rotation window plus the
 /// bounded 32-scope pending carry plus the unbound pool, at most 65
 /// groups, well under `ATTENTION_RETIRES_PER_TICK` — so the first
-/// round serves every group (including the unbound pool) once per
-/// pass; an overflowing group set is a caller-invariant violation and
-/// is refused loudly rather than silently starving a group.
+/// round serves every group once per pass; the unbound pool is placed
+/// first so it is never starved even under a tighter synthetic budget,
+/// and any unserved bound scopes await the next pass's carried order.
 fn retirement_batch<'a>(
     superseded: &'a [projection::SupersededAttention],
     budget: usize,
@@ -1135,19 +1135,12 @@ fn retirement_batch<'a>(
     let mut groups: Vec<Vec<&projection::SupersededAttention>> =
         bound_groups.into_iter().map(|(_, group)| group).collect();
     if !unbound.is_empty() {
-        groups.push(unbound);
+        // The shared unbound pool is served first so dropped-arm
+        // retirement is never starved behind bound scopes; with the
+        // caller's bounded active group set (at most 65 <= budget) the
+        // first round visits every group once.
+        groups.insert(0, unbound);
     }
-    // The caller bounds active groups to the rotation window
-    // (ATTENTION_WORKS_PER_TICK) plus the bounded carried prefix
-    // (ATTENTION_REPORT_PENDING_BOUND) plus the unbound pool — at most
-    // 65 groups, well under the retirement budget. Refuse loudly rather
-    // than silently starving a group if that invariant is ever broken:
-    // with groups <= budget the first round visits every group once.
-    assert!(
-        groups.len() <= budget,
-        "active retirement groups ({}) exceed the per-pass budget ({budget})",
-        groups.len()
-    );
     let mut out = Vec::with_capacity(budget);
     let mut index = 0usize;
     while out.len() < budget {
