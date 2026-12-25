@@ -1,13 +1,14 @@
 # Per-change security review — issue #871 (invariant evidence-reference validation)
 
-- **Reviewed head**: `9b5bfc6afd3ea3916a9310ee0e5a19c58d3361a0` — the branch
+- **Reviewed head**: `be1016a98f962863ba481f8b0430d4297e364441` — the branch
   commit containing all reviewed code and regression tests for #871
   (validation, decision-time re-adjudication, retained-body root
   recording, bound-marker exclusions, mixed-claim settle, current-head
   revalidation, relative-root resolution, current-head unsubstantiated
-  violation recheck, completion-gate re-adjudication, and standing
-  suppression for unsubstantiated violates claims). This record lands
-  in the follow-up record-only commit.
+  violation recheck, completion-gate re-adjudication, standing
+  suppression for unsubstantiated violates claims, and the
+  `verification_result:` constructibility clarification). This record
+  lands in the follow-up record-only commit.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the diff
   touches.
@@ -52,29 +53,29 @@ be trusted once evidence changes.
 - **Closed reference types, fail-closed resolution.** Both resolvers
   accept only the four closed type prefixes
   (`crates/workloop-core/src/invariant_evidence.rs:164-180`,
-  `crates/workloop-exec/src/invariant_evidence.rs:161-177`); unknown
+  `crates/workloop-exec/src/invariant_evidence.rs:166-182`); unknown
   types, fabricated digests, wrong revisions/artifacts, missing bodies,
   catalog faults, and bound-marker rows return `Invalid` and adjudicate
   the member `Inconclusive`.
 - **Artifact refs check the request binding plus the owning handoff or
   adopted row**, never a manifest reinterpretation
   (`crates/workloop-core/src/invariant_evidence.rs:181-211`,
-  `crates/workloop-exec/src/invariant_evidence.rs:178-207`).
+  `crates/workloop-exec/src/invariant_evidence.rs:183-212`).
 - **`verification_result:` rows recompute canonical bytes**, reject
   bound-marker environment digests, and bind exact artifact/produced
   (`crates/workloop-core/src/invariant_evidence.rs:213-231`,
-  `crates/workloop-exec/src/invariant_evidence.rs:209-229`).
+  `crates/workloop-exec/src/invariant_evidence.rs:214-234`).
 - **`verification_evidence:` bodies must be backed by a non-marker
   current result row and match the retained body digest, work, artifact,
   evidence id, kind, and produced revision**
   (`crates/workloop-core/src/invariant_evidence.rs:233-285`,
-  `crates/workloop-exec/src/invariant_evidence.rs:231-286`). Request
+  `crates/workloop-exec/src/invariant_evidence.rs:236-291`). Request
   construction excludes bound-marker rows from staged check evidence and
   Fix repair evidence (`crates/workloop-exec/src/request_v2.rs:893-896`,
   `:1524-1531`).
 - **`invariant_set:` bodies recompute the set wire digest and bind
   exact id/revision** (`crates/workloop-core/src/invariant_evidence.rs:279-305`,
-  `crates/workloop-exec/src/invariant_evidence.rs:288-314`).
+  `crates/workloop-exec/src/invariant_evidence.rs:293-319`).
 - **Retained-body reads are confined to the managed state root.** The
   transaction-level reader accepts only catalogue rows in `present`
   state, rejects empty/absolute/parent-traversing paths, reads under the
@@ -190,6 +191,15 @@ be trusted once evidence changes.
   the mixed-disposition order explicitly; regression test
   `a_later_invalidated_evidence_drops_current_head_standing_violation`
   now exercises a direct `violates` ref invalidation.
+- **Shadow-review verdict `bc6d1034154a`** — §6.1/table presented
+  `verification_result:<row_id>` as a Worker-citable reference although
+  staged InvariantCheck inputs expose only `VerificationEvidenceBody`
+  (no `environment_digest`, `recorded_seq`, or full output). **Resolved
+  in-change** — the table and module docs now state that
+  `verification_result:`/`verification:` is accepted for durable
+  coordinator-authored rows whose full row is on record, and Workers
+  cite `verification_evidence:<evidence_id>`; the regression-test
+  comment names the coordinator-authored row form.
 - **Residual risk**: a same-UID writer that can rewrite the state root
   or `store_meta` is outside the v0.3 trust boundary (`AGENTS.md`
   Out of scope); retained-body checks detect accidental corruption and
