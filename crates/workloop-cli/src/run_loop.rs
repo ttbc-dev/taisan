@@ -337,6 +337,7 @@ impl TickSchedule {
                     attention
                         .retire_pending
                         .iter()
+                        .take(ATTENTION_REPORT_PENDING_BOUND)
                         .map(|work| WorkId(work.clone()))
                         .collect(),
                 );
@@ -467,10 +468,12 @@ pub struct PhaseReport {
     /// leaves `deferred` empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<usize>,
-    /// Bound Work scopes whose superseded-version retirement did not
-    /// fit this pass's bound and must be rescanned by the next
-    /// unscoped attention pass (#806). The rotation cursor still
-    /// advances; these scopes ride alongside the next window.
+    /// A bounded rotation prefix (at most
+    /// `ATTENTION_REPORT_PENDING_BOUND`, the same per-tick report limit
+    /// as `deferred`) of bound Work scopes whose superseded-version
+    /// retirement did not fit this pass's bound and must be rescanned
+    /// by the next unscoped attention pass (#806). The rotation cursor
+    /// still advances; these scopes ride alongside the next window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retire_pending: Vec<String>,
     /// Items deliberately not acted on, with their recorded reason.
@@ -1098,10 +1101,13 @@ fn bounded_retire_pending(mut pending: Vec<WorkId>) -> Vec<WorkId> {
 /// `budget` superseded versions, rotated round-robin across each
 /// bound Work scope and one shared unbound pool so a deep backlog on
 /// one scope cannot starve another scope or the unbound dropped-arm
-/// records appended after the per-Work scan. The caller's active
-/// groups are bounded to the carried pending prefix plus the rotation
-/// window plus the unbound pool (well under the retirement budget), so
-/// every active group makes progress on every pass until it drains.
+/// records appended after the per-Work scan. In production the active
+/// group count is bounded by the 32-Work rotation window plus the
+/// bounded 32-scope pending carry plus the unbound pool, all well under
+/// `ATTENTION_RETIRES_PER_TICK`, so every active group makes progress
+/// on every pass; if active groups exceed a smaller caller budget, the
+/// unbound pool is served first and the caller's carried order moves
+/// the unserved groups to the front of the next pass.
 fn retirement_batch<'a>(
     superseded: &'a [projection::SupersededAttention],
     budget: usize,
@@ -1209,10 +1215,23 @@ fn attention_scan_and_retire(
                 retire_pending: pending.to_vec(),
             });
         };
-        // The pending bound scopes ride on top of the rotation window
-        // (unscoped passes only — a scoped diagnostic scan never
-        // disturbs the unscoped backlog). A deadline cut leaves the
-        // unscanned pending scope for the next pass.
+        if scope.is_some() {
+            // A scoped `--work` diagnostic pass is read-only for the
+            // reconciler: it returns the derived scan, writes no
+            // attention_acks, carries no pending backlog, and leaves
+            // the unscoped rotation untouched.
+            return Ok(AttentionPassResult {
+                scan: QueryResult::Found {
+                    value,
+                    as_of,
+                    sources,
+                },
+                retire_pending: Vec::new(),
+            });
+        }
+        // The pending bound scopes ride on top of the unscoped rotation
+        // window. A deadline cut leaves the unscanned pending scope for
+        // the next pass.
         let mut superseded = value.superseded.clone();
         let mut seen: std::collections::BTreeSet<(WorkId, String)> = superseded
             .iter()
@@ -1223,46 +1242,44 @@ fn attention_scan_and_retire(
             views.iter().map(|v| v.attention_id.clone()).collect();
         let mut carried_pending: std::collections::BTreeSet<WorkId> =
             std::collections::BTreeSet::new();
-        if scope.is_none() {
-            for work in pending {
-                match projection::attention_bounded(
-                    tx,
-                    Some(work),
-                    now,
-                    usize::MAX,
-                    cursor,
-                    &mut *clock,
-                    deadline,
-                )? {
-                    QueryResult::Found { value: scoped, .. } => {
-                        if scoped.window_cut {
-                            carried_pending.insert(work.clone());
-                        }
-                        for s in scoped.superseded {
-                            if seen.insert((s.scope.clone(), s.attention_id.clone())) {
-                                superseded.push(s);
-                            }
-                        }
-                        for v in scoped.views {
-                            if seen_views.insert(v.attention_id.clone()) {
-                                views.push(v);
-                            }
+        for work in pending {
+            match projection::attention_bounded(
+                tx,
+                Some(work),
+                now,
+                usize::MAX,
+                cursor,
+                &mut *clock,
+                deadline,
+            )? {
+                QueryResult::Found { value: scoped, .. } => {
+                    if scoped.window_cut {
+                        carried_pending.insert(work.clone());
+                    }
+                    for s in scoped.superseded {
+                        if seen.insert((s.scope.clone(), s.attention_id.clone())) {
+                            superseded.push(s);
                         }
                     }
-                    QueryResult::NotFound | QueryResult::Forbidden => {}
-                    QueryResult::StoreUnavailable => {
-                        return Ok(AttentionPassResult {
-                            scan: QueryResult::StoreUnavailable,
-                            retire_pending: pending.to_vec(),
-                        });
+                    for v in scoped.views {
+                        if seen_views.insert(v.attention_id.clone()) {
+                            views.push(v);
+                        }
                     }
+                }
+                QueryResult::NotFound | QueryResult::Forbidden => {}
+                QueryResult::StoreUnavailable => {
+                    return Ok(AttentionPassResult {
+                        scan: QueryResult::StoreUnavailable,
+                        retire_pending: pending.to_vec(),
+                    });
                 }
             }
         }
         // Put the carried pending scopes first so the batch's group
         // rotation starts with the backlog that did not get a turn on
         // the previous pass (the unserved-first order written below).
-        if scope.is_none() && !pending.is_empty() {
+        if !pending.is_empty() {
             let pending_index: std::collections::HashMap<&str, usize> = pending
                 .iter()
                 .enumerate()
@@ -1292,11 +1309,13 @@ fn attention_scan_and_retire(
         // the ack row's `seq` (stamped from `last_seq`) is that
         // effect's fresh committed sequence; no separate `alloc_seq`
         // is consumed.
-        let batch = if scope.is_none() {
-            retirement_batch(&superseded, ATTENTION_RETIRES_PER_TICK)
-        } else {
-            Vec::new()
-        };
+        // Unscoped only past the early return above: retire durably
+        // through the ordinary ack effect, bounded per pass so a deep
+        // backlog drains over passes instead of in one write. Applying
+        // each effect appends its own `effect` event-log position
+        // before the effect's SQL runs, so the ack row's `seq` is that
+        // effect's fresh committed sequence.
+        let batch = retirement_batch(&superseded, ATTENTION_RETIRES_PER_TICK);
         let retired: std::collections::BTreeSet<(WorkId, String)> = batch
             .iter()
             .map(|s| (s.scope.clone(), s.attention_id.clone()))
@@ -1313,51 +1332,44 @@ fn attention_scan_and_retire(
                 actor_id: ATTENTION_RECONCILER_ACTOR.into(),
             })?;
         }
-        let retire_pending = if scope.is_none() {
-            // Order next pass's carry: deadline-skipped scopes first,
-            // then bound scopes that got no turn at all this pass
-            // (unserved), then scopes that were partly served and whose
-            // backlog remains. That rotation keeps every active group
-            // making progress when more scopes compete than the batch
-            // budget can touch. The durable carry is bounded to a
-            // rotation prefix; scopes past the prefix wait for the
-            // ordinary rotation rather than growing the tick report.
-            let mut next = Vec::new();
-            let mut seen_pending = std::collections::BTreeSet::new();
-            for work in carried_pending.into_iter() {
-                if seen_pending.insert(work.clone()) {
-                    next.push(work);
+        // Order next pass's carry: deadline-skipped scopes first, then
+        // bound scopes that got no turn at all this pass (unserved),
+        // then scopes that were partly served and whose backlog
+        // remains. The durable carry is bounded to a rotation prefix;
+        // scopes past the prefix wait for the ordinary rotation rather
+        // than growing the tick report.
+        let mut next = Vec::new();
+        let mut seen_pending = std::collections::BTreeSet::new();
+        for work in carried_pending.into_iter() {
+            if seen_pending.insert(work.clone()) {
+                next.push(work);
+            }
+        }
+        let mut unserved = Vec::new();
+        let mut remaining = Vec::new();
+        for s in &superseded {
+            if !s.bound || retired.contains(&(s.scope.clone(), s.attention_id.clone())) {
+                continue;
+            }
+            if retired_scopes.contains(&s.scope) {
+                if seen_pending.insert(s.scope.clone()) {
+                    remaining.push(s.scope.clone());
                 }
+            } else if seen_pending.insert(s.scope.clone()) {
+                unserved.push(s.scope.clone());
             }
-            let mut unserved = Vec::new();
-            let mut remaining = Vec::new();
-            for s in &superseded {
-                if !s.bound || retired.contains(&(s.scope.clone(), s.attention_id.clone())) {
-                    continue;
-                }
-                if retired_scopes.contains(&s.scope) {
-                    if seen_pending.insert(s.scope.clone()) {
-                        remaining.push(s.scope.clone());
-                    }
-                } else if seen_pending.insert(s.scope.clone()) {
-                    unserved.push(s.scope.clone());
-                }
-            }
-            let mut ordered = Vec::new();
-            // carried pending (previously unserved due deadline/order)
-            for work in next {
-                ordered.push(work);
-            }
-            for work in unserved {
-                ordered.push(work);
-            }
-            for work in remaining {
-                ordered.push(work);
-            }
-            bounded_retire_pending(ordered)
-        } else {
-            Vec::new()
-        };
+        }
+        let mut ordered = Vec::new();
+        for work in next {
+            ordered.push(work);
+        }
+        for work in unserved {
+            ordered.push(work);
+        }
+        for work in remaining {
+            ordered.push(work);
+        }
+        let retire_pending = bounded_retire_pending(ordered);
         value.views = views;
         value.superseded = superseded;
         Ok(AttentionPassResult {
@@ -2276,7 +2288,11 @@ pub fn run_pass<H: HostDriver>(
                         // unscoped state; a diagnostic `--work` pass
                         // carries none.
                         p.next_cursor = Some(value.next_cursor);
-                        p.retire_pending = retire_pending.iter().map(|w| w.0.clone()).collect();
+                        p.retire_pending = retire_pending
+                            .iter()
+                            .take(ATTENTION_REPORT_PENDING_BOUND)
+                            .map(|w| w.0.clone())
+                            .collect();
                     }
                     let retired = if scope.is_none() {
                         value.superseded.len().min(ATTENTION_RETIRES_PER_TICK)
