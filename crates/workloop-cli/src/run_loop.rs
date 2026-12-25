@@ -1246,6 +1246,35 @@ fn attention_scan_and_retire(
 ) -> Result<AttentionPassResult, StoreError> {
     let retire_group_offset = carry.group_offset;
     let pending = &carry.pending[..carry.pending.len().min(ATTENTION_REPORT_PENDING_BOUND)];
+    if scope.is_some() {
+        // A scoped `--work` diagnostic pass is read-only for the
+        // reconciler: it returns the derived scan, writes no
+        // attention_acks, carries no pending backlog, and leaves the
+        // unscoped rotation untouched. It takes a deferred read
+        // transaction so it never contends for the writer lock.
+        return store.transact_deferred(|tx| {
+            let scan = projection::attention_bounded(
+                tx,
+                scope,
+                now,
+                ATTENTION_WORKS_PER_TICK,
+                cursor,
+                clock,
+                deadline,
+            )?;
+            let superseded_total = match &scan {
+                QueryResult::Found { value, .. } => value.superseded.len(),
+                _ => 0,
+            };
+            Ok(AttentionPassResult {
+                scan,
+                retire_pending: Vec::new(),
+                retired: 0,
+                superseded_total,
+                retire_group_offset,
+            })
+        });
+    }
     store.transact(|tx| {
         let scan = projection::attention_bounded(
             tx,
@@ -1270,24 +1299,6 @@ fn attention_scan_and_retire(
                 retire_group_offset,
             });
         };
-        if scope.is_some() {
-            // A scoped `--work` diagnostic pass is read-only for the
-            // reconciler: it returns the derived scan, writes no
-            // attention_acks, carries no pending backlog, and leaves
-            // the unscoped rotation untouched.
-            let superseded_total = value.superseded.len();
-            return Ok(AttentionPassResult {
-                scan: QueryResult::Found {
-                    value,
-                    as_of,
-                    sources,
-                },
-                retire_pending: Vec::new(),
-                retired: 0,
-                superseded_total,
-                retire_group_offset,
-            });
-        }
         // The pending bound scopes ride on top of the unscoped rotation
         // window. A deadline cut leaves the unscanned pending scope for
         // the next pass.
@@ -4644,6 +4655,61 @@ mod tests {
                 .is_empty(),
             "a scoped diagnostic pass writes no retirement acknowledgement"
         );
+    }
+
+    /// Shadow review of #806: a scoped `--work` diagnostic attention
+    /// pass uses a deferred read transaction, so it completes while a
+    /// concurrent CLI writer holds the immediate writer lock instead of
+    /// waiting on it.
+    #[test]
+    fn a_scoped_attention_pass_reads_while_a_writer_holds_the_lock() {
+        let dir = tmp_root("attention-scoped-read");
+        let db = dir.join("workloop.db");
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (work, _eid) = submit(&store, "k-scoped-read");
+        let writer = SqliteStore::open(&db, 2).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let committing = std::thread::spawn(move || {
+            let mut timed_out = false;
+            writer
+                .transact(|tx| -> Result<(), StoreError> {
+                    tx.alloc_seq()?;
+                    locked_tx.send(()).unwrap();
+                    if release_rx
+                        .recv_timeout(std::time::Duration::from_secs(3))
+                        .is_err()
+                    {
+                        timed_out = true;
+                    }
+                    Ok(())
+                })
+                .expect("the concurrent writer commits");
+            timed_out
+        });
+        locked_rx.recv().unwrap();
+        let result = attention_scan_and_retire(
+            &store,
+            Some(&work),
+            NOW,
+            0,
+            AttentionRetireCarry {
+                pending: &[],
+                group_offset: 0,
+            },
+            &mut || NOW,
+            None,
+        )
+        .expect("the scoped read does not block on the writer lock");
+        release_tx.send(()).unwrap();
+        let timed_out = committing.join().unwrap();
+        assert!(
+            !timed_out,
+            "the scoped read finished while the writer held its lock"
+        );
+        let AttentionPassResult { scan, retired, .. } = result;
+        assert_eq!(retired, 0);
+        assert!(matches!(scan, projection::QueryResult::Found { .. }));
     }
 
     /// Shadow review of #806: the retired-free carry is bounded by the

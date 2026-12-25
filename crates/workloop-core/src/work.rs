@@ -4970,7 +4970,10 @@ fn decide_acknowledge(
 /// by `MAX_BULK_ATTENTION_ACKS`. The derivable-only rule is the
 /// single-item acknowledge's, applied per written row; each retirement
 /// is an ordinary `attention_acks` row, so a re-issue after the bound
-/// drains the remainder.
+/// drains the remainder. A `reason` class string longer than
+/// `MAX_ACKNOWLEDGE_REASON_BYTES` refuses `invalid_request` naming only
+/// its length — the operator text is never echoed into durable
+/// evidence or a resolution-signal body.
 fn decide_acknowledge_many(
     tx: &mut dyn TxView,
     req: &CommandRequest,
