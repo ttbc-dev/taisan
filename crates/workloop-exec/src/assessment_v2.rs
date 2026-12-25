@@ -350,13 +350,12 @@ fn bind_invariant_check(
     // The check ran before publication; its evidence binds only once
     // the produced commit is the accepted head. A moved head simply
     // never binds — no copied prior-head success.
-    let Some(target) = target_of(store, &gathered.work.id)? else {
-        return Ok(None);
-    };
-    if target.head.object != artifact.produced {
-        return Ok(None);
-    }
+    let accepted_target = target_of(store, &gathered.work.id)?
+        .filter(|target| target.head.object == artifact.produced);
     if matches!(gathered.classification, ReportClassification::Unavailable) {
+        let Some(target) = accepted_target else {
+            return Ok(None);
+        };
         // The check could not run — explicit incomplete evidence, never
         // a pass and never silence.
         return Ok(Some(ObservationFact::Assessment {
@@ -370,6 +369,31 @@ fn bind_invariant_check(
             invocation_id: Some(invocation.id.clone()),
         }));
     }
+    let Some(target) = accepted_target else {
+        // Pre-publication: the deferred Assessment cannot bind its
+        // target yet, but the lane gate still needs the report's
+        // evidence references re-adjudicated against current durable
+        // evidence before it trusts any stored claim set (#871).
+        let mut resolver = InvariantEvidenceResolver::new(store, bodies, &gathered.wire)
+            .ok_or_else(|| {
+                ExecError::Store(StoreError::Internal {
+                    detail: "invariant_check context carries a different task".into(),
+                })
+            })?;
+        let claims = match workloop_core::worker_v2::parse_invariant_members(
+            &gathered.report.invariant_items,
+        ) {
+            Some(items) => adjudicate_members(&items, &mut resolver),
+            None => AdjudicatedClaims::unverifiable(),
+        };
+        return Ok(Some(ObservationFact::InvariantReportAdjudication {
+            invocation_id: invocation.id.clone(),
+            request_id: gathered.request.request_id.clone(),
+            unverifiable: claims.unverifiable,
+            violated_ids: claims.violated_ids,
+            inconclusive_ids: claims.inconclusive_ids,
+        }));
+    };
     // The approved spec is the authority a bound set must cite (#602
     // Stage C, M03): a stamped spec admits only its stamp, and an
     // unstamped spec carries the legacy semantic contract — machine
@@ -650,10 +674,46 @@ pub(crate) fn adjudicate_collected_report(
     else {
         return Ok((vec![], vec![]));
     };
+    let claims = adjudicate_members(&items, &mut resolver);
+    if claims.unverifiable {
+        classified.classification = ReportClassification::Invalid {
+            reasons: vec![
+                "report.unverifiable: invariant item evidence refs do not resolve".into(),
+            ],
+        };
+        classified.report = None;
+        return Ok((vec![], vec![]));
+    }
+    Ok((claims.violated_ids, claims.inconclusive_ids))
+}
+
+/// The re-adjudicated claim sets one parsed invariant-member list yields
+/// against durable evidence — the single rule both collection-time
+/// report classification and the pre-publication gate share (#871).
+struct AdjudicatedClaims {
+    unverifiable: bool,
+    violated_ids: Vec<String>,
+    inconclusive_ids: Vec<String>,
+}
+
+impl AdjudicatedClaims {
+    fn unverifiable() -> Self {
+        Self {
+            unverifiable: true,
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
+        }
+    }
+}
+
+fn adjudicate_members<S: Store + ?Sized>(
+    items: &[ReportInvariantItem],
+    resolver: &mut InvariantEvidenceResolver<'_, S>,
+) -> AdjudicatedClaims {
     let mut violated_ids = Vec::new();
     let mut inconclusive_ids = Vec::new();
     let mut invalid_conforms = false;
-    for item in &items {
+    for item in items {
         let standing = resolver.standing(&item.refs);
         let verdict = adjudicated_verdict(item.verdict, standing);
         if item.verdict == ReportItemVerdict::Violates {
@@ -667,15 +727,13 @@ pub(crate) fn adjudicate_collected_report(
         }
     }
     if invalid_conforms {
-        classified.classification = ReportClassification::Invalid {
-            reasons: vec![
-                "report.unverifiable: invariant item evidence refs do not resolve".into(),
-            ],
-        };
-        classified.report = None;
-        return Ok((vec![], vec![]));
+        return AdjudicatedClaims::unverifiable();
     }
-    Ok((violated_ids, inconclusive_ids))
+    AdjudicatedClaims {
+        unverifiable: false,
+        violated_ids,
+        inconclusive_ids,
+    }
 }
 
 /// The invariant set the approved spec authorizes a bound check to

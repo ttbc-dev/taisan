@@ -21760,3 +21760,150 @@ fn bind_time_invalid_conforms_evidence_invalidates_the_report() {
         "the unverifiable report never settles unproven"
     );
 }
+
+/// Shadow review round 3 (#871): the pre-publication lane gate must
+/// re-adjudicate a retained report's evidence references against
+/// current durable evidence instead of trusting the stored claim id
+/// sets. A pending Negative report whose conforms sibling becomes
+/// unavailable after collection rechecks rather than pausing
+/// `invariant_violation` or settling `invariant_unproven`.
+#[test]
+fn pre_publication_invalid_conforms_evidence_rechecks_not_pause() {
+    let dir = tmp_root("ic-871-pre-invalid-items");
+    let items_path = dir.join("items.json");
+    let rig = assess_rig_cfg(
+        "ic-871-pre-invalid",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items-file",
+                items_path.to_str().unwrap(),
+            ],
+        ),
+        false,
+        &config(),
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let wire = preview_wire_request(&rig, &rid);
+    let TaskBody::InvariantCheck {
+        verification_evidence,
+        ..
+    } = &wire.task
+    else {
+        unreachable!("invariant check request")
+    };
+    let entry = verification_evidence
+        .iter()
+        .find(|e| e.evidence_id == "vr-b")
+        .expect("bound verification evidence");
+    let digest = entry.digest.clone();
+    let valid = r#"{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}"#;
+    std::fs::write(
+        &items_path,
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{valid}]}},{{"id":"tests-pass","verdict":"conforms","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}}]"#
+        ),
+    )
+    .unwrap();
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    // Poll only: the report collects while both refs resolve, and the
+    // pre-publication gate waits for its adjudication fact.
+    for _ in 0..100 {
+        rig.sup.poll_invocations(&rig.store, NOW).unwrap();
+        if invocation_state(&rig.store, &rid) == Some(InvocationState::Done) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        invocation_state(&rig.store, &rid),
+        Some(InvocationState::Done),
+        "the check finished"
+    );
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+        unreachable!()
+    };
+    assert_eq!(*classification, ReportClassification::Negative);
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Waiting,
+        "the pre-publication gate waits for fresh adjudication instead of trusting stored ids"
+    );
+    // The conforms sibling's evidence becomes unavailable before the
+    // pre-publication decision re-runs.
+    std::fs::remove_file(
+        rig.state_root
+            .join(format!("bodies/verification-evidence/{digest}")),
+    )
+    .unwrap();
+    rig.sup.run_once(&rig.store, NOW).unwrap();
+    assert!(
+        assessment_facts(&rig.store, &rig.work_id).is_empty(),
+        "pre-publication validation binds no accepted-head Assessment"
+    );
+    let adjudications: Vec<_> = rig
+        .store
+        .transact(|tx| tx.observations_for_execution(&rig.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|o| match o.fact {
+            ObservationFact::InvariantReportAdjudication { unverifiable, .. } => Some(unverifiable),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        adjudications.last(),
+        Some(&true),
+        "the fresh adjudication marks the report unverifiable: {adjudications:?}"
+    );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert!(
+        !matches!(e.state, ExecutionState::Paused | ExecutionState::Failed),
+        "the unverifiable pending report re-drives the bounded check: {e:?}"
+    );
+    assert_ne!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "invalid evidence is never settled unproven"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the unverifiable pending report never pauses as a violation: {decisions:?}"
+    );
+    let checks = rig
+        .store
+        .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.role == InvocationRole::InvariantCheck)
+        .count();
+    let pending_check = rig
+        .store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .iter()
+        .any(|r| r.role == InvocationRole::InvariantCheck);
+    assert!(
+        checks > 1 || pending_check,
+        "a fresh check is minted or launched under the bounded recheck"
+    );
+}
