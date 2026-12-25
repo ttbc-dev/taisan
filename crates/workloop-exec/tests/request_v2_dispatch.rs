@@ -21921,6 +21921,77 @@ fn a_later_invalidated_evidence_drops_current_head_standing_violation() {
     );
 }
 
+/// Shadow review round 12 (#871): a previously bound accepted-head
+/// Negative Assessment whose `violates` evidence later becomes invalid
+/// re-drives the bounded check instead of pausing `invariant_violation`.
+#[test]
+fn a_later_invalid_violation_evidence_rechecks_the_current_head() {
+    let dir = tmp_root("ic-871-stale-head-check-items");
+    let items_path = dir.join("items.json");
+    let rig = assess_rig_cfg(
+        "ic-871-stale-head-check",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items-file",
+                items_path.to_str().unwrap(),
+            ],
+        ),
+        true,
+        &config(),
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    let mut digest = String::new();
+    run_invariant_check_with_items(&rig, 1, &items_path, |rig, rid| {
+        let wire = preview_wire_request(rig, rid);
+        let TaskBody::InvariantCheck {
+            verification_evidence,
+            ..
+        } = &wire.task
+        else {
+            unreachable!("invariant check request")
+        };
+        let entry = verification_evidence
+            .iter()
+            .find(|e| e.evidence_id == "vr-b")
+            .expect("bound verification evidence");
+        digest = entry.digest.clone();
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}},{{"id":"tests-pass","verdict":"conforms"}}]"#
+        )
+    });
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(_, items)| items
+            .iter()
+            .any(|(id, v)| id == "no-todo" && *v == AssessmentVerdict::Negative)),
+        "the valid evidence binds a Negative assessment first: {facts:?}"
+    );
+    std::fs::remove_file(
+        rig.state_root
+            .join(format!("bodies/verification-evidence/{digest}")),
+    )
+    .unwrap();
+    park_waiting(&rig.store, &rig.execution_id);
+    sweep(&rig.store, &config(), NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "invalidated violation evidence re-drives the current-head check: {e:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
+    );
+}
+
 /// Shadow review round 8 (#871): a bound-marker Failed row is a
 /// placeholder, never repair evidence — a Fix request cannot bind it and
 /// must fail closed `evidence_missing`.

@@ -11744,10 +11744,47 @@ fn invariant_lane_gate(
                     }
                     CheckSubject::CurrentHead => {
                         let adjudication = check_report_ref_adjudication(tx, &execution.id, check)?;
-                        if adjudication.as_ref().is_some_and(|a| a.unverifiable) {
+                        let unverifiable = adjudication.as_ref().is_some_and(|a| a.unverifiable);
+                        let unsubstantiated = match &adjudication {
+                            Some(a) if !a.unverifiable => {
+                                let inconclusive: BTreeSet<&str> =
+                                    a.inconclusive_ids.iter().map(String::as_str).collect();
+                                let substantiated: Vec<&String> = a
+                                    .violated_ids
+                                    .iter()
+                                    .filter(|id| !inconclusive.contains(id.as_str()))
+                                    .collect();
+                                let produced = check_bound_produced(tx, check)?;
+                                let discharged = match &produced {
+                                    Some(p) => invariant_overrides_for(tx, work, p)?,
+                                    None => BTreeSet::new(),
+                                };
+                                let uncovered_any = substantiated
+                                    .iter()
+                                    .any(|id| !discharged.contains((*id).as_str()));
+                                let unsubstantiated_claims = a
+                                    .violated_ids
+                                    .iter()
+                                    .any(|id| inconclusive.contains(id.as_str()));
+                                !uncovered_any && unsubstantiated_claims
+                            }
+                            _ => false,
+                        };
+                        if unverifiable || unsubstantiated {
                             if hold {
                                 return Ok(false);
                             }
+                            let (classification, detail) = if unverifiable {
+                                (
+                                    "invariant_check_unsatisfied",
+                                    "invariant check report unverifiable: invariant item evidence refs do not resolve",
+                                )
+                            } else {
+                                (
+                                    "invariant_assessment_incomplete",
+                                    "invariant check report classified negative with unsubstantiated claims",
+                                )
+                            };
                             return recheck_invariant_lane(
                                 tx,
                                 config,
@@ -11755,8 +11792,8 @@ fn invariant_lane_gate(
                                 execution,
                                 producing,
                                 trailing,
-                                "invariant_check_unsatisfied",
-                                "invariant check report unverifiable: invariant item evidence refs do not resolve",
+                                classification,
+                                detail,
                                 now_unix_seconds,
                             );
                         }
