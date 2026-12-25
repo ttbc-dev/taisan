@@ -226,8 +226,8 @@ pub struct ReleasedWaitBlock {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused_since_unix_seconds: Option<i64>,
     pub enqueued_seq: EventSequence,
-    /// Attention ids recorded as acknowledged for this Execution's
-    /// wait (structural match — see [`ack_matches`]).
+    /// Wait-condition Attention ids recorded as acknowledged for this
+    /// Execution (structural match — see [`wait_ack_matches`]).
     pub acked_attention_ids: Vec<String>,
     /// Release-path Commands seen for this Work/Execution — accepted
     /// and rejected alike — so the operator sees what was tried.
@@ -419,10 +419,25 @@ fn ack_matches(ack: &str, work_id: &WorkId, reason: &str, execution: &Execution)
         && ack_names_current_wait(ack, execution)
 }
 
-/// Any recorded ack naming this Execution under any Attention reason —
-/// the "the wait was seen" signal for the released-wait detector.
-fn any_ack_matches(ack: &str, work_id: &WorkId, execution: &Execution) -> bool {
-    ack.starts_with(&format!("att:{}:", work_id.0)) && ack_names_current_wait(ack, execution)
+/// Whether `ack` acknowledges the Execution's own wait condition —
+/// the only acknowledgements that mean "the wait was seen" for the
+/// released-wait detector. Lifecycle acknowledgements such as the
+/// attention reconciler's automatic `review_arm_dropped` retirement
+/// name a different condition and never clear the wait.
+fn wait_ack_matches(ack: &str, work_id: &WorkId, execution: &Execution) -> bool {
+    let reasons: &[&str] = match execution.state {
+        ExecutionState::Paused => &[
+            "paused_judgment",
+            "conflict_unresolvable",
+            "requeue_pin_moved",
+            "remote_fence",
+        ],
+        ExecutionState::Waiting => &["no_progress", "progress_unknown", "remote_fence"],
+        _ => &[],
+    };
+    reasons
+        .iter()
+        .any(|reason| ack_matches(ack, work_id, reason, execution))
 }
 
 /// Judgment coverage: a `round_judgments` row exists for the round and
@@ -1005,7 +1020,7 @@ pub fn anomaly_census(
         }) {
             let acked: Vec<String> = acks
                 .iter()
-                .filter(|a| any_ack_matches(a, work_id, e))
+                .filter(|a| wait_ack_matches(a, work_id, e))
                 .cloned()
                 .collect();
             if acked.is_empty() {

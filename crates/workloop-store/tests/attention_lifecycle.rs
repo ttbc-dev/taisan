@@ -376,6 +376,68 @@ fn a_terminal_works_arm_drops_leave_the_actionable_set() {
     );
 }
 
+/// Shadow review of #806: a reconciler retirement ack carries the
+/// effect's own fresh committed sequence and event-log entry — the
+/// store's `apply` appends the `effect` event before the effect SQL
+/// runs, so `InsertAttentionAck`'s `last_seq()` stamp names that new
+/// position rather than the previous commit.
+#[test]
+fn a_retirement_ack_carries_its_own_committed_sequence() {
+    let unique = format!(
+        "taisan-attention-ack-seq-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let (work, _eid) = submit(&store, "t-ack-seq");
+    let before = store.transact(|tx| tx.last_seq()).unwrap();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id: work.clone(),
+                attention_id: "att:retired-version".into(),
+                actor_id: "attention-reconciler".into(),
+            })
+        })
+        .unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let ack_seq: i64 = conn
+        .query_row(
+            "SELECT seq FROM attention_acks WHERE work_id=?1 AND attention_id=?2",
+            rusqlite::params![work.0, "att:retired-version"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        ack_seq > before,
+        "the ack row carries a fresh sequence past the prior commit: {ack_seq} <= {before}"
+    );
+    let (event_seq, payload): (i64, String) = conn
+        .query_row(
+            "SELECT seq, payload FROM event_log \
+             WHERE kind='effect' AND payload LIKE '%insert_attention_ack%'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        ack_seq, event_seq,
+        "the ack seq is the effect's committed event-log position: {payload}"
+    );
+    assert!(
+        payload.contains("att:retired-version") && payload.contains("attention-reconciler"),
+        "the effect event logs the retirement identity: {payload}"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Shadow review of #806: terminal-Work supersession is bounded by the
 /// terminal outcome's commit sequence. A fresh `review_arm_dropped`
 /// decision recorded after the Work already succeeded or was cancelled

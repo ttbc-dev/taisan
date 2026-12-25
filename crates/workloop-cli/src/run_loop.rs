@@ -1081,7 +1081,10 @@ fn attention_scan_and_retire(
         // superseded leave the actionable enumeration on read, and
         // retire durably here through the ordinary ack effect — bounded
         // per pass so a deep backlog drains over passes instead of in
-        // one write.
+        // one write. Applying each effect appends its own `effect`
+        // event-log position before the effect's SQL runs, so the ack
+        // row's `seq` (stamped from `last_seq`) is that effect's fresh
+        // committed sequence; no separate `alloc_seq` is consumed.
         if let QueryResult::Found { value, .. } = &scan {
             for s in value.superseded.iter().take(ATTENTION_RETIRES_PER_TICK) {
                 tx.apply(&Effect::InsertAttentionAck {

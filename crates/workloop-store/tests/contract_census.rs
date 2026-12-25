@@ -719,6 +719,75 @@ fn released_wait_blocked_needs_ack_and_no_accepted_release() {
     assert!(c.released_wait_blocked.items.is_empty(), "{c:?}");
 }
 
+/// Shadow review of #806: the reconciler's automatic retirement ack
+/// for a superseded `review_arm_dropped` item is not an operator wait
+/// acknowledgement — the released-wait detector only counts acks for
+/// the Execution's own wait-condition reasons, so an unacknowledged
+/// `paused_judgment` wait still surfaces and a waiting Execution with
+/// only a lifecycle ack is not reported as released-wait blocked.
+#[test]
+fn a_non_wait_attention_ack_does_not_release_a_wait() {
+    // Paused: an auto-retired review_arm_dropped ack must not hide the
+    // unacknowledged paused_judgment wait or report it as released.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "c3-auto-paused");
+    pause_execution(&store, &eid, "repair: needs human");
+    let arm_ack = attention_id_for(
+        &store,
+        &work_id,
+        "review_arm_dropped",
+        "arm_bound:rd-1",
+        &eid,
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id: work_id.clone(),
+                attention_id: arm_ack.clone(),
+                actor_id: "attention-reconciler".into(),
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert!(
+        c.released_wait_blocked.items.is_empty(),
+        "a lifecycle ack must not read as wait acknowledgement: {c:?}"
+    );
+    assert!(
+        c.judgment_waits
+            .items
+            .iter()
+            .any(|i| matches!(i, JudgmentWaitItem::UnackedPausedJudgment { .. })),
+        "the paused_judgment wait remains unacknowledged: {c:?}"
+    );
+
+    // Waiting: a lifecycle ack alone does not mark the wait acknowledged.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "c3-auto-waiting");
+    set_waiting(&store, &eid, WaitingReason::Ci);
+    let arm_ack = attention_id_for(
+        &store,
+        &work_id,
+        "review_arm_dropped",
+        "arm_bound:rd-2",
+        &eid,
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertAttentionAck {
+                work_id: work_id.clone(),
+                attention_id: arm_ack.clone(),
+                actor_id: "attention-reconciler".into(),
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert!(
+        c.released_wait_blocked.items.is_empty(),
+        "a waiting Execution's lifecycle ack is not a wait acknowledgement: {c:?}"
+    );
+}
+
 #[test]
 fn rejected_resume_does_not_count_as_a_release() {
     let store = SqliteStore::in_memory(1).unwrap();
