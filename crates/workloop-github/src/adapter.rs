@@ -556,6 +556,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // pass forever nor blocks later independent intents.
         let mut report = OutboxReport::default();
         let in_scope = |intent: &HostActionIntent| scope.is_none_or(|w| &intent.work_id == w);
+        let now = clock();
+        // The drain leg's own window bounds every remote call it
+        // makes — the same read-deadline mechanism the refresh and
+        // coverage passes install. The install is unconditional on
+        // the sticky client — before even the `host_write` early
+        // return: an unbounded or denied call clears the slot, so a
+        // leftover deadline from an earlier phase can never bound (or
+        // immediately refuse) the drain's reads and writes (#329
+        // review).
+        self.client.set_read_deadline(deadline.map(|d| {
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         // The installation-level `host_write` grant denies the whole
         // drain — the pass still classifies every pending in-scope
         // intent `host_write_denied` instead of returning an empty
@@ -583,11 +596,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             })?;
             return Ok(report);
         }
-        let now = clock();
         let mut attempted = HashSet::new();
         loop {
             // Both bounds stop the drain before the next item starts:
-            // the per-tick item budget and the tick deadline. Whichever
+            // the per-tick item budget and the leg deadline. Whichever
             // trips, the untouched remainder is reported, never dropped.
             if report.attempted >= max_items || deadline.is_some_and(|d| clock() >= d) {
                 let reason = if report.attempted >= max_items {
@@ -596,6 +608,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     "deadline"
                 };
                 report.deferred = hold_deferred_outbox(store, &attempted, scope, reason)?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was attempted leaves an empty remainder
+                // and stamps no cut.
+                if reason == "deadline" {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
@@ -695,6 +714,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     ) -> Result<ReconcileReport, StoreError> {
         let mut report = ReconcileReport::default();
         let now = clock();
+        // The reconcile leg's own slice bounds every remote read it
+        // makes: a read can never overrun the slice into the write
+        // drain's share of the class window. The install is
+        // unconditional on the sticky client — an unbounded call
+        // clears the slot — so a leftover deadline from an earlier
+        // phase can never bound this leg's reads.
+        self.client.set_read_deadline(deadline.map(|d| {
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         let in_scope = |intent: &HostActionIntent| scope.is_none_or(|w| &intent.work_id == w);
         let outstanding = |i: &HostActionIntent| {
             matches!(
@@ -705,6 +734,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let mut examined = HashSet::new();
         loop {
             if report.examined >= max_items || deadline.is_some_and(|d| clock() >= d) {
+                let by_deadline = report.examined < max_items;
                 report.deferred = store.transact(|tx| {
                     Ok(tx
                         .action_intents()?
@@ -715,6 +745,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         .map(|i| i.action_id)
                         .collect())
                 })?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was examined leaves an empty remainder
+                // and stamps no cut.
+                if by_deadline {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
@@ -1843,26 +1880,37 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// the enumeration is the only remote read and nothing writes to
     /// a pull. A repository the transport cannot enumerate is held
     /// for a later pass with the recorded reason.
+    ///
+    /// `deadline` bounds servicing — repositories visited, pulls
+    /// classified — while `read_deadline` bounds the enumeration's
+    /// remote call itself. The two are deliberately separate
+    /// (`docs/execution-loop.md`): the bounds cap servicing, never
+    /// the listing, so a maintenance servicing window can never hold
+    /// a slow-but-finite listing back pass after pass.
+    #[allow(clippy::too_many_arguments)]
     pub fn reconcile_review_coverage(
         &mut self,
         store: &impl Store,
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         repositories: &[RepositoryRef],
         bounds: &ScanBounds,
     ) -> Result<CoverageReport, StoreError> {
         // Host-level reads are ambient work — the same rule
         // `refresh_sources` applies: no intent's bound credential
-        // leaks into the enumeration, and the pass's tick deadline
+        // leaks into the enumeration, and the pass's read deadline
         // bounds the one remote call the scan makes.
         self.client.set_credential(None);
-        if let Some(d) = deadline {
-            let now = clock();
+        // The install is unconditional on the sticky client: an
+        // unbounded enumeration clears the slot instead of inheriting
+        // a previous leg's deadline.
+        let now = clock();
+        self.client.set_read_deadline(read_deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         crate::coverage::reconcile_review_coverage(
             store,
             config,
@@ -1870,6 +1918,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             bounds,
             clock,
             deadline,
+            read_deadline,
             &mut |repository| {
                 let pulls = self
                     .client
@@ -1893,6 +1942,38 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         deadline: Option<i64>,
         scope: Option<&WorkId>,
     ) -> Result<SourceRefreshReport, StoreError> {
+        let mut snapshots = Vec::new();
+        let mut report = self.refresh_sources_retaining(
+            store,
+            config,
+            clock,
+            deadline,
+            scope,
+            &mut |read, _now| {
+                snapshots.push(read);
+                Ok(())
+            },
+        )?;
+        report.snapshots = snapshots;
+        Ok(report)
+    }
+
+    /// Refresh with the retention callback invoked for each completed
+    /// authoritative issue read before its observation is ingested
+    /// (#329 review): snapshot persistence is charged to the same item
+    /// loop as the read, so a class-window cut lands between complete
+    /// items and never leaves an ingested observation without its
+    /// retained snapshot. The timestamp is the pass's own
+    /// refresh-start clock reading.
+    pub fn refresh_sources_retaining(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(crate::api::IssueSnapshotRead, i64) -> Result<(), StoreError>,
+    ) -> Result<SourceRefreshReport, StoreError> {
         // Host-level reads are ambient work: the transport's bound
         // credential is per intent and an earlier attempt's binding
         // must not leak into capability probing or source reads —
@@ -1903,11 +1984,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             now_unix_seconds: now,
             ..SourceRefreshReport::default()
         };
-        if let Some(d) = deadline {
+        // The install is unconditional on the sticky client: an
+        // unbounded refresh clears the slot instead of inheriting a
+        // previous leg's deadline.
+        self.client.set_read_deadline(deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         // Every pass issues the capability report it can honestly
         // emit. The unscoped pass owns the host's complete
         // declaration; a scoped (`run --work`) pass issues a bounded
@@ -1916,6 +1999,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // Work's lane and a scoped-only installation recovers a
         // poisoned ledger without an unscoped pass (#454).
         self.report_capabilities(store, config, now, scope)?;
+        // The declared sources and attributed change pairs form ONE
+        // worklist ordered least-recently-serviced — the durable
+        // per-candidate cursor on each Work's usage row is the same
+        // machinery the merge legs already rotate by (#329 review,
+        // docs/execution-loop.md §29): the shared class window is
+        // consumed in service order across both item kinds, every
+        // completed service stamps its position in place, and the
+        // deferred tail leads the next pass instead of the leading
+        // set re-reading every pass. The eligibility filters run
+        // while the list is built — a window that crosses over only
+        // candidates the pass would skip anyway stops no serviceable
+        // work, so it stamps no cut and names no deferred remainder.
         let mut deduped = BTreeSet::new();
         // One fair queue across every polled kind (#852): issue
         // sources, change-head pairs and merge checks/scans are ordered
@@ -2085,6 +2180,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     if let Some(d) = deadline
                         && clock() >= d
                     {
+                        report.deadline_cut = true;
                         report.deferred.push(key);
                         continue;
                     }
@@ -2113,14 +2209,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     // retention — even when the recorded observation is
                     // unchanged — so the composition root can (re)retain the
                     // immutable snapshot body a bound request resolves.
+                    // Retention runs here, before the observation is
+                    // ingested: a retention fault or a deadline cut lands
+                    // between complete items instead of leaving an ingested
+                    // observation without its snapshot.
                     if let Some(remote) = &remote {
-                        report.snapshots.push(crate::api::IssueSnapshotRead {
-                            issue: source.issue.clone(),
-                            source_revision: remote.source_revision.clone(),
-                            content_digest: remote.content_digest.clone(),
-                            title: remote.title.clone(),
-                            body: remote.body.clone(),
-                        });
+                        retain(
+                            crate::api::IssueSnapshotRead {
+                                issue: source.issue.clone(),
+                                source_revision: remote.source_revision.clone(),
+                                content_digest: remote.content_digest.clone(),
+                                title: remote.title.clone(),
+                                body: remote.body.clone(),
+                            },
+                            now,
+                        )?;
                     }
                     // The consumed slot stamps the source's durable service
                     // cursor — including a deduped or unavailable read, which
@@ -2183,6 +2286,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     if let Some(d) = deadline
                         && clock() >= d
                     {
+                        report.deadline_cut = true;
                         report.deferred.push(key);
                         continue;
                     }
@@ -2397,11 +2501,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             let (head, target_branch, base_hint, newly_detected) = match recorded {
                 Some((head, base, target_branch)) => (head, target_branch, Some(base), false),
                 None => {
-                    if deadline.is_some_and(|d| clock() >= d) {
+                    // The item bound takes attribution precedence:
+                    // once it has bound the pass, the remaining
+                    // candidates count as a bound remainder — a clock
+                    // crossing while deferring them is never a window
+                    // cut (#329 review).
+                    if *merge_checks >= MAX_MERGE_CHECKS_PER_PASS {
                         report.deferred.push(format!("merge-check:{change}"));
                         continue;
                     }
-                    if *merge_checks >= MAX_MERGE_CHECKS_PER_PASS {
+                    if deadline.is_some_and(|d| clock() >= d) {
+                        report.deadline_cut = true;
                         report.deferred.push(format!("merge-check:{change}"));
                         continue;
                     }
@@ -2569,7 +2679,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 }
                 continue;
             }
-            if deadline.is_some_and(|d| clock() >= d) {
+            // The item bound takes attribution precedence: once it
+            // has bound the pass, the remaining candidates count as a
+            // bound remainder — a clock crossing while deferring them
+            // is never a window cut (#329 review).
+            if *merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
                 if newly_detected {
                     // A detection read consumed this pass and discovered
                     // the merge, but the scan window closed before the
@@ -2591,7 +2705,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 report.deferred.push(format!("merge:{change}"));
                 continue;
             }
-            if *merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
+            if deadline.is_some_and(|d| clock() >= d) {
+                report.deadline_cut = true;
                 if newly_detected {
                     for member in &members {
                         self.record_merge_check(
@@ -2791,6 +2906,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     break;
                 }
                 if deadline.is_some_and(|d| clock() >= d) {
+                    report.deadline_cut = true;
                     report.deferred.push(format!("merge-siblings:{change}"));
                     break;
                 }
@@ -6500,7 +6616,7 @@ fn same_capability_set(a: &[CapabilityEntry], b: &[CapabilityEntry]) -> bool {
         })
 }
 
-fn work_bound_to_config(
+pub(crate) fn work_bound_to_config(
     store: &impl Store,
     config: &WorkloopConfig,
     bound_host: Option<&HostInstanceId>,

@@ -5220,6 +5220,46 @@ impl ReadView for Tx<'_> {
         )
     }
 
+    fn recent_events(&self, kind: &str, limit: usize) -> Result<Vec<String>, StoreError> {
+        self.query_all(
+            "SELECT payload FROM event_log WHERE kind=?1 \
+             ORDER BY seq DESC LIMIT ?2",
+            params![kind, limit as i64],
+            |row| row.get(0),
+        )
+    }
+
+    fn recent_unscoped_events(
+        &self,
+        kind: &str,
+        evaluated_phase: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        // `json_valid` guards the `json_extract`: a malformed payload
+        // errors the extract instead of yielding NULL, so it is
+        // filtered out here rather than failing the scan — the caller
+        // still treats it as not-a-report if an implementation passes
+        // one through. A `scope` key that is absent or explicit null
+        // both mean unscoped. `evaluated_phase` demands a `phases`
+        // entry for that phase with a status other than `skipped` —
+        // the pre-gate-skip reports a derivation must step past are
+        // filtered before the bound, never inside the bounded window
+        // (#329 review).
+        self.query_all(
+            "SELECT payload FROM event_log WHERE kind=?1 \
+             AND json_valid(payload) \
+             AND json_extract(payload, '$.scope') IS NULL \
+             AND (?2 IS NULL OR EXISTS ( \
+                 SELECT 1 FROM json_each(payload, '$.phases') \
+                 WHERE json_extract(value, '$.phase') = ?2 \
+                 AND json_extract(value, '$.status') <> 'skipped' \
+             )) \
+             ORDER BY seq DESC LIMIT ?3",
+            params![kind, evaluated_phase, limit as i64],
+            |row| row.get(0),
+        )
+    }
+
     fn attention_acks(&self, work_id: &WorkId) -> Result<Vec<String>, StoreError> {
         self.query_all(
             "SELECT attention_id FROM attention_acks WHERE work_id=?1",

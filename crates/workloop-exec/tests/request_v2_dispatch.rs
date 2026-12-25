@@ -1644,9 +1644,9 @@ fn a_conflict_repair_launches_after_refreshing_a_stale_source_mirror() {
     );
 }
 
-/// #848: when the stale mirror's refresh cannot bring the bound
-/// conflict target in, the existing fail-closed path is preserved —
-/// the launch is refused with the exact missing-base detail, no
+/// #848 / #867: when the stale mirror's refresh cannot bring the
+/// bound conflict target in, the fail-closed path is preserved — the
+/// launch is refused with the bounded refresh-stage diagnostic, no
 /// workspace is created, and the LaunchRefused fact still parks the
 /// Execution in the operator `paused_judgment` repair pause.
 #[test]
@@ -1678,9 +1678,18 @@ fn a_conflict_repair_with_an_unrefreshable_target_pauses_with_the_existing_refus
     assert_eq!(invocation.state, InvocationState::Abandoned);
     let refusals = launch_refusals(&store, &w);
     assert_eq!(refusals.len(), 1, "{refusals:?}");
-    assert_eq!(
-        refusals[0],
-        "workspace preparation refused: missing base: conflict target is not present in the source"
+    assert!(
+        refusals[0].starts_with(
+            "workspace preparation refused: missing base: conflict target is not present in the source; \
+             refresh failed at fetch_refs: exit "
+        ),
+        "the refusal names the refresh stage and git exit: {}",
+        refusals[0]
+    );
+    assert!(
+        refusals[0].contains("does not appear to be a git repository"),
+        "the refusal carries a bounded git error excerpt: {}",
+        refusals[0]
     );
     assert!(
         !sup.workspace_of(&w).exists(),
@@ -1700,6 +1709,203 @@ fn a_conflict_repair_with_an_unrefreshable_target_pauses_with_the_existing_refus
         paused.pause_reason.as_deref(),
         Some("repair: launch refused before spawn")
     );
+}
+
+/// #867: a Coding base absent from the stale mirror but present on
+/// its configured origin is fetched by the on-demand refresh and the
+/// launch prepares end to end against the local origin fixture.
+#[test]
+fn issue_867_missing_coding_base_is_refreshed_from_origin_end_to_end() {
+    let root = tmp_root("v2-coding-base-refresh");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (origin, base) = local_origin_with_base(&root);
+    let src = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ],
+    );
+    // Keep the mirror's ref but remove its object store: `git rev-parse
+    // HEAD` still pins the base at request build while the preparation
+    // must refresh the commit from origin.
+    let objects = src.join(".git").join("objects");
+    std::fs::remove_dir_all(&objects).unwrap();
+    std::fs::create_dir_all(&objects).unwrap();
+    assert!(!has_object(&src, &base), "fixture: base absent from mirror");
+
+    let (_w, _e, _rid) = admit(&store, "v2-coding-base-refresh", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = launch_refusals(&store, &_w);
+    assert!(refusals.is_empty(), "refresh succeeds: {refusals:?}");
+    let ws = sup.workspace_of(&_w);
+    assert_eq!(
+        git(&ws, &["rev-parse", "HEAD"]),
+        base,
+        "the prepared workspace pins the refreshed base"
+    );
+    assert!(has_object(&src, &base), "the mirror refreshed the base");
+}
+
+/// #867: a refresh failure is a durable bounded diagnostic — the
+/// LaunchRefused observation and launch-refusal detail both name the
+/// refresh stage and the git error excerpt, without echoing the
+/// mirror's secret-shaped origin path.
+#[test]
+fn issue_867_refresh_failure_is_durable_in_the_launch_refusal_observation() {
+    let root = tmp_root("v2-refresh-diag");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (origin, base) = local_origin_with_base(&root);
+    let src = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ],
+    );
+    let objects = src.join(".git").join("objects");
+    std::fs::remove_dir_all(&objects).unwrap();
+    std::fs::create_dir_all(&objects).unwrap();
+    let secret_origin = "file:///nonexistent/secret-token-origin";
+    git(&src, &["remote", "set-url", "origin", secret_origin]);
+
+    let (w, _e, _rid) = admit(&store, "v2-refresh-diag", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let facts: Vec<Observation> = store
+        .transact(|tx| tx.observations_for_work(&w))
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::LaunchRefused { .. }))
+        .collect();
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    let ObservationFact::LaunchRefused {
+        reason,
+        invocation_id,
+    } = &facts[0].fact
+    else {
+        unreachable!();
+    };
+    assert!(
+        reason.starts_with(
+            "workspace preparation refused: missing base: base object is not present in the source; \
+             refresh failed at fetch_refs: exit "
+        ),
+        "durable refusal names the stage and git exit: {reason}"
+    );
+    assert!(
+        reason.contains("does not appear to be a git repository"),
+        "durable refusal carries the bounded git excerpt: {reason}"
+    );
+    assert!(
+        !reason.contains("secret-token-origin"),
+        "the durable refusal never echoes the origin URL/path: {reason}"
+    );
+    assert!(
+        reason.len() < 700,
+        "the durable refusal stays bounded: {} bytes",
+        reason.len()
+    );
+    assert!(!invocation_id.0.is_empty());
+    assert!(
+        !has_object(&src, &base),
+        "a failed refresh leaves the mirror without the base"
+    );
+}
+
+/// #867: workspace-preparation refusal keeps invocations_used charged
+/// intentionally (request ids derive from it and must never repeat)
+/// while the refused attempt's role re-arms for a resumed dispatch.
+#[test]
+fn issue_867_workspace_preparation_refusal_keeps_the_attempt_charged_intentionally() {
+    let root = tmp_root("v2-refresh-charge");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (origin, _base) = local_origin_with_base(&root);
+    let src = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ],
+    );
+    let objects = src.join(".git").join("objects");
+    std::fs::remove_dir_all(&objects).unwrap();
+    std::fs::create_dir_all(&objects).unwrap();
+    git(
+        &src,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            root.join("no-such-origin").to_str().unwrap(),
+        ],
+    );
+
+    let (w, e, _rid) = admit(&store, "v2-refresh-charge", vec![]);
+    let before = execution(&store, &e);
+    let charged_before = before.invocations_used;
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let fact = store
+        .transact(|tx| tx.observations_for_work(&w))
+        .unwrap()
+        .into_iter()
+        .find(|o| matches!(o.fact, ObservationFact::LaunchRefused { .. }))
+        .expect("LaunchRefused durable observation");
+    handle_observation(&store, &config(), &fact, NOW).unwrap();
+    let after = execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Paused);
+    assert_eq!(
+        after.invocations_used, charged_before,
+        "the charged request attempt stays counted (intentional #867)"
+    );
+    assert_eq!(
+        after.next_role,
+        Some(InvocationRole::Coding),
+        "the refused attempt's role re-arms for resume"
+    );
+}
+
+fn local_origin_with_base(root: &Path) -> (PathBuf, String) {
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    std::fs::write(origin.join("base.txt"), "base").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "origin base"]);
+    let base = git(&origin, &["rev-parse", "HEAD"]);
+    (origin, base)
+}
+
+fn has_object(dir: &Path, object: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "-e", object])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
 }
 
 fn insert_conflict_request(
@@ -13999,6 +14205,265 @@ fn a_clean_code_review_seals_a_zero_finding_round() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A finished Review report whose binding is pending still binds when
+/// the pass deadline has already elapsed (#872): the tick deadline cut
+/// e-2250's supervision passes before their end-of-pass bind, leaving
+/// six done review invocations with zero rounds and zero publications.
+/// Binding is bounded by nonterminal Executions' done assessment
+/// Invocations and runs before the deadline-gated loops.
+#[test]
+fn a_review_report_binds_before_a_past_deadline_cuts_the_pass() {
+    let rig = assess_rig("review-deadline-bind", v2_argv("clean-exit", &[]), true);
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+
+    // The accepted head moves before the report is collected, so the
+    // retained report has nothing to bind yet.
+    let moved = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &moved, "main");
+    drive_to_done(&rig.sup, &rig.store, &rid);
+    assert!(
+        review_facts(&rig.store, &rig.work_id).is_empty(),
+        "a moved head binds no review yet"
+    );
+    assert!(sealed_rounds(&rig.store, &rig.work_id).is_empty());
+
+    // The target is accepted again while the done report still awaits
+    // binding. A pass whose deadline is already spent reports the cut
+    // but still binds the pending evidence before any gated loop runs.
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &rig.head, "main");
+    let cut = rig
+        .sup
+        .run_once_scoped(&rig.store, NOW, None, &mut || NOW, Some(NOW))
+        .unwrap();
+    assert!(cut, "the pass reports the deadline stopped it");
+    assert_eq!(
+        review_facts(&rig.store, &rig.work_id),
+        vec![(Completeness::Complete, 0)],
+        "the pending review binds despite the deadline cut"
+    );
+    assert_eq!(
+        sealed_rounds(&rig.store, &rig.work_id).len(),
+        1,
+        "the bound complete review seals its round"
+    );
+}
+
+/// A corrupt retained assessment report makes assessment binding fail,
+/// but that fault must not abort the supervisor pass before the
+/// protective supervision loops run (#872): a writerless stopping
+/// Execution still settles to its terminal outcome, and the bind error
+/// is reported after the pass.
+#[test]
+fn an_assessment_bind_fault_never_skips_protective_supervision() {
+    let rig = assess_rig("review-bind-fault", v2_argv("clean-exit", &[]), true);
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let moved = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &moved, "main");
+    drive_to_done(&rig.sup, &rig.store, &rid);
+
+    let body_id = report_facts(&rig.store, &rig.execution_id)
+        .into_iter()
+        .find_map(|fact| match fact {
+            ObservationFact::WorkerReport {
+                request_id,
+                report: Some(report),
+                ..
+            } if request_id == rid => Some(report.body_id),
+            _ => None,
+        })
+        .expect("the done review report is retained");
+    let body_path = rig.state_root.join("bodies").join(&body_id);
+    assert!(
+        body_path.is_file(),
+        "the CAS body exists before corruption: {}",
+        body_path.display()
+    );
+    std::fs::write(&body_path, b"{corrupt").unwrap();
+
+    // A second Work's writerless stopping Execution is protective work
+    // drive_stops must settle in the same pass.
+    let decision = handle_command(
+        &rig.store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "k-bind-fault-stop".into(),
+            body: CommandBody::Submit {
+                intent: "stop".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let stop_eid = match decision {
+        CommandDecision::Accepted {
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } => execution_id,
+        other => panic!("submit must succeed: {other:?}"),
+    };
+    let parked = execution(&rig.store, &stop_eid);
+    let from = parked.state.clone();
+    let mut parked = parked;
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution: parked,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let error = rig
+        .sup
+        .run_once_scoped(&rig.store, NOW, None, &mut || NOW, None)
+        .expect_err("the bind fault is still reported");
+    assert!(
+        error.to_string().contains("resolve worker report body"),
+        "the assessment-bind fault is surfaced: {error}"
+    );
+    let stopped = execution(&rig.store, &stop_eid);
+    assert_eq!(
+        stopped.state,
+        ExecutionState::Failed,
+        "protective stop supervision still ran despite the bind fault"
+    );
+    assert_eq!(
+        stopped.terminal_code.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+}
+
+/// An assessment-bind fault that appears only before the end-of-pass
+/// bind (early bind still sees the valid report) must still not abort
+/// the pass before recovery supervision runs (#872). The clock hook
+/// corrupts the retained report after the early bind, so only the late
+/// bind faults; the waiting ArtifactRecovery Execution still charges
+/// its bounded attempt and the bind error is returned after the pass.
+#[test]
+fn a_late_assessment_bind_fault_never_skips_recovery_supervision() {
+    let rig = assess_rig("review-late-bind-fault", v2_argv("clean-exit", &[]), true);
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let moved = CommitRevision::new(repo(), rig.base.clone()).unwrap();
+    open_change_target(&rig.store, &rig.work_id, &rig.change, &moved, "main");
+    drive_to_done(&rig.sup, &rig.store, &rid);
+
+    let body_id = report_facts(&rig.store, &rig.execution_id)
+        .into_iter()
+        .find_map(|fact| match fact {
+            ObservationFact::WorkerReport {
+                request_id,
+                report: Some(report),
+                ..
+            } if request_id == rid => Some(report.body_id),
+            _ => None,
+        })
+        .expect("the done review report is retained");
+    let body_path = rig.state_root.join("bodies").join(&body_id);
+    assert!(body_path.is_file(), "the CAS body exists before corruption");
+
+    // A second Work's Execution waiting on bounded artifact recovery is
+    // recovery work run_recovery_scoped must service in the same pass.
+    let decision = handle_command(
+        &rig.store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "k-late-bind-fault-recovery".into(),
+            body: CommandBody::Submit {
+                intent: "recover".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let recovery_eid = match decision {
+        CommandDecision::Accepted {
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } => execution_id,
+        other => panic!("submit must succeed: {other:?}"),
+    };
+    let parked = execution(&rig.store, &recovery_eid);
+    let from = parked.state.clone();
+    let mut parked = parked;
+    parked.state = ExecutionState::Waiting;
+    parked.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution: parked,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    // The clock is first consulted after the early bind has passed over
+    // the still-valid report, so the corruption lands before the
+    // end-of-pass bind only.
+    let mut corrupt_once = Some(body_path);
+    let mut clock = || {
+        if let Some(path) = corrupt_once.take() {
+            std::fs::write(&path, b"{corrupt").unwrap();
+        }
+        NOW
+    };
+    let error = rig
+        .sup
+        .run_once_scoped(&rig.store, NOW, None, &mut clock, Some(NOW + 100))
+        .expect_err("the late bind fault is still reported");
+    assert!(
+        error.to_string().contains("resolve worker report body"),
+        "the assessment-bind fault is surfaced: {error}"
+    );
+    let recovered = execution(&rig.store, &recovery_eid);
+    assert_eq!(
+        recovered.recovery_attempts_used, 1,
+        "recovery supervision still ran after the late bind fault"
+    );
+    assert_eq!(recovered.state, ExecutionState::Waiting);
 }
 
 /// A Negative review report that names no findings — `checks_failed`

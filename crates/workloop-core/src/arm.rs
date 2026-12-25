@@ -676,16 +676,20 @@ pub fn service_review_arms(
             if !scope.is_none_or(|w| arm.bound_work_id.as_ref() == Some(w)) {
                 continue;
             }
-            // The deadline is re-read per item, like every other pass
-            // item loop: a pass that started inside budget can still
-            // cross it mid-scan, and the unvisited tail waits for the
-            // next pass.
+            // The eligibility filter runs before the deadline arm —
+            // like every other pass item loop (#329 review): an arm
+            // the pass would skip anyway is never stopped serviceable
+            // work, so a window crossing over only non-due arms
+            // stamps no cut.
+            if !due_for_eval(&arm, config, now_unix_seconds) {
+                continue;
+            }
+            // The deadline is re-read per item: a pass that started
+            // inside budget can still cross it mid-scan, and the
+            // unvisited tail waits for the next pass.
             if deadline_unix_seconds.is_some_and(|d| clock() >= d) {
                 report.deferred_scan = true;
                 break;
-            }
-            if !due_for_eval(&arm, config, now_unix_seconds) {
-                continue;
             }
             report.scanned += 1;
             let mut arm = arm;
@@ -1578,6 +1582,32 @@ fn lane_publish_plausible(tx: &mut dyn TxView, arm: &ReviewArm) -> Result<bool, 
         }
     }
     Ok(false)
+}
+
+/// Whether the gate would still defer this arm on
+/// `binding_unresolvable` — no durable `change_binding` or
+/// `attribute_change` fallback resolves, a resolved binding names no
+/// live Work or no bound Execution, or the change still plausibly
+/// awaits the lane's own binding. Coverage uses this to hold a declined
+/// head across scans without minting a fresh arm per scan (#872);
+/// re-evaluated each scan so a later binding/work/execution write
+/// un-declines the head.
+pub(crate) fn binding_unresolvable_still_holds(
+    tx: &mut dyn TxView,
+    arm: &ReviewArm,
+) -> Result<bool, StoreError> {
+    let bound_work =
+        match tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())? {
+            Some(binding) => Some(binding.work_id),
+            None => resolve_bound_work(tx, &arm.change)?.map(|(work_id, _)| work_id),
+        };
+    let Some(work_id) = bound_work else {
+        return lane_publish_plausible(tx, arm);
+    };
+    let Some(work) = tx.work(&work_id)? else {
+        return Ok(true);
+    };
+    Ok(current_bound_execution(tx, &work.id)?.is_none())
 }
 
 /// Adopt a positively-unowned change (D2): mint the review-only Work,

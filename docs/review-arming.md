@@ -380,11 +380,16 @@ retry/defer policy.
   bounded re-arm), `declined` (the newest arm for the head dropped
   `automatic_time_exhausted` and the bound Work's automatic-time
   ceiling is still spent — or dropped `arm_bound` and the change's
-  armed count still meets the D7 bound; the re-arm outcome is already
-  decided, so the scan records the decline instead of emitting — #694,
-  #815). The exhausted condition is re-evaluated each scan, so a
-  raised budget or bound un-declines the head. The class + decision is
-  recorded as per-head coverage evidence each scan.
+  armed count still meets the D7 bound, or dropped
+  `binding_unresolvable` while no binding resolves to a live Work and
+  bound Execution (unresolved binding on a lane-plausible change, a
+  bound Work that no longer exists, or a bound Work with no Execution);
+  the re-arm outcome is already decided, so the scan records the
+  decline instead of emitting — #694, #815, #872). The exhausted
+  condition is re-evaluated each scan, so a raised budget or bound, or
+  a later binding/Work/Execution write, un-declines the head. The
+  class + decision is recorded as per-head coverage evidence each
+  scan.
 - **Dedup across scans**: exactly one arm per uncovered `(change,
   head)` — the ledger's per-head rule makes the second scan a no-op.
 - **Read-only toward the host**: writes nothing to the PR or the
@@ -516,7 +521,13 @@ drop); `producer_live` still unknown past the bound means the
 liveness evidence itself is missing — surfacing it as Attention is
 the honest outcome. Arm-anyway was rejected (violates invariant 1 on
 unknown-but-unproven-dead producers); hold-forever was rejected (the
-observed wedge, #311).
+observed wedge, #311). The drop records are append-only, so the
+Attention surface aggregates them per (bound Execution, drop reason)
+and retires them under the attention lifecycle (#806 —
+docs/lifecycle.md): arm drops recorded before a decided Work's
+terminal transition, a re-armed change, a landed binding, or a dead
+bound subject supersedes the standing record; a fresh drop recorded
+after a terminal outcome surfaces as a new obligation.
 
 **D5 — Reconciler placement and scope → ninth bounded phase
 `review_coverage` of `run_pass` (after `source_refresh`), repository

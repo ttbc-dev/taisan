@@ -5683,6 +5683,7 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
                 ..
             } => *expected_work_version = 99,
             CommandBody::Acknowledge { attention_id, .. } => *attention_id = "att-other".into(),
+            CommandBody::AcknowledgeMany { reason, .. } => *reason = Some("other_reason".into()),
             CommandBody::JudgeFindings { decisions, .. } => decisions.push(FindingDecision {
                 occurrence_id: "occ-other".into(),
                 choice: FindingChoice::Wait,
@@ -5819,6 +5820,24 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
     }
     {
         let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, e1) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-ackmany-seed"), NOW).unwrap(),
+        );
+        // A paused Execution derives an open Attention the class
+        // sweep retires.
+        force_state(&store, &e1, ExecutionState::Paused);
+        let (original, mutant) = pair(req(
+            "mx-ackmany",
+            CommandBody::AcknowledgeMany {
+                work_id: Some(work_id.clone()),
+                expected_work_version: Some(1),
+                reason: Some("paused_judgment".into()),
+            },
+        ));
+        cases.push(("acknowledge_many", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
         let (work_id, _) = accepted_with_execution(
             &handle_command(&store, &config(), &submit("mx-judge-seed"), NOW).unwrap(),
         );
@@ -5882,7 +5901,7 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
         let (original, mutant) = pair(adopt("mx-adopt", 'a', "cr-1"));
         cases.push(("adopt", store, original, mutant));
     }
-    assert_eq!(cases.len(), 12, "one case per CommandBody kind");
+    assert_eq!(cases.len(), 13, "one case per CommandBody kind");
 
     for (label, store, original, mutant) in cases {
         let first = handle_command(&store, &config(), &original, NOW).unwrap();
@@ -7801,6 +7820,129 @@ fn launch_refused_rearms_the_judged_role_for_resume() {
     assert_eq!(
         usage.fix_invocations_used, 1,
         "the re-issued dispatch charges the refunded account once"
+    );
+}
+
+/// #867: a workspace-preparation launch refusal is a pre-spawn
+/// `LaunchRefused`: the Fix role account refunds exactly once, the
+/// charged invocation-attempt counter stays counted, and resume mints
+/// a fresh request id under the re-armed Fix role.
+#[test]
+fn issue_867_workspace_preparation_refusal_refunds_the_fix_account_once_and_mints_a_new_request_id()
+{
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("lr-ws-prep-867"), NOW).unwrap(),
+    );
+    admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    let refused_rid = format!("{}:inv:0", e1.0);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.invocations_used, 1);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w))
+            .unwrap()
+            .unwrap()
+            .fix_invocations_used,
+        1,
+        "admission charged the fix account"
+    );
+
+    let mut inv = recorded_invocation(&e1, "inv-lr-ws-prep-867");
+    inv.role = InvocationRole::Fix;
+    inv.request_id = refused_rid.clone();
+    apply_effects(
+        &store,
+        &[Effect::InsertInvocation {
+            invocation: inv.clone(),
+        }],
+    );
+    abandon_invocation(&store, &inv);
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::LaunchRefused {
+                invocation_id: inv.id.clone(),
+                reason: "workspace preparation refused: missing base: base object is not \
+                         present in the source; refresh failed at fetch_refs: exit 128: \
+                         fatal: origin unreachable"
+                    .into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused);
+    assert_eq!(
+        e.invocations_used, 1,
+        "the workspace-preparation refusal keeps the attempt charged"
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w))
+            .unwrap()
+            .unwrap()
+            .fix_invocations_used,
+        0,
+        "the refused Fix attempt refunds its role account"
+    );
+
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let d = handle_command(
+        &store,
+        &config,
+        &req(
+            "lr-ws-prep-867-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 10)?.is_some(),
+                "the resumed Execution readmits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    let reissued = requests
+        .iter()
+        .find(|r| r.request_id != refused_rid)
+        .expect("resume mints a fresh request id");
+    assert_eq!(reissued.role, InvocationRole::Fix);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.invocations_used, 2,
+        "the resumed attempt gets a fresh request id and charges a new attempt"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w))
+            .unwrap()
+            .unwrap()
+            .fix_invocations_used,
+        1,
+        "the re-issued dispatch charges the refunded account exactly once"
     );
 }
 
