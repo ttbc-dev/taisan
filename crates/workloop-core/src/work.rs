@@ -13282,12 +13282,15 @@ fn unjudged_conclusive_evidence(
     let results = tx.verification_results(&artifact.artifact_id)?;
     let bound_newest = results
         .iter()
-        .filter(|r| bound.contains(r.id.as_str()))
+        .filter(|r| bound.contains(r.id.as_str()) && !is_bound_marker(&r.environment_digest))
         .map(|r| r.recorded_seq)
         .max()
         .unwrap_or(0);
     Ok(results.iter().any(|r| {
-        r.result.is_terminal() && !bound.contains(r.id.as_str()) && r.recorded_seq > bound_newest
+        r.result.is_terminal()
+            && !is_bound_marker(&r.environment_digest)
+            && !bound.contains(r.id.as_str())
+            && r.recorded_seq > bound_newest
     }))
 }
 
