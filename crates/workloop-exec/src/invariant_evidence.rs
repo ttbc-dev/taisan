@@ -9,21 +9,22 @@
 //! authority: the member adjudicates `inconclusive` (re-drivable)
 //! instead of `violates` or `conforms`.
 //!
-//! Closed evidence types and their canonical bytes:
+//! Closed evidence types and what each resolver checks:
 //!
-//! | type prefix | canonical bytes | digest |
+//! | type prefix | resolved bytes/digest | check |
 //! | --- | --- | --- |
-//! | `artifact:<artifact_id>` | artifact manifest JSON (`format_version`, `repository`, `base`, `produced`, `tree`, sorted `objects`) | `sha256("artifact-manifest-v1", canonical_json(manifest))` |
-//! | `verification_result:<id>` | `canonical_json(VerificationResult)` as recorded for the artifact | `sha256("verification-result-v1", bytes)` |
+//! | `artifact:<artifact_id>` | no manifest re-read | the cited `id`/`digest` equal the request artifact's `artifact_id`/`manifest_digest`, and the owning acknowledged handoff or adopted-head row binds the exact work, produced revision, and manifest digest |
+//! | `verification_result:<id>` | `canonical_json(VerificationResult)` as recorded for the artifact | recomputed `sha256("verification-result-v1", bytes)` |
 //! | `verification_evidence:<evidence_id>` | `VerificationEvidenceBody::canonical_bytes()` | `VerificationEvidenceBody::wire_digest()` (`verification-evidence-v1`) |
 //! | `invariant_set:<id>@<revision>` | `InvariantSetBody::canonical_bytes()` | `InvariantSetBody::wire_digest()` (`invariant-set-v1`) |
 //!
 //! The artifact manifest is coordinator-derived and already digest-
-//! verified at handoff; its resolver therefore checks the durable
-//! handoff/adopted row that owns the exact manifest digest and
-//! produced revision, plus the request's artifact binding. The three
-//! body/row types resolve their actual bytes and recompute each
-//! digest directly.
+//! verified at handoff; `resolve_artifact` therefore never reads the
+//! manifest or recomputes its digest. It compares the cited string
+//! pair against the request's artifact binding and checks the durable
+//! handoff/adopted row that owns the exact work, produced revision,
+//! and manifest digest. The three body/row types resolve their actual
+//! bytes and recompute each digest directly.
 
 use std::collections::BTreeMap;
 
@@ -45,22 +46,6 @@ pub(crate) const ARTIFACT_EVIDENCE_TYPE: &str = "artifact";
 pub(crate) const VERIFICATION_RESULT_EVIDENCE_TYPE: &str = "verification_result";
 pub(crate) const VERIFICATION_EVIDENCE_TYPE: &str = "verification_evidence";
 pub(crate) const INVARIANT_SET_EVIDENCE_TYPE: &str = "invariant_set";
-
-/// Canonical bytes of an artifact manifest — the exact encoding the
-/// handoff repository hashes under `artifact-manifest-v1`.
-#[allow(dead_code)]
-pub(crate) fn artifact_manifest_canonical_bytes(manifest: &serde_json::Value) -> Vec<u8> {
-    canonical_json(manifest)
-}
-
-/// Digest of the canonical artifact-manifest bytes.
-#[allow(dead_code)]
-pub(crate) fn artifact_manifest_digest(manifest: &serde_json::Value) -> String {
-    sha256_hex(
-        "artifact-manifest-v1",
-        &artifact_manifest_canonical_bytes(manifest),
-    )
-}
 
 /// Canonical bytes of one recorded verification-result row.
 pub(crate) fn verification_result_canonical_bytes(result: &VerificationResult) -> Vec<u8> {
@@ -376,22 +361,6 @@ mod tests {
         assert_eq!(
             verification_evidence_digest(&evidence),
             evidence.wire_digest()
-        );
-
-        let manifest = serde_json::json!({
-            "format_version": 1,
-            "repository": "repo",
-            "base": "b",
-            "produced": "p",
-            "tree": "t",
-            "objects": ["o1", "o2"],
-        });
-        assert_eq!(
-            artifact_manifest_digest(&manifest),
-            sha256_hex(
-                "artifact-manifest-v1",
-                &artifact_manifest_canonical_bytes(&manifest)
-            )
         );
     }
 

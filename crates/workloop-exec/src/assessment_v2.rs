@@ -812,8 +812,10 @@ fn coverage_exact(
 /// for a bound item: a model verdict on a proof-declared item has no
 /// authority whether or not the machine evidence landed — the claim
 /// is rejected coverage, never a second verdict on it. Anything less
-/// records `complete: false` with whatever valid claims parsed; the
-/// gate can never read it as a pass.
+/// records `complete: false` with whatever valid claims parsed, except
+/// an invalid `conforms` reference which makes the whole report
+/// unverifiable and records `complete: false` with no items at all;
+/// the gate can never read it as a pass.
 fn assess_items(
     members: &[serde_json::Value],
     set: Option<&InvariantSetBody>,
@@ -887,7 +889,16 @@ fn assess_items(
         }
         items.push(assessment_item(claim));
     }
-    (complete && !invalid_conforms, items)
+    if invalid_conforms {
+        // An invalid `conforms` claim makes the judgment report
+        // unverifiable as a whole, mirroring collection-time
+        // `adjudicate_collected_report` (#871): bind the incomplete
+        // empty shape so no id leaks as honest unproven evidence and
+        // no verdict from the unverifiable report can pause a
+        // violation.
+        return (false, Vec::new());
+    }
+    (complete, items)
 }
 
 /// Bind a CodeReview report to a `Review` fact. The gates: the current

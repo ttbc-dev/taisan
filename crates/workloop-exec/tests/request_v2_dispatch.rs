@@ -21562,3 +21562,212 @@ fn invalid_conforming_evidence_in_a_negative_report_rechecks_not_unproven() {
         "a fresh check is minted under the bounded recheck"
     );
 }
+
+/// Shadow review round 2: a report mixing a substantiated violation
+/// (valid evidence) with an invalid `conforms` sibling is unverifiable
+/// as a whole — it must recheck rather than pause `invariant_violation`
+/// on evidence whose sibling does not resolve, and must not mint
+/// claim id sets from the downgraded report.
+#[test]
+fn a_substantiated_violation_with_invalid_conforms_rechecks_not_pause() {
+    let valid = r#"{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}"#;
+    let fabricated = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let items = format!(
+        r#"[{{"id":"no-todo","verdict":"violates","refs":[{valid}]}},{{"id":"tests-pass","verdict":"conforms","refs":[{{"id":"artifact:inv-prev/artifact.json","digest":"{fabricated}"}}]}}]"#
+    );
+    let rig = assess_rig(
+        "ic-871-mixed-invalid-conforms",
+        v2_argv(
+            "clean-exit",
+            &["--report-mode", "violated", "--invariant-items", &items],
+        ),
+        false,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport {
+        classification,
+        violated_ids,
+        inconclusive_ids,
+        ..
+    } = the_report_fact(&reports)
+    else {
+        unreachable!()
+    };
+    let ReportClassification::Invalid { reasons } = classification else {
+        panic!("mixed report with invalid conforms must be unverifiable, got {classification:?}")
+    };
+    assert!(
+        reasons.iter().any(|r| r.starts_with("report.unverifiable")),
+        "reason names the unverifiable report: {reasons:?}"
+    );
+    assert!(
+        violated_ids.is_empty() && inconclusive_ids.is_empty(),
+        "a downgraded report adopts no claim id sets: {violated_ids:?} {inconclusive_ids:?}"
+    );
+    for _ in 0..12 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the mixed unverifiable report re-drives the bounded check: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the unverifiable report never pauses as a violation: {decisions:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
+    );
+}
+
+/// Shadow review round 2 (#871): bind-time validation mirrors
+/// collection-time invalidation. A Negative report with a substantiated
+/// violation and a `conforms` sibling whose evidence becomes unavailable
+/// between collection and the deferred bind never leaks the conforms id
+/// as honest unproven evidence nor pauses `invariant_violation`: the
+/// unverifiable report binds the incomplete empty Assessment and takes
+/// the bounded recheck.
+#[test]
+fn bind_time_invalid_conforms_evidence_invalidates_the_report() {
+    let dir = tmp_root("ic-871-bind-neg-items");
+    let items_path = dir.join("items.json");
+    let rig = assess_rig_cfg(
+        "ic-871-bind-neg",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items-file",
+                items_path.to_str().unwrap(),
+            ],
+        ),
+        true,
+        &config(),
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let wire = preview_wire_request(&rig, &rid);
+    let TaskBody::InvariantCheck {
+        verification_evidence,
+        ..
+    } = &wire.task
+    else {
+        unreachable!("invariant check request")
+    };
+    let entry = verification_evidence
+        .iter()
+        .find(|e| e.evidence_id == "vr-b")
+        .expect("bound verification evidence");
+    let digest = entry.digest.clone();
+    let valid = r#"{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}"#;
+    std::fs::write(
+        &items_path,
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{valid}]}},{{"id":"tests-pass","verdict":"conforms","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}}]"#
+        ),
+    )
+    .unwrap();
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    // Poll only: the report collects with both refs valid, while the
+    // deferred bind has not run yet.
+    for _ in 0..100 {
+        rig.sup.poll_invocations(&rig.store, NOW).unwrap();
+        if invocation_state(&rig.store, &rid) == Some(InvocationState::Done) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        invocation_state(&rig.store, &rid),
+        Some(InvocationState::Done),
+        "the check finished"
+    );
+    let reports = report_facts(&rig.store, &rig.execution_id);
+    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
+        unreachable!()
+    };
+    assert_eq!(
+        *classification,
+        ReportClassification::Negative,
+        "the report collects negative while both refs resolve"
+    );
+    assert!(
+        assessment_facts(&rig.store, &rig.work_id).is_empty(),
+        "the deferred bind has not run yet"
+    );
+    // The conforms sibling's evidence becomes unavailable before bind.
+    std::fs::remove_file(
+        rig.state_root
+            .join(format!("bodies/verification-evidence/{digest}")),
+    )
+    .unwrap();
+    rig.sup.run_once(&rig.store, NOW).unwrap();
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    let (complete, items) = &facts[0];
+    assert!(
+        !*complete,
+        "an unverifiable conforms report is never complete"
+    );
+    assert!(
+        items.is_empty(),
+        "an unverifiable report binds no verdict items — no leaked conforms id and no violation pause: {facts:?}"
+    );
+    for _ in 0..12 {
+        if execution(&rig.store, &rig.execution_id).state != ExecutionState::Waiting {
+            break;
+        }
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the unverifiable report re-drives the bounded check: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "the unverifiable report never pauses as a violation: {decisions:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
+    );
+}

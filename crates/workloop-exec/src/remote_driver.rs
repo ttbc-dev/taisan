@@ -3807,24 +3807,9 @@ fn emit_terminal_collection_report(
                         reasons: vec![reason],
                     },
                 };
-                let (violated_ids, inconclusive_ids) = match bodies {
-                    Some(bodies)
-                        if matches!(
-                            classified.classification,
-                            ReportClassification::Negative
-                                | ReportClassification::Unproven
-                                | ReportClassification::Success
-                        ) =>
-                    {
-                        crate::assessment_v2::adjudicate_collected_report(
-                            store,
-                            bodies,
-                            wire,
-                            &mut classified,
-                        )?
-                    }
-                    _ => (vec![], vec![]),
-                };
+                // The terminal override above leaves only `Failure`,
+                // `Unavailable`, or `Invalid`, so no member claim set
+                // ever persists from a repaired collection (#641/#871).
                 let reason_code = classified
                     .report
                     .as_ref()
@@ -3833,8 +3818,8 @@ fn emit_terminal_collection_report(
                     classified.classification,
                     reason_code,
                     Some(evidence),
-                    violated_ids,
-                    inconclusive_ids,
+                    vec![],
+                    vec![],
                 )
             }
             (Some(_entry), None) => (
