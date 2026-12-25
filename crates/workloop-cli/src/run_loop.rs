@@ -1168,6 +1168,11 @@ fn retirement_batch<'a>(
 struct AttentionPassResult {
     scan: QueryResult<projection::AttentionScan>,
     retire_pending: Vec<WorkId>,
+    /// Superseded versions durably retired in this transaction (zero
+    /// for a read-only scoped diagnostic pass).
+    retired: usize,
+    /// Superseded versions the scan found outstanding before retiring.
+    superseded_total: usize,
 }
 
 /// One Attention derivation pass plus the reconciler's bounded
@@ -1208,6 +1213,8 @@ fn attention_scan_and_retire(
             return Ok(AttentionPassResult {
                 scan,
                 retire_pending: pending.to_vec(),
+                retired: 0,
+                superseded_total: 0,
             });
         };
         if scope.is_some() {
@@ -1215,6 +1222,7 @@ fn attention_scan_and_retire(
             // reconciler: it returns the derived scan, writes no
             // attention_acks, carries no pending backlog, and leaves
             // the unscoped rotation untouched.
+            let superseded_total = value.superseded.len();
             return Ok(AttentionPassResult {
                 scan: QueryResult::Found {
                     value,
@@ -1222,6 +1230,8 @@ fn attention_scan_and_retire(
                     sources,
                 },
                 retire_pending: Vec::new(),
+                retired: 0,
+                superseded_total,
             });
         }
         // The pending bound scopes ride on top of the unscoped rotation
@@ -1272,6 +1282,8 @@ fn attention_scan_and_retire(
                     return Ok(AttentionPassResult {
                         scan: QueryResult::StoreUnavailable,
                         retire_pending: pending.to_vec(),
+                        retired: 0,
+                        superseded_total: 0,
                     });
                 }
             }
@@ -1315,7 +1327,9 @@ fn attention_scan_and_retire(
         // each effect appends its own `effect` event-log position
         // before the effect's SQL runs, so the ack row's `seq` is that
         // effect's fresh committed sequence.
+        let superseded_total = superseded.len();
         let batch = retirement_batch(&superseded, ATTENTION_RETIRES_PER_TICK);
+        let retired_count = batch.len();
         let retired: std::collections::BTreeSet<(WorkId, String)> = batch
             .iter()
             .map(|s| (s.scope.clone(), s.attention_id.clone()))
@@ -1370,6 +1384,11 @@ fn attention_scan_and_retire(
             ordered.push(work);
         }
         let retire_pending = bounded_retire_pending(ordered);
+        // The returned scan honors AttentionScan's contract: an
+        // already-acked version never appears in `superseded`, so the
+        // just-retired batch is filtered out and the pass report gets
+        // the retired/total counts from this transaction explicitly.
+        superseded.retain(|s| !retired.contains(&(s.scope.clone(), s.attention_id.clone())));
         value.views = views;
         value.superseded = superseded;
         Ok(AttentionPassResult {
@@ -1379,6 +1398,8 @@ fn attention_scan_and_retire(
                 sources,
             },
             retire_pending,
+            retired: retired_count,
+            superseded_total,
         })
     })
 }
@@ -2262,6 +2283,8 @@ pub fn run_pass<H: HostDriver>(
                 Ok(AttentionPassResult {
                     scan: QueryResult::Found { value, .. },
                     retire_pending,
+                    retired,
+                    superseded_total,
                 }) => {
                     // The rotation commits only on a committed scan:
                     // a failed or rolled-back pass leaves the cursor
@@ -2294,18 +2317,13 @@ pub fn run_pass<H: HostDriver>(
                             .map(|w| w.0.clone())
                             .collect();
                     }
-                    let retired = if scope.is_none() {
-                        value.superseded.len().min(ATTENTION_RETIRES_PER_TICK)
-                    } else {
-                        0
-                    };
                     let reason = format!(
                         "works_scanned={}/{} deferred={} retired={}/{}",
                         value.works_scanned,
                         value.works_total,
                         value.deferred.len(),
                         retired,
-                        value.superseded.len()
+                        superseded_total
                     );
                     p.reason = Some(if value.window_cut {
                         format!("{reason} cut=maintenance.attention_derivation")
@@ -4582,6 +4600,7 @@ mod tests {
         let AttentionPassResult {
             scan,
             retire_pending,
+            ..
         } = attention_scan_and_retire(
             &store,
             None,
@@ -4678,15 +4697,23 @@ mod tests {
         locked_rx.recv().unwrap();
         let result = attention_scan_and_retire(&store, None, NOW, 0, &[], &mut || NOW, None);
         committing.join().unwrap();
-        let AttentionPassResult { scan, .. } =
-            result.expect("the attention phase waits out the writer and commits");
+        let AttentionPassResult {
+            scan,
+            retired,
+            superseded_total,
+            ..
+        } = result.expect("the attention phase waits out the writer and commits");
         let projection::QueryResult::Found { value, .. } = scan else {
             panic!("the scan resolves")
         };
         assert_eq!(
-            value.superseded.len(),
-            1,
-            "the decided Work's drop is retired: {value:?}"
+            (retired, superseded_total),
+            (1, 1),
+            "the decided Work's drop is retired in this transaction"
+        );
+        assert!(
+            value.superseded.is_empty(),
+            "the returned scan drops the just-retired version, honoring AttentionScan's contract: {value:?}"
         );
         let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
         assert_eq!(
