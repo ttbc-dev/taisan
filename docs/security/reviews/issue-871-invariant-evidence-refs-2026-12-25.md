@@ -1,12 +1,13 @@
 # Per-change security review — issue #871 (invariant evidence-reference validation)
 
-- **Reviewed head**: `36e5598e4a8adc776d002f3da8127ab2d03d5b76` — the branch
+- **Reviewed head**: `9b5bfc6afd3ea3916a9310ee0e5a19c58d3361a0` — the branch
   commit containing all reviewed code and regression tests for #871
   (validation, decision-time re-adjudication, retained-body root
   recording, bound-marker exclusions, mixed-claim settle, current-head
   revalidation, relative-root resolution, current-head unsubstantiated
-  violation recheck, and completion-gate re-adjudication). This record
-  lands in the follow-up record-only commit.
+  violation recheck, completion-gate re-adjudication, and standing
+  suppression for unsubstantiated violates claims). This record lands
+  in the follow-up record-only commit.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the diff
   touches.
@@ -94,22 +95,24 @@ be trusted once evidence changes.
   pending and current-head gates plus the standing-violation scope
   revalidate the retained report body/request/evidence inside the
   deciding transaction (`crates/workloop-core/src/work.rs:3019-3060`,
-  `:3148-3172`, `:3217-3230`, `:11557-11573`, `:11745-11805`,
-  `:14323-14340`). An unavailable report body, malformed member set, or
-  invalid `conforms`
-  reference is `unverifiable` and takes the bounded recheck; there is no
-  wait for a fact that may never arrive, and a stale accepted-head
-  `Assessment` cannot resurrect an invalidated standing violation. A
-  mixed negative report with an unsubstantiated `violates` claim and an
-  honest `inconclusive` sibling rechecks before the `invariant_unproven`
-  settle (`crates/workloop-core/src/work.rs:11673-11716`). Bound-marker
-  rows are ignored by the unjudged-evidence scan
-  (`crates/workloop-core/src/work.rs:13349-13360`), completion evidence
-  (`:14729-14739`), and mechanical proof (`:10270-10290`), so placeholders
+  `:3148-3172`, `:3217-3241`, `:11581-11740`, `:11769-11815`,
+  `:14347-14365`). An unavailable report body, malformed member set, or
+  invalid `conforms` reference is `unverifiable` and takes the bounded
+  recheck; there is no wait for a fact that may never arrive, and a
+  stale accepted-head `Assessment` cannot resurrect an invalidated
+  standing violation—including a `violates` claim whose refs became
+  unsubstantiated. A mixed negative report with an unsubstantiated
+  `violates` claim and an honest `inconclusive` sibling pauses only on
+  an undisposed substantiated violation, then rechecks before the
+  `invariant_unproven` settle
+  (`crates/workloop-core/src/work.rs:11697-11740`). Bound-marker rows
+  are ignored by the unjudged-evidence scan
+  (`crates/workloop-core/src/work.rs:13373-13384`), completion evidence
+  (`:14752-14762`), and mechanical proof (`:10270-10290`), so placeholders
   can never substantiate a verdict.
 - **Bind-time and collection-time parity.** Both paths invalidate the
   report to `report.unverifiable` on invalid `conforms` references
-  (`crates/workloop-exec/src/assessment_v2.rs:626-683`, `:889-927`),
+  (`crates/workloop-exec/src/assessment_v2.rs:705-712`, `:926-933`),
   so no invalid id leaks as honest unproven evidence into `Assessment`.
 - **No credential, mount, environment, frame, or containment change.**
   The diff adds no process spawn, env passthrough, mount plan, budget
@@ -178,6 +181,15 @@ be trusted once evidence changes.
   `assess_completion` re-adjudicates the retained report refs and refuses
   completion on unverifiable or unsubstantiated claims
   (`crates/workloop-core/src/work.rs:14323-14340`).
+- **Shadow-review verdict `3afdc4779da7`** — stale accepted-head
+  standing violations were resurrected by a bound `Assessment` when a
+  `violates` claim became unsubstantiated; §6.1 overstated the
+  unresolved-reference path as always pausing-free. **Resolved
+  in-change** — standing suppression now covers unsubstantiated
+  `violates` claims on the current head, and the §6.1 wording states
+  the mixed-disposition order explicitly; regression test
+  `a_later_invalidated_evidence_drops_current_head_standing_violation`
+  now exercises a direct `violates` ref invalidation.
 - **Residual risk**: a same-UID writer that can rewrite the state root
   or `store_meta` is outside the v0.3 trust boundary (`AGENTS.md`
   Out of scope); retained-body checks detect accidental corruption and
