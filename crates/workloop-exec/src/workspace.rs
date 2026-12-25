@@ -1821,11 +1821,11 @@ enum OriginCheck {
 }
 
 fn source_origin(dir: &Path) -> OriginCheck {
-    let argv = git_argv(
-        dir,
-        GIT_CONFIG_ARGS,
-        &["config", "--get", "remote.origin.url"],
-    );
+    // `remote get-url` returns the expanded fetch URL after `url.*.insteadOf`
+    // rewriting — the same URL `git fetch origin` resolves and may echo on
+    // failure — so the diagnostic redactor knows the real secret-bearing
+    // path/URL, not just an unexpanded alias.
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["remote", "get-url", "origin"]);
     match bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT) {
         Ok((url, Some(0))) => {
             let url = url.trim();
@@ -1835,10 +1835,10 @@ fn source_origin(dir: &Path) -> OriginCheck {
                 OriginCheck::Configured(url.to_string())
             }
         }
-        // `git config --get` exits 1 only for an absent key (no `origin`
-        // remote); any other exit status or missing status is a probe
-        // failure, never "no remote".
-        Ok((_, Some(1))) => OriginCheck::Absent,
+        // `git remote get-url` exits 2 for an unknown remote; any other
+        // exit status or missing status is a probe failure, never "no
+        // remote".
+        Ok((_, Some(2))) => OriginCheck::Absent,
         Ok((_, Some(_))) => OriginCheck::Failed("origin check exited non-zero".into()),
         Ok((_, None)) => OriginCheck::Failed("origin check terminated by signal".into()),
         Err(PreparationError::Git { detail }) => {
@@ -3431,6 +3431,18 @@ mod tests {
             matches!(source_origin(&root), OriginCheck::Configured(_)),
             "a configured origin is reported with its URL"
         );
+        test_git(
+            &root,
+            &["config", "url.https://expanded.invalid/.insteadOf", "gh:"],
+        );
+        test_git(&root, &["remote", "set-url", "origin", "gh:owner/repo.git"]);
+        match source_origin(&root) {
+            OriginCheck::Configured(url) => assert_eq!(
+                url, "https://expanded.invalid/owner/repo.git",
+                "source_origin reports the expanded URL fetch will use"
+            ),
+            _ => panic!("expected configured expanded origin"),
+        }
         let config = root.join(".git/config");
         let mut bytes = std::fs::read(&config).unwrap();
         bytes.extend_from_slice(b"\n[bad]\ninvalid config line\n");

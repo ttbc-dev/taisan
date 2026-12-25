@@ -102,8 +102,8 @@
   the constant-bound test and the real-path invocation-count test
   (thread-local counter over the longest branch path, bounded by the
   declared under-lock checks plus the one pre-lock probe) pin that
-  relation (`crates/workloop-exec/src/workspace.rs:3824-3832`,
-  `crates/workloop-exec/src/workspace.rs:3853-3920`). The lock spans
+  relation (`crates/workloop-exec/src/workspace.rs:3836-3844`,
+  `crates/workloop-exec/src/workspace.rs:3865-3932`). The lock spans
   processes, not just threads: the in-process mutex plus an exclusive
   `flock` on `taisan-source-refresh.lock` in the mirror's git dir share
   the same 150 s deadline, opened `O_NOFOLLOW` and refusing a symlink
@@ -115,11 +115,11 @@
   linked worktree's `commondir` pointer and locks the shared common git
   dir so all worktree views of one mirror share one lock
   (`crates/workloop-exec/src/workspace.rs:1324-1374`,
-  `crates/workloop-exec/src/workspace.rs:3614-3657`). The
+  `crates/workloop-exec/src/workspace.rs:3626-3669`). The
   cross-process regression spawns a separate process holding the flock
   and proves the second acquire times out within its bounded deadline
   and succeeds after release
-  (`crates/workloop-exec/src/workspace.rs:3552-3611`). Mirror HEAD is
+  (`crates/workloop-exec/src/workspace.rs:3564-3623`). Mirror HEAD is
   observed under the lock before the fetch/resolution window and
   `update-ref` compare-and-swaps against that pre-resolution value, so
   an external advancement during the window or outside the lock refuses
@@ -129,9 +129,9 @@
   has no comparable old object refuses alignment rather than issuing an
   unguarded `update-ref`
   (`crates/workloop-exec/src/workspace.rs:1649-1750`,
-  `crates/workloop-exec/src/workspace.rs:3504-3527`,
-  `crates/workloop-exec/src/workspace.rs:3660-3701`,
-  `crates/workloop-exec/src/workspace.rs:3704-3821`). Concurrent
+  `crates/workloop-exec/src/workspace.rs:3516-3539`,
+  `crates/workloop-exec/src/workspace.rs:3672-3713`,
+  `crates/workloop-exec/src/workspace.rs:3716-3833`). Concurrent
   resolutions on one mirror and a moving target pin complete target
   commits and converge on the later target
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2768-2805`).
@@ -172,7 +172,7 @@
     5 s local checks) by
     `source_refresh_lock_wait_exceeds_resolution_holder_bound`
     (`crates/workloop-exec/src/workspace.rs:92-118`,
-    `crates/workloop-exec/src/workspace.rs:3824-3832`); the latest
+    `crates/workloop-exec/src/workspace.rs:3836-3844`); the latest
     bound now includes `bounded::exchange`'s two sequential 2 s
     teardown waits per invocation, so the wait is 150 s above the
     142 s worst case.
@@ -194,7 +194,7 @@
     the test asserts actual calls stay within the declared under-lock
     bound plus the one pre-lock probe
     (`crates/workloop-exec/src/workspace.rs:1476-1557`,
-    `crates/workloop-exec/src/workspace.rs:3853-3920`).
+    `crates/workloop-exec/src/workspace.rs:3865-3932`).
   - *Detached candidate-resolution branches untested*: added the
     detached no-origin/HEAD regression covering main preference and
     ambiguous fail-closed
@@ -321,6 +321,19 @@
     locator in this record against the final tree (source checks,
     staged `taisan-base` check, tests, lock range, and helper ranges)
     so owner-verifiable evidence points at the claimed code.
+- **Shadow review on `0f4414e6` — one security finding, real and
+  resolved:**
+  - *Raw origin URL skipped `url.*.insteadOf` expansion for redaction*
+    (`INV-003`): `source_origin` read raw `remote.origin.url` via
+    `git config --get`, while `git fetch origin` applies
+    `url.*.insteadOf`, so an alias could expand to a secret-bearing
+    path unknown to `redact_git_diagnostic` and reach the durable
+    refusal. `source_origin` again uses `git remote get-url origin`
+    (the expanded fetch URL), classifies exit 2 as absent and every
+    other failure as `Failed`, and the unit regression configures an
+    `insteadOf` alias and asserts the expanded URL is returned before
+    malformed config yields `Failed` (`crates/workloop-exec/src/workspace.rs:1823-1849`;
+    `source_origin_probe_failure_refuses_and_absent_origin_is_distinct`).
 - **Shadow review on `8f8b60ff` — two candidate findings, both real and
   resolved:**
   - *Bodyless legacy v1 Coding rows resolved a moved target fresh*
@@ -341,7 +354,7 @@
     is now 150 s and the bound test reads `bounded::DRAIN_GRACE`
     directly; normative docs and installation notes were updated
     (`crates/workloop-exec/src/workspace.rs:92-118`,
-    `crates/workloop-exec/src/workspace.rs:3824-3832`).
+    `crates/workloop-exec/src/workspace.rs:3836-3844`).
 - **Pi invariant review round 7 — no critical findings; four consider
   and three minor items, all addressed:**
   - *Git-valid branch grammar gaps* (`INV-006`): removed the leading `-`
