@@ -2103,7 +2103,7 @@ impl<'a> RunLeaseGuard<'a> {
         let owner = workloop_store::sqlite::RunLeaseOwner {
             pid: identity.pid,
             started_at: identity.started_at,
-            nonce: format!("{lease_key}-{}", uuidish()),
+            nonce: uuidish(),
         };
         acquire(store, &owner, now_unix_seconds)?;
         Ok(Self {
@@ -2127,7 +2127,7 @@ fn uuidish() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .unwrap_or_else(|error| error.duration().as_nanos());
     format!("{nanos:x}-{}", std::process::id())
 }
 
@@ -6829,7 +6829,7 @@ mod tests {
             .unwrap();
         assert!(
             err.contains("driver.host_unsupported"),
-            "a non-github.com host refuses before any run: {err}"
+            "a non-github.com host refuses before any run"
         );
         cfg.host.repository = RepositoryRef::new(
             HostInstanceId::trusted("ghe.corp.example"),
@@ -6840,7 +6840,7 @@ mod tests {
             .unwrap();
         assert!(
             err.contains("driver.host_unsupported"),
-            "an enterprise host refuses before any run: {err}"
+            "an enterprise host refuses before any run"
         );
         for alias in ["api.github.com", "https://github.com", "github.com/owner"] {
             cfg.host.repository = RepositoryRef::new(
@@ -6852,7 +6852,7 @@ mod tests {
                 .unwrap();
             assert!(
                 err.contains("driver.host_unsupported"),
-                "raw host {alias} must refuse rather than be remapped: {err}"
+                "raw host {alias} must refuse rather than be remapped"
             );
         }
         cfg.host.repository = RepositoryRef::new(
@@ -6873,7 +6873,7 @@ mod tests {
             .unwrap();
         assert!(
             err.contains("unsupported host adapter"),
-            "an unknown adapter is a visible config error: {err}"
+            "an unknown adapter is a visible config error"
         );
     }
 
