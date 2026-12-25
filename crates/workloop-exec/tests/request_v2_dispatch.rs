@@ -1767,9 +1767,12 @@ fn a_conflict_repair_with_an_unrefreshable_target_pauses_with_the_existing_refus
     );
 }
 
-/// #867: a Coding base absent from the stale mirror but present on
-/// its configured origin is fetched by the on-demand refresh and the
-/// launch prepares end to end against the local origin fixture.
+/// #867/#869: a Coding base absent from the stale mirror but present on
+/// its configured origin is refreshed at request build by
+/// `resolve_coding_base` (the target-ref refresh must verify and freeze
+/// the SHA) and the launch prepares end to end against the local origin
+/// fixture. The workspace::prepare missing-object refresh path itself is
+/// covered by the direct/conflict-repair preparation regressions.
 #[test]
 fn issue_867_missing_coding_base_is_refreshed_from_origin_end_to_end() {
     let root = tmp_root("v2-coding-base-refresh");
@@ -1787,9 +1790,9 @@ fn issue_867_missing_coding_base_is_refreshed_from_origin_end_to_end() {
             src.to_str().unwrap(),
         ],
     );
-    // Keep the mirror's ref but remove its object store: `git rev-parse
-    // HEAD` still pins the base at request build while the preparation
-    // must refresh the commit from origin.
+    // Keep the mirror's target ref but remove its object store:
+    // request-build base resolution must refresh the commit from origin
+    // before freezing the body.
     let objects = src.join(".git").join("objects");
     std::fs::remove_dir_all(&objects).unwrap();
     std::fs::create_dir_all(&objects).unwrap();

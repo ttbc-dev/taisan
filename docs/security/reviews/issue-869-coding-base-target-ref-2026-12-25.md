@@ -343,10 +343,13 @@
     contradicted the live `ws-<work>` receipt pin. It now reuses the
     live prepare receipt's base (via `V2Dispatch::workspace_root` and
     `workspace::live_receipt_base`) or the newest acknowledged handoff
-    base, and fails closed `request.base_unavailable` when neither
-    records a base — it never resolves a moved target fresh
+    base; when neither records a base and a non-empty managed ws-<work>
+    exists it fails closed `request.base_unavailable`, while absent or
+    empty workspace content (or an unavailable workspace root) resolves
+    the first v2 base fresh — it never resolves fresh over an existing
+    non-empty workspace
     (`crates/workloop-exec/src/request_v2.rs:790-865`,
-    `crates/workloop-exec/src/workspace.rs:3018-3029`; regressions
+    `crates/workloop-exec/src/workspace.rs:3018-3044`; regressions
     `a_bodyless_legacy_coding_row_reuses_the_live_workspace_receipt_base`
     and
     `a_bodyless_legacy_coding_row_without_recorded_base_fails_closed`).
