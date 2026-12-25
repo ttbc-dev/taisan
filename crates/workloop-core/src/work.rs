@@ -5069,9 +5069,10 @@ fn decide_acknowledge_many(
     ))
 }
 
-/// The work-less half of `acknowledge`: an unbound Attention — today the
-/// `att:arm:` review-arm drop — records its ack against the arm's own
-/// scope, the same row shape the Work path writes.
+/// The work-less half of `acknowledge`: an unbound Attention — the
+/// `att:arm:` review-arm drop or the `dispatch_starved` stall — records
+/// its ack against that item's own scope, the same row shape the Work
+/// path writes.
 fn decide_acknowledge_unbound(
     tx: &mut dyn TxView,
     req: &CommandRequest,

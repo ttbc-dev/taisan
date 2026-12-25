@@ -186,8 +186,9 @@ pub enum CommandBody {
     /// retirement is an ordinary `attention_acks` row and the recorded
     /// decision names how many it wrote and how many remain, so
     /// re-issuing the same body drains a remainder without one command
-    /// record per item. `work_id: None` sweeps the unbound
-    /// (`att:arm:`) scope.
+    /// record per item. `work_id: None` sweeps every unbound Attention
+    /// item — the `att:arm:` dropped-arm records and the
+    /// `dispatch_starved` stall alarm.
     AcknowledgeMany {
         work_id: Option<WorkId>,
         expected_work_version: Option<WorkVersion>,

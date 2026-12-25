@@ -121,8 +121,12 @@ pub const ATTENTION_REPORT_DEFERRED_BOUND: usize = ATTENTION_WORKS_PER_TICK;
 
 /// Per-pass bound on the attention reconciler's durable retirements
 /// (#806): the scan's superseded set can hold a backlog thousands
-/// deep, so one pass retires at most this many versions and the next
-/// pass drains the remainder — the same amortization class as the
+/// deep, so one pass retires at most this many versions. When a bound
+/// Work's retirement remains, the scan rotation holds its cursor on
+/// the same window so the next pass revisits and drains the remainder
+/// over successive bounded writes; within a pass, the batch rotates
+/// fairly across bound scopes and the unbound pool so one backlog
+/// cannot starve the others — the same amortization class as the
 /// derivation window itself.
 pub const ATTENTION_RETIRES_PER_TICK: usize = 256;
 
@@ -1053,6 +1057,57 @@ fn retain_issue_snapshot(
     Ok(())
 }
 
+/// The bounded retirement batch for one pass (#806): at most
+/// `budget` superseded versions, rotated round-robin across each
+/// bound Work scope and one shared unbound pool so a deep backlog on
+/// one scope cannot starve another scope or the unbound dropped-arm
+/// records appended after the per-Work scan. Every active group makes
+/// progress on every pass until it drains.
+fn retirement_batch<'a>(
+    superseded: &'a [projection::SupersededAttention],
+    budget: usize,
+) -> Vec<&'a projection::SupersededAttention> {
+    if superseded.len() <= budget {
+        return superseded.iter().collect();
+    }
+    let mut bound_groups: std::collections::BTreeMap<
+        &WorkId,
+        Vec<&'a projection::SupersededAttention>,
+    > = std::collections::BTreeMap::new();
+    let mut unbound: Vec<&'a projection::SupersededAttention> = Vec::new();
+    for entry in superseded {
+        if entry.bound {
+            bound_groups.entry(&entry.scope).or_default().push(entry);
+        } else {
+            unbound.push(entry);
+        }
+    }
+    let mut groups: Vec<Vec<&projection::SupersededAttention>> =
+        bound_groups.into_values().collect();
+    if !unbound.is_empty() {
+        groups.push(unbound);
+    }
+    let mut out = Vec::with_capacity(budget);
+    let mut index = 0usize;
+    while out.len() < budget {
+        let mut progressed = false;
+        for group in &groups {
+            if let Some(entry) = group.get(index) {
+                out.push(*entry);
+                progressed = true;
+                if out.len() == budget {
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+        index += 1;
+    }
+    out
+}
+
 /// One Attention derivation pass plus the reconciler's bounded
 /// retirements (#806). This runs as an immediate transaction: the
 /// retirement writes share the transaction with the scan's reads, and a
@@ -1086,7 +1141,7 @@ fn attention_scan_and_retire(
         // row's `seq` (stamped from `last_seq`) is that effect's fresh
         // committed sequence; no separate `alloc_seq` is consumed.
         if let QueryResult::Found { value, .. } = &scan {
-            for s in value.superseded.iter().take(ATTENTION_RETIRES_PER_TICK) {
+            for s in retirement_batch(&value.superseded, ATTENTION_RETIRES_PER_TICK) {
                 tx.apply(&Effect::InsertAttentionAck {
                     work_id: s.scope.clone(),
                     attention_id: s.attention_id.clone(),
@@ -1976,8 +2031,21 @@ pub fn run_pass<H: HostDriver>(
                     // The rotation commits only on a committed scan:
                     // a failed or rolled-back pass leaves the cursor
                     // where it was so the next pass retries the same
-                    // window instead of silently skipping it.
-                    pass.schedule.attention_cursor = value.next_cursor;
+                    // window instead of silently skipping it. A bound
+                    // Work's retirement remainder holds the cursor on
+                    // the same window so the next pass drains it
+                    // instead of rotating past it; the unbound pool is
+                    // global and drains on every pass.
+                    let selected = retirement_batch(&value.superseded, ATTENTION_RETIRES_PER_TICK);
+                    let bound_total = value.superseded.iter().filter(|s| s.bound).count();
+                    let bound_retired = selected.iter().filter(|s| s.bound).count();
+                    let hold_window = bound_retired < bound_total;
+                    let committed_cursor = if scope.is_none() && hold_window {
+                        cursor
+                    } else {
+                        value.next_cursor
+                    };
+                    pass.schedule.attention_cursor = committed_cursor;
                     let mut p = PhaseReport::completed(name);
                     p.processed = value.views.len();
                     p.deferred = value
@@ -1989,7 +2057,7 @@ pub fn run_pass<H: HostDriver>(
                     if scope.is_none() {
                         // The rotation cursor is unscoped state; a
                         // diagnostic `--work` pass carries none.
-                        p.next_cursor = Some(value.next_cursor);
+                        p.next_cursor = Some(committed_cursor);
                     }
                     let reason = format!(
                         "works_scanned={}/{} deferred={} retired={}/{}",
@@ -3853,6 +3921,159 @@ mod tests {
             value.superseded.iter().all(|s| s.scope != work),
             "the fresh drop is not in the reconciler's superseded set: {:?}",
             value.superseded
+        );
+    }
+
+    /// Shadow review of #806: a superseded batch rotates round-robin
+    /// across every bound Work scope and the shared unbound pool, so a
+    /// deep backlog on one scope cannot monopolize the per-pass budget
+    /// and starve another scope or the unbound dropped-arm records.
+    #[test]
+    fn retirement_batch_rotates_across_bound_scopes_and_unbound_pool() {
+        let entry = |scope: &str, bound: bool, id: &str| projection::SupersededAttention {
+            scope: WorkId(scope.into()),
+            attention_id: format!("att:{scope}:{id}"),
+            superseded: projection::AttentionSupersession::WorkTerminal,
+            bound,
+        };
+        let mut superseded = Vec::new();
+        for i in 0..10 {
+            superseded.push(entry("w-1", true, &format!("w1-{i}")));
+            superseded.push(entry("w-2", true, &format!("w2-{i}")));
+            superseded.push(entry(&format!("arm-{i}"), false, &format!("arm-{i}")));
+        }
+        let batch = retirement_batch(&superseded, 6);
+        assert_eq!(batch.len(), 6);
+        let w1 = batch
+            .iter()
+            .filter(|s| s.bound && s.scope == WorkId("w-1".into()))
+            .count();
+        let w2 = batch
+            .iter()
+            .filter(|s| s.bound && s.scope == WorkId("w-2".into()))
+            .count();
+        let unbound = batch.iter().filter(|s| !s.bound).count();
+        assert_eq!(
+            (w1, w2, unbound),
+            (2, 2, 2),
+            "round-robin gives every active scope and the unbound pool a share: {batch:?}"
+        );
+    }
+
+    /// Shadow review of #806: a bound Work's retirement remainder holds
+    /// the attention scan window on the same cursor so the next pass
+    /// revisits and drains it, instead of advancing past the window and
+    /// leaving the remainder unvisited across rotation cycles.
+    #[test]
+    fn a_bound_retirement_remainder_holds_the_window_and_drains() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let (work, eid) = submit(&store, "k-retire-backlog");
+        for n in 1..=ATTENTION_WORKS_PER_TICK {
+            submit(&store, &format!("k-retire-backlog-{n}"));
+        }
+        let total_retirements = ATTENTION_RETIRES_PER_TICK + 44;
+        store
+            .transact(|tx| -> Result<(), StoreError> {
+                for n in 0..total_retirements {
+                    let seq = tx.alloc_seq()?;
+                    tx.apply(&Effect::InsertRecoveryDecision {
+                        decision: RecoveryDecision {
+                            id: format!("rd-backlog-{n}"),
+                            work_id: work.clone(),
+                            execution_id: Some(eid.clone()),
+                            classification: format!("review_arm_dropped:cause-{n}"),
+                            signature: None,
+                            prerequisites: vec![],
+                            detail: format!("review arm a-{n} dropped: cause-{n}"),
+                            usage_after: serde_json::to_value(WorkUsage::new(&work))
+                                .unwrap_or_default(),
+                            seq,
+                        },
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                let mut e = tx.execution(&eid)?.unwrap();
+                e.state = ExecutionState::Succeeded;
+                e.terminal_code = Some("succeeded".into());
+                e.outcome = Some(Outcome {
+                    state: ExecutionState::Succeeded,
+                    code: Some("succeeded".into()),
+                    detail: None,
+                    evidence_refs: vec![],
+                    recorded_seq: seq,
+                });
+                tx.apply(&Effect::UpdateExecution {
+                    execution: e,
+                    expected_state: ExecutionState::Queued,
+                })
+            })
+            .unwrap();
+
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let state_root = pass_state_root();
+        let mut run_one = |schedule: &mut TickSchedule| {
+            run_pass(
+                &mut Pass {
+                    store: &store,
+                    config: &config(),
+                    settings: &settings,
+                    supervisor: None,
+                    host: &mut host,
+                    state_root: state_root.as_path(),
+                    schedule,
+                },
+                None,
+                &mut || NOW,
+                &|| false,
+            )
+        };
+        let report = run_one(&mut schedule);
+        assert_eq!(
+            report.phases[8].reason.as_deref(),
+            Some("works_scanned=32/33 deferred=1 retired=256/300"),
+            "the first pass retires one bounded batch: {:?}",
+            report.phases[8]
+        );
+        assert_eq!(
+            schedule.attention_cursor, 0,
+            "a bound retirement remainder holds the window cursor"
+        );
+        let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
+        assert_eq!(acks.len(), ATTENTION_RETIRES_PER_TICK);
+
+        let report = run_one(&mut schedule);
+        assert_eq!(
+            report.phases[8].reason.as_deref(),
+            Some("works_scanned=32/33 deferred=1 retired=44/44"),
+            "the next pass revisits the held window and drains the remainder: {:?}",
+            report.phases[8]
+        );
+        assert_eq!(
+            schedule.attention_cursor, ATTENTION_WORKS_PER_TICK,
+            "once the bound remainder drains the rotation advances"
+        );
+        let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
+        assert_eq!(
+            acks.len(),
+            total_retirements,
+            "every superseded version is retired"
         );
     }
 
