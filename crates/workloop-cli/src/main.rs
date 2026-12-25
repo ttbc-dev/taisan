@@ -297,18 +297,22 @@ enum Commands {
             required_unless_present_any = ["reason", "all"]
         )]
         attention: Option<String>,
-        /// Retire every open Attention of this reason class under the
-        /// scope in one bounded command (#806). Re-issue to drain a
-        /// remainder the per-command bound left.
+        /// Retire every currently derivable, unacknowledged Attention
+        /// of this reason class under the scope — open and
+        /// superseded-but-unretired versions — in one bounded command
+        /// (#806). Re-issue to drain a remainder the per-command bound
+        /// left.
         #[arg(
             long,
             conflicts_with_all = ["attention", "all"],
             required_unless_present_any = ["attention", "all"]
         )]
         reason: Option<String>,
-        /// Retire every open Attention under the scope, whatever its
-        /// class, in one bounded command (#806). Re-issue to drain a
-        /// remainder the per-command bound left.
+        /// Retire every currently derivable, unacknowledged Attention
+        /// under the scope, whatever its class — open and
+        /// superseded-but-unretired versions — in one bounded command
+        /// (#806). Re-issue to drain a remainder the per-command bound
+        /// left.
         #[arg(long)]
         all: bool,
     },

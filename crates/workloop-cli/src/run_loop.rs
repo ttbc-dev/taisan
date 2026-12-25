@@ -1101,13 +1101,13 @@ fn bounded_retire_pending(mut pending: Vec<WorkId>) -> Vec<WorkId> {
 /// `budget` superseded versions, rotated round-robin across each
 /// bound Work scope and one shared unbound pool so a deep backlog on
 /// one scope cannot starve another scope or the unbound dropped-arm
-/// records appended after the per-Work scan. In production the active
-/// group count is bounded by the 32-Work rotation window plus the
-/// bounded 32-scope pending carry plus the unbound pool, all well under
-/// `ATTENTION_RETIRES_PER_TICK`, so every active group makes progress
-/// on every pass; if active groups exceed a smaller caller budget, the
-/// unbound pool is served first and the caller's carried order moves
-/// the unserved groups to the front of the next pass.
+/// records appended after the per-Work scan. The caller bounds active
+/// groups by construction — the 32-Work rotation window plus the
+/// bounded 32-scope pending carry plus the unbound pool, at most 65
+/// groups, well under `ATTENTION_RETIRES_PER_TICK` — so the first
+/// round serves every group (including the unbound pool) once per
+/// pass; an overflowing group set is a caller-invariant violation and
+/// is refused loudly rather than silently starving a group.
 fn retirement_batch<'a>(
     superseded: &'a [projection::SupersededAttention],
     budget: usize,
