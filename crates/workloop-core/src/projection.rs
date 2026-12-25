@@ -1063,10 +1063,16 @@ fn attention_views(
     // A dropped review arm (review-arming.md D4) is recorded on the
     // bound Work's decision ledger as `review_arm_dropped:<reason>`:
     // the bound producer's liveness stayed unprovable past the revisit
-    // bound, or its binding proof never landed. The drop is permanent,
-    // so the derivation holds in every Execution state until the
-    // operator acknowledges it — there is no state change that clears
-    // a dropped arm.
+    // bound, or its binding proof never landed. The drop itself is
+    // permanent, so the item derives in every Execution state, but the
+    // #806 lifecycle supersedes it when durable state proves the
+    // re-arm decision is no longer owed — `work_terminal` for arm drops
+    // recorded at or before a decided Work's terminal transition,
+    // `arm_superseded` for a newer arm of the same change, or
+    // `binding_resolved` for a landed binding of a
+    // `binding_unresolvable` drop — or when the operator acknowledges
+    // it. A fresh drop recorded after the terminal outcome is not
+    // `work_terminal` and remains actionable.
     // The ledger is append-only and one settle/budget event can record
     // one decision per arm (#806): the actionable surface aggregates to
     // one item per (bound execution, drop reason), anchored on the

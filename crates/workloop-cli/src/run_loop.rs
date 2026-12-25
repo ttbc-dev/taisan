@@ -121,6 +121,13 @@ pub const ATTENTION_WORKS_PER_TICK: usize = 32;
 /// the per-tick limit instead of by the store's whole Work set.
 pub const ATTENTION_REPORT_DEFERRED_BOUND: usize = ATTENTION_WORKS_PER_TICK;
 
+/// How many bound Work scopes a tick report's `retire_pending` carry
+/// names (#806): the carried list is a bounded rotation prefix like
+/// `deferred`, keeping every durable report bounded by the per-tick
+/// limit rather than by the store's whole Work set. Scopes outside the
+/// prefix are reached again by the ordinary rotation.
+pub const ATTENTION_REPORT_PENDING_BOUND: usize = ATTENTION_WORKS_PER_TICK;
+
 /// Per-pass bound on the attention reconciler's durable retirements
 /// (#806): the scan's superseded set can hold a backlog thousands
 /// deep, so one pass retires at most this many versions. The scan
@@ -1077,6 +1084,14 @@ fn retain_issue_snapshot(
     Ok(())
 }
 
+/// Keep the carried `retire_pending` scopes bounded to the same
+/// per-tick rotation prefix as `deferred`, so durable tick reports
+/// never grow with the whole Work set.
+fn bounded_retire_pending(mut pending: Vec<WorkId>) -> Vec<WorkId> {
+    pending.truncate(ATTENTION_REPORT_PENDING_BOUND);
+    pending
+}
+
 /// The bounded retirement batch for one pass (#806): at most
 /// `budget` superseded versions, rotated round-robin across each
 /// bound Work scope and one shared unbound pool so a deep backlog on
@@ -1157,7 +1172,8 @@ struct AttentionPassResult {
 /// writer commits would fail with `SQLITE_BUSY_SNAPSHOT` instead of
 /// waiting on the writer lock. `pending` names bound Work scopes whose
 /// retirement backlog from a prior pass is rescanned alongside the
-/// rotation window.
+/// rotation window; a scoped `--work` diagnostic pass scans read-only
+/// and retires nothing, carrying no backlog.
 fn attention_scan_and_retire(
     store: &SqliteStore,
     scope: Option<&WorkId>,
@@ -1263,11 +1279,19 @@ fn attention_scan_and_retire(
         // superseded leave the actionable enumeration on read, and
         // retire durably here through the ordinary ack effect — bounded
         // per pass so a deep backlog drains over passes instead of in
-        // one write. Applying each effect appends its own `effect`
-        // event-log position before the effect's SQL runs, so the ack
-        // row's `seq` (stamped from `last_seq`) is that effect's fresh
-        // committed sequence; no separate `alloc_seq` is consumed.
-        let batch = retirement_batch(&superseded, ATTENTION_RETIRES_PER_TICK);
+        // one write. A scoped `--work` diagnostic pass is read-only:
+        // it derives the superseded set but retires nothing and never
+        // carries a backlog, leaving durable retirement to the
+        // unscoped reconciler. Applying each effect appends its own
+        // `effect` event-log position before the effect's SQL runs, so
+        // the ack row's `seq` (stamped from `last_seq`) is that
+        // effect's fresh committed sequence; no separate `alloc_seq`
+        // is consumed.
+        let batch = if scope.is_none() {
+            retirement_batch(&superseded, ATTENTION_RETIRES_PER_TICK)
+        } else {
+            Vec::new()
+        };
         let retired: std::collections::BTreeSet<(WorkId, String)> = batch
             .iter()
             .map(|s| (s.scope.clone(), s.attention_id.clone()))
@@ -1290,7 +1314,9 @@ fn attention_scan_and_retire(
             // (unserved), then scopes that were partly served and whose
             // backlog remains. That rotation keeps every active group
             // making progress when more scopes compete than the batch
-            // budget can touch.
+            // budget can touch. The durable carry is bounded to a
+            // rotation prefix; scopes past the prefix wait for the
+            // ordinary rotation rather than growing the tick report.
             let mut next = Vec::new();
             let mut seen_pending = std::collections::BTreeSet::new();
             for work in carried_pending.into_iter() {
@@ -1323,9 +1349,9 @@ fn attention_scan_and_retire(
             for work in remaining {
                 ordered.push(work);
             }
-            ordered
+            bounded_retire_pending(ordered)
         } else {
-            pending.to_vec()
+            Vec::new()
         };
         value.views = views;
         value.superseded = superseded;
@@ -2247,12 +2273,17 @@ pub fn run_pass<H: HostDriver>(
                         p.next_cursor = Some(value.next_cursor);
                         p.retire_pending = retire_pending.iter().map(|w| w.0.clone()).collect();
                     }
+                    let retired = if scope.is_none() {
+                        value.superseded.len().min(ATTENTION_RETIRES_PER_TICK)
+                    } else {
+                        0
+                    };
                     let reason = format!(
                         "works_scanned={}/{} deferred={} retired={}/{}",
                         value.works_scanned,
                         value.works_total,
                         value.deferred.len(),
-                        value.superseded.len().min(ATTENTION_RETIRES_PER_TICK),
+                        retired,
                         value.superseded.len()
                     );
                     p.reason = Some(if value.window_cut {
@@ -4369,6 +4400,120 @@ mod tests {
             total_retirements,
             "every superseded version is retired"
         );
+    }
+
+    /// Shadow review of #806: a scoped `--work` diagnostic attention
+    /// pass is read-only toward durable retirement — even a scoped Work
+    /// with more superseded versions than the per-pass bound writes no
+    /// acknowledgement and carries no backlog.
+    #[test]
+    fn a_scoped_attention_pass_retires_nothing_and_carries_no_pending() {
+        let store = SqliteStore::in_memory(2).unwrap();
+        workloop_core::work::set_intake_settings(
+            &store,
+            workloop_core::store::IntakeSettingsRecord {
+                settings_revision: "test".into(),
+                pending_queue_limit: 64,
+                recorded_seq: 1,
+            },
+            None,
+        )
+        .unwrap();
+        let (work, eid) = submit(&store, "k-scoped-no-retire");
+        let total = ATTENTION_RETIRES_PER_TICK + 1;
+        store
+            .transact(|tx| -> Result<(), StoreError> {
+                for n in 0..total {
+                    let seq = tx.alloc_seq()?;
+                    tx.apply(&Effect::InsertRecoveryDecision {
+                        decision: RecoveryDecision {
+                            id: format!("rd-scoped-{n}"),
+                            work_id: work.clone(),
+                            execution_id: Some(eid.clone()),
+                            classification: format!("review_arm_dropped:cause-{n}"),
+                            signature: None,
+                            prerequisites: vec![],
+                            detail: format!("review arm a-{n} dropped: cause-{n}"),
+                            usage_after: serde_json::to_value(WorkUsage::new(&work))
+                                .unwrap_or_default(),
+                            seq,
+                        },
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                let mut e = tx.execution(&eid)?.unwrap();
+                e.state = ExecutionState::Succeeded;
+                e.terminal_code = Some("succeeded".into());
+                e.outcome = Some(Outcome {
+                    state: ExecutionState::Succeeded,
+                    code: Some("succeeded".into()),
+                    detail: None,
+                    evidence_refs: vec![],
+                    recorded_seq: seq,
+                });
+                tx.apply(&Effect::UpdateExecution {
+                    execution: e,
+                    expected_state: ExecutionState::Queued,
+                })
+            })
+            .unwrap();
+        let settings = settings();
+        let mut schedule = TickSchedule::default();
+        let mut host = FixtureGithub::new();
+        let state_root = pass_state_root();
+        let report = run_pass(
+            &mut Pass {
+                store: &store,
+                config: &config(),
+                settings: &settings,
+                supervisor: None,
+                host: &mut host,
+                state_root: state_root.as_path(),
+                schedule: &mut schedule,
+            },
+            Some(&work),
+            &mut || NOW,
+            &|| false,
+        );
+        assert_eq!(
+            report.phases[8].reason.as_deref(),
+            Some(format!("works_scanned=1/1 deferred=0 retired=0/{total}").as_str()),
+            "the scoped diagnostic pass reports its derived superseded count without retiring: {:?}",
+            report.phases[8]
+        );
+        assert!(report.phases[8].retire_pending.is_empty());
+        assert!(schedule.attention_retire_pending.is_empty());
+        assert!(
+            store
+                .transact(|tx| tx.attention_acks(&work))
+                .unwrap()
+                .is_empty(),
+            "a scoped diagnostic pass writes no retirement acknowledgement"
+        );
+    }
+
+    /// Shadow review of #806: the retired-free carry is bounded by the
+    /// same per-tick report bound as deferred, so a large backlog of
+    /// bound Work scopes cannot grow every durable tick report with the
+    /// whole Work set.
+    #[test]
+    fn the_retire_pending_report_is_bounded() {
+        assert_eq!(ATTENTION_REPORT_PENDING_BOUND, ATTENTION_WORKS_PER_TICK);
+        let pending: Vec<WorkId> = (0..ATTENTION_REPORT_PENDING_BOUND + 8)
+            .map(|n| WorkId(format!("w-{n}")))
+            .collect();
+        let bounded = bounded_retire_pending(pending);
+        assert_eq!(
+            bounded.len(),
+            ATTENTION_REPORT_PENDING_BOUND,
+            "the carried prefix is bounded by the per-tick report limit"
+        );
+        assert_eq!(bounded.first(), Some(&WorkId("w-0".into())));
     }
 
     /// Shadow review of #806: the attention phase reads and then writes
