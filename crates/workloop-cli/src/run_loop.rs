@@ -12,8 +12,9 @@
 //! Phases run in the approved order. A gated phase that sees the tick
 //! deadline already passed defers (reporting `tick.deadline`); item
 //! loops check the deadline before starting new work; the timed sweep
-//! and Attention derivation always run because they decide protective,
-//! read-only outcomes rather than starting work. A phase-level
+//! and Attention derivation always run because they decide protective
+//! outcomes and retire superseded Attention records rather than
+//! starting work. A phase-level
 //! infrastructure failure aborts the pass: remaining phases report
 //! `pass_aborted` and the failure surfaces once — then the driver
 //! continues on the next interval, and only
@@ -96,7 +97,8 @@ fn starvation_bound(index: usize) -> u32 {
 /// Whether the phase consults the deadline gate (`TickSchedule::gate`)
 /// before running. The timed sweep and the Attention derivation are
 /// never gated — the sweep is protective enforcement (#733) and the
-/// derivation is a read-only recomputation — so their `deferrals`
+/// derivation recomputes Attention while its reconciler retires
+/// superseded versions through the effect path — so their `deferrals`
 /// slots are never consumed or reset by the gate, and nothing derived
 /// from deferral streaks (the stall markers) may name them.
 fn gated_phase(index: usize) -> bool {
@@ -1989,9 +1991,10 @@ pub fn run_pass<H: HostDriver>(
         }
     }
 
-    // Phase 9 — Attention derivation (always runs — it starts no work
-    // and must reflect this pass's durable state — unless the pass is
-    // aborted or the driver is shutting down). The
+    // Phase 9 — Attention derivation (always runs — it starts no work,
+    // must reflect this pass's durable state, and retires superseded
+    // versions through the reconciler's ack effects — unless the pass
+    // is aborted or the driver is shutting down). The
     // unscoped scan is amortised (#721): at most
     // `ATTENTION_WORKS_PER_TICK` Works derive per pass, rotating
     // least-recently-serviced over the store's ordering so a growing
@@ -2048,8 +2051,12 @@ pub fn run_pass<H: HostDriver>(
                     pass.schedule.attention_cursor = committed_cursor;
                     let mut p = PhaseReport::completed(name);
                     p.processed = value.views.len();
-                    p.deferred = value
-                        .deferred
+                    let deferred_prefix = if hold_window {
+                        &value.deferred_from_cursor
+                    } else {
+                        &value.deferred
+                    };
+                    p.deferred = deferred_prefix
                         .iter()
                         .take(ATTENTION_REPORT_DEFERRED_BOUND)
                         .map(|w| w.0.clone())
@@ -4054,6 +4061,12 @@ mod tests {
         assert_eq!(
             schedule.attention_cursor, 0,
             "a bound retirement remainder holds the window cursor"
+        );
+        assert_eq!(
+            report.phases[8].deferred.first().map(String::as_str),
+            Some(work.0.as_str()),
+            "the held-window report heads deferred with the Work the next window opens at: {:?}",
+            report.phases[8].deferred
         );
         let acks = store.transact(|tx| tx.attention_acks(&work)).unwrap();
         assert_eq!(acks.len(), ATTENTION_RETIRES_PER_TICK);
