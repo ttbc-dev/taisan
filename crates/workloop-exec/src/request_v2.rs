@@ -1180,16 +1180,24 @@ pub fn build_request_body(
             }));
         }
     }
-    // Coding pins the source repository's current HEAD — the workspace
-    // is built at exactly this commit. Follow-on roles pin the
-    // acknowledged handoff's recorded base, which is the workspace's
-    // durable start and what `workspace::prepare` re-validates.
+    // Coding resolves the immutable target commit from the configured
+    // source mirror's target ref after a bounded refresh (#869) — never
+    // the mirror's mutable HEAD. The resolved SHA is frozen into this
+    // request body so a later target movement cannot rewrite it.
+    // Follow-on roles pin the acknowledged handoff's recorded base,
+    // which is the workspace's durable start and what
+    // `workspace::prepare` re-validates.
     let base_object = match request.role {
         InvocationRole::Coding => {
             let source = dispatch
                 .source_for(&durable.work.binding.repository)
                 .expect("writer source checked above");
-            workspace::git_head(&source.path).map_err(|e| match e {
+            let target_branch = durable
+                .work
+                .change_binding
+                .as_ref()
+                .map(|binding| binding.target_branch.as_str());
+            workspace::resolve_coding_base(&source.path, target_branch).map_err(|e| match e {
                 PreparationError::MissingBase { detail } | PreparationError::Git { detail } => {
                     refusal(DispatchRefusal::BaseUnavailable { detail })
                 }

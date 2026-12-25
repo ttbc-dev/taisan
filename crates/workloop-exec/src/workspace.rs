@@ -100,10 +100,12 @@ const SOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounded wait for one mirror's refresh lock. It exceeds the lock
-/// holder's worst-case hold time (two local checks plus one fetch
-/// ceiling: 5 + 5 + 30 = 40 s) so a waiter never times out before a
-/// healthy holder finishes and re-checks the fetched object.
-const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(45);
+/// holder's worst-case hold time — one 30 s fetch ceiling plus the
+/// bounded 5 s local git checks a refresh or Coding base resolution
+/// runs under the lock (at most 90 s across the resolution path) — so
+/// a waiter never times out before a healthy holder finishes and
+/// re-checks the fetched object.
+const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(95);
 
 const GIT_BOUNDS: ExchangeBounds = ExchangeBounds {
     max_stdin: 0,
@@ -271,15 +273,6 @@ fn is_ancestor(dir: &Path, base: &str, produced: &str) -> Result<bool, Preparati
             detail: "merge-base --is-ancestor failed".into(),
         }),
     }
-}
-
-/// The source repository's current `HEAD` commit — the base a fresh
-/// Coding workspace pins at dispatch-materialization time. Read under
-/// the same scrubbed git environment every other supervisor-side git
-/// call uses; the result is a commit id the durable request body then
-/// freezes, never a live re-read at launch.
-pub(crate) fn git_head(dir: &Path) -> Result<String, PreparationError> {
-    git(dir, &["rev-parse", "HEAD"])
 }
 
 fn is_hex_sha1(s: &str) -> bool {
@@ -1311,6 +1304,207 @@ fn source_origin_configured(dir: &Path) -> bool {
     )
 }
 
+fn source_local_run(dir: &Path, args: &[&str]) -> Result<(String, Option<i32>), PreparationError> {
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, args);
+    bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT)
+}
+
+fn source_ref_commit(dir: &Path, reference: &str) -> Option<String> {
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", reference]).ok()?;
+    if code != Some(0) {
+        return None;
+    }
+    let sha = out.trim();
+    (is_hex_sha1(sha) && source_commit_present(dir, sha)).then(|| sha.to_string())
+}
+
+fn source_symbolic_branch(dir: &Path, reference: &str, prefix: &str) -> Option<String> {
+    let (out, code) = source_local_run(dir, &["symbolic-ref", "--quiet", reference]).ok()?;
+    if code != Some(0) {
+        return None;
+    }
+    let branch = out.trim().strip_prefix(prefix)?;
+    (!branch.is_empty() && branch != "HEAD" && valid_ref_components(branch))
+        .then(|| branch.to_string())
+}
+
+fn source_branch_candidates(dir: &Path, remote: bool) -> Vec<String> {
+    let prefix = if remote {
+        "refs/remotes/origin/"
+    } else {
+        "refs/heads/"
+    };
+    let format = "--format=%(refname)";
+    let Ok((out, Some(0))) = source_local_run(dir, &["for-each-ref", format, prefix]) else {
+        return Vec::new();
+    };
+    out.lines()
+        .filter_map(|line| line.strip_prefix(prefix))
+        .filter(|branch| *branch != "HEAD" && !branch.is_empty() && valid_ref_components(branch))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Resolve the target branch name for a Coding base read. The caller
+/// supplies the Work's recorded target branch when it has one (adopted
+/// change bindings); otherwise the mirror's `origin/HEAD`, checked-out
+/// branch, or unambiguous declared branch names the target. A detached
+/// mirror with neither `origin/HEAD` nor a single remote branch fails
+/// closed rather than guessing from mutable `HEAD`.
+fn source_target_branch(dir: &Path, hint: Option<&str>, remote: bool) -> Option<String> {
+    if let Some(hint) = hint
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty() && *hint != "HEAD" && valid_ref_components(hint))
+    {
+        return Some(hint.to_string());
+    }
+    if remote
+        && let Some(branch) =
+            source_symbolic_branch(dir, "refs/remotes/origin/HEAD", "refs/remotes/origin/")
+        && source_ref_commit(dir, &format!("refs/remotes/origin/{branch}")).is_some()
+    {
+        return Some(branch);
+    }
+    if let Some(branch) = source_symbolic_branch(dir, "HEAD", "refs/heads/") {
+        let reference = if remote {
+            format!("refs/remotes/origin/{branch}")
+        } else {
+            format!("refs/heads/{branch}")
+        };
+        if source_ref_commit(dir, &reference).is_some() {
+            return Some(branch);
+        }
+    }
+    let candidates = source_branch_candidates(dir, remote);
+    if candidates.iter().any(|branch| branch == "main") {
+        return Some("main".into());
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0].clone());
+    }
+    None
+}
+
+const SOURCE_TARGET_REFSPEC: &str = "+refs/heads/*:refs/remotes/origin/*";
+
+/// One bounded fetch of the mirror's origin heads under the hardened
+/// refresh configuration. Unlike the missing-object refresh, this path
+/// requires a definitive answer: a failed or timed-out fetch refuses
+/// instead of falling back to an older cached ref or mirror `HEAD`.
+/// `--prune` drops remote-tracking refs whose branch left origin so a
+/// deleted target branch cannot keep resolving to a stale commit.
+fn source_fetch_checked(dir: &Path, refspec: &str) -> Result<(), PreparationError> {
+    let fail = |reason: &str| PreparationError::MissingBase {
+        detail: format!("source target ref refresh failed: {reason}"),
+    };
+    let argv = git_argv(
+        dir,
+        SOURCE_REFRESH_GIT_CONFIG_ARGS,
+        &[
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "origin",
+            refspec,
+        ],
+    );
+    match bounded_run_with_env(&argv, dir, &source_refresh_env(), SOURCE_REFRESH_TIMEOUT) {
+        Ok((_, Some(0))) => Ok(()),
+        Ok((_, Some(_))) => Err(fail("origin fetch exited non-zero")),
+        Ok((_, None)) => Err(fail("origin fetch did not report an exit status")),
+        Err(PreparationError::Git { detail }) if detail.contains("timed out") => {
+            Err(fail("origin fetch timed out"))
+        }
+        Err(_) => Err(fail("origin fetch could not run")),
+    }
+}
+
+/// Advance the mirror's local `HEAD` to the resolved immutable target
+/// SHA and read it back. A detached stale mirror is moved with a
+/// no-deref ref update; an attached checkout is detached to the same
+/// immutable SHA without rewriting the recorded request base of any
+/// existing Work.
+fn source_align_head(dir: &Path, sha: &str) -> Result<(), PreparationError> {
+    let fail = |detail: &str| PreparationError::MissingBase {
+        detail: detail.to_string(),
+    };
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "HEAD"])
+        .map_err(|_| fail("source mirror HEAD is unreadable"))?;
+    let current = (code == Some(0)).then(|| out.trim().to_string());
+    if current.as_deref() != Some(sha) {
+        let argv = git_argv(
+            dir,
+            GIT_CONFIG_ARGS,
+            &["update-ref", "--no-deref", "HEAD", sha],
+        );
+        let (_, code) = bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT)
+            .map_err(|_| fail("source mirror HEAD could not be advanced"))?;
+        if code != Some(0) {
+            return Err(fail("source mirror HEAD could not be advanced"));
+        }
+    }
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "HEAD"])
+        .map_err(|_| fail("source mirror HEAD is unreadable"))?;
+    if code != Some(0) || out.trim() != sha {
+        return Err(fail(
+            "source mirror HEAD does not match the resolved target",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a fresh Coding Work's immutable base from the configured
+/// source mirror's target ref (#869). With an `origin` remote, the
+/// mirror's remote-tracking refs are refreshed under the mirror lock
+/// first and any fetch/resolution failure refuses with a bounded
+/// diagnostic; the resolved commit is then advanced into the mirror
+/// `HEAD` and verified. Without an `origin` remote the target branch's
+/// local ref is resolved explicitly — never mutable detached `HEAD` —
+/// and the mirror `HEAD` is aligned to the same immutable commit. The
+/// returned object id is frozen by the durable request body; a later
+/// target movement never rewrites it.
+pub fn resolve_coding_base(
+    dir: &Path,
+    target_branch_hint: Option<&str>,
+) -> Result<String, PreparationError> {
+    let unavailable = |detail: &str| PreparationError::MissingBase {
+        detail: detail.to_string(),
+    };
+    if !dir.is_dir() {
+        return Err(unavailable("repository source path is unavailable"));
+    }
+    if !matches!(
+        source_local_run(dir, &["rev-parse", "--git-dir"]),
+        Ok((_, Some(0)))
+    ) {
+        return Err(unavailable("repository source is not a git repository"));
+    }
+    let lock = source_refresh_lock(dir);
+    let Some(_guard) = acquire_refresh_lock(&lock) else {
+        return Err(unavailable("source refresh lock wait timed out"));
+    };
+    let remote = source_origin_configured(dir);
+    if remote {
+        source_fetch_checked(dir, SOURCE_TARGET_REFSPEC)?;
+    }
+    let branch = source_target_branch(dir, target_branch_hint, remote)
+        .ok_or_else(|| unavailable("source target branch is not resolvable"))?;
+    let reference = if remote {
+        format!("refs/remotes/origin/{branch}")
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    if check_ref(dir, &reference).is_err() {
+        return Err(unavailable("source target ref is not a valid git ref"));
+    }
+    let sha = source_ref_commit(dir, &reference)
+        .ok_or_else(|| unavailable("source target ref does not resolve to a commit"))?;
+    source_align_head(dir, &sha)?;
+    Ok(sha)
+}
+
 fn source_fetch(dir: &Path, args: &[&str], timeout: Duration) {
     if timeout.is_zero() {
         return;
@@ -1720,6 +1914,15 @@ fn build_staging(
     if git(staging, &["rev-parse", "--verify", "HEAD"])? != head {
         return Err(PreparationError::Git {
             detail: "checkout did not land on the pinned head".into(),
+        });
+    }
+    if git(
+        staging,
+        &["rev-parse", "--verify", "refs/heads/taisan-base"],
+    )? != base
+    {
+        return Err(PreparationError::Git {
+            detail: "staged workspace base differs from the pinned base".into(),
         });
     }
     if !git(staging, &["status", "--porcelain"])?.is_empty() {
