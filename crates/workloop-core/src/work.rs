@@ -5049,8 +5049,9 @@ fn decide_acknowledge_many(
                 RejectionCode::Ineligible,
                 work_id.clone(),
                 vec![match reason {
-                    Some(r) => {
-                        format!("no open derivable Attention versions of class {r} under the scope")
+                    Some(_) => {
+                        "no open derivable Attention versions of the requested class under the scope"
+                            .into()
                     }
                     None => "no open derivable Attention versions under the scope".into(),
                 }],
