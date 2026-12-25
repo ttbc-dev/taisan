@@ -4147,6 +4147,97 @@ impl ReadView for Tx<'_> {
         Ok(StoreId::trusted(s))
     }
 
+    fn retained_body_entry(
+        &self,
+        body_id: &str,
+    ) -> Result<Option<workloop_core::store::BodyCatalogEntry>, StoreError> {
+        self.query_opt(
+            "SELECT body_id, category, path, bytes, state, pinned \
+             FROM body_catalog WHERE body_id=?1",
+            params![body_id],
+            |r| {
+                Ok(workloop_core::store::BodyCatalogEntry {
+                    body_id: r.get(0)?,
+                    category: r.get(1)?,
+                    path: r.get(2)?,
+                    bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                    state: r.get(4)?,
+                    pinned: r.get::<_, i64>(5)? != 0,
+                })
+            },
+        )
+    }
+
+    fn retained_body_entry_at(
+        &self,
+        category: &str,
+        path: &str,
+    ) -> Result<Option<workloop_core::store::BodyCatalogEntry>, StoreError> {
+        self.query_opt(
+            "SELECT body_id, category, path, bytes, state, pinned \
+             FROM body_catalog WHERE category=?1 AND path=?2",
+            params![category, path],
+            |r| {
+                Ok(workloop_core::store::BodyCatalogEntry {
+                    body_id: r.get(0)?,
+                    category: r.get(1)?,
+                    path: r.get(2)?,
+                    bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                    state: r.get(4)?,
+                    pinned: r.get::<_, i64>(5)? != 0,
+                })
+            },
+        )
+    }
+
+    fn read_retained_body(
+        &self,
+        category: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(entry) = self.retained_body_entry_at(category, path)? else {
+            return Ok(None);
+        };
+        if entry.state != "present" {
+            return Ok(None);
+        }
+        let root: Option<String> = self.query_opt(
+            "SELECT value FROM store_meta WHERE key='body_root'",
+            [],
+            |r| r.get(0),
+        )?;
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let raw = std::path::Path::new(&entry.path);
+        if raw.as_os_str().is_empty()
+            || raw.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let root = std::path::PathBuf::from(root);
+        let file = root.join(raw);
+        if file == root {
+            return Ok(None);
+        }
+        let Ok(bytes) = std::fs::read(&file) else {
+            return Ok(None);
+        };
+        if bytes.len() as u64 != entry.bytes
+            || workloop_core::store::retained_body_content_id(&bytes) != entry.body_id
+        {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
+    }
+
     fn stored_decision(
         &self,
         origin: &Origin,

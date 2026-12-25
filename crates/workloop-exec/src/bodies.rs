@@ -26,14 +26,9 @@
 
 use std::path::{Path, PathBuf};
 
-use workloop_core::domain::sha256_hex;
-use workloop_core::store::{BodyCatalog, BodyCatalogEntry, NewCatalogBody, StoreError};
-
-/// The CAS domain tag: `content_id` is `sha256_hex(BODY_CAS_TAG, bytes)`.
-/// Content identity is deliberately type-agnostic here — the *wire*
-/// digests on `WorkerRequestV2` body refs are tagged by each body's own
-/// type and computed by the request builder, which knows the type.
-const BODY_CAS_TAG: &str = "retained-body-cas-v1";
+use workloop_core::store::{
+    BodyCatalog, BodyCatalogEntry, NewCatalogBody, StoreError, retained_body_content_id,
+};
 
 /// The retention category every dispatch-retained body registers
 /// under — the closed set `docs/retention-policy.md` approves; the
@@ -43,7 +38,7 @@ pub const CAS_CATEGORY: &str = "cas";
 
 /// The content address of one retained body.
 pub fn content_id(bytes: &[u8]) -> String {
-    sha256_hex(BODY_CAS_TAG, bytes)
+    retained_body_content_id(bytes)
 }
 
 /// A body resolved from the catalogue and verified against its CAS
@@ -188,6 +183,7 @@ impl BodyStore {
         eligible_after_unix_seconds: Option<i64>,
     ) -> Result<String, BodyError> {
         let id = content_id(bytes);
+        catalog.record_body_root(&self.root.to_string_lossy())?;
         let file = self.managed(path)?;
         // A lookup path is single-tenant: if the catalogue already binds
         // this `(category, path)` to different content, the deterministic

@@ -21742,6 +21742,18 @@ fn bind_time_invalid_conforms_evidence_invalidates_the_report() {
         items.is_empty(),
         "an unverifiable report binds no verdict items — no leaked conforms id and no violation pause: {facts:?}"
     );
+    let standing = rig
+        .store
+        .transact(|tx| {
+            let work = tx.work(&rig.work_id)?.expect("work exists");
+            let execution = tx.execution(&rig.execution_id)?.expect("execution exists");
+            workloop_core::work::standing_violated_invariant_scopes(tx, &work, &execution)
+        })
+        .unwrap();
+    assert!(
+        standing.is_empty(),
+        "an invalidated report leaves no standing violation for override eligibility: {standing:?}"
+    );
     let decisions = rig
         .store
         .transact(|tx| tx.recovery_decisions(&rig.work_id))
@@ -21889,6 +21901,143 @@ fn a_bound_marker_verification_evidence_ref_does_not_substantiate_a_violation() 
     assert_unsubstantiated_recheck(&rig);
 }
 
+/// Shadow review round 4 (#871): a pre-publication report whose
+/// retained report CAS body is unavailable must fail closed to the
+/// bounded recheck instead of waiting for an adjudication fact that
+/// can never be emitted.
+#[test]
+fn pre_publication_unavailable_report_body_rechecks_not_wait() {
+    let dir = tmp_root("ic-871-pre-report-gone");
+    let items_path = dir.join("items.json");
+    let rig = assess_rig_cfg(
+        "ic-871-pre-report-gone",
+        v2_argv(
+            "clean-exit",
+            &[
+                "--report-mode",
+                "violated",
+                "--invariant-items-file",
+                items_path.to_str().unwrap(),
+            ],
+        ),
+        false,
+        &config(),
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let wire = preview_wire_request(&rig, &rid);
+    let TaskBody::InvariantCheck {
+        verification_evidence,
+        ..
+    } = &wire.task
+    else {
+        unreachable!("invariant check request")
+    };
+    let entry = verification_evidence
+        .iter()
+        .find(|e| e.evidence_id == "vr-b")
+        .expect("bound verification evidence");
+    let digest = entry.digest.clone();
+    let valid = r#"{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}"#;
+    std::fs::write(
+        &items_path,
+        format!(
+            r#"[{{"id":"no-todo","verdict":"violates","refs":[{valid}]}},{{"id":"tests-pass","verdict":"conforms","refs":[{{"id":"verification_evidence:vr-b","digest":"{digest}"}}]}}]"#
+        ),
+    )
+    .unwrap();
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &rid).expect("check invocation");
+    let ws_root = rig
+        .state_root
+        .parent()
+        .expect("state root parent")
+        .join("ws");
+    let report_path = invocation_io_root(&ws_root)
+        .join(workloop_exec::isolation::sanitize_key(&invocation.id.0))
+        .join("out")
+        .join("report.json");
+    wait_for(|| report_path.is_file(), "report.json on disk");
+    record_required_process_observations(&rig.store, &rig.work_id, &rig.execution_id, &invocation);
+    let request = rig
+        .store
+        .transact(|tx| tx.request(&rid))
+        .unwrap()
+        .expect("request recorded");
+    let bodies = BodyStore::new(rig.state_root.clone());
+    let fact = workloop_exec::report_v2::collect(
+        &rig.store,
+        Some(&bodies),
+        &ws_root,
+        &invocation,
+        &request,
+        NOW,
+    )
+    .unwrap()
+    .expect("report collected");
+    let ObservationFact::WorkerReport {
+        classification,
+        report: Some(evidence),
+        ..
+    } = &fact
+    else {
+        panic!("expected WorkerReport with evidence, got {fact:?}")
+    };
+    assert_eq!(*classification, ReportClassification::Negative);
+    std::fs::remove_file(rig.state_root.join(format!("bodies/{}", evidence.body_id))).unwrap();
+    handle_observation(
+        &rig.store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact,
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "an unavailable report body re-drives the bounded check: {e:?}"
+    );
+    assert_ne!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "an unavailable report is never settled unproven"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "invariant_violation"),
+        "an unavailable report never pauses as a violation: {decisions:?}"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
+    );
+}
+
 /// Shadow review round 3 (#871): the pre-publication lane gate must
 /// re-adjudicate a retained report's evidence references against
 /// current durable evidence instead of trusting the stored claim id
@@ -21946,79 +22095,62 @@ fn pre_publication_invalid_conforms_evidence_rechecks_not_pause() {
     )
     .unwrap();
     rig.sup.consume_requests(&rig.store, NOW).unwrap();
-    // Poll only: the report collects while both refs resolve, and the
-    // pre-publication gate waits for its adjudication fact.
-    for _ in 0..100 {
-        rig.sup.poll_invocations(&rig.store, NOW).unwrap();
-        if invocation_state(&rig.store, &rid) == Some(InvocationState::Done) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(
-        invocation_state(&rig.store, &rid),
-        Some(InvocationState::Done),
-        "the check finished"
-    );
-    let reports = report_facts(&rig.store, &rig.execution_id);
-    let ObservationFact::WorkerReport { classification, .. } = the_report_fact(&reports) else {
-        unreachable!()
+    let invocation = invocation_for(&rig.store, &rid).expect("check invocation");
+    let ws_root = rig
+        .state_root
+        .parent()
+        .expect("state root parent")
+        .join("ws");
+    let report_path = invocation_io_root(&ws_root)
+        .join(workloop_exec::isolation::sanitize_key(&invocation.id.0))
+        .join("out")
+        .join("report.json");
+    wait_for(|| report_path.is_file(), "report.json on disk");
+    record_required_process_observations(&rig.store, &rig.work_id, &rig.execution_id, &invocation);
+    let request = rig
+        .store
+        .transact(|tx| tx.request(&rid))
+        .unwrap()
+        .expect("request recorded");
+    let bodies = BodyStore::new(rig.state_root.clone());
+    let fact = workloop_exec::report_v2::collect(
+        &rig.store,
+        Some(&bodies),
+        &ws_root,
+        &invocation,
+        &request,
+        NOW,
+    )
+    .unwrap()
+    .expect("report collected");
+    let ObservationFact::WorkerReport { classification, .. } = &fact else {
+        panic!("expected WorkerReport, got {fact:?}")
     };
     assert_eq!(*classification, ReportClassification::Negative);
-    let check_id = invocation_for(&rig.store, &rid)
-        .expect("check invocation")
-        .id;
-    assert_eq!(
-        execution(&rig.store, &rig.execution_id).state,
-        ExecutionState::Waiting,
-        "the pre-publication gate waits for fresh adjudication instead of trusting stored ids"
-    );
-    // The conforms sibling's evidence becomes unavailable before the
-    // pre-publication decision re-runs.
+    // The conforms sibling's evidence becomes unavailable after
+    // collection but before the decision re-adjudicates it.
     std::fs::remove_file(
         rig.state_root
             .join(format!("bodies/verification-evidence/{digest}")),
     )
     .unwrap();
-    // Bind the adjudication fact directly and deliver it with the test
-    // clock; a full pass could launch the freshly minted recheck and
-    // restore the removed evidence before this assertion.
-    let invocation = invocation_for(&rig.store, &rid).expect("check invocation");
-    let bodies = BodyStore::new(rig.state_root.clone());
-    let (request, fact) =
-        workloop_exec::assessment_v2::bind(&rig.store, Some(&bodies), &invocation)
-            .unwrap()
-            .expect("pre-publication adjudication fact");
-    let ObservationFact::InvariantReportAdjudication {
-        invocation_id,
-        unverifiable,
-        ..
-    } = &fact
-    else {
-        panic!("expected invariant report adjudication, got {fact:?}")
-    };
-    assert_eq!(invocation_id, &check_id);
-    assert!(
-        *unverifiable,
-        "the fresh adjudication marks the report unverifiable: {fact:?}"
-    );
-    assert!(
-        assessment_facts(&rig.store, &rig.work_id).is_empty(),
-        "pre-publication validation binds no accepted-head Assessment"
-    );
     handle_observation(
         &rig.store,
         &config(),
         &Observation {
             delivery: None,
-            subject_work_id: Some(request.work_id.clone()),
-            subject_execution_id: Some(request.execution_id.clone()),
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
             fact,
             observed_unix_seconds: NOW,
         },
         NOW,
     )
     .unwrap();
+    assert!(
+        assessment_facts(&rig.store, &rig.work_id).is_empty(),
+        "pre-publication validation binds no accepted-head Assessment"
+    );
     let e = execution(&rig.store, &rig.execution_id);
     assert_eq!(
         e.state,

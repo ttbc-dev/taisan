@@ -3009,56 +3009,18 @@ fn check_report_violated_ids(
     Ok(vec![])
 }
 
-/// The latest pre-publication re-adjudication of one check Invocation's
-/// report evidence references (#871). The supervisor re-emits this fact
-/// as durable evidence changes, so the latest row decides the pending
-/// gate instead of the older report fact's stored id sets.
-struct ReportAdjudication {
-    unverifiable: bool,
-    violated_ids: Vec<String>,
-    inconclusive_ids: Vec<String>,
-}
-
-fn check_report_adjudication(
+/// Re-adjudicate one check Invocation's retained report evidence
+/// references against the current durable store state (#871). `None`
+/// marks a legacy/synthetic report fact with no retained body and no
+/// enumerated claim ids — the stored-classification path those facts
+/// predate the evidence-reference contract with. Every real retained
+/// report revalidates at decision time; an unavailable body or
+/// unparseable report/member set is fail-closed `unverifiable`.
+fn check_report_ref_adjudication(
     tx: &dyn ReadView,
     execution_id: &ExecutionId,
     check: &Invocation,
-) -> Result<Option<ReportAdjudication>, StoreError> {
-    for observation in tx
-        .observations_for_execution(execution_id)?
-        .into_iter()
-        .rev()
-    {
-        if let ObservationFact::InvariantReportAdjudication {
-            invocation_id,
-            request_id,
-            unverifiable,
-            violated_ids,
-            inconclusive_ids,
-        } = &observation.fact
-            && invocation_id == &check.id
-            && request_id == &check.request_id
-        {
-            return Ok(Some(ReportAdjudication {
-                unverifiable: *unverifiable,
-                violated_ids: violated_ids.clone(),
-                inconclusive_ids: inconclusive_ids.clone(),
-            }));
-        }
-    }
-    Ok(None)
-}
-
-/// Whether a check's accepted report carries evidence that must be
-/// re-adjudicated before a pre-publication gate reads its id sets: a
-/// retained report body (real collections) or enumerated claim ids.
-/// Legacy/synthetic facts with neither keep the stored-classification
-/// path.
-fn report_requires_adjudication(
-    tx: &dyn ReadView,
-    execution_id: &ExecutionId,
-    check: &Invocation,
-) -> Result<bool, StoreError> {
+) -> Result<Option<crate::invariant_evidence::ReportRefAdjudication>, StoreError> {
     for observation in tx.observations_for_execution(execution_id)? {
         if let ObservationFact::WorkerReport {
             invocation_id,
@@ -3069,12 +3031,23 @@ fn report_requires_adjudication(
         } = &observation.fact
             && invocation_id == &check.id
         {
-            return Ok(report.is_some()
-                || !violated_ids.is_empty()
-                || !inconclusive_ids.is_empty());
+            return match report {
+                Some(evidence) => crate::invariant_evidence::adjudicate_report_body(
+                    tx,
+                    &check.request_id,
+                    evidence,
+                )
+                .map(Some),
+                None if violated_ids.is_empty() && inconclusive_ids.is_empty() => Ok(None),
+                None => Ok(Some(crate::invariant_evidence::ReportRefAdjudication {
+                    unverifiable: true,
+                    violated_ids: Vec::new(),
+                    inconclusive_ids: Vec::new(),
+                })),
+            };
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The `Inconclusive` item ids one check Invocation's judgment still
@@ -3170,21 +3143,11 @@ fn standing_violations(
         // no `refs` adjudicates inconclusive (#793) — it enumerates
         // under both id sets on the fact, so the standing set is the
         // claims minus the unproven side, never an overrideable or
-        // fix-binding violation. A pre-publication pending report reads
-        // its fresh adjudication (#871) instead of stored claim sets.
-        let subject = check_subject(
-            tx,
-            work,
-            &execution.id,
-            producing_pos.map(|p| &invocations[p]),
-            check,
-        )?;
-        let pending_adjudication = matches!(subject, CheckSubject::PendingProduced)
-            && report_requires_adjudication(tx, &execution.id, check)?;
-        if pending_adjudication {
-            if let Some(adjudication) = check_report_adjudication(tx, &execution.id, check)?
-                && !adjudication.unverifiable
-            {
+        // fix-binding violation. Re-adjudicate the retained refs at
+        // decision time (#871); an unverifiable report stands nothing.
+        match check_report_ref_adjudication(tx, &execution.id, check)? {
+            Some(adjudication) if adjudication.unverifiable => {}
+            Some(adjudication) => {
                 let inconclusive: BTreeSet<String> =
                     adjudication.inconclusive_ids.into_iter().collect();
                 standing.entry(produced).or_default().extend(
@@ -3194,16 +3157,17 @@ fn standing_violations(
                         .filter(|id| !inconclusive.contains(id)),
                 );
             }
-        } else {
-            let inconclusive: BTreeSet<String> =
-                check_inconclusive_ids(tx, &work.id, &execution.id, check)?
-                    .into_iter()
-                    .collect();
-            standing.entry(produced).or_default().extend(
-                check_report_violated_ids(tx, &execution.id, check)?
-                    .into_iter()
-                    .filter(|id| !inconclusive.contains(id)),
-            );
+            None => {
+                let inconclusive: BTreeSet<String> =
+                    check_inconclusive_ids(tx, &work.id, &execution.id, check)?
+                        .into_iter()
+                        .collect();
+                standing.entry(produced).or_default().extend(
+                    check_report_violated_ids(tx, &execution.id, check)?
+                        .into_iter()
+                        .filter(|id| !inconclusive.contains(id)),
+                );
+            }
         }
     }
     // Machine-derived negatives stand the same way the lane's next
@@ -7617,10 +7581,7 @@ fn assess(
         {
             maybe_publish(tx, config, &execution, now_unix_seconds)
         }
-        ObservationFact::Assessment { .. }
-        | ObservationFact::InvariantReportAdjudication { .. }
-            if execution.state == ExecutionState::Waiting =>
-        {
+        ObservationFact::Assessment { .. } if execution.state == ExecutionState::Waiting => {
             maybe_publish(tx, config, &execution, now_unix_seconds)
         }
         _ => Ok(()),
@@ -11587,15 +11548,7 @@ fn invariant_lane_gate(
                         if hold {
                             return Ok(false);
                         }
-                        let adjudication = check_report_adjudication(tx, &execution.id, check)?;
-                        if report_requires_adjudication(tx, &execution.id, check)?
-                            && adjudication.is_none()
-                        {
-                            // The supervisor's assessment-bind pass re-adjudicates
-                            // the retained report against current durable evidence
-                            // (#871); wait rather than trust stored claim sets.
-                            return Ok(false);
-                        }
+                        let adjudication = check_report_ref_adjudication(tx, &execution.id, check)?;
                         if adjudication.as_ref().is_some_and(|a| a.unverifiable) {
                             return recheck_invariant_lane(
                                 tx,

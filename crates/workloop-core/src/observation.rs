@@ -394,20 +394,6 @@ pub enum ObservationFact {
         completeness: Completeness,
         occurrences: Vec<OccurrenceInput>,
     },
-    /// The supervisor's current re-adjudication of one InvariantCheck
-    /// report's evidence references against durable evidence (#871).
-    /// The deferred `Assessment` binds only once the artifact is the
-    /// accepted target head; the pre-publication lane gate reads this
-    /// fact instead of trusting the report fact's stored id sets.
-    InvariantReportAdjudication {
-        invocation_id: InvocationId,
-        request_id: String,
-        /// The report is unverifiable (invalid `conforms` references or
-        /// an unparseable member set) and owes the bounded recheck.
-        unverifiable: bool,
-        violated_ids: Vec<String>,
-        inconclusive_ids: Vec<String>,
-    },
     /// One invariant-lane assessment for an exact diff target. A lane
     /// passes only on `complete` assessments whose every required item
     /// is `positive`; omissions and `inconclusive` items cannot pass.
@@ -499,7 +485,6 @@ impl ObservationFact {
             Self::Mergeability { .. } => "mergeability",
             Self::Check { .. } => "check",
             Self::Review { .. } => "review",
-            Self::InvariantReportAdjudication { .. } => "invariant_report_adjudication",
             Self::Assessment { .. } => "assessment",
             Self::StageEvidence { .. } => "stage_evidence",
             Self::HostActionResult { .. } => "host_action_result",

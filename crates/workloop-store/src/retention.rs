@@ -3134,6 +3134,20 @@ impl workloop_core::store::BodyCatalog for SqliteStore {
         })
     }
 
+    fn record_body_root(&self, root: &str) -> Result<(), StoreError> {
+        let guard = self.conn.lock().map_err(|_| StoreError::Internal {
+            detail: "store lock poisoned".into(),
+        })?;
+        guard
+            .execute(
+                "INSERT INTO store_meta (key, value) VALUES ('body_root', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![root],
+            )
+            .map_err(map_err)?;
+        Ok(())
+    }
+
     fn set_body_pin(
         &self,
         body_id: &str,
