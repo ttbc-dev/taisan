@@ -890,7 +890,9 @@ fn gather(
             let failed = tx
                 .verification_results(predecessor.artifact_id())?
                 .into_iter()
-                .filter(|r| r.result == VerificationOutcome::Fail)
+                .filter(|r| {
+                    r.result == VerificationOutcome::Fail && !is_bound_marker(&r.environment_digest)
+                })
                 .collect();
             // A report-judged invariant violation is repair evidence
             // too (#772): it records no `VerificationResult`, so the

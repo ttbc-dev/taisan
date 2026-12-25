@@ -21773,6 +21773,56 @@ fn bind_time_invalid_conforms_evidence_invalidates_the_report() {
     );
 }
 
+/// Shadow review round 8 (#871): a bound-marker Failed row is a
+/// placeholder, never repair evidence — a Fix request cannot bind it and
+/// must fail closed `evidence_missing`.
+#[test]
+fn a_bound_marker_failed_row_is_not_fix_repair_evidence() {
+    let root = tmp_root("fix-marker");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-fix-marker", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let lo = layout(&root);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "vr-marker-fail".into(),
+                    artifact_id: artifact_id.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: vec!["true".into()],
+                    produced: produced.clone(),
+                    environment_digest: deadline_bound_marker(),
+                    result: VerificationOutcome::Fail,
+                    output: "deadline marker".into(),
+                    recorded_seq: seq,
+                },
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    publish_predecessor(&lo, &src, &artifact_id, &produced);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Fix,
+        serde_json::json!({}),
+    );
+    sup.consume_requests(&store, NOW).unwrap();
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.evidence_missing", "{refusals:?}");
+    assert!(invocation_for(&store, &rid1).is_none());
+}
+
 /// Shadow review round 4 (#871): a bound-marker verification row is a
 /// placeholder, never run evidence — the InvariantCheck request never
 /// stages its body as `verification_evidence`.

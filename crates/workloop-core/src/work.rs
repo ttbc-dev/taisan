@@ -14651,6 +14651,7 @@ fn completion_evidence(
                     if let Some(row) =
                         newest_result_for(&results, requirement, argv, &target.head.object)
                         && row.result == VerificationOutcome::Pass
+                        && !is_bound_marker(&row.environment_digest)
                     {
                         used.insert(row.id.as_str(), row);
                     }
