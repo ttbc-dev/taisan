@@ -94,16 +94,24 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Ceiling for the local git checks a refresh runs under its mirror
-/// lock (`cat-file`, `remote get-url`): they touch only the local
-/// mirror, so a hung git must not hold the lock for the general
-/// 120 s git ceiling.
+/// lock (`cat-file`, `remote get-url`, ref probes, `check-ref-format`,
+/// `update-ref`): they touch only the local mirror, so a hung git must
+/// not hold the lock for the general 120 s git ceiling.
 const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum number of local git invocations the Coding base resolution
+/// path can run while holding the per-mirror refresh lock (origin
+/// probe, target-branch probes, ref-format validation, commit
+/// resolution, HEAD alignment and readback). Together with the fetch
+/// ceiling it bounds the holder; the unit test pins the wait above it.
+#[cfg(test)]
+const SOURCE_RESOLVE_LOCAL_CHECKS: u32 = 12;
+
 /// Bounded wait for one mirror's refresh lock. It exceeds the lock
-/// holder's worst-case hold time — one 30 s fetch ceiling plus the
-/// bounded 5 s local git checks a refresh or Coding base resolution
-/// runs under the lock (at most 90 s across the resolution path) — so
-/// a waiter never times out before a healthy holder finishes and
+/// holder's worst-case hold time — one 30 s fetch ceiling plus at most
+/// `SOURCE_RESOLVE_LOCAL_CHECKS` bounded 5 s local git checks on the
+/// resolution path (90 s; the missing-object refresh path runs fewer)
+/// — so a waiter never times out before a healthy holder finishes and
 /// re-checks the fetched object.
 const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(95);
 
@@ -296,7 +304,7 @@ fn valid_ref_components(s: &str) -> bool {
 }
 
 fn check_ref(dir: &Path, reference: &str) -> Result<(), PreparationError> {
-    let (_, code) = git_run(dir, &["check-ref-format", reference])?;
+    let (_, code) = source_local_run(dir, &["check-ref-format", reference])?;
     if code == Some(0) {
         Ok(())
     } else {
@@ -1297,25 +1305,32 @@ fn source_commit_present(dir: &Path, object: &str) -> bool {
 }
 
 fn source_origin_configured(dir: &Path) -> bool {
-    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["remote", "get-url", "origin"]);
     matches!(
-        bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT),
+        source_local_run(dir, &["remote", "get-url", "origin"]),
         Ok((_, Some(0)))
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static SOURCE_LOCAL_RUN_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn source_local_run(dir: &Path, args: &[&str]) -> Result<(String, Option<i32>), PreparationError> {
+    #[cfg(test)]
+    SOURCE_LOCAL_RUN_CALLS.with(|calls| calls.set(calls.get() + 1));
     let argv = git_argv(dir, GIT_CONFIG_ARGS, args);
     bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT)
 }
 
 fn source_ref_commit(dir: &Path, reference: &str) -> Option<String> {
-    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", reference]).ok()?;
+    let target = format!("{reference}^{{commit}}");
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", &target]).ok()?;
     if code != Some(0) {
         return None;
     }
     let sha = out.trim();
-    (is_hex_sha1(sha) && source_commit_present(dir, sha)).then(|| sha.to_string())
+    is_hex_sha1(sha).then(|| sha.to_string())
 }
 
 fn source_symbolic_branch(dir: &Path, reference: &str, prefix: &str) -> Option<String> {
@@ -1422,11 +1437,13 @@ fn source_fetch_checked(dir: &Path, refspec: &str) -> Result<(), PreparationErro
 }
 
 /// Advance the mirror's local `HEAD` to the resolved immutable target
-/// SHA and read it back. A detached stale mirror is moved with a
-/// no-deref ref update; an attached checkout is detached to the same
-/// immutable SHA without rewriting the recorded request base of any
-/// existing Work.
-fn source_align_head(dir: &Path, sha: &str) -> Result<(), PreparationError> {
+/// SHA and read it back. When `HEAD` is attached to the resolved
+/// target branch, advance that branch ref so `HEAD` stays symbolic and
+/// the checked-out-branch hint survives for later resolutions;
+/// otherwise move `HEAD` with a no-deref ref update. Neither path
+/// rewrites the recorded request base or workspace of any existing
+/// Work.
+fn source_align_head(dir: &Path, sha: &str, target_branch: &str) -> Result<(), PreparationError> {
     let fail = |detail: &str| PreparationError::MissingBase {
         detail: detail.to_string(),
     };
@@ -1434,12 +1451,15 @@ fn source_align_head(dir: &Path, sha: &str) -> Result<(), PreparationError> {
         .map_err(|_| fail("source mirror HEAD is unreadable"))?;
     let current = (code == Some(0)).then(|| out.trim().to_string());
     if current.as_deref() != Some(sha) {
-        let argv = git_argv(
-            dir,
-            GIT_CONFIG_ARGS,
-            &["update-ref", "--no-deref", "HEAD", sha],
-        );
-        let (_, code) = bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT)
+        let attached_target = source_symbolic_branch(dir, "HEAD", "refs/heads/")
+            .is_some_and(|branch| branch == target_branch);
+        let reference = format!("refs/heads/{target_branch}");
+        let args: &[&str] = if attached_target {
+            &["update-ref", &reference, sha]
+        } else {
+            &["update-ref", "--no-deref", "HEAD", sha]
+        };
+        let (_, code) = source_local_run(dir, args)
             .map_err(|_| fail("source mirror HEAD could not be advanced"))?;
         if code != Some(0) {
             return Err(fail("source mirror HEAD could not be advanced"));
@@ -1501,7 +1521,7 @@ pub fn resolve_coding_base(
     }
     let sha = source_ref_commit(dir, &reference)
         .ok_or_else(|| unavailable("source target ref does not resolve to a commit"))?;
-    source_align_head(dir, &sha)?;
+    source_align_head(dir, &sha, &branch)?;
     Ok(sha)
 }
 
@@ -2428,5 +2448,103 @@ mod tests {
         assert_eq!(declared_porcelain_path("/abs.json"), None);
         assert_eq!(declared_porcelain_path("../escape.json"), None);
         assert_eq!(declared_porcelain_path("a/../../escape"), None);
+    }
+
+    #[test]
+    fn source_refresh_lock_wait_exceeds_resolution_holder_bound() {
+        let bound =
+            SOURCE_REFRESH_TIMEOUT + SOURCE_LOCAL_CHECK_TIMEOUT * SOURCE_RESOLVE_LOCAL_CHECKS;
+        assert!(
+            SOURCE_REFRESH_LOCK_WAIT > bound,
+            "lock wait {SOURCE_REFRESH_LOCK_WAIT:?} must exceed the resolution holder bound {bound:?}"
+        );
+    }
+
+    fn test_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn resolve_coding_base_local_check_count_within_declared_bound() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-resolve-count-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let origin = root.join("origin");
+        let mirror = root.join("mirror");
+        std::fs::create_dir_all(&origin).unwrap();
+        test_git(&origin, &["init", "-b", "main"]);
+        test_git(&origin, &["config", "user.email", "t@t"]);
+        test_git(&origin, &["config", "user.name", "t"]);
+        std::fs::write(origin.join("seed.txt"), "base").unwrap();
+        test_git(&origin, &["add", "."]);
+        test_git(&origin, &["commit", "-m", "base"]);
+        test_git(&origin, &["checkout", "-b", "release"]);
+        std::fs::write(origin.join("release.txt"), "release").unwrap();
+        test_git(&origin, &["add", "."]);
+        test_git(&origin, &["commit", "-m", "release"]);
+        test_git(&origin, &["checkout", "main"]);
+        test_git(
+            &root,
+            &[
+                "clone",
+                "--no-hardlinks",
+                origin.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        // Force the resolver's longest branch path: a broken origin/HEAD
+        // symref plus a checked-out branch with no matching remote ref,
+        // so both probes run and fall through to candidate selection.
+        test_git(&mirror, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        test_git(
+            &mirror,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/missing",
+            ],
+        );
+        test_git(&mirror, &["checkout", "-b", "local"]);
+        std::fs::write(origin.join("fresh.txt"), "fresh").unwrap();
+        test_git(&origin, &["add", "."]);
+        test_git(&origin, &["commit", "-m", "fresh"]);
+        let expected = {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&origin)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        SOURCE_LOCAL_RUN_CALLS.with(|calls| calls.set(0));
+        let resolved = resolve_coding_base(&mirror, None).expect("resolution succeeds");
+        let calls = SOURCE_LOCAL_RUN_CALLS.with(|calls| calls.get());
+        assert_eq!(resolved, expected);
+        assert!(
+            calls <= SOURCE_RESOLVE_LOCAL_CHECKS + 1,
+            "resolution ran {calls} local git calls (one pre-lock git-dir probe plus at most {SOURCE_RESOLVE_LOCAL_CHECKS} under lock)"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

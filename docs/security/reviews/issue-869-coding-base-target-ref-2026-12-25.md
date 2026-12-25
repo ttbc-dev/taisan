@@ -22,21 +22,21 @@
   touched.** The base source is `V2Dispatch::source_for`, matched to
   the Work's repository binding (`crates/workloop-exec/src/request_v2.rs:1191-1202`).
   The fetch target is the literal `origin` remote with a fixed
-  refspec (`crates/workloop-exec/src/workspace.rs:1396-1422`); no
+  refspec (`crates/workloop-exec/src/workspace.rs:1411-1437`); no
   request-supplied URL, path, refspec, or `HEAD` reaches git argv.
 - **The fetch subprocess is hardened.** It uses the #848
   `SOURCE_REFRESH_GIT_CONFIG_ARGS` (hooks/fsmonitor disabled, lower
   credential helpers cleared, `gh auth git-credential` pinned,
   only `https`/`file` transports admitted) and the allowlisted
   `SOURCE_REFRESH_ENV_PASSTHROUGH` without `GH_TOKEN`/`GITHUB_TOKEN`/
-  `TAISAN_*` (`crates/workloop-exec/src/workspace.rs:152-201`,
-  `crates/workloop-exec/src/workspace.rs:1402-1406`). The Worker never
+  `TAISAN_*` (`crates/workloop-exec/src/workspace.rs:160-212`,
+  `crates/workloop-exec/src/workspace.rs:1415-1426`). The Worker never
   sees the mirror, its remote URL, or helper output.
 - **Diagnostics are bounded and non-leaking.** Every refusal uses a
   fixed short string (`source target ref refresh failed: ...`,
   `source target ref is not resolvable`, `source mirror HEAD ...`);
   stderr and the remote URL never enter the error
-  (`crates/workloop-exec/src/workspace.rs:1396-1510`). The
+  (`crates/workloop-exec/src/workspace.rs:1411-1526`). The
   failing-refresh regression asserts the refusal stays under 200
   bytes and never echoes a secret-shaped origin URL
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:1946-2001`).
@@ -44,35 +44,56 @@
   the fetch must exit zero within the 30 s ceiling; any non-zero
   exit, timeout, missing status, or launch failure refuses
   `request.base_unavailable` before the request body is frozen
-  (`crates/workloop-exec/src/workspace.rs:1396-1422`,
+  (`crates/workloop-exec/src/workspace.rs:1411-1437`,
   `crates/workloop-exec/src/request_v2.rs:1193-1207`). The test
   verifies the cached old remote ref is not silently chosen, no
   workspace is created, and the mirror `HEAD` stays unadvanced
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:1961-2000`).
+  A target branch deleted from `origin` is also refused: the refresh's
+  `--prune` drops the cached remote-tracking ref instead of pinning its
+  last commit (`crates/workloop-exec/tests/request_v2_dispatch.rs:2320-2362`).
 - **The base is immutable once recorded.** The resolved 40-hex commit
   is frozen into the durable `WorkerRequestV2` body, prepared
   workspace reuse binds the body's base, and `build_staging` verifies
   `refs/heads/taisan-base` equals the pinned base
-  (`crates/workloop-exec/src/workspace.rs:1919-1923`). A later target
+  (`crates/workloop-exec/src/workspace.rs:1939-1947`). A later target
   move changes only the resolution for a new Work; the existing
   Work's body and workspace stay at the old commit
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2007-2066`).
   Restart replays the recorded body without re-resolving
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2068-2138`).
-- **Mirror `HEAD` advance is explicit and verified.** The resolved
-  commit — already checked present and of type `commit` — is written
-  to `HEAD` with `update-ref --no-deref` and read back; an unreadable
-  mismatch refuses (`crates/workloop-exec/src/workspace.rs:1429-1456`).
-  Local branch refs and the mirror's worktree are not rewritten, and
-  the mirror is trusted installation state, not Worker-writable
-  space. The aligned `HEAD` is the post-refresh revision, not a
-  substitute for the frozen request base.
+- **Mirror `HEAD` advance is explicit, verified, and preserves the
+  branch hint.** The resolved commit is checked as a commit via
+  `rev-parse --verify <ref>^{commit}` (`crates/workloop-exec/src/workspace.rs:1326-1334`).
+  When `HEAD` is attached to the resolved target branch,
+  `source_align_head` advances that branch ref so `HEAD` stays
+  symbolic and the checked-out-branch hint survives for later
+  resolutions; otherwise it moves `HEAD` with `update-ref --no-deref`
+  (`crates/workloop-exec/src/workspace.rs:1446-1476`). The readback
+  refuses any mismatch. Neither path rewrites an existing Work's
+  recorded body or workspace, and the mirror's worktree/index is not
+  rewritten; the mirror is trusted installation state, not
+  Worker-writable space. The attached-mirror regression covers a
+  mirror without `origin/HEAD`, multiple remote branches, and
+  repeated resolutions as the target branch advances
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:2185-2248`).
 - **Concurrency is per-mirror and bounded.** Resolution runs under
-  the existing per-mirror lock (`crates/workloop-exec/src/workspace.rs:1468-1506`).
-  The wait bound is raised to 95 s so it exceeds the worst-case
-  holder: one 30 s fetch ceiling plus the bounded 5 s local git checks
-  in the resolution path
-  (`crates/workloop-exec/src/workspace.rs:95-108`). Concurrent
+  the existing per-mirror lock (`crates/workloop-exec/src/workspace.rs:1488-1526`).
+  Every git invocation under the lock is bounded either by the 30 s
+  fetch ceiling (`SOURCE_REFRESH_TIMEOUT`) or the 5 s local-check
+  ceiling (`SOURCE_LOCAL_CHECK_TIMEOUT`), including ref-format
+  validation now routed through `source_local_run`
+  (`crates/workloop-exec/src/workspace.rs:96-116`,
+  `crates/workloop-exec/src/workspace.rs:306-315`,
+  `crates/workloop-exec/src/workspace.rs:1326-1334`,
+  `crates/workloop-exec/src/workspace.rs:1446-1476`). The resolution
+  path runs at most 12 local git checks, so its worst-case holder
+  time is 30 + 12 × 5 = 90 s, below the 95 s per-mirror lock wait;
+  the constant-bound test and the real-path invocation-count test
+  (thread-local counter over the longest branch path, bounded by the
+  declared under-lock checks plus the one pre-lock probe) pin that
+  relation (`crates/workloop-exec/src/workspace.rs:2453-2461`,
+  `crates/workloop-exec/src/workspace.rs:2481-2549`). Concurrent
   resolutions on one mirror and a moving target pin complete target
   commits and converge on the later target
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2140-2177`).
@@ -82,10 +103,13 @@
   matching remote ref exists, or the declared branches (preferring
   `main`, else requiring exactly one); a detached mirror with no
   resolvable target fails closed
-  (`crates/workloop-exec/src/workspace.rs:1354-1386`). The detached
+  (`crates/workloop-exec/src/workspace.rs:1363-1395`). The detached
   stale-HEAD regression pins the new base to the refreshed target
   and checks the fresh tree (`INVARIANTS.md` present)
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:1846-1889`).
+  A detached mirror with no `origin/HEAD` prefers `main` among multiple
+  branches and fails closed when the remaining branches are ambiguous
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:2255-2314`).
 
 ## Findings and dispositions
 
@@ -94,11 +118,59 @@
   Worker-visible path. The mirror `HEAD` write is inside the trusted
   operator configuration boundary; the same-UID hostile local writer
   remains out of scope per `AGENTS.md`.
+- **Shadow review on `d1899d51` — two candidate findings, both real
+  and resolved:**
+  - *Lock wait did not bound the holder*: `resolve_coding_base`
+    called `check_ref` under the lock, which used the general 120 s
+    `GIT_TIMEOUT`, and the local check count was understated.
+    `check_ref` now uses the 5 s `source_local_run`, `source_ref_commit`
+    is one `rev-parse --verify <ref>^{commit}` invocation, and the
+    95 s wait is pinned above the 90 s worst case (30 s fetch + 12 ×
+    5 s local checks) by
+    `source_refresh_lock_wait_exceeds_resolution_holder_bound`
+    (`crates/workloop-exec/src/workspace.rs:96-116`,
+    `crates/workloop-exec/src/workspace.rs:2453-2461`).
+  - *Attached mirror branch hint lost on `HEAD` alignment*:
+    `update-ref --no-deref HEAD` detached an attached mirror and
+    dropped the checked-out branch hint used when `origin/HEAD` is
+    absent, so a later dispatch could switch to `main` or fail closed.
+    `source_align_head` now advances the local branch ref when `HEAD`
+    is attached to the resolved target branch (keeping `HEAD`
+    symbolic) and detaches only otherwise; the attached-mirror
+    regression resolves twice across target movement
+    (`crates/workloop-exec/src/workspace.rs:1446-1476`,
+    `crates/workloop-exec/tests/request_v2_dispatch.rs:2185-2248`).
+- **Pi invariant review round on the shadow-fix working tree — three
+  candidate findings, all real coverage gaps and resolved:**
+  - *Lock-wait test only compared constants*: added a cfg(test)
+    thread-local call counter on the single `source_local_run` path
+    and a fixture exercising the longest resolver branch path;
+    the test asserts actual calls stay within the declared under-lock
+    bound plus the one pre-lock probe
+    (`crates/workloop-exec/src/workspace.rs:1307-1334`,
+    `crates/workloop-exec/src/workspace.rs:2481-2549`).
+  - *Detached candidate-resolution branches untested*: added the
+    detached no-origin/HEAD regression covering main preference and
+    ambiguous fail-closed
+    (`crates/workloop-exec/tests/request_v2_dispatch.rs:2255-2314`).
+  - *Deleted target branch prune path untested*: added the deleted
+    target-branch regression proving `--prune` drops the cached
+    remote ref and the resolver refuses
+    (`crates/workloop-exec/tests/request_v2_dispatch.rs:2320-2362`),
+    and recorded `--prune` in the manifest behavior changes.
+- **Pi invariant review round 2 — CONVERGED.** No findings; the
+  remaining "needs context" notes were checked against the local tree
+  (the wait bound covers one holder; the call-count test bounds the
+  real path; `build_request_body` and the missing-object refresh path
+  keep their existing transaction/timeout placement; no stale 45 s
+  doc references remain).
 - **Accepted residual risks.** Cross-process contention on one
   mirror relies on git's own ref locks and fails closed into the same
-  refusal. Advancing an attached mirror `HEAD` detaches it to the
-  immutable target without updating its worktree/index; the mirror is
-  only read as an object/ref source by workspace preparation, which
-  fetches by object id. The production acceptance check (fresh
-  checkout contains `INVARIANTS.md` and `verify:shadow-read-only`)
-  requires deployment and is deferred to the release owner.
+  refusal. The per-waiter 95 s lock wait covers one healthy holder;
+  more concurrent waiters than one holder's duration can still time
+  out and fail closed rather than queue indefinitely. Advancing an attached target branch ref does not update
+  the mirror's worktree/index; the mirror is only read as an
+  object/ref source by workspace preparation, which fetches by object
+  id. The production acceptance check (fresh checkout contains
+  `INVARIANTS.md` and `verify:shadow-read-only`) requires deployment
+  and is deferred to the release owner.

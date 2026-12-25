@@ -2176,6 +2176,191 @@ fn concurrent_coding_base_resolution_pins_complete_target_commits() {
     assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), after);
 }
 
+/// #869 shadow finding: advancing an attached mirror HEAD to the
+/// resolved target must not detach it and lose the checked-out branch
+/// hint. With no origin/HEAD and multiple remote branches, repeated
+/// resolutions must keep following the attached target branch rather
+/// than switching to the `main` preference.
+#[test]
+fn an_attached_mirror_keeps_its_target_branch_across_repeated_resolutions() {
+    let root = tmp_root("coding-target-attached-branch");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(2).unwrap();
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    commit_file(&origin, "INVARIANTS.md", "canonical invariants\n", "base");
+    git(&origin, &["checkout", "-b", "release"]);
+    let _release_old = commit_file(&origin, "release.txt", "old", "release old");
+    git(&origin, &["checkout", "main"]);
+    let main_tip = commit_file(&origin, "main.txt", "main", "main tip");
+
+    let mirror = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    git(&mirror, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    assert_eq!(git_ref(&mirror, "refs/remotes/origin/HEAD"), None);
+    git(&mirror, &["checkout", "-b", "release", "origin/release"]);
+
+    git(&origin, &["checkout", "release"]);
+    let target1 = commit_file(&origin, "release.txt", "one", "release one");
+    assert_ne!(target1, main_tip);
+
+    let (_w1, _e1, rid1) = admit(&store, "v2-coding-attached-release-1", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+    let first = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(
+        first.base.object, target1,
+        "the first resolution follows the attached release branch, not main"
+    );
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), target1);
+    assert_eq!(
+        git(&mirror, &["symbolic-ref", "--short", "HEAD"]),
+        "release",
+        "HEAD stays attached so the branch hint survives"
+    );
+
+    let target2 = commit_file(&origin, "release.txt", "two", "release two");
+    assert_ne!(target2, target1);
+    let (_w2, _e2, rid2) = admit(&store, "v2-coding-attached-release-2", vec![]);
+    sup.consume_requests(&store, NOW + 1).unwrap();
+    let second = WorkerRequestV2::parse(&request_body(&store, &rid2).canonical_body).unwrap();
+    assert_eq!(
+        second.base.object, target2,
+        "the second resolution still follows release instead of switching to main"
+    );
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), target2);
+    assert_eq!(
+        git(&mirror, &["symbolic-ref", "--short", "HEAD"]),
+        "release"
+    );
+}
+
+/// #869 shadow finding: with no origin/HEAD and a detached mirror HEAD,
+/// candidate resolution prefers `main`, and once `main` is gone the
+/// remaining multiple branches are ambiguous and fail closed rather
+/// than guessing.
+#[test]
+fn a_detached_mirror_without_origin_head_prefers_main_and_fails_closed_when_ambiguous() {
+    let root = tmp_root("coding-target-detached-candidates");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(2).unwrap();
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    let main_tip = commit_file(&origin, "INVARIANTS.md", "canonical\n", "base");
+    git(&origin, &["checkout", "-b", "release"]);
+    commit_file(&origin, "release.txt", "release", "release");
+    git(&origin, &["checkout", "main"]);
+    git(&origin, &["checkout", "-b", "other"]);
+    commit_file(&origin, "other.txt", "other", "other");
+    git(&origin, &["checkout", "main"]);
+
+    let mirror = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    git(&mirror, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    assert_eq!(git_ref(&mirror, "refs/remotes/origin/HEAD"), None);
+    git(&mirror, &["checkout", "--detach", &main_tip]);
+
+    let (_w1, _e1, rid1) = admit(&store, "v2-coding-detached-candidates-1", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+    let first = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(
+        first.base.object, main_tip,
+        "a detached mirror without origin/HEAD prefers main"
+    );
+
+    git(&origin, &["checkout", "release"]);
+    git(&origin, &["branch", "-D", "main"]);
+    let (_w2, _e2, rid2) = admit(&store, "v2-coding-detached-candidates-2", vec![]);
+    sup.consume_requests(&store, NOW + 1).unwrap();
+    let refusals = dispatch_refusals(&store, &_w2);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.base_unavailable", "{refusals:?}");
+    assert!(
+        refusals[0]
+            .1
+            .contains("source target branch is not resolvable"),
+        "ambiguous remaining branches fail closed: {}",
+        refusals[0].1
+    );
+    assert!(
+        invocation_for(&store, &rid2).is_none(),
+        "no invocation runs"
+    );
+}
+
+/// #869 shadow finding: a target branch deleted from origin is refused
+/// instead of silently pinning the last cached remote-tracking commit;
+/// the refresh's `--prune` drops the stale cached ref.
+#[test]
+fn a_deleted_target_branch_refuses_instead_of_pinning_the_cached_remote_ref() {
+    let root = tmp_root("coding-target-deleted-branch");
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    let old = commit_file(&origin, "seed.txt", "base", "base");
+    let mirror = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main"),
+        Some(old.clone())
+    );
+    git(&origin, &["checkout", "-b", "release"]);
+    git(&origin, &["branch", "-D", "main"]);
+
+    let err = workloop_exec::workspace::resolve_coding_base(&mirror, Some("main"))
+        .expect_err("a deleted target branch must refuse");
+    assert!(
+        err.to_string()
+            .contains("source target ref does not resolve to a commit"),
+        "the refusal names the unresolved target ref: {err}"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main"),
+        None,
+        "the refresh prunes the deleted branch's cached remote ref"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        old,
+        "the deleted target does not advance the mirror to a cached commit"
+    );
+}
+
 #[test]
 fn a_fix_without_durable_evidence_refuses_dispatch() {
     let root = tmp_root("fix-noev");
