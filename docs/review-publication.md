@@ -79,7 +79,63 @@ casualty of a stale verdict, and an unproven head's vehicle lets its
 The artifact body carries the verdict spelling (`pass (no findings)` /
 `findings: N` / `inconclusive`), the examined head SHA, the run
 identity (the Execution whose verdict this is), the Work id, and the
-sealed round id when the verdict came from a round. Each obligation's
+sealed round id when the verdict came from a round. For a `findings`
+verdict the body also carries a **bounded findings block** (#845):
+
+- one line per finding occurrence in the round's recorded order,
+  `- [severity] position: summary`, with explicit placeholders
+  (`unspecified`, `(no position)`, `(no summary)`) when the occurrence
+  recorded none;
+- at most 20 findings listed, each rendered field truncated to 200
+  chars (an ellipsis is included in the bound), and the whole findings
+  block capped at 4000 bytes;
+- deterministic, explicit truncation: when findings are omitted or the
+  byte cap stops the list, the block ends with
+  `… and N more finding(s) (see taisan store)` naming the omitted
+  count;
+- finding text is host/user content rendered as plain text: newlines,
+  control characters, Unicode line/paragraph separators (U+2028 /
+  U+2029), and the Unicode format (`Cf`) characters — bidi marks,
+  embeddings and isolates, the ZWSP/ZWJ family, tag characters, BOM,
+  soft hyphen — collapse to spaces; `&`, `<`, and `>` are entity-escaped so
+  field text emits neither HTML entities nor elements — inline HTML such
+  as `<br>` cannot fabricate rendered line breaks or elements, and
+  `<!--` / `-->` cannot spoof the obligation's own
+  `<!-- wl-review-verdict-<publication_id> -->` marker envelope; and the
+  ASCII punctuation GFM turns into inline constructs
+  (`\` `` ` `` `*` `_` `[` `]` `~` — emphasis, code spans, links, images,
+  strikethrough, escape sequences) is backslash-escaped so markup
+  displays literally instead of formatting the line. GitHub's autolinks
+  and mentions match on the rendered text, which escapes cannot defeat,
+  so a zero-width space is inserted at each trigger point — `@` before
+  an alphanumeric (user mentions and email autolinks), `#` before a
+  digit (issue autolinks), `:` before `//` (scheme URL autolinks), the
+  `.` closing a `www.` prefix (matched case-insensitively), and `-`
+  between `GH` and a digit (`GH-<n>` issue references, also matched
+  case-insensitively) — keeping the visible text while
+  breaking the pattern, so field text can neither link to arbitrary
+  URLs or issues nor mention-notify users through the posted comment.
+  The fixed `- [ ]` wrapper carries a zero-width space immediately
+  after both its opening `[` and its closing `]`, so no severity value
+  — a lone `x`/`X`, `x] foo`, or any other shape — can compose a GFM
+  task-list checkbox, and no position value — including one beginning
+  with `:` — can compose a GFM link reference definition or reference
+  link with the wrapper brackets. Each field falls back to its placeholder
+  (`unspecified` / `(no position)` / `(no summary)`) when it carries no
+  renderable content after sanitization — a field containing only
+  control or format characters does not render blank.
+
+A `pass` or `inconclusive` verdict body carries no findings block and
+is byte-identical to the pre-#845 rendering. The dedup key
+`(repository, change_request, head, verdict, findings_count)` and its
+`publication_id` are unchanged — the findings block is derived from the
+same sealed round at commit time, never part of the key. Because the key
+carries the count and not the finding text, a same-head, same-count
+re-seal with different finding content addresses the existing row and
+keeps the first committed body; publishing changed finding content needs
+a changed count or head.
+
+Each obligation's
 idempotency marker is unique (`wl-review-verdict-<publication_id>`), so
 a retried vehicle's comment can only ever be adopted as this row's own
 delivery — never a duplicate post and never a foreign comment.

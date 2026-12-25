@@ -71,13 +71,17 @@ pub fn submit_command_with_replay_key(
                 })
                 .collect(),
             constraints: proposal.task.constraints.clone(),
-            // `TaskInput` carries one verification argv; the spec
-            // records a list of verification commands, so a non-empty
-            // argv lands as exactly one entry.
-            verification_argv: if proposal.task.verification_argv.is_empty() {
-                Vec::new()
-            } else {
-                vec![proposal.task.verification_argv.clone()]
+            // `TaskInput` carries the primary verification argv (slot
+            // 0 when non-empty) plus optional additional commands
+            // (#855); the spec records the ordered command list
+            // verbatim so proof requirements bind the intended slot.
+            verification_argv: {
+                let mut commands = Vec::new();
+                if !proposal.task.verification_argv.is_empty() {
+                    commands.push(proposal.task.verification_argv.clone());
+                }
+                commands.extend(proposal.task.additional_verification_argv.iter().cloned());
+                commands
             },
             verification_writable_paths: proposal.task.verification_writable_paths.clone(),
         },

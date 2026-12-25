@@ -369,6 +369,7 @@ fn a_selector_admitted_work_crosses_the_gate_on_a_matching_read() {
             intent: "selector task".into(),
             constraints: vec![],
             verification_argv: vec![],
+            additional_verification_argv: vec![],
             verification_writable_paths: vec![],
         },
         required_permissions: vec![],

@@ -604,6 +604,29 @@ pub struct WorkUsage {
     /// Total recorded human-decision waiting, subtracted from elapsed
     /// wall time when computing automatic usage.
     pub human_wait_seconds_total: u64,
+    /// The still-open human-decision wait's anchor — `Some(t)` while
+    /// the Work holds no nonterminal Execution and no open arm could
+    /// still mint one (#831). From `t` the Work can advance only on a
+    /// human Command or a fresh external event, so the span is
+    /// human-decision waiting: the derivation
+    /// (`automatic_seconds_used`) charges it meanwhile, and it folds
+    /// into `human_wait_seconds_total` when the next Execution is
+    /// minted. `None` on rows written before the field existed — they
+    /// read exactly as before.
+    #[serde(default)]
+    pub human_wait_open_since_unix_seconds: Option<i64>,
+    /// `human_wait_seconds_total` (plus any still-open wait's span) at
+    /// the instant `first_dispatch_unix_seconds` anchored (#831): the
+    /// automatic window starts at first dispatch, so waiting recorded
+    /// before it — a queued Work's execution-less wait folded on the
+    /// next mint — is not subtracted from it. `None` on rows written
+    /// before the field existed: pre-dispatch pause spans (#710) may
+    /// already sit in `human_wait_seconds_total`, but the pre-dispatch
+    /// share cannot be reconstructed for an already-dispatched row, so
+    /// the baseline reads `0` and the pre-#831 derivation is preserved
+    /// — no retroactive usage correction for existing Works.
+    #[serde(default)]
+    pub human_wait_seconds_at_first_dispatch: Option<u64>,
     /// The "last serviced" record for each recorded change on the Work
     /// — one entry per pair, updated in place on every service. The
     /// merge-detection and merge-scan passes order by it; keeping it
@@ -892,6 +915,8 @@ impl WorkUsage {
             last_progress_unix_seconds: None,
             last_progress_basis: None,
             human_wait_seconds_total: 0,
+            human_wait_open_since_unix_seconds: None,
+            human_wait_seconds_at_first_dispatch: None,
             merge_check_services: Vec::new(),
             source_refresh_services: Vec::new(),
             change_poll_services: Vec::new(),
@@ -1797,13 +1822,82 @@ pub struct ArtifactHandoff {
 
 /// What one declared verification argv did on the handed-off commit.
 /// `Inconclusive` is a runner/environment failure — distinct from a
-/// check that ran and failed.
+/// check that ran and failed. `Insufficient` and `InfrastructureError`
+/// are the typed exit-contract classes (#854): a verifier whose own
+/// input/target was insufficient (exit 2) or whose verification
+/// infrastructure failed (exit 3) is neither an invariant violation
+/// (`Fail`) nor a retried `Inconclusive`, never satisfies proof, and
+/// holds no finality over its binding — the slot stays re-runnable
+/// so a post-repair re-verification can land a verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationOutcome {
     Pass,
     Fail,
     Inconclusive,
+    Insufficient,
+    InfrastructureError,
+}
+
+impl VerificationOutcome {
+    /// A settled **verdict** row: `Pass`/`Fail` are final under their
+    /// binding (a contradicting verdict contests the slot) and never
+    /// retried. Only `Pass` is proof and `Fail` a violation, so a
+    /// verdict asserts something about the artifact and no later
+    /// delivery may silently rewrite it (#602 Stage B, D-5). The
+    /// typed exit classes are *not* verdicts — see
+    /// [`Self::is_typed_non_verdict`].
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Pass | Self::Fail)
+    }
+
+    /// The typed exit-contract non-verdict classes (#854): the
+    /// verifier reported its own input/target insufficiency (exit 2)
+    /// or its infrastructure failure (exit 3). They assert nothing
+    /// about the artifact — never proof, never a violation — so they
+    /// hold no terminal finality over their binding: the drives
+    /// re-run the slot and a later verdict under the same binding
+    /// legitimately supersedes them (the operator repairs, the
+    /// re-verification lands). A *recorded* verdict still stands over
+    /// an incoming non-verdict.
+    pub fn is_typed_non_verdict(&self) -> bool {
+        matches!(self, Self::Insufficient | Self::InfrastructureError)
+    }
+
+    /// The only outcome that satisfies `proof.mechanical`.
+    pub fn satisfies_proof(&self) -> bool {
+        matches!(self, Self::Pass)
+    }
+}
+
+/// The exact reserved leading argv element that opts a declared
+/// verification command into the typed exit-code contract v1 (#854).
+/// The element is stripped before execution on both the local and the
+/// remote runner while the declared argv (marker included) stays
+/// verbatim in the command-set digest, proof binding, and evidence.
+/// Every argv without this exact first element keeps the legacy
+/// semantics: exit 0 = `Pass`, any nonzero = `Fail`.
+pub const VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN: &str = "taisan-verify-exit-contract=v1";
+
+/// Which exit-code contract a declared verification argv opted into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationExitContract {
+    /// Exit 0 = `Pass`, any other exit code = `Fail`.
+    Legacy,
+    /// Exit 0 = `Pass`, 1 = `Fail`, 2 = `Insufficient`,
+    /// 3 = `InfrastructureError`, any other nonzero exit = `Inconclusive`.
+    TypedV1,
+}
+
+/// Split a declared argv into its exit-code contract and the argv the
+/// runner executes. Only the exact reserved element at index 0 opts
+/// in; it is never passed to the executable.
+pub fn verification_outcome_contract(argv: &[String]) -> (VerificationExitContract, &[String]) {
+    if argv.first().map(String::as_str) == Some(VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN) {
+        (VerificationExitContract::TypedV1, &argv[1..])
+    } else {
+        (VerificationExitContract::Legacy, argv)
+    }
 }
 
 /// What a base-revision verification baseline row records

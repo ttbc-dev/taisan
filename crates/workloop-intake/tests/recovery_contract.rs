@@ -188,6 +188,7 @@ fn replay_key(tag: &str) -> String {
             intent: format!("intent-{tag}"),
             constraints: vec![],
             verification_argv: vec![],
+            additional_verification_argv: vec![],
             verification_writable_paths: vec![],
         },
         &[],

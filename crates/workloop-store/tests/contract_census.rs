@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use workloop_core::arm::{ArmSource, ArmState, ReviewArm};
 use workloop_core::census::{
     AnomalyCensus, CensusBounds, FindingOwnership, JudgmentWaitItem, OrphanedFinding,
     SourceGateItem, anomaly_census,
@@ -350,6 +351,17 @@ fn pause_execution(store: &SqliteStore, execution_id: &ExecutionId, reason: &str
                 execution: e,
                 expected_state: ExecutionState::Queued,
             })
+        })
+        .unwrap();
+}
+
+fn apply_effects_for_test(store: &SqliteStore, effects: &[Effect]) {
+    store
+        .transact(|tx| {
+            for effect in effects {
+                tx.apply(effect)?;
+            }
+            Ok(())
         })
         .unwrap();
 }
@@ -1007,6 +1019,767 @@ fn outbox_holds_reports_held_intents_with_kind_and_age() {
     assert_eq!(blocked.reason, "credential.unresolvable");
     assert!(!blocked.stale);
     assert_eq!(section.context.as_ref().unwrap()["holds_total"], 2);
+}
+
+/// Insert a review-arm ledger row for census fixtures.
+fn insert_review_arm(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    state: ArmState,
+    armed_request_id: Option<&str>,
+    armed_execution_id: Option<&ExecutionId>,
+    armed_seq: Option<EventSequence>,
+) {
+    let arm = ReviewArm {
+        arm_id: "arm-860".into(),
+        change: change(),
+        event_head: rev("sha-a"),
+        resolved_head: (state == ArmState::Armed).then(|| rev("sha-a")),
+        source: ArmSource::Reconciler,
+        author: None,
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: None,
+        target_branch: None,
+        base: None,
+        target_revision: None,
+        state,
+        hold_reason: None,
+        bound_work_id: Some(work_id.clone()),
+        bound_execution_id: None,
+        deferred_since_unix_seconds: None,
+        revisit_count: 0,
+        next_revisit_unix_seconds: None,
+        last_head_update_unix_seconds: NOW,
+        recorded_seq: 0,
+        armed_seq,
+        armed_execution_id: armed_execution_id.cloned(),
+        armed_request_id: armed_request_id.map(str::to_string),
+        closed_reason: None,
+    };
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut arm = arm;
+            arm.recorded_seq = seq;
+            tx.apply(&Effect::UpsertReviewArm {
+                arm,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// Seed the #860 wedge state: a complete clean round on the old target
+/// revision with a waiting Execution and no live arm.
+fn seed_review_lane_wedge(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    let (work_id, eid) = submit(store, key);
+    open_change(store, &work_id, "sha-a", NOW);
+    seal_review(store, &work_id, "sha-a", &[], Some(&eid), NOW);
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: "main".into(),
+                state: BranchState::At {
+                    revision: rev("main-2"),
+                },
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    set_waiting(store, &eid, WaitingReason::Ci);
+    (work_id, eid)
+}
+
+/// #860: a waiting Execution whose enabled review lane has no round for
+/// the current target after a target-branch-only move, with no live
+/// arm, surfaces as a review-lane wedge in the read-only census.
+#[test]
+fn waiting_review_lane_wedge_surfaces_in_judgment_waits() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = submit(&store, "w860");
+    open_change(&store, &work_id, "sha-a", NOW);
+    seal_review(&store, &work_id, "sha-a", &[], Some(&eid), NOW);
+    let round_id = store
+        .transact(|tx| Ok(tx.latest_round(&work_id)?.expect("round").id))
+        .unwrap();
+    // The target branch advances under an unchanged head: the sealed
+    // round now binds the stale target revision.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: "main".into(),
+                state: BranchState::At {
+                    revision: rev("main-2"),
+                },
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    record_done_invocation(&store, &eid);
+    set_waiting(&store, &eid, WaitingReason::Ci);
+    let before = store.transact(|tx| tx.last_seq()).unwrap();
+
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge {
+                work_id: w,
+                execution_id,
+                head,
+                sealed_round_id,
+                ..
+            } if *w == work_id
+                && *execution_id == eid
+                && head.object == "sha-a"
+                && sealed_round_id.as_deref() == Some(round_id.as_str())
+        )),
+        "the waiting review-lane wedge must surface: {c:?}"
+    );
+    assert_eq!(
+        before,
+        store.transact(|tx| tx.last_seq()).unwrap(),
+        "the wedge detector is read-only"
+    );
+}
+
+/// #860 review: an old armed review arm whose request resolved and
+/// whose Execution carries no `next_role = Review` continuation is not
+/// a live arm — it must not suppress the target-move wedge.
+#[test]
+fn waiting_review_lane_wedge_surfaces_despite_resolved_old_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "wso");
+    record_done_invocation(&store, &eid);
+    apply_effects_for_test(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: "review-860-old".into(),
+                    work_id: work_id.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: "review-860-old".into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-860-old-inv".into()),
+                    request_id: "review-860-old".into(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    // Arm after every sealed round (`armed_seq` newer than the round)
+    // so the round-supersedes check cannot mask the missing
+    // continuation — this test hinges on the vehicle predicate alone.
+    insert_review_arm(
+        &store,
+        &work_id,
+        ArmState::Armed,
+        Some("review-860-old"),
+        Some(&eid),
+        Some(i64::MAX),
+    );
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+        )),
+        "a resolved old arm without a Review continuation must not hide the wedge: {c:?}"
+    );
+}
+
+/// Insert a terminal vehicle Execution cloned from `eid` — a dead
+/// vehicle an armed arm must not be treated as live on.
+fn insert_terminal_vehicle(store: &SqliteStore, eid: &ExecutionId, key: &str) -> ExecutionId {
+    let dead_id = ExecutionId(format!("dead-{key}"));
+    store
+        .transact(|tx| {
+            let mut dead = tx.execution(eid)?.unwrap();
+            dead.id = dead_id.clone();
+            dead.ordinal += 1;
+            dead.state = ExecutionState::Succeeded;
+            dead.waiting_reason = None;
+            dead.next_role = None;
+            tx.apply(&Effect::InsertExecution { execution: dead })
+        })
+        .unwrap();
+    dead_id
+}
+
+fn review_request(request_id: &str, work_id: &WorkId, eid: &ExecutionId) -> InvocationRequest {
+    InvocationRequest {
+        request_id: request_id.into(),
+        work_id: work_id.clone(),
+        execution_id: eid.clone(),
+        role: InvocationRole::Review,
+        spec_revision: 1,
+        payload: serde_json::json!({}),
+        adapter_binding: None,
+        placement: None,
+        resume_note: None,
+    }
+}
+
+/// #860 review: `live_arm_present` must use the same liveness predicate
+/// as `armed_review_outstanding`. An armed arm whose recorded vehicle
+/// Execution is terminal or missing is not live even while its request
+/// is pending or its Invocation is unresolved; a consumed request with
+/// no Invocation row is not live even when the vehicle carries a live
+/// `next_role = Review` continuation.
+#[test]
+fn waiting_review_lane_wedge_surfaces_despite_dead_or_orphaned_arm() {
+    let wedge_surfaces = |store: &SqliteStore, eid: &ExecutionId| {
+        let c = census(store);
+        assert!(
+            c.judgment_waits.items.iter().any(|i| matches!(
+                i,
+                JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if execution_id == eid
+            )),
+            "a dead or orphaned armed arm must not hide the wedge: {c:?}"
+        );
+    };
+
+    // Pending request + terminal vehicle execution.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "wd1");
+    record_done_invocation(&store, &eid);
+    let dead = insert_terminal_vehicle(&store, &eid, "wd1");
+    insert_review_arm(
+        &store,
+        &work_id,
+        ArmState::Armed,
+        Some("review-860-dead-pending"),
+        Some(&dead),
+        Some(i64::MAX),
+    );
+    apply_effects_for_test(
+        &store,
+        &[Effect::InsertRequest {
+            request: review_request("review-860-dead-pending", &work_id, &eid),
+        }],
+    );
+    wedge_surfaces(&store, &eid);
+
+    // Pending request + missing vehicle execution.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "wd2");
+    record_done_invocation(&store, &eid);
+    let missing = ExecutionId("missing-860".into());
+    insert_review_arm(
+        &store,
+        &work_id,
+        ArmState::Armed,
+        Some("review-860-missing-pending"),
+        Some(&missing),
+        Some(i64::MAX),
+    );
+    apply_effects_for_test(
+        &store,
+        &[Effect::InsertRequest {
+            request: review_request("review-860-missing-pending", &work_id, &eid),
+        }],
+    );
+    wedge_surfaces(&store, &eid);
+
+    // Unresolved Invocation + terminal vehicle execution.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "wd3");
+    record_done_invocation(&store, &eid);
+    let dead = insert_terminal_vehicle(&store, &eid, "wd3");
+    insert_review_arm(
+        &store,
+        &work_id,
+        ArmState::Armed,
+        Some("review-860-dead-running"),
+        Some(&dead),
+        Some(i64::MAX),
+    );
+    apply_effects_for_test(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: review_request("review-860-dead-running", &work_id, &eid),
+            },
+            Effect::MarkRequestConsumed {
+                request_id: "review-860-dead-running".into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-860-dead-running-inv".into()),
+                    request_id: "review-860-dead-running".into(),
+                    execution_id: dead.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Running,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    wedge_surfaces(&store, &eid);
+
+    // Consumed request with no Invocation row + live Review continuation.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "wd4");
+    record_done_invocation(&store, &eid);
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&eid)?.unwrap();
+            e.next_role = Some(InvocationRole::Review);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Waiting,
+            })
+        })
+        .unwrap();
+    insert_review_arm(
+        &store,
+        &work_id,
+        ArmState::Armed,
+        Some("review-860-orphan"),
+        Some(&eid),
+        Some(i64::MAX),
+    );
+    apply_effects_for_test(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: review_request("review-860-orphan", &work_id, &eid),
+            },
+            Effect::MarkRequestConsumed {
+                request_id: "review-860-orphan".into(),
+            },
+        ],
+    );
+    wedge_surfaces(&store, &eid);
+}
+
+/// #860: a corrupt occurrence or invocation row must surface as an
+/// UnreadableRecord and skip the wedge item — never abort the census.
+#[test]
+fn waiting_review_lane_wedge_survives_corrupt_records() {
+    for kind in ["finding_occurrences", "invocations"] {
+        let unique = format!(
+            "taisan-census-wedge-corrupt-{kind}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("store.db");
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, eid) = submit(&store, "wc");
+        open_change(&store, &work_id, "sha-a", NOW);
+        seal_review(&store, &work_id, "sha-a", &["f-1"], Some(&eid), NOW);
+        let round_id = store
+            .transact(|tx| Ok(tx.rounds_for_work(&work_id)?.pop().unwrap().id))
+            .unwrap();
+        record_done_invocation(&store, &eid);
+        set_waiting(&store, &eid, WaitingReason::Ci);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            if kind == "finding_occurrences" {
+                conn.execute(
+                    "UPDATE finding_occurrences SET source_key = X'FFFE' WHERE round_id = ?1",
+                    rusqlite::params![round_id],
+                )
+                .unwrap();
+            } else {
+                conn.execute(
+                    "UPDATE invocations SET role = X'FFFE' WHERE execution_id = ?1",
+                    rusqlite::params![eid.0],
+                )
+                .unwrap();
+            }
+        }
+        let c = census(&store);
+        assert!(
+            c.judgment_waits.items.iter().any(|i| matches!(
+                i,
+                JudgmentWaitItem::UnreadableRecord { record, .. } if record == kind
+            )),
+            "the corrupt {kind} read must be reported: {c:?}"
+        );
+        assert!(
+            !c.judgment_waits.items.iter().any(|i| matches!(
+                i,
+                JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+            )),
+            "an unreadable work must skip the wedge item, not abort the census: {c:?}"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// #860 review: a corrupt record read by the review-lane wedge check
+/// (occurrences, judgment, invocations) is reported once — the initial
+/// Work scan already collected it, so the wedge check must reuse the
+/// scanned state rather than re-reading the family and duplicating the
+/// `UnreadableRecord`.
+#[test]
+fn waiting_review_lane_wedge_corrupt_record_reported_once() {
+    for kind in ["finding_occurrences", "round_judgments", "invocations"] {
+        let unique = format!(
+            "taisan-census-wedge-once-{kind}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("store.db");
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, eid) = submit(&store, "once");
+        open_change(&store, &work_id, "sha-a", NOW);
+        seal_review(&store, &work_id, "sha-a", &["f-1"], Some(&eid), NOW);
+        let round_id = store
+            .transact(|tx| Ok(tx.rounds_for_work(&work_id)?.pop().unwrap().id))
+            .unwrap();
+        record_done_invocation(&store, &eid);
+        set_waiting(&store, &eid, WaitingReason::Ci);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            match kind {
+                "finding_occurrences" => {
+                    conn.execute(
+                        "UPDATE finding_occurrences SET source_key = X'FFFE' WHERE round_id = ?1",
+                        rusqlite::params![round_id],
+                    )
+                    .unwrap();
+                }
+                "round_judgments" => {
+                    conn.execute(
+                        "INSERT INTO round_judgments (id, work_id, round_id, set_digest, \
+                         decisions, actor_id, seq) VALUES ('judg-bad', ?1, ?2, 'd', \
+                         'not-json', 'op', 999999)",
+                        rusqlite::params![work_id.0, round_id],
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    conn.execute(
+                        "UPDATE invocations SET role = X'FFFE' WHERE execution_id = ?1",
+                        rusqlite::params![eid.0],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let c = census(&store);
+        let unreadable: Vec<&JudgmentWaitItem> = c
+            .judgment_waits
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    JudgmentWaitItem::UnreadableRecord { .. }
+                        | JudgmentWaitItem::UnreadableCommand { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            unreadable.len(),
+            1,
+            "{kind}: the corrupt record must be reported exactly once: {c:?}"
+        );
+        assert!(
+            matches!(
+                unreadable[0],
+                JudgmentWaitItem::UnreadableRecord { record, .. } if record == kind
+            ),
+            "{kind}: wrong unreadable record: {c:?}"
+        );
+        assert!(
+            !c.judgment_waits.items.iter().any(|i| matches!(
+                i,
+                JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+            )),
+            "{kind}: an unreadable target round must skip the wedge item: {c:?}"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// #860 review: an `UnreadableRecord` discovered by the review-lane
+/// wedge check must lead `judgment_waits` ahead of ordinary detector
+/// items so `item_limit` cannot truncate it away.
+#[test]
+fn waiting_review_lane_wedge_unreadable_leads_under_item_cap() {
+    for kind in ["specs", "observations", "review_arms", "invocations"] {
+        let unique = format!(
+            "taisan-census-wedge-cap-{kind}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("store.db");
+        let store = SqliteStore::open(&db, 1).unwrap();
+        // An earlier Work contributes an ordinary detector item that
+        // would fill a one-item cap if unreadable records trailed it.
+        let (filler_work, _filler_eid) = submit(&store, "fill");
+        seal_round_raw(&store, &filler_work, "sha-fill", "complete", &["f-1"]);
+        // The wedge Work: waiting Execution, review enabled, clean stale
+        // target round, no live arm.
+        let (work_id, eid) = seed_review_lane_wedge(&store, "wcap");
+        match kind {
+            "review_arms" => {
+                insert_review_arm(
+                    &store,
+                    &work_id,
+                    ArmState::Armed,
+                    None,
+                    Some(&eid),
+                    Some(i64::MAX),
+                );
+            }
+            "invocations" => record_done_invocation(&store, &eid),
+            _ => {}
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            match kind {
+                "specs" => {
+                    conn.execute(
+                        "UPDATE specs SET payload = X'FFFE' WHERE work_id = ?1",
+                        rusqlite::params![work_id.0],
+                    )
+                    .unwrap();
+                }
+                "observations" => {
+                    // Valid JSON keeps the `$.kind` index writable; an
+                    // unknown fact kind still fails typed decoding.
+                    conn.execute(
+                        "UPDATE observations SET fact = '{\"kind\":\"corrupt\"}' \
+                         WHERE subject_work_id = ?1",
+                        rusqlite::params![work_id.0],
+                    )
+                    .unwrap();
+                }
+                "review_arms" => {
+                    conn.execute(
+                        "UPDATE review_arms SET repository = X'FFFE' WHERE bound_work_id = ?1",
+                        rusqlite::params![work_id.0],
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    conn.execute(
+                        "UPDATE invocations SET role = X'FFFE' WHERE execution_id = ?1",
+                        rusqlite::params![eid.0],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let bounds = CensusBounds {
+            item_limit: 1,
+            deferral_age_events: 256,
+        };
+        let c = census_with(&store, &bounds);
+        assert_eq!(
+            c.judgment_waits.items.len(),
+            1,
+            "{kind}: cap must keep the unreadable record: {c:?}"
+        );
+        assert!(
+            matches!(
+                &c.judgment_waits.items[0],
+                JudgmentWaitItem::UnreadableRecord { record, .. } if record == kind
+            ),
+            "{kind}: unreadable record must lead the section under the cap: {c:?}"
+        );
+        assert!(
+            c.judgment_waits.truncated,
+            "{kind}: the cap bit reports the tail honestly: {c:?}"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// #860: an unresolved writer or a live arm suppresses the wedge item.
+/// #860 review: a request-less armed arm (`paused` dispatch, whose
+/// arming records `next_role = Review`) follows coverage's shared
+/// predicate — it suppresses the wedge while its recorded vehicle is
+/// non-terminal and no newer round supersedes it, and stops suppressing
+/// once that vehicle is terminal.
+#[test]
+fn waiting_review_lane_wedge_requestless_arm_follows_shared_vehicle_predicate() {
+    // Live vehicle, no request id: coverage treats the arm as
+    // outstanding, so the census does not call the lane wedged.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "wr1");
+    record_done_invocation(&store, &eid);
+    let vehicle = store
+        .transact(|tx| Ok(tx.execution(&eid)?.unwrap()))
+        .unwrap();
+    assert_eq!(
+        vehicle.next_role, None,
+        "the seed vehicle carries no Review continuation, so suppression pins the shared predicate"
+    );
+    insert_review_arm(
+        &store,
+        &work_id,
+        ArmState::Armed,
+        None,
+        Some(&eid),
+        Some(i64::MAX),
+    );
+    let c = census(&store);
+    assert!(
+        !c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+        )),
+        "a request-less armed arm on a live vehicle suppresses the wedge: {c:?}"
+    );
+
+    // Same arm, terminal vehicle: the top-level vehicle check in
+    // `armed_review_outstanding` makes it not live.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "wr2");
+    record_done_invocation(&store, &eid);
+    let dead = insert_terminal_vehicle(&store, &eid, "wr2");
+    insert_review_arm(
+        &store,
+        &work_id,
+        ArmState::Armed,
+        None,
+        Some(&dead),
+        Some(i64::MAX),
+    );
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+        )),
+        "a request-less armed arm on a terminal vehicle must not hide the wedge: {c:?}"
+    );
+}
+
+/// #860 review: a request-less armed arm on a live vehicle stops being
+/// live once a newer round for the same head supersedes it, so the
+/// wedge surfaces.
+#[test]
+fn waiting_review_lane_wedge_surfaces_despite_superseded_requestless_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "wsup");
+    record_done_invocation(&store, &eid);
+    // `armed_seq = 1` is older than the sealed round, so the round
+    // supersedes the arm.
+    insert_review_arm(&store, &work_id, ArmState::Armed, None, Some(&eid), Some(1));
+    let c = census(&store);
+    assert!(
+        c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+        )),
+        "a superseded request-less armed arm must not hide the wedge: {c:?}"
+    );
+}
+
+#[test]
+fn waiting_review_lane_wedge_suppressed_by_live_writer_or_arm() {
+    // An unresolved writer owns the lane's next evidence.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, eid) = seed_review_lane_wedge(&store, "ws1");
+    record_unresolved_invocation(&store, &eid);
+    let c = census(&store);
+    assert!(
+        !c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+        )),
+        "an unresolved writer suppresses the wedge item: {c:?}"
+    );
+
+    // An armed arm with a pending dispatched request also owns it.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, eid) = seed_review_lane_wedge(&store, "ws2");
+    record_done_invocation(&store, &eid);
+    insert_review_arm(
+        &store,
+        &work_id,
+        ArmState::Armed,
+        Some("review-860-pending"),
+        None,
+        Some(1),
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: "review-860-pending".into(),
+                    work_id: work_id.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert!(
+        !c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+        )),
+        "a live armed arm with a pending request suppresses the wedge item: {c:?}"
+    );
 }
 
 #[test]

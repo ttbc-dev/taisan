@@ -204,7 +204,7 @@ detail; the contract is the record's semantics:
 | Field | Rule |
 | --- | --- |
 | `arm_id` | install-scoped opaque id |
-| `(repository, change_request)` | the arm's identity; at most one **open** row per pair |
+| `(repository, change_request)` | the arm's identity, compared under the canonical `RepositoryRef` identity; at most one **open** row per pair — an open write supersedes any canonically-equal open row stored under a pre-unification raw-host spelling before converging its own row to canonical text |
 | `event_head` | the head the producer's observation asserted — recorded as claim-stamped `ChangeHead` evidence (§4); never itself the dispatch target |
 | `resolved_head` | the verified live head at arm time (`None` until arming resolves it) |
 | `source` | `webhook` \| `lane_emit` \| `reconciler` — the producer identity, never rewritten by later transitions; propagated to the minted request so per-source latency is measurable (event `emitted_at` vs request `created_seq`) |
@@ -218,6 +218,19 @@ detail; the contract is the record's semantics:
 Coverage evidence the reconciler needs beyond this ledger already
 exists: sealed rounds per target (`rounds_for_work`), the minted
 request's arm provenance, and the `change_binding` mapping (§4).
+
+The ledger also feeds the execution-less wait accounting (#831): an
+open (`pending`/`deferred`) arm is a durable machinery continuation,
+so it keeps a linked Work's human-wait marker closed — the Work is
+waiting on the machinery, not the operator. The linkage runs three
+ways: `bound_work_id`, the `change_bindings` row for the pair, and the
+Work's own `works.change_binding` adoption record. Every arm open or
+death transition re-evaluates the wait across all three directions —
+a recorded `pending` arm closes the marker on linked dead Works, and
+`skipped`/`dropped` (or a skipped-before-binding arm, whose
+`bound_work_id` never resolved) re-checks and re-opens it. An `armed`
+arm stays machinery-owned until its mint lands, where the mint seam
+itself folds and closes the span.
 
 ## 4. Arming authority and composition
 

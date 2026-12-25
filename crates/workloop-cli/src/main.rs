@@ -1283,6 +1283,13 @@ fn run(cli: Cli) -> i32 {
                     db_abs.clone(),
                     installation.capacity,
                     state_root.clone(),
+                    // #855: the dispatch budget the profile binding's
+                    // verification commands must fit — held here
+                    // because the TOML profile cannot see the record.
+                    installation
+                        .worker_dispatch
+                        .as_ref()
+                        .map(|d| d.budget.max_verification_commands),
                 )
             });
             // The scheduling state the pass consults (#721) — deferral
@@ -1805,6 +1812,29 @@ fn run(cli: Cli) -> i32 {
                     "intake.selector binding is required for a manual intake",
                 ));
             };
+            // #855: the profile binding's verification commands must
+            // fit the installation record's dispatch budget — the
+            // same cross-check the intake driver's tick applies, so a
+            // manual intake under a binding the budget can never fit
+            // is a bounded config error, never admitted Work that
+            // fails every dispatch (`request.invalid`).
+            if let Some(budget) = installation
+                .worker_dispatch
+                .as_ref()
+                .map(|d| d.budget.max_verification_commands)
+                && let Err(e) = workloop_config::profile::check_verification_command_budget(
+                    "intake.selector",
+                    &selector.verification_argv,
+                    &selector.additional_verification_argv,
+                    budget,
+                )
+            {
+                return emit(envelope::error_envelope(
+                    Some(identity()),
+                    envelope::ErrorClass::Config,
+                    &e,
+                ));
+            }
             let revision = resolved.settings.revision();
             let params = workloop_intake::IntakeParams {
                 trigger: workloop_core::store::IntakeTrigger::Manual,
@@ -1814,6 +1844,7 @@ fn run(cli: Cli) -> i32 {
                 repositories: &resolved.repositories,
                 task_constraints: &selector.task_constraints,
                 verification_argv: &selector.verification_argv,
+                additional_verification_argv: &selector.additional_verification_argv,
                 verification_writable_paths: &selector.verification_writable_paths,
                 required_permissions: &selector.required_permissions,
                 settings_revision: Some(revision.as_str()),

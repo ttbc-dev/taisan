@@ -61,8 +61,11 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use workloop_core::describe_budget::{
+    DESCRIBE_INNER_BUDGET, DESCRIBE_SUBPROBE_DRAIN_GRACE, DESCRIBE_SUBPROBE_KILL_GRACE,
+};
 use workloop_core::{
-    domain::{canonical_json, sha256_hex},
+    domain::{VerificationExitContract, canonical_json, sha256_hex, verification_outcome_contract},
     executor::{HandoffArtifact, HandoffRepository, REMOTE_HANDOFF_V1_FORMAT, RemoteHandoffV1},
     worker_v2::{
         FailedEvidenceBody, InvariantClaimVerification, InvariantSetBody, IssueSnapshotBody,
@@ -93,8 +96,6 @@ const MAX_PROVIDER_FIELD_CHARS: usize = 1024;
 /// Bytes the request body itself may occupy — requests are small;
 /// a corrupt giant file fails fast instead of being parsed.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
-/// Runtime `--version` probe deadline for `describe`/preflight.
-const VERSION_PROBE_SECONDS: u64 = 10;
 /// Cap on the captured `--version` output before it is read.
 const VERSION_OUTPUT_CAP: usize = 8 * 1024;
 /// A single stdout line larger than this is logged (truncated)
@@ -111,8 +112,9 @@ const MAX_STREAM_LINE: usize = 2
 /// Per-verification-command output capture bound (each claimed check
 /// reports only the digest of this capture).
 const CHECK_OUTPUT_CAP: usize = 1024 * 1024;
-/// Grace between SIGTERM and SIGKILL on the runtime process group.
-const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Grace between SIGTERM and SIGKILL on the runtime process group —
+/// single-sourced with the describe outer-bound accounting (#862).
+const KILL_GRACE: Duration = DESCRIBE_SUBPROBE_KILL_GRACE;
 /// Poll interval while the runtime runs.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -329,7 +331,7 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
     } else {
         drop(tx);
     }
-    let deadline = Instant::now() + Duration::from_secs(VERSION_PROBE_SECONDS);
+    let deadline = Instant::now() + DESCRIBE_INNER_BUDGET;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
             if !status.success() {
@@ -342,7 +344,7 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
             // contract's "first non-empty stdout line" may still be in
             // flight behind it.
             let mut out = Vec::new();
-            let collect_until = Instant::now() + Duration::from_millis(500);
+            let collect_until = Instant::now() + DESCRIBE_SUBPROBE_DRAIN_GRACE;
             while Instant::now() < collect_until && !has_non_empty_line(&out) {
                 match rx.try_recv() {
                     Ok(b) => out.extend_from_slice(&b),
@@ -2321,20 +2323,37 @@ fn run_verification(
         .iter()
         .take(request.budget.max_verification_commands as usize)
     {
-        if argv.is_empty() || runtime_over_budget {
+        if runtime_over_budget {
             continue;
         }
-        checks.push(run_one_check(argv, workspace, &env, request_deadline));
+        // #854: the typed exit-contract marker is stripped before the
+        // spawn — the executable never sees the reserved element,
+        // while the declared argv (marker included) stays verbatim in
+        // the claim. A slot whose only element is the marker has no
+        // command to run — the same empty-slot shape — and records no
+        // claim; the authoritative runner refuses it on the endpoint
+        // (`verify_task.invalid`) and records `Inconclusive` locally.
+        let (contract, exec_argv) = verification_outcome_contract(argv);
+        if exec_argv.is_empty() {
+            continue;
+        }
+        if let Some(check) =
+            run_one_check(argv, exec_argv, contract, workspace, &env, request_deadline)
+        {
+            checks.push(check);
+        }
     }
     checks
 }
 
 fn run_one_check(
     argv: &[String],
+    exec_argv: &[String],
+    contract: VerificationExitContract,
     workspace: &Path,
     env: &[(String, String)],
     request_deadline: Option<Instant>,
-) -> Value {
+) -> Option<Value> {
     let fail = |note: &str| {
         json!({
             "argv": argv,
@@ -2343,8 +2362,16 @@ fn run_one_check(
             "status": "failed",
         })
     };
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..])
+    // #854: under the typed contract a spawn failure or timeout is the
+    // `Inconclusive` non-verdict the authoritative runners record —
+    // the closed claimed-check vocabulary (`passed`/`failed`) cannot
+    // express it honestly, so no claim is recorded (same rule as
+    // typed exit 2/3 and out-of-contract exits). Legacy argv keeps
+    // the shim's pre-#854 convention: a check that could not run is a
+    // failed claim.
+    let no_claim = contract == VerificationExitContract::TypedV1;
+    let mut cmd = Command::new(&exec_argv[0]);
+    cmd.args(&exec_argv[1..])
         .current_dir(workspace)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -2358,7 +2385,12 @@ fn run_one_check(
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return fail(&format!("spawn failed: {e}")),
+        Err(e) => {
+            if no_claim {
+                return None;
+            }
+            return Some(fail(&format!("spawn failed: {e}")));
+        }
     };
     #[cfg(unix)]
     let pgid = child.id() as i32;
@@ -2432,13 +2464,34 @@ fn run_one_check(
     }
     let status = child.wait();
     match status {
-        Ok(s) if !timed_out => json!({
-            "argv": argv,
-            "exit_code": s.code().unwrap_or(-1),
-            "output_digest": sha256_hex("worker-claimed-check-output-v1", &captured),
-            "status": if s.success() { "passed" } else { "failed" },
-        }),
-        _ => fail("check timed out"),
+        Ok(s) if !timed_out => {
+            if contract == VerificationExitContract::TypedV1
+                && !matches!(s.code(), Some(0) | Some(1))
+            {
+                // #854: typed exits 2/3 are non-verdicts and
+                // any other exit is outside the contract — the closed
+                // claimed-check vocabulary (`passed`/`failed`) has no
+                // honest spelling for them, so no claim is recorded;
+                // the authoritative `VerificationResult` row carries
+                // the honest class. A signal kill (no exit code) is
+                // the same inconclusive shape. Legacy argv keeps the
+                // pre-#854 mapping below byte-for-byte.
+                return None;
+            }
+            Some(json!({
+                "argv": argv,
+                "exit_code": s.code().unwrap_or(-1),
+                "output_digest": sha256_hex("worker-claimed-check-output-v1", &captured),
+                "status": if s.success() { "passed" } else { "failed" },
+            }))
+        }
+        _ => {
+            if no_claim {
+                None
+            } else {
+                Some(fail("check timed out"))
+            }
+        }
     }
 }
 
@@ -2548,5 +2601,119 @@ mod tests {
         assert!(!has_non_empty_line("\u{00a0}\n\u{3000}\n".as_bytes()));
         assert!(!has_non_empty_line("\u{00a0}\nclaude 3.1".as_bytes()));
         assert!(has_non_empty_line("\u{00a0}\nclaude 3.1\n".as_bytes()));
+    }
+
+    /// #854: the claimed-check runner strips the typed exit-contract
+    /// marker before the spawn — the wrapped command actually runs —
+    /// and the closed claimed-check vocabulary never claims a
+    /// pass/fail for the typed non-verdict exits. Legacy argv keeps
+    /// the pre-#854 mapping byte-for-byte.
+    #[test]
+    fn claimed_checks_strip_the_typed_exit_contract_marker_and_keep_legacy_argv_verbatim() {
+        let dir = std::env::temp_dir().join(format!(
+            "taisan-worker-claude-claimed-check-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = vec![(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+        )];
+        let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+
+        // Typed argv: the marker is stripped, the wrapped command
+        // runs, and its real exit code is recorded — never a spawn
+        // failure.
+        let declared = argv(&["taisan-verify-exit-contract=v1", "sh", "-c", "exit 0"]);
+        let (contract, exec) = verification_outcome_contract(&declared);
+        assert_eq!(contract, VerificationExitContract::TypedV1);
+        assert_eq!(exec, &declared[1..]);
+        let check = run_one_check(&declared, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(
+            check["argv"],
+            json!(declared),
+            "the claim keeps the declared argv verbatim, marker included"
+        );
+        assert_eq!(check["exit_code"], json!(0));
+        assert_eq!(check["status"], json!("passed"));
+
+        // Typed exit 1 is the one failure claim the vocabulary carries.
+        let declared = argv(&["taisan-verify-exit-contract=v1", "sh", "-c", "exit 1"]);
+        let (contract, exec) = verification_outcome_contract(&declared);
+        let check = run_one_check(&declared, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(check["exit_code"], json!(1));
+        assert_eq!(check["status"], json!("failed"));
+
+        // Typed exits 2/3 are non-verdicts and any other
+        // nonzero exit is out of contract — no claimed-check entry.
+        for code in [2, 3, 4, 255] {
+            let declared = argv(&[
+                "taisan-verify-exit-contract=v1",
+                "sh",
+                "-c",
+                &format!("exit {code}"),
+            ]);
+            let (contract, exec) = verification_outcome_contract(&declared);
+            assert!(
+                run_one_check(&declared, exec, contract, &dir, &env, None).is_none(),
+                "typed exit {code} records no pass/fail claim"
+            );
+        }
+
+        // A marker-only slot has no executable to run.
+        let marker_only = argv(&["taisan-verify-exit-contract=v1"]);
+        let (contract, exec) = verification_outcome_contract(&marker_only);
+        assert_eq!(contract, VerificationExitContract::TypedV1);
+        assert!(exec.is_empty());
+
+        // Typed spawn failure and timeout are the `Inconclusive`
+        // non-verdict the authoritative runners record — no claim.
+        let missing = argv(&[
+            "taisan-verify-exit-contract=v1",
+            "taisan-no-such-binary-xyz",
+        ]);
+        let (contract, exec) = verification_outcome_contract(&missing);
+        assert!(
+            run_one_check(&missing, exec, contract, &dir, &env, None).is_none(),
+            "typed spawn failure records no claim"
+        );
+        let slow = argv(&["taisan-verify-exit-contract=v1", "sh", "-c", "sleep 5"]);
+        let (contract, exec) = verification_outcome_contract(&slow);
+        assert!(
+            run_one_check(&slow, exec, contract, &dir, &env, Some(Instant::now())).is_none(),
+            "typed timeout records no claim"
+        );
+
+        // Legacy argv keeps today's mapping: any nonzero exit (2
+        // included) is a failed claim, and the argv runs verbatim.
+        let legacy = argv(&["sh", "-c", "exit 2"]);
+        let (contract, exec) = verification_outcome_contract(&legacy);
+        assert_eq!(contract, VerificationExitContract::Legacy);
+        let check = run_one_check(&legacy, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(check["argv"], json!(legacy));
+        assert_eq!(check["exit_code"], json!(2));
+        assert_eq!(check["status"], json!("failed"));
+        // Legacy machinery failure stays a failed claim.
+        let legacy_missing = argv(&["taisan-no-such-binary-xyz"]);
+        let (contract, exec) = verification_outcome_contract(&legacy_missing);
+        let check = run_one_check(&legacy_missing, exec, contract, &dir, &env, None).unwrap();
+        assert_eq!(check["exit_code"], json!(-1));
+        assert_eq!(check["status"], json!("failed"));
+        let legacy_slow = argv(&["sh", "-c", "sleep 5"]);
+        let (contract, exec) = verification_outcome_contract(&legacy_slow);
+        let check = run_one_check(
+            &legacy_slow,
+            exec,
+            contract,
+            &dir,
+            &env,
+            Some(Instant::now()),
+        )
+        .unwrap();
+        assert_eq!(check["exit_code"], json!(-1));
+        assert_eq!(check["status"], json!("failed"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

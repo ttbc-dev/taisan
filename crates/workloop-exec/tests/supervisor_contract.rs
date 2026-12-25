@@ -3170,6 +3170,177 @@ fn a_tombstoned_request_with_no_invocation_settles_the_stop() {
     assert_eq!(held_claims(&store), (0, 0));
 }
 
+/// #864: a `stopping` Execution that never had a request row or an
+/// Invocation row has no writer to stop — the empty writer set is the
+/// proof. One `drive_stops` pass settles it under the recorded `fail`
+/// desire, releases its slot, reservations and issue claim, and a
+/// second pass leaves it terminal.
+#[test]
+fn writerless_stopping_execution_settles_on_drive_stops_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("writerless-stop-drive");
+    let d = handle_command(&store, &config(), &submit("k-wl1"), NOW).unwrap();
+    let (work_id, eid) = match d {
+        CommandDecision::Accepted {
+            work_id, effect, ..
+        } => {
+            let eid = match effect {
+                CommandEffect::WorkCreated { execution_id } => execution_id,
+                other => panic!("unexpected effect {other:?}"),
+            };
+            (work_id.unwrap(), eid)
+        }
+        other => panic!("submit rejected: {other:?}"),
+    };
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    let issue = IssueRef {
+        repository: repo(),
+        issue: IssueId::trusted("issue-864"),
+        display_number: Some(864),
+    };
+    let mut effects = vec![Effect::ClaimSlot {
+        execution_id: eid.clone(),
+    }];
+    for resource in workloop_core::work::work_resources(&work) {
+        effects.push(Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: resource.key(),
+                resource,
+                holder: ReservationHolder::Execution {
+                    execution_id: eid.clone(),
+                },
+                expires_at_unix_seconds: None,
+            },
+        });
+    }
+    effects.push(Effect::InsertIssueClaims {
+        work_id: work_id.clone(),
+        issues: vec![issue.clone()],
+    });
+    let mut parked = execution(&store, &eid);
+    let from = parked.state.clone();
+    parked.state = ExecutionState::Stopping;
+    parked.desired_action = Some(DesiredAction::Fail);
+    parked.stop_cause = Some("automatic_time_exhausted".into());
+    effects.push(Effect::UpdateExecution {
+        execution: parked,
+        expected_state: from,
+    });
+    store
+        .transact(|tx| {
+            for effect in &effects {
+                tx.apply(effect)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        store
+            .transact(|tx| tx.requests_for_execution(&eid))
+            .unwrap()
+            .is_empty(),
+        "fixture carries no request row"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .is_empty(),
+        "fixture carries no invocation row"
+    );
+    assert_eq!(held_claims(&store), (1, 2));
+    assert!(
+        store
+            .transact(|tx| tx.issue_claim(&issue))
+            .unwrap()
+            .is_some(),
+        "fixture holds the issue claim"
+    );
+
+    let sup = supervisor("clean-exit", root);
+    sup.drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+
+    let e = execution(&store, &eid);
+    assert_eq!(e.state, ExecutionState::Failed);
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    let outcome = e.outcome.as_ref().expect("terminal outcome recorded");
+    assert_eq!(outcome.code.as_deref(), Some("automatic_time_exhausted"));
+    assert_eq!(
+        outcome.detail.as_deref(),
+        Some("writer stop proven; recorded failure")
+    );
+    assert_eq!(held_claims(&store), (0, 0));
+    assert_eq!(
+        store.transact(|tx| tx.issue_claim(&issue)).unwrap(),
+        None,
+        "terminal settle releases the issue claim"
+    );
+
+    sup.drive_stops_scoped(&store, NOW + 1, None, &mut || NOW + 1, None)
+        .unwrap();
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Failed);
+    assert_eq!(held_claims(&store), (0, 0));
+    assert!(
+        store
+            .transact(|tx| tx.nonterminal_executions())
+            .unwrap()
+            .is_empty(),
+        "no stopping row survives the settle"
+    );
+}
+
+/// #864 guard: a `stopping` Execution whose request row is still
+/// pending (no Invocation ever minted) is not the writerless shape —
+/// the dispatch gate can still bind and launch a writer, so both the
+/// supervisor stop drive and the sweep leave it stopping with its
+/// slot and reservations held.
+#[test]
+fn writerless_stopping_with_pending_request_is_not_settled_864() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("writerless-pending-req");
+    let (w, eid) = submit_and_admit(&store, "k-wl-pending");
+    let sup = supervisor("clean-exit", root);
+    cancel(&store, &w, "k-wl-pending-2");
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Stopping);
+    assert!(
+        store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .is_empty(),
+        "no Invocation exists yet"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.requests_for_execution(&eid))
+            .unwrap()
+            .len(),
+        1,
+        "the pending request row survives the cancel"
+    );
+    assert_eq!(held_claims(&store), (1, 2));
+
+    sup.drive_stops_scoped(&store, NOW, None, &mut || NOW, None)
+        .unwrap();
+    assert_eq!(
+        execution(&store, &eid).state,
+        ExecutionState::Stopping,
+        "the pending request blocks the writerless settle"
+    );
+    assert_eq!(held_claims(&store), (1, 2));
+
+    sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        execution(&store, &eid).state,
+        ExecutionState::Stopping,
+        "the sweep's writerless arm skips a request-bearing Execution"
+    );
+    assert_eq!(held_claims(&store), (1, 2));
+}
+
 /// A missing PID alone releases nothing: an unresolved writer with no
 /// recorded identity cannot be signaled or proven, so the stop drives the
 /// Execution to `uncertain` and the slot and reservation stay held.

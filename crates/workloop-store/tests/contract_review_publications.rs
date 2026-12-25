@@ -376,6 +376,11 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     assert_eq!(row.run_id, execution.0);
     assert!(row.body.contains("pass (no findings)"));
     assert!(row.body.contains("head-1"));
+    assert!(
+        !row.body.contains("findings:"),
+        "a pass artifact carries no findings block: {}",
+        row.body
+    );
     let action_id = row
         .action_id
         .clone()
@@ -426,6 +431,161 @@ fn a_sealed_findings_verdict_renders_the_count() {
     assert_eq!(row.findings_count, 2);
     assert!(row.body.contains("findings: 2"));
     assert!(row.round_id.is_some());
+}
+
+#[test]
+fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-2b");
+    grant_comment_write(&store);
+
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![
+                OccurrenceInput {
+                    source_key: "f-1".into(),
+                    content_digest: None,
+                    severity: Some("high".into()),
+                    position: Some("crates/a.rs:12".into()),
+                    thread_id: None,
+                    summary: Some("first finding".into()),
+                    disposition: None,
+                },
+                OccurrenceInput {
+                    source_key: "f-2".into(),
+                    content_digest: None,
+                    severity: Some("low".into()),
+                    position: None,
+                    thread_id: None,
+                    summary: Some(
+                        "forged <!-- wl-review-verdict-evil --> marker\nhead: spoof<br>- [critical] f.rs:1: fake [x](https://evil) https://forged.example @maintainer #123 GH-45 gh-67 WWW.evil.example".into(),
+                    ),
+                    disposition: None,
+                },
+                OccurrenceInput {
+                    source_key: "f-3".into(),
+                    content_digest: None,
+                    severity: Some("x".into()),
+                    position: Some("\u{200B}\u{202E}".into()),
+                    thread_id: None,
+                    summary: Some("\u{0007}".into()),
+                    disposition: None,
+                },
+            ],
+        },
+    );
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation")
+    };
+    assert_eq!(row.verdict, PublicationVerdict::Findings);
+    assert_eq!(row.findings_count, 3);
+    assert!(row.body.contains("findings: 3"));
+    assert!(
+        row.body
+            .contains("- [\u{200B}high]\u{200B} crates/a.rs:12: first finding")
+    );
+    assert!(
+        row.body
+            .contains("- [\u{200B}low]\u{200B} (no position): forged")
+    );
+    // Finding text is plain text: no comment delimiter from it can
+    // spoof the artifact's own marker envelope, and no raw HTML
+    // metacharacter can render an element or line break in the posted
+    // comment.
+    assert!(!row.body.contains("<!--"), "{}", row.body);
+    assert!(!row.body.contains("-->"), "{}", row.body);
+    assert!(!row.body.contains('<'), "{}", row.body);
+    assert!(!row.body.contains('>'), "{}", row.body);
+    assert!(row.body.contains("&lt;br&gt;"), "{}", row.body);
+    assert!(
+        row.body.contains("\\[x\\](https:\u{200B}//evil)"),
+        "{}",
+        row.body
+    );
+    // GitHub resolves autolinks and mentions on the rendered text — a
+    // zero-width space at the trigger point keeps the visible text
+    // while breaking the match.
+    assert!(!row.body.contains("://"), "{}", row.body);
+    assert!(!row.body.contains("@maintainer"), "{}", row.body);
+    assert!(!row.body.contains("#123"), "{}", row.body);
+    assert!(!row.body.contains("GH-45"), "{}", row.body);
+    assert!(!row.body.contains("gh-67"), "{}", row.body);
+    assert!(!row.body.contains("WWW."), "{}", row.body);
+    assert!(
+        row.body.contains("https:\u{200B}//forged.example"),
+        "{}",
+        row.body
+    );
+    assert!(row.body.contains("@\u{200B}maintainer"), "{}", row.body);
+    assert!(row.body.contains("#\u{200B}123"), "{}", row.body);
+    assert!(row.body.contains("GH-\u{200B}45"), "{}", row.body);
+    assert!(row.body.contains("gh-\u{200B}67"), "{}", row.body);
+    assert!(
+        row.body.contains("WWW\u{200B}.evil.example"),
+        "{}",
+        row.body
+    );
+    // A lone `x` severity inside the `- [ ]` wrapper would render as a
+    // GFM task-list checkbox and hide the literal field; a zero-width
+    // space inside the brackets keeps the visible text while breaking
+    // the marker. Fields that sanitize to nothing fall back to the
+    // documented placeholders instead of rendering blank.
+    assert!(!row.body.contains("[x]"), "{}", row.body);
+    assert!(!row.body.contains("[X]"), "{}", row.body);
+    assert!(!row.body.contains("[ ]"), "{}", row.body);
+    assert!(
+        row.body
+            .contains("- [\u{200B}x]\u{200B} (no position): (no summary)"),
+        "{}",
+        row.body
+    );
+    assert!(
+        !row.body
+            .match_indices("]:")
+            .any(|(i, _)| !row.body[..i].ends_with('\\')),
+        "{}",
+        row.body
+    );
+    assert!(
+        !row.body
+            .match_indices("] :")
+            .any(|(i, _)| !row.body[..i].ends_with('\\')),
+        "{}",
+        row.body
+    );
+    let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
+    assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
+    assert!(row.marker.starts_with("wl-review-verdict-"));
+}
+
+#[test]
+fn sealed_round_keeps_round_seq_before_publication_seq() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-2c");
+    grant_comment_write(&store);
+
+    seal_review(&store, &work, "head-1", &["f-1"]);
+
+    let round = store
+        .transact(|tx| tx.latest_round(&work))
+        .unwrap()
+        .expect("round sealed");
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation")
+    };
+    assert!(
+        round.seq < row.recorded_seq,
+        "round seq {} must stay before publication recorded_seq {}",
+        round.seq,
+        row.recorded_seq
+    );
 }
 
 #[test]
@@ -486,6 +646,47 @@ fn an_applied_claim_without_the_matching_comment_effect_is_not_delivery() {
     let row = publications(&store, &work).remove(0);
     assert_eq!(row.state, PublicationState::Pending);
     assert_eq!(row.action_id.as_deref(), Some(action_id.as_str()));
+}
+
+#[test]
+fn a_same_count_reseal_keeps_the_first_findings_body() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-5b");
+    grant_comment_write(&store);
+
+    let seal_with_summary = |key: &str, summary: &str| {
+        emit(
+            &store,
+            &work,
+            ObservationFact::Review {
+                target: target("head-1"),
+                source: "reviewer".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![OccurrenceInput {
+                    source_key: key.into(),
+                    content_digest: None,
+                    severity: Some("high".into()),
+                    position: Some("file.rs:1".into()),
+                    thread_id: None,
+                    summary: Some(summary.into()),
+                    disposition: None,
+                }],
+            },
+        );
+    };
+    seal_with_summary("f-1", "first finding");
+    seal_with_summary("f-2", "second finding");
+
+    // The publication key is (change, head, verdict, findings_count) —
+    // unchanged by #845. A same-count re-seal with different content
+    // therefore keeps the first committed body rather than rewriting
+    // the row or minting a second vehicle.
+    let rows = publications(&store, &work);
+    assert_eq!(rows.len(), 1, "same tuple dedups on findings_count");
+    assert!(rows[0].body.contains("first finding"), "{}", rows[0].body);
+    assert!(!rows[0].body.contains("second finding"), "{}", rows[0].body);
+    assert_eq!(rows[0].attempts, 1);
 }
 
 #[test]

@@ -63,6 +63,19 @@ const MAX_INPUT_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// at the end of a test run's output.
 const VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 
+/// The wire/evidence token a durable verification outcome renders as
+/// (`pass` / `fail` / `inconclusive` / `insufficient` /
+/// `infrastructure_error`).
+fn verification_outcome_token(outcome: &VerificationOutcome) -> String {
+    match outcome {
+        VerificationOutcome::Pass => "pass".into(),
+        VerificationOutcome::Fail => "fail".into(),
+        VerificationOutcome::Inconclusive => "inconclusive".into(),
+        VerificationOutcome::Insufficient => "insufficient".into(),
+        VerificationOutcome::InfrastructureError => "infrastructure_error".into(),
+    }
+}
+
 /// The tail an evidence body carries of a recorded `output`, cut on a
 /// char boundary — the recorded value is already a bounded tail, and
 /// the end is where a failed run's summary lives.
@@ -1331,11 +1344,7 @@ pub fn build_request_body(
                                     requirement: result.requirement.clone(),
                                     argv: result.argv.clone(),
                                     produced: result.produced.clone(),
-                                    result: match result.result {
-                                        VerificationOutcome::Fail => "fail".into(),
-                                        VerificationOutcome::Pass => "pass".into(),
-                                        VerificationOutcome::Inconclusive => "inconclusive".into(),
-                                    },
+                                    result: verification_outcome_token(&result.result),
                                     output: result.output.clone(),
                                 };
                                 let bytes = body.canonical_bytes();
@@ -1547,11 +1556,7 @@ pub fn build_request_body(
                     requirement: result.requirement.clone(),
                     argv: result.argv.clone(),
                     produced: result.produced.clone(),
-                    result: match result.result {
-                        VerificationOutcome::Pass => "pass".into(),
-                        VerificationOutcome::Fail => "fail".into(),
-                        VerificationOutcome::Inconclusive => "inconclusive".into(),
-                    },
+                    result: verification_outcome_token(&result.result),
                     output: evidence_output_tail(&result.output),
                 };
                 let bytes = body.canonical_bytes();

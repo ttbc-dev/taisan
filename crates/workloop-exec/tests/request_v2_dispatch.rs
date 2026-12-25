@@ -7273,6 +7273,80 @@ fn v2_verification_runs_on_the_produced_commit_with_bounded_output() {
     assert!(timed_out.output.contains("exceeded"));
 }
 
+/// #854 cross-component: a taisan-generated `worker.request/2` carries
+/// the declared typed-contract argv verbatim through the durable
+/// request and handoff verification, and the recorded rows bind the
+/// distinct typed outcomes to the produced commit with the resolved
+/// environment digest.
+#[test]
+fn a_taisan_generated_request_carries_the_typed_contract_to_the_recorded_result() {
+    let root = tmp_root("typed-cross-component");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let declared = vec![
+        vec![
+            workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "exit 2".to_string(),
+        ],
+        vec![
+            workloop_core::domain::VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "exit 3".to_string(),
+        ],
+    ];
+    let (_w, _e, rid) = admit_ex(&store, "v2-typed-exit", vec![], declared.clone(), vec![]);
+    let sup = supervisor_v2_argv(
+        &root,
+        &state_root,
+        &src,
+        v2_argv("clean-exit", &["--git-commit"]),
+    );
+    sup.consume_requests(&store, NOW).unwrap();
+    let wire = WorkerRequestV2::parse(&request_body(&store, &rid).canonical_body).unwrap();
+    assert_eq!(
+        wire.verification_argv(),
+        declared.as_slice(),
+        "the generated taisan request carries the declared typed argv verbatim"
+    );
+    drive_to_done(&sup, &store, &rid);
+    sup.drive_handoffs_scoped(&store, None, &mut || NOW, None)
+        .unwrap();
+
+    let inv = invocation_for(&store, &rid).expect("invocation recorded");
+    let row = handoff_row(&store, &inv.id);
+    assert_eq!(row.state, HandoffState::Acknowledged, "{row:?}");
+    let produced = row.produced.clone().unwrap();
+    let results = store
+        .transact(|tx| tx.verification_results(&row.artifact_id))
+        .unwrap();
+    assert_eq!(results.len(), 2, "{results:?}");
+    for (i, expected) in [
+        VerificationOutcome::Insufficient,
+        VerificationOutcome::InfrastructureError,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = results
+            .iter()
+            .find(|r| r.requirement == format!("verification_argv[{i}]"))
+            .unwrap_or_else(|| panic!("slot {i} recorded"));
+        assert_eq!(r.result, expected);
+        assert_eq!(r.produced, produced);
+        assert_eq!(r.argv, declared[i]);
+        assert!(
+            !workloop_core::domain::is_bound_marker(&r.environment_digest),
+            "the run resolved an environment: {r:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // -------------------------------------------------------------------
 // Issue #264 — v2 assessment binding: IC/Review reports → gate facts
 // -------------------------------------------------------------------
@@ -7816,6 +7890,80 @@ fn an_unsatisfied_mechanical_binding_stays_unresolved() {
             }),
             "{tag}: the machine item is never model-proven: {:?}",
             facts
+        );
+    }
+}
+
+/// #854: only a bound `Pass` satisfies `proof.mechanical` on the
+/// binder side too; the new typed non-verdict outcomes never prove an
+/// item, and never bind as a negative/violation either.
+#[test]
+fn only_a_pass_satisfies_mechanical_proof_and_new_classes_never_violate() {
+    // Pass proves the bound item with the durable row as its ref.
+    let set = mechanical_set();
+    let rig = assess_rig_full(
+        "ic-typed-pass",
+        ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+        true,
+        &stamped_cfg(&set),
+        set.clone(),
+    );
+    seed_verification_row(
+        &rig.store,
+        "vr-pass",
+        &rig.artifact_id,
+        "verification_argv[0]",
+        &["cargo", "test"],
+        &rig.produced,
+        "env-resolved",
+        VerificationOutcome::Pass,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, items)| *complete
+            && items
+                .iter()
+                .any(|(id, v)| id == "tests-pass" && *v == AssessmentVerdict::Positive)),
+        "a bound Pass proves the item: {facts:?}"
+    );
+
+    for outcome in [
+        VerificationOutcome::Insufficient,
+        VerificationOutcome::InfrastructureError,
+    ] {
+        let tag = format!("ic-typed-{}", format!("{outcome:?}").to_lowercase());
+        let set = mechanical_set();
+        let rig = assess_rig_full(
+            &tag,
+            ic_argv(r#"[{"id":"no-todo","verdict":"conforms"}]"#),
+            true,
+            &stamped_cfg(&set),
+            set.clone(),
+        );
+        seed_verification_row(
+            &rig.store,
+            "vr-typed",
+            &rig.artifact_id,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            &rig.produced,
+            "env-resolved",
+            outcome.clone(),
+        );
+        run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+        let facts = assessment_facts(&rig.store, &rig.work_id);
+        assert!(
+            facts.iter().all(|(_, items)| items
+                .iter()
+                .all(|(id, v)| { !(id == "tests-pass" && *v == AssessmentVerdict::Positive) })),
+            "{outcome:?}: a non-pass outcome never proves the item: {facts:?}"
+        );
+        assert!(
+            facts.iter().all(|(_, items)| items
+                .iter()
+                .all(|(id, v)| { !(id == "tests-pass" && *v == AssessmentVerdict::Negative) })),
+            "{outcome:?}: a non-violation outcome never binds a negative: {facts:?}"
         );
     }
 }
@@ -10013,6 +10161,197 @@ fn an_unproven_requirement_never_hides_a_repairable_sibling() {
     }
 }
 
+/// #854: the typed exit-contract outcomes settle distinct
+/// repair-owed classes on the mechanical lane — never a certified
+/// `invariant_violation`, handled without minting a checker.
+#[test]
+fn insufficient_and_infrastructure_outcomes_settle_distinct_repairs_without_violation() {
+    for (outcome, expected_class) in [
+        (
+            VerificationOutcome::Insufficient,
+            "invariant_verification_insufficient",
+        ),
+        (
+            VerificationOutcome::InfrastructureError,
+            "invariant_verification_infrastructure_error",
+        ),
+    ] {
+        let items = bound_only_set("verification_argv[0]");
+        let cfg = stamped_cfg(&items);
+        let rig = assess_rig_full(
+            &format!(
+                "ic-settle-{}",
+                expected_class.trim_start_matches("invariant_")
+            ),
+            ic_argv("[]"),
+            true,
+            &cfg,
+            items,
+        );
+        seed_verification_row(
+            &rig.store,
+            "v-typed",
+            &rig.artifact_id,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            &rig.produced,
+            "env-resolved",
+            outcome.clone(),
+        );
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+            if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+                break;
+            }
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Paused,
+            "{outcome:?}: repair-owed, never a violation terminal: {e:?}"
+        );
+        let decisions = rig
+            .store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap();
+        assert!(
+            decisions.iter().any(|d| d.classification == expected_class),
+            "{outcome:?}: the ledger names {expected_class}: {decisions:?}"
+        );
+        assert!(
+            !decisions
+                .iter()
+                .any(|d| d.classification == "invariant_violation"),
+            "{outcome:?}: a verifier-class failure is never certified negative: {decisions:?}"
+        );
+        assert_no_check_minted(&rig.store, &rig.execution_id);
+    }
+}
+
+/// #854 (shadow review round 2): a typed non-verdict row is
+/// repair-owed **immediately** — never held pending until remote
+/// attempt exhaustion — and the pause is recoverable: the operator
+/// repairs, the drive re-verifies the same binding, the verdict
+/// supersedes the typed row, and the resumed Execution converges on
+/// the proof instead of re-issuing the same repair pause forever.
+#[test]
+fn a_typed_remote_row_pauses_for_repair_with_attempts_remaining_and_converges_after_pass() {
+    for (outcome, expected_class) in [
+        (
+            VerificationOutcome::Insufficient,
+            "invariant_verification_insufficient",
+        ),
+        (
+            VerificationOutcome::InfrastructureError,
+            "invariant_verification_infrastructure_error",
+        ),
+    ] {
+        let items = bound_only_set("verification_argv[0]");
+        let cfg = stamped_cfg(&items);
+        let rig = assess_rig_full(
+            &format!("ic-typed-conv-{}", format!("{outcome:?}").to_lowercase()),
+            ic_argv("[]"),
+            true,
+            &cfg,
+            items,
+        );
+        pin_remote_verification(&rig.store, &rig.artifact_id);
+        seed_verification_row(
+            &rig.store,
+            "v-typed-conv",
+            &rig.artifact_id,
+            "verification_argv[0]",
+            &["cargo", "test"],
+            &rig.produced,
+            "env-resolved",
+            outcome.clone(),
+        );
+        // One acknowledged run of three attempts — the bounded retry
+        // is still owed, yet the typed row settles its repair class
+        // now: never `Waiting` on the remaining attempts.
+        seed_verify_run(&rig.store, &rig.artifact_id, 0, "acknowledged", None);
+        writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+        for _ in 0..15 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+            if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+                break;
+            }
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(
+            e.state,
+            ExecutionState::Paused,
+            "{outcome:?}: repair-owed now, never pending on attempts: {e:?}"
+        );
+        let decisions = rig
+            .store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap();
+        assert!(
+            decisions.iter().any(|d| d.classification == expected_class),
+            "{outcome:?}: the ledger names {expected_class}: {decisions:?}"
+        );
+
+        // The operator repaired the verifier's input/infrastructure:
+        // the drive re-ran the same binding and the verdict landed —
+        // a Pass supersedes the typed non-verdict row, never a
+        // contest.
+        let landed = record_verification_result(
+            &rig.store,
+            evidence_row(
+                &rig.artifact_id,
+                "verification_argv[0]",
+                &["cargo", "test"],
+                &rig.produced,
+                "env-resolved",
+                VerificationOutcome::Pass,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            landed.0,
+            VerificationRecordOutcome::Recorded,
+            "{outcome:?}: the post-repair Pass supersedes the typed row"
+        );
+        assert_eq!(landed.1.result, VerificationOutcome::Pass);
+
+        // The resumed Execution converges on the proof — the same
+        // repair pause never re-issues.
+        let d = resume_answer(
+            &rig,
+            &format!("ic-typed-conv-{}", format!("{outcome:?}").to_lowercase()),
+            None,
+            None,
+        );
+        assert!(matches!(d, CommandDecision::Accepted { .. }), "{d:?}");
+        for _ in 0..15 {
+            rig.sup.run_once(&rig.store, NOW).unwrap();
+            sweep(&rig.store, &cfg, NOW).unwrap();
+            let e = execution(&rig.store, &rig.execution_id);
+            if matches!(
+                e.state,
+                ExecutionState::Succeeded | ExecutionState::Waiting | ExecutionState::Running
+            ) {
+                break;
+            }
+        }
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_ne!(
+            e.state,
+            ExecutionState::Paused,
+            "{outcome:?}: a proven requirement un-pauses the repair hold: {e:?}"
+        );
+        assert_ne!(
+            e.state,
+            ExecutionState::Failed,
+            "{outcome:?}: proof after repair never settles nonpositively: {e:?}"
+        );
+    }
+}
+
 /// A `Fail` recorded under a bound-marker `environment_digest` is
 /// never genuine negative evidence (#602 Stage D final, L1): the
 /// marker says the machinery never ran the command, so the row is
@@ -11525,6 +11864,151 @@ fn terminal_verification_evidence_is_final() {
     )
     .unwrap();
     assert_eq!(landed.0, VerificationRecordOutcome::Recorded);
+}
+
+/// #854 (shadow review round 2): the typed exit-contract outcomes
+/// are non-verdicts and hold no finality over their binding — a
+/// recorded typed row is superseded by a later verdict under the
+/// same binding (the operator repairs, the re-verification lands),
+/// an incoming typed non-verdict never dislodges a recorded verdict,
+/// and only contradicting verdicts (`Pass` vs `Fail`) contest the
+/// slot.
+#[test]
+fn typed_non_verdict_rows_stay_re_runnable_and_never_contest_a_verdict() {
+    for outcome in [
+        VerificationOutcome::Insufficient,
+        VerificationOutcome::InfrastructureError,
+    ] {
+        let tag = format!(
+            "ic-typed-reverify-{}",
+            format!("{outcome:?}").to_lowercase()
+        );
+        let rig = assess_rig_full(
+            &tag,
+            ic_argv("[]"),
+            true,
+            &config(),
+            vec![InvariantItem::Id("no-todo".into())],
+        );
+        let store = &rig.store;
+        let aid = rig.artifact_id.as_str();
+        let produced = rig.produced.as_str();
+        let row = |requirement: &str, env: &str, result: VerificationOutcome| {
+            evidence_row(
+                aid,
+                requirement,
+                if requirement == "verification_argv[0]" {
+                    &["cargo", "test"]
+                } else {
+                    &["cargo", "clippy"]
+                },
+                produced,
+                env,
+                result,
+            )
+        };
+        let first = record_verification_result(
+            store,
+            row("verification_argv[0]", "env-1", outcome.clone()),
+        )
+        .unwrap();
+        assert_eq!(first.0, VerificationRecordOutcome::Recorded);
+        assert_eq!(first.1.result, outcome);
+
+        // Identical re-delivery dedups — the typed row is durable
+        // evidence of what the verifier reported.
+        let again = record_verification_result(
+            store,
+            row("verification_argv[0]", "env-1", outcome.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            again.0,
+            VerificationRecordOutcome::Idempotent,
+            "{outcome:?}: identical typed row replays without writing"
+        );
+
+        // The stranding fix: a post-repair re-verification's verdict
+        // supersedes the typed non-verdict under the same binding —
+        // never a contest.
+        let repaired = record_verification_result(
+            store,
+            row("verification_argv[0]", "env-1", VerificationOutcome::Pass),
+        )
+        .unwrap();
+        assert_eq!(
+            repaired.0,
+            VerificationRecordOutcome::Recorded,
+            "{outcome:?}: a later Pass supersedes the typed non-verdict"
+        );
+        assert_eq!(repaired.1.result, VerificationOutcome::Pass);
+        assert!(!workloop_core::domain::is_conflict_bound_marker(
+            &repaired.1.environment_digest
+        ));
+
+        // A recorded verdict stands over an incoming typed non-verdict
+        // — the slot is proof, and a later verifier failure cannot
+        // dislodge it.
+        let weaker = record_verification_result(
+            store,
+            row("verification_argv[0]", "env-9", outcome.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            weaker.0,
+            VerificationRecordOutcome::Preserved,
+            "{outcome:?}: a typed non-verdict never overwrites a verdict"
+        );
+        assert_eq!(weaker.1.result, VerificationOutcome::Pass);
+
+        // Same rule over a recorded `Fail`, and a `Fail` after a typed
+        // row supersedes it — the verifier actually judged.
+        let judged = record_verification_result(
+            store,
+            row("verification_argv[1]", "env-1", outcome.clone()),
+        )
+        .unwrap();
+        assert_eq!(judged.0, VerificationRecordOutcome::Recorded);
+        let violation = record_verification_result(
+            store,
+            row("verification_argv[1]", "env-1", VerificationOutcome::Fail),
+        )
+        .unwrap();
+        assert_eq!(
+            violation.0,
+            VerificationRecordOutcome::Recorded,
+            "{outcome:?}: a later Fail supersedes the typed non-verdict"
+        );
+        assert_eq!(violation.1.result, VerificationOutcome::Fail);
+        let weaker_fail = record_verification_result(
+            store,
+            row("verification_argv[1]", "env-9", outcome.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            weaker_fail.0,
+            VerificationRecordOutcome::Preserved,
+            "{outcome:?}: a recorded verdict stands over a typed non-verdict"
+        );
+
+        // Verdict-vs-verdict contradiction still contests — the
+        // guard's original #602 Stage C, M11 rule is untouched.
+        let conflict = record_verification_result(
+            store,
+            row("verification_argv[1]", "env-2", VerificationOutcome::Pass),
+        )
+        .unwrap();
+        assert_eq!(
+            conflict.0,
+            VerificationRecordOutcome::Contested,
+            "a contradicting Pass contests the recorded Fail"
+        );
+        assert_eq!(conflict.1.result, VerificationOutcome::Inconclusive);
+        assert!(
+            workloop_core::domain::is_conflict_bound_marker(&conflict.1.environment_digest),
+            "the conflict marker supersedes the slot: {conflict:?}"
+        );
+    }
 }
 
 // -------------------------------------------------------------------
