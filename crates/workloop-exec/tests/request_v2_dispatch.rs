@@ -1925,6 +1925,24 @@ fn an_invalid_coding_request_refuses_before_refresh_or_head_mutation() {
         Some(base.as_str()),
         "the invalid request must not fetch the advanced target"
     );
+    // Envelope invalidity also wins over source availability, proving the
+    // preflight runs before the source probe/resolution (and before any
+    // adopted-artifact mint/source manifest read).
+    let mut missing_source_dispatch = dispatch_profile(&state_root, &mirror);
+    missing_source_dispatch.sources[0].path = root.join("no-such-source");
+    let err = build_request_body(
+        &store,
+        &missing_source_dispatch,
+        &request,
+        "inv-invalid-before-source-probe",
+        NOW,
+    )
+    .expect_err("invalid request must refuse before source availability");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::RequestInvalid { detail })
+            if detail.starts_with("built request failed validation")),
+        "{err:?}"
+    );
 }
 
 /// A configured-but-unusable origin (an empty URL or a fetch-only
@@ -2910,6 +2928,35 @@ fn a_bodyless_legacy_coding_row_without_recorded_base_fails_closed() {
     assert!(
         matches!(&err, BuildError::Refusal(DispatchRefusal::BaseUnavailable { detail })
             if detail.contains("legacy coding history workspace state is unreadable")),
+        "{err:?}"
+    );
+
+    // An expired request checks its deadline before the unreadable legacy
+    // receipt probe, so it returns the deterministic deadline refusal
+    // instead of `request.base_unavailable`.
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&e)?.expect("execution");
+            exec.started_unix_seconds = Some(NOW);
+            exec.budget.runtime_limit_seconds = 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: ExecutionState::Ready,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let err = build_request_body(
+        &store,
+        &bad_dispatch,
+        &req,
+        "inv-v2-retry-bad-probe-expired",
+        NOW + 2,
+    )
+    .expect_err("expired request must refuse before reading the workspace receipt");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::RequestInvalid { detail })
+            if detail == "request deadline has already elapsed"),
         "{err:?}"
     );
 }

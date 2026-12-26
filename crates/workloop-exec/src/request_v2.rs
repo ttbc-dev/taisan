@@ -883,7 +883,6 @@ fn prior_coding_base(
 fn gather(
     tx: &mut dyn workloop_core::store::TxView,
     request: &InvocationRequest,
-    workspace_root: Option<&Path>,
 ) -> Result<Durable, BuildError> {
     let store_id = tx.store_id()?;
     let work = tx
@@ -947,11 +946,6 @@ fn gather(
             }
         }
     }
-    let prior_coding_base = if matches!(request.role, InvocationRole::Coding) {
-        prior_coding_base(tx, &work.id, workspace_root)?
-    } else {
-        None
-    };
     let effective_sources = spec
         .payload
         .sources
@@ -1103,7 +1097,9 @@ fn gather(
         adopted_binding,
         effective_sources,
         refusal_evidence,
-        prior_coding_base,
+        // Resolved after deadline and envelope prevalidation, before any
+        // source fetch or adopted-artifact mint can run.
+        prior_coding_base: None,
     })
 }
 
@@ -1179,6 +1175,54 @@ fn refusal_constraint(
 /// Build the durable v2 request body for one pending `InvocationRequest`.
 /// `invocation_id` is allocated by the caller so the consume commit can
 /// record the Invocation and the body atomically.
+/// Preflight the closed-envelope `request.invalid` conditions that are
+/// derivable from the gathered spec before any external git probe,
+/// filesystem workspace probe, or `AdoptedArtifact` mint/insert runs.
+/// Mirrors the reachable `WorkerRequestV2::validate` checks for the wire
+/// built below: `work_id` identifier grammar, `verification_argv`
+/// command bound, and duplicate issue identities (the InvariantCheck
+/// evidence list is already staged down to the command bound before the
+/// final validation, and the remaining role/capability/base invariants
+/// are construction constants).
+fn prevalidate_request_envelope(
+    request: &InvocationRequest,
+    durable: &Durable,
+    dispatch: &V2Dispatch,
+) -> Result<(), BuildError> {
+    let invalid = |detail: String| {
+        refusal(DispatchRefusal::RequestInvalid {
+            detail: format!("built request failed validation: request.invalid: {detail}"),
+        })
+    };
+    if !workloop_core::executor::transfer_id_is_valid(&durable.work.id.0) {
+        return Err(invalid(format!(
+            "work_id {:?} is not a safe identifier",
+            durable.work.id.0
+        )));
+    }
+    if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
+        let max = dispatch.budget.max_verification_commands;
+        let count = durable.spec.payload.verification_argv.len() as u64;
+        if count > max {
+            return Err(invalid(format!(
+                "verification_argv has {count} commands, budget allows {max}"
+            )));
+        }
+        for (index, source) in durable.spec.payload.sources.iter().enumerate() {
+            if durable.spec.payload.sources[..index]
+                .iter()
+                .any(|prior| prior.issue == source.issue)
+            {
+                return Err(invalid(format!(
+                    "duplicate issue identity {} in group order",
+                    source.issue.issue
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_built_request(wire: &WorkerRequestV2) -> Result<(), BuildError> {
     WorkerRequestV2::parse(&wire.to_canonical_bytes())
         .map(|_| ())
@@ -1199,32 +1243,26 @@ pub fn build_request_body(
     invocation_id: &str,
     now_unix_seconds: i64,
 ) -> Result<WorkerRequestBody, BuildError> {
-    // The gather runs inside one read transaction; a typed refusal is
-    // carried out through the captured slot because `transact`'s
-    // closure may only fail with `StoreError`. The transaction is
-    // read-only, so committing after a refusal writes nothing.
-    let mut gathered: Option<Result<Durable, BuildError>> = None;
-    let workspace_root = dispatch.workspace_root.as_deref();
+    // --- budget ---------------------------------------------------------
+    // Check the deadline before the gather or any adopted-artifact mint:
+    // an expired request performs no filesystem/worktree probe, source
+    // read, or store write and always receives the deterministic deadline
+    // refusal. The deadline anchors at first dispatch: the Execution's
+    // recorded runtime limit shifted by the durably excluded pause spans —
+    // the same active-time bound `over_runtime` enforces (#710), so a
+    // pause that spanned the old wall instant does not strand a resumed
+    // Execution at dispatch. `max_runtime_seconds` is what remains.
+    let mut execution_slot: Option<Result<Execution, BuildError>> = None;
     store.transact(|tx| {
-        gathered = Some(gather(tx, request, workspace_root));
+        execution_slot = Some(match tx.execution(&request.execution_id)? {
+            Some(execution) => Ok(execution),
+            None => Err(refusal(invalid("request names no execution"))),
+        });
         Ok(())
     })?;
-    let durable = mint_adopted_artifact(
-        store,
-        dispatch,
-        gathered.expect("transact ran the gather closure")?,
-    )?;
-
-    // --- budget ---------------------------------------------------------
-    // The deadline anchors at first dispatch: the Execution's recorded
-    // runtime limit shifted by the durably excluded pause spans — the
-    // same active-time bound `over_runtime` enforces (#710), so a pause
-    // that spanned the old wall instant does not strand a resumed
-    // Execution at dispatch. `max_runtime_seconds` is what remains.
-    let runtime_limit =
-        i64::try_from(durable.execution.budget.runtime_limit_seconds).unwrap_or(i64::MAX);
-    let deadline = durable
-        .execution
+    let execution = execution_slot.expect("transact ran the execution precheck")?;
+    let runtime_limit = i64::try_from(execution.budget.runtime_limit_seconds).unwrap_or(i64::MAX);
+    let deadline = execution
         .runtime_deadline_unix_seconds(now_unix_seconds)
         .unwrap_or_else(|| now_unix_seconds.saturating_add(runtime_limit));
     if deadline <= now_unix_seconds {
@@ -1239,6 +1277,33 @@ pub fn build_request_body(
         max_verification_commands: dispatch.budget.max_verification_commands,
         max_continuation_refs: dispatch.budget.max_continuation_refs,
     };
+
+    // The gather runs inside one read transaction; a typed refusal is
+    // carried out through the captured slot because `transact`'s
+    // closure may only fail with `StoreError`. The transaction is
+    // read-only, so committing after a refusal writes nothing. Envelope
+    // prevalidation then runs before the workspace receipt probe, source
+    // manifest read, or `AdoptedArtifact` insert below, so an invalid
+    // request refuses as `request.invalid` without side effects.
+    let mut gathered: Option<Result<Durable, BuildError>> = None;
+    store.transact(|tx| {
+        gathered = Some(gather(tx, request));
+        Ok(())
+    })?;
+    let gathered = gathered.expect("transact ran the gather closure")?;
+    prevalidate_request_envelope(request, &gathered, dispatch)?;
+    let mut durable = gathered;
+    let workspace_root = dispatch.workspace_root.as_deref();
+    if matches!(request.role, InvocationRole::Coding) {
+        let work_id = durable.work.id.clone();
+        let mut prior: Option<Result<Option<String>, BuildError>> = None;
+        store.transact(|tx| {
+            prior = Some(prior_coding_base(tx, &work_id, workspace_root));
+            Ok(())
+        })?;
+        durable.prior_coding_base = prior.expect("transact ran the prior-base query")?;
+    }
+    let durable = mint_adopted_artifact(store, dispatch, durable)?;
 
     let catalog = store.body_catalog();
     let horizon = CategoryLimits::documented_default(CAS_CATEGORY)
