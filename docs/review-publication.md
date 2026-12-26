@@ -1,13 +1,15 @@
 # Review-verdict publication: the durable obligation ledger
 
-Status: normative design for #312, implemented in
+Status: normative design for #312 (comment format aligned with the
+hermes-setup shadow-review comment format for #882), implemented in
 `crates/workloop-core/src/publication.rs` (schema v39). Every terminal
 review verdict commits a durable publication obligation in the same
 transaction as the verdict itself; delivery is a bounded retried
 `HostAction`, never an inline best-effort post the Execution's
 termination can lose.
 
-Date: 2026-12-20
+Date: 2026-12-20 (comment format aligned with the hermes-setup
+shadow-review comment format for #882 on 2026-12-26)
 
 ## 1. Terms
 
@@ -76,23 +78,67 @@ casualty of a stale verdict, and an unproven head's vehicle lets its
 
 ## 3. The artifact and its vehicle
 
-The artifact body carries the verdict spelling (`pass (no findings)` /
-`findings: N` / `inconclusive`), the examined head SHA, the run
-identity (the Execution whose verdict this is), the Work id, and the
-sealed round id when the verdict came from a round. For a `findings`
-verdict the body also carries a **bounded findings block** (#845):
+The artifact body uses the hermes-setup shadow-review comment format
+(#882) so the same comment stream is readable by the hermes
+shadow-verdict consumers:
 
-- one line per finding occurrence in the round's recorded order,
-  `- [severity] position: summary`, with explicit placeholders
-  (`unspecified`, `(no position)`, `(no summary)`) when the occurrence
-  recorded none;
-- at most 20 findings listed, each rendered field truncated to 200
-  chars (an ellipsis is included in the bound), and the whole findings
-  block capped at 4000 bytes;
-- deterministic, explicit truncation: when findings are omitted or the
+```text
+🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).
+
+review verdict: <pass (no findings) | findings: N | inconclusive>
+head: <repository>@<sha>
+run: <run id>
+work: w-N
+round: <round id>                (when the verdict came from a round)
+
+🔴 **<severity>** — <summary>
+
+evidence: <position>
+
+<!-- shadow-review {...} -->
+```
+
+- The heading marks the comment as machine-generated candidate findings
+  — advisory content, never a merge gate.
+- The verdict metadata lines carry the verdict spelling
+  (`pass (no findings)` / `findings: N` / `inconclusive`), the examined
+  head SHA, the run identity (the Execution whose verdict this is), the
+  Work id, and the sealed round id when the verdict came from a round.
+- For a `findings` verdict with occurrences, the body carries a
+  **bounded findings block** (#845): one entry per finding occurrence in
+  the round's recorded order in the
+  `<severity icon> **<severity>** — <summary>` + `evidence: <position>`
+  shape, with explicit placeholders (`unspecified`, `(no position)`,
+  `(no summary)`) when the occurrence recorded none. The icon maps
+  `critical`/`high`/`blocker`/`error` → 🔴,
+  `medium`/`moderate`/`warning`/`warn` → 🟡,
+  `low`/`minor`/`info`/`nit`/`style` → 🔵, and any other value → 🔍.
+- At most 20 findings are listed, each rendered visible field
+  truncated to 200 chars (an ellipsis is included in the bound), and
+  the whole findings block capped at 4000 bytes. Each entry carries its
+  own hidden marker, so the byte cap can stop the list before 20.
+  Deterministic, explicit truncation: when findings are omitted or the
   byte cap stops the list, the block ends with
   `… and N more finding(s) (see taisan store)` naming the omitted
-  count;
+  count.
+- Each finding entry is followed by a hidden
+  `<!-- shadow-review {...} -->` marker line carrying deterministic
+  canonical JSON: `category` (the rendered severity), `claim` (the
+  rendered summary), `evidence` (the rendered position), `severity`,
+  `finding_key` (a 64-hex sha256 over the occurrence's `source_key`
+  under domain `wl-shadow-finding-v1`), and the shared obligation
+  identity `head`, `head_sha`, `publication_id`, `run`, `work`, and
+  `round` when present. The finding fields (`category`, `claim`,
+  `evidence`, `severity`) are bounded to 200 bytes, and `<`, `>`, `@`
+  are unicode-escaped (`\u003c`, `\u003e`, `\u0040`) so marker data can
+  neither forge markup nor mention-notify on any surface that reads it.
+- A `pass` or `inconclusive` verdict (and a `findings` verdict handed no
+  occurrences) carries the same heading, verdict metadata, and one
+  comment-level `<!-- shadow-review {...} -->` marker carrying
+  `category` (the verdict tag: `pass`/`findings`/`inconclusive`),
+  `claim` (the rendered verdict spelling), `severity: "none"`, and the
+  shared obligation fields; it carries no `finding_key`, so a finding
+  inventory skips it while still reading the verdict identity.
 - finding text is host/user content rendered as plain text: newlines,
   control characters, Unicode line/paragraph separators (U+2028 /
   U+2029), and the Unicode format (`Cf`) characters — bidi marks,
@@ -100,8 +146,9 @@ verdict the body also carries a **bounded findings block** (#845):
   soft hyphen — collapse to spaces; `&`, `<`, and `>` are entity-escaped so
   field text emits neither HTML entities nor elements — inline HTML such
   as `<br>` cannot fabricate rendered line breaks or elements, and
-  `<!--` / `-->` cannot spoof the obligation's own
-  `<!-- wl-review-verdict-<publication_id> -->` marker envelope; and the
+  `<!--` / `-->` cannot spoof either the body's advisory
+  `<!-- shadow-review {...} -->` markers or the transport's trailing
+  `<!-- wl-review-verdict-<publication_id> -->` dedup envelope; and the
   ASCII punctuation GFM turns into inline constructs
   (`\` `` ` `` `*` `_` `[` `]` `~` — emphasis, code spans, links, images,
   strikethrough, escape sequences) is backslash-escaped so markup
@@ -115,30 +162,47 @@ verdict the body also carries a **bounded findings block** (#845):
   case-insensitively) — keeping the visible text while
   breaking the pattern, so field text can neither link to arbitrary
   URLs or issues nor mention-notify users through the posted comment.
-  The fixed `- [ ]` wrapper carries a zero-width space immediately
-  after both its opening `[` and its closing `]`, so no severity value
-  — a lone `x`/`X`, `x] foo`, or any other shape — can compose a GFM
-  task-list checkbox, and no position value — including one beginning
-  with `:` — can compose a GFM link reference definition or reference
-  link with the wrapper brackets. Each field falls back to its placeholder
-  (`unspecified` / `(no position)` / `(no summary)`) when it carries no
-  renderable content after sanitization — a field containing only
-  control or format characters does not render blank.
+  The visible shape uses a bold severity label, never a `- [ ]`
+  wrapper, so no severity value — a lone `x`/`X`, `x] foo`, or any
+  other shape — can compose a GFM task-list checkbox, and the escaped
+  `[`/`]` fields keep a position value from composing a GFM link
+  reference definition or reference link. Each field falls back to its
+  placeholder (`unspecified` / `(no position)` / `(no summary)`) when it
+  carries no renderable content after sanitization — a field containing
+  only control or format characters does not render blank.
 
-A `pass` or `inconclusive` verdict body carries no findings block and
-is byte-identical to the pre-#845 rendering. The dedup key
-`(repository, change_request, head, verdict, findings_count)` and its
-`publication_id` are unchanged — the findings block is derived from the
-same sealed round at commit time, never part of the key. Because the key
-carries the count and not the finding text, a same-head, same-count
-re-seal with different finding content addresses the existing row and
-keeps the first committed body; publishing changed finding content needs
-a changed count or head.
+The `<!-- shadow-review {...} -->` markers embedded in the body are
+advisory content for the hermes consumers and are never the delivery
+identity. Each obligation's idempotency marker is unique
+(`wl-review-verdict-<publication_id>`); the GitHub transport appends it
+as the trailing `<!-- wl-review-verdict-<publication_id> -->` envelope
+after the body, and the reconcile scan (`logical_comment_body` /
+`find_one_comment`) strips exactly that tail to compare the body and
+match the marker. A retried vehicle's comment can therefore only ever
+be adopted as this row's own delivery — never a duplicate post and
+never a foreign comment. The renderer never puts the
+`<!-- wl-review-verdict-... -->` envelope inside the body, and finding
+field text cannot emit the `<!--`/`-->` delimiters that would forge it.
 
-Each obligation's
-idempotency marker is unique (`wl-review-verdict-<publication_id>`), so
-a retried vehicle's comment can only ever be adopted as this row's own
-delivery — never a duplicate post and never a foreign comment.
+The dedup key `(repository, change_request, head, verdict,
+findings_count)` and its `publication_id` are unchanged — the
+shadow-review rendering is derived from the same sealed round at commit
+time, never part of the key. Because the key carries the count and not
+the finding text, a same-head, same-count re-seal with different finding
+content addresses the existing row and keeps the first committed body;
+publishing changed finding content needs a changed count or head. A
+`pass` or `inconclusive` verdict body carries no findings block, only
+the heading, verdict metadata, and its verdict-level marker.
+
+**Author identity (cross-repo follow-up).** taisan posts the artifact
+as the publication actor bound in the Work's binding (for example
+`shimpeiws`), not as the GitHub App login
+`coding-worker-shadow-review[bot]` that the hermes shadow review lane
+uses. The hermes watcher (`shadow_verdict_watch_lib.py`) filters
+candidate comments by that bot author, so this format alignment alone
+does not make the taisan-posted verdict visible to the watcher.
+Accepting the taisan actor/marker in the hermes watcher is a
+hermes-setup cross-repo follow-up, out of scope for #882.
 
 The vehicle is minted through `record_intent` under
 `ActorRole::Publication`, gated by the binding's publication actor and

@@ -487,27 +487,43 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     assert_eq!(row.verdict, PublicationVerdict::Findings);
     assert_eq!(row.findings_count, 3);
     assert!(row.body.contains("findings: 3"));
-    assert!(
-        row.body
-            .contains("- [\u{200B}high]\u{200B} crates/a.rs:12: first finding")
-    );
-    assert!(
-        row.body
-            .contains("- [\u{200B}low]\u{200B} (no position): forged")
-    );
+    assert!(row.body.starts_with(
+        "🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate)."
+    ));
+    let visible: String = row
+        .body
+        .lines()
+        .filter(|l| !l.starts_with("<!-- shadow-review "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let markers: Vec<serde_json::Value> = row
+        .body
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("<!-- shadow-review ")
+                .and_then(|rest| rest.strip_suffix(" -->"))
+        })
+        .map(|json| serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}")))
+        .collect();
+    assert_eq!(markers.len(), 3, "{}", row.body);
+    assert!(visible.contains("🔴 **high** — first finding\n\nevidence: crates/a.rs:12"));
+    assert!(visible.contains("🔵 **low** — forged"));
+    assert!(visible.contains("\n\nevidence: (no position)"));
     // Finding text is plain text: no comment delimiter from it can
-    // spoof the artifact's own marker envelope, and no raw HTML
+    // spoof the artifact's own marker envelopes, and no raw HTML
     // metacharacter can render an element or line break in the posted
-    // comment.
-    assert!(!row.body.contains("<!--"), "{}", row.body);
-    assert!(!row.body.contains("-->"), "{}", row.body);
-    assert!(!row.body.contains('<'), "{}", row.body);
-    assert!(!row.body.contains('>'), "{}", row.body);
-    assert!(row.body.contains("&lt;br&gt;"), "{}", row.body);
+    // comment. The only markers present are the three body-emitted
+    // shadow-review markers.
+    assert_eq!(row.body.matches("<!--").count(), 3, "{}", row.body);
+    assert_eq!(row.body.matches("-->").count(), 3, "{}", row.body);
+    assert!(!row.body.contains("<!-- wl-review-verdict-evil"));
+    assert!(!visible.contains('<'), "{}", visible);
+    assert!(!visible.contains('>'), "{}", visible);
+    assert!(visible.contains("&lt;br&gt;"), "{}", visible);
     assert!(
-        row.body.contains("\\[x\\](https:\u{200B}//evil)"),
+        visible.contains("\\[x\\](https:\u{200B}//evil)"),
         "{}",
-        row.body
+        visible
     );
     // GitHub resolves autolinks and mentions on the rendered text — a
     // zero-width space at the trigger point keeps the visible text
@@ -519,49 +535,57 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     assert!(!row.body.contains("gh-67"), "{}", row.body);
     assert!(!row.body.contains("WWW."), "{}", row.body);
     assert!(
-        row.body.contains("https:\u{200B}//forged.example"),
+        visible.contains("https:\u{200B}//forged.example"),
         "{}",
-        row.body
+        visible
     );
-    assert!(row.body.contains("@\u{200B}maintainer"), "{}", row.body);
-    assert!(row.body.contains("#\u{200B}123"), "{}", row.body);
-    assert!(row.body.contains("GH-\u{200B}45"), "{}", row.body);
-    assert!(row.body.contains("gh-\u{200B}67"), "{}", row.body);
+    assert!(visible.contains("@\u{200B}maintainer"), "{}", visible);
+    assert!(visible.contains("#\u{200B}123"), "{}", visible);
+    assert!(visible.contains("GH-\u{200B}45"), "{}", visible);
+    assert!(visible.contains("gh-\u{200B}67"), "{}", visible);
+    assert!(visible.contains("WWW\u{200B}.evil.example"), "{}", visible);
+    // The shadow-review shape uses bold text, never a `- [ ]` wrapper,
+    // so no severity shape can compose a GFM task-list marker. Fields
+    // that sanitize to nothing fall back to the documented placeholders
+    // instead of rendering blank.
+    assert!(!visible.contains("[x]"), "{}", visible);
+    assert!(!visible.contains("[X]"), "{}", visible);
+    assert!(!visible.contains("[ ]"), "{}", visible);
     assert!(
-        row.body.contains("WWW\u{200B}.evil.example"),
+        visible.contains("🔍 **x** — (no summary)\n\nevidence: (no position)"),
         "{}",
-        row.body
-    );
-    // A lone `x` severity inside the `- [ ]` wrapper would render as a
-    // GFM task-list checkbox and hide the literal field; a zero-width
-    // space inside the brackets keeps the visible text while breaking
-    // the marker. Fields that sanitize to nothing fall back to the
-    // documented placeholders instead of rendering blank.
-    assert!(!row.body.contains("[x]"), "{}", row.body);
-    assert!(!row.body.contains("[X]"), "{}", row.body);
-    assert!(!row.body.contains("[ ]"), "{}", row.body);
-    assert!(
-        row.body
-            .contains("- [\u{200B}x]\u{200B} (no position): (no summary)"),
-        "{}",
-        row.body
+        visible
     );
     assert!(
-        !row.body
+        !visible
             .match_indices("]:")
-            .any(|(i, _)| !row.body[..i].ends_with('\\')),
+            .any(|(i, _)| !visible[..i].ends_with('\\')),
         "{}",
-        row.body
+        visible
     );
     assert!(
-        !row.body
+        !visible
             .match_indices("] :")
-            .any(|(i, _)| !row.body[..i].ends_with('\\')),
+            .any(|(i, _)| !visible[..i].ends_with('\\')),
         "{}",
-        row.body
+        visible
     );
+    // The marker carries the fields the hermes shadow-review consumer
+    // reads, bound to this obligation's head/run/work/round identity.
+    assert_eq!(markers[0]["category"], "high");
+    assert_eq!(markers[0]["severity"], "high");
+    assert_eq!(markers[0]["claim"], "first finding");
+    assert_eq!(markers[0]["evidence"], "crates/a.rs:12");
+    assert_eq!(markers[0]["head"], row.head.to_string());
+    assert_eq!(markers[0]["head_sha"], "head-1");
+    assert_eq!(markers[0]["run"], row.run_id);
+    assert_eq!(markers[0]["work"], row.work_id.0);
+    assert_eq!(markers[0]["round"], row.round_id.clone().unwrap());
+    assert_eq!(markers[0]["publication_id"], row.publication_id);
+    assert!(markers[0]["finding_key"].as_str().is_some());
     let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
     assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
+    assert_eq!(posted.matches("<!-- shadow-review ").count(), 3);
     assert!(row.marker.starts_with("wl-review-verdict-"));
 }
 
