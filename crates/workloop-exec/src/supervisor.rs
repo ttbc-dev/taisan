@@ -2879,6 +2879,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
     ) -> Result<(), ExecError> {
+        self.record_managed_body_root(store)?;
         let bodies = self
             .body_store
             .as_ref()
@@ -7249,6 +7250,23 @@ impl<P: ProcessControlPort> Supervisor<P> {
         self.report_tagged(store, request, "auto", fact, now_unix_seconds)
     }
 
+    /// Persist the managed bodies root on the store before a decision
+    /// reads retained evidence, covering stores populated before the
+    /// root metadata existed without requiring a fresh body write (#871).
+    fn record_managed_body_root(&self, store: &impl Store) -> Result<(), ExecError> {
+        if let Some(bodies) = self
+            .body_store
+            .as_ref()
+            .or(self.v2.as_ref().map(|d| &d.bodies))
+        {
+            store
+                .body_catalog()
+                .record_body_root(&bodies.root().to_string_lossy())
+                .map_err(ExecError::Store)?;
+        }
+        Ok(())
+    }
+
     /// `tag` distinguishes delivery contexts that legitimately re-report
     /// the same fact (e.g. a stop-settle proof repeating an earlier
     /// process exit) from plain duplicate deliveries.
@@ -7260,6 +7278,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
         fact: ObservationFact,
         now_unix_seconds: i64,
     ) -> Result<(), ExecError> {
+        self.record_managed_body_root(store)?;
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         request.request_id.hash(&mut h);

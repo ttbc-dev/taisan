@@ -1713,6 +1713,44 @@ pub trait ReadView {
     fn commands(&self) -> Result<Vec<CommandRecord>, StoreError>;
 
     fn last_seq(&self) -> Result<EventSequence, StoreError>;
+
+    /// The retained-body catalogue row for `body_id`, when the store
+    /// exposes the catalogue through this view. The default resolves
+    /// nothing — a store without retained-body support fails closed.
+    fn retained_body_entry(&self, _body_id: &str) -> Result<Option<BodyCatalogEntry>, StoreError> {
+        Ok(None)
+    }
+
+    /// The retained-body catalogue row for one `(category, path)` pair.
+    fn retained_body_entry_at(
+        &self,
+        _category: &str,
+        _path: &str,
+    ) -> Result<Option<BodyCatalogEntry>, StoreError> {
+        Ok(None)
+    }
+
+    /// Resolve one retained body's verified bytes from the managed CAS
+    /// root. Absent, non-`present`, unsafe, size-mismatched, or
+    /// identity-mismatched bodies resolve as `None` (fail-closed).
+    fn read_retained_body(
+        &self,
+        _category: &str,
+        _path: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+
+    /// Resolve one retained body by its content-addressed `body_id`.
+    fn read_retained_body_by_id(&self, body_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(entry) = self.retained_body_entry(body_id)? else {
+            return Ok(None);
+        };
+        if entry.state != "present" {
+            return Ok(None);
+        }
+        self.read_retained_body(&entry.category, &entry.path)
+    }
 }
 
 /// Write side of a transaction.
@@ -1944,4 +1982,17 @@ pub trait BodyCatalog {
     /// creation on a body that already left `present` is refused.
     fn set_body_pin(&self, body_id: &str, dependency: &str, pinned: bool)
     -> Result<(), StoreError>;
+    /// Record the managed bodies root that catalogue paths resolve
+    /// under so transaction-level readers (`ReadView`) can resolve the
+    /// same retained bytes the dispatch path resolves. Default no-op
+    /// for stores without a retained bodies root.
+    fn record_body_root(&self, _root: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// The CAS content identity of one retained body: `content_id` is
+/// `sha256_hex("retained-body-cas-v1", bytes)`.
+pub fn retained_body_content_id(bytes: &[u8]) -> String {
+    crate::domain::sha256_hex("retained-body-cas-v1", bytes)
 }

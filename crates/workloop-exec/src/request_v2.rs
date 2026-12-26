@@ -25,7 +25,8 @@ use workloop_core::command::FindingChoice;
 use workloop_core::domain::{
     ADOPTED_ARTIFACT_PREFIX, AdoptedArtifact, ArtifactHandoff, Execution, FindingOccurrence,
     InvocationRequest, InvocationRole, ReviewRound, RoundJudgment, SpecSnapshot,
-    VerificationOutcome, VerificationResult, Work, WorkId, WorkProvenance, issue_content_digest,
+    VerificationOutcome, VerificationResult, Work, WorkId, WorkProvenance, is_bound_marker,
+    issue_content_digest,
 };
 use workloop_core::identity::{
     CommitRevision, DiffSnapshot, DiffTarget as CoreDiffTarget, IssueRef, RepositoryRef,
@@ -1011,7 +1012,9 @@ fn gather(
             let failed = tx
                 .verification_results(predecessor.artifact_id())?
                 .into_iter()
-                .filter(|r| r.result == VerificationOutcome::Fail)
+                .filter(|r| {
+                    r.result == VerificationOutcome::Fail && !is_bound_marker(&r.environment_digest)
+                })
                 .collect();
             // A report-judged invariant violation is repair evidence
             // too (#772): it records no `VerificationResult`, so the
@@ -1744,15 +1747,25 @@ pub fn build_request_body(
             let keep = dispatch.budget.max_verification_commands as usize;
             let artifact = artifact_ref(predecessor)?;
             let spec_argv = &durable.spec.payload.verification_argv;
-            let authoritative = |r: &&workloop_core::domain::VerificationResult| {
+            // A bound-marker row (deadline/deferred/conflict/operational)
+            // is no run verdict and never a citable evidence body (#871).
+            let judgeable: Vec<&workloop_core::domain::VerificationResult> = durable
+                .verification
+                .iter()
+                .filter(|r| !is_bound_marker(&r.environment_digest))
+                .collect();
+            let authoritative = |r: &workloop_core::domain::VerificationResult| {
                 bound_requirements.contains(r.requirement.as_str())
                     && r.produced == artifact.produced
                     && workloop_core::domain::verification_requirement_index(&r.requirement)
                         .and_then(|index| spec_argv.get(index))
                         .is_some_and(|argv| *argv == r.argv)
             };
-            let bound_rows: Vec<&workloop_core::domain::VerificationResult> =
-                durable.verification.iter().filter(authoritative).collect();
+            let bound_rows: Vec<&workloop_core::domain::VerificationResult> = judgeable
+                .iter()
+                .copied()
+                .filter(|r| authoritative(r))
+                .collect();
             if bound_rows.len() > keep {
                 return Err(refusal(DispatchRefusal::BodyOversize {
                     detail: format!(
@@ -1762,9 +1775,9 @@ pub fn build_request_body(
                     ),
                 }));
             }
-            let other_rows: Vec<&workloop_core::domain::VerificationResult> = durable
-                .verification
+            let other_rows: Vec<&workloop_core::domain::VerificationResult> = judgeable
                 .iter()
+                .copied()
                 .filter(|r| !authoritative(r))
                 .collect();
             let slack = keep - bound_rows.len();

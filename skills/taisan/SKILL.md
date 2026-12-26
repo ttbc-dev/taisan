@@ -169,6 +169,14 @@ taisan cancel --work <WORK_ID> --expected-version <N> --idempotency-key <KEY>
 taisan acknowledge --work <WORK_ID> --expected-version <N> --attention <ATTENTION_ID> --idempotency-key <KEY>
 ```
 
+```
+taisan acknowledge --work <WORK_ID> --expected-version <N> --reason <CLASS> --idempotency-key <KEY>
+```
+
+```
+taisan acknowledge --all --idempotency-key <KEY>
+```
+
 Use the observed version and target identities from the Queries above.
 `retry` creates a new Execution after confirmed failure; `resume`
 continues a paused one; `extend-budget` adds `--seconds` to the Work's
@@ -184,8 +192,20 @@ Execution mint its Fix instead of instantly re-pausing on the
 unchanged bound; `cancel` is an intervention, not writer-safety
 proof: a queued or paused Execution is cancelled immediately, while a
 live one settles through the uncertain-stop path until writer safety is
-established — cancellation is never stop proof. `acknowledge` applies
-only to the currently derivable Attention version and releases nothing.
+established — cancellation is never stop proof. `acknowledge` releases
+nothing: `--attention` retires the displayed currently derivable
+Attention version, while `--reason <CLASS>` and `--all` issue the
+bounded bulk `acknowledge_many` command (at most 256 currently
+derivable, unacknowledged versions under the scope — open plus
+superseded-but-unretired — re-issue to drain a remainder); the
+work-less form sweeps unbound `att:arm:` drops and the
+`dispatch_starved` stall. Attention items have a lifecycle —
+`open`, `resolved`, `acknowledged`, and `superseded` when durable
+state proves the decision is no longer owed (a decided Work's
+pre-terminal arm drops, a newer arm for the same change, a landed
+binding, or a dead bound subject); the run loop's attention pass is
+the bounded reconciler that retires superseded versions durably and
+the `anomalies` census lists attention as a covered class.
 `cancel` optionally takes `--execution <EXECUTION_ID>`.
 `resume` optionally takes `--note "<text>"`: a bounded operator
 instruction (at most 2048 UTF-8 bytes) recorded on the Execution and

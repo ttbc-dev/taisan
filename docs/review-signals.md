@@ -65,10 +65,14 @@ The run identity each artifact carries:
 - `resolution:<kind>:<cmd>`: the resolved Execution id for the
   resolutions that name one (`resume`/`retry`), else the Work id
   (`cancel`, `extend_budget`, `extend_fix_budget`, `acknowledge`,
-  `judge_findings`, `release_judgment`); `detail` carries the evidence
-  ref — the round and judgment id for
-  `judge_findings`/`release_judgment`, the command id plus the named
-  record (execution / attention / work) for the halt resolutions.
+  `acknowledge_many`, `judge_findings`, `release_judgment`); `detail`
+  carries the evidence ref — the round and judgment id for
+  `judge_findings`/`release_judgment`, the acknowledged Attention
+  scope and class for `acknowledge_many`, and the command id plus the
+  named record (execution / attention / work) for the other halt
+  resolutions. A Work-scoped `acknowledge_many` mints
+  `resolution:acknowledge_many:<command_id>`; the work-less scope has
+  no Work to bind an obligation to and mints none.
 
 The run-identity lookups bind through the arm ledger, which keeps one
 row per `(repository, change_request)` — a re-arm under a newer head
