@@ -37,7 +37,7 @@
   `source target ref is not resolvable`, `source mirror HEAD ...`) plus
   at most a bounded redacted git error excerpt; raw stderr and the
   remote URL never enter the error
-  (`crates/workloop-exec/src/workspace.rs:1465-1814`). The
+  (`crates/workloop-exec/src/workspace.rs:1465-1816`). The
   failing-refresh regression asserts the refusal stays under 700 bytes
   with a redacted excerpt and never echoes a secret-shaped origin URL
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:2321-2376`).
@@ -66,7 +66,7 @@
   is frozen into the durable `WorkerRequestV2` body, prepared
   workspace reuse binds the body's base, and `build_staging` verifies
   `refs/heads/taisan-base` equals the pinned base
-  (`crates/workloop-exec/src/workspace.rs:2688-2703`). Only the
+  (`crates/workloop-exec/src/workspace.rs:2690-2705`). Only the
   Work's first Coding request resolves the target; later Coding
   requests for the same Work (retry, resume, empty-produce re-drive)
   reuse the recorded base, so a later target move changes only the
@@ -82,7 +82,7 @@
   `source_align_head` advances that branch ref so `HEAD` stays
   symbolic and the checked-out-branch hint survives for later
   resolutions; otherwise it moves `HEAD` with `update-ref --no-deref`
-  (`crates/workloop-exec/src/workspace.rs:1651-1752`). The readback
+  (`crates/workloop-exec/src/workspace.rs:1651-1754`). The readback
   refuses any mismatch. Neither path rewrites an existing Work's
   recorded body or workspace, and the mirror's worktree/index is not
   rewritten; the mirror is trusted installation state, not
@@ -99,7 +99,7 @@
   (`crates/workloop-exec/src/workspace.rs:92-119`,
   `crates/workloop-exec/src/workspace.rs:342-359`,
   `crates/workloop-exec/src/workspace.rs:1485-1508`,
-  `crates/workloop-exec/src/workspace.rs:1651-1752`). The resolution
+  `crates/workloop-exec/src/workspace.rs:1651-1754`). The resolution
   path runs at most 13 local git checks; each bounded exchange can
   additionally spend two sequential 2 s `DRAIN_GRACE` teardown waits
   after its deadline, so the holder worst case is (30 + 2×2) +
@@ -107,8 +107,8 @@
   the constant-bound test and the real-path invocation-count test
   (thread-local counter over the longest branch path, bounded by the
   declared under-lock checks plus the one pre-lock probe) pin that
-  relation (`crates/workloop-exec/src/workspace.rs:3965-3973`,
-  `crates/workloop-exec/src/workspace.rs:3994-4068`). The lock spans
+  relation (`crates/workloop-exec/src/workspace.rs:4031-4039`,
+  `crates/workloop-exec/src/workspace.rs:4060-4134`). The lock spans
   processes, not just threads: the in-process mutex plus an exclusive
   `flock` on `taisan-source-refresh.lock` in the mirror's git dir share
   the same 160 s deadline, opened `O_NOFOLLOW` and refusing a symlink
@@ -120,11 +120,11 @@
   `source_refresh_lock_path_resolves_a_gitfile_checkout` covers locking
   the shared common git dir so all worktree views of one mirror share
   one lock (`crates/workloop-exec/src/workspace.rs:1326-1376`,
-  `crates/workloop-exec/src/workspace.rs:3755-3798`). The
+  `crates/workloop-exec/src/workspace.rs:3821-3864`). The
   cross-process regression spawns a separate process holding the flock
   and proves the second acquire times out within its bounded deadline
   and succeeds after release
-  (`crates/workloop-exec/src/workspace.rs:3693-3752`). Mirror HEAD is
+  (`crates/workloop-exec/src/workspace.rs:3695-3754`). Mirror HEAD is
   observed under the lock before the fetch/resolution window and
   `update-ref` compare-and-swaps against that pre-resolution value, so
   an external advancement during the window or outside the lock refuses
@@ -133,10 +133,10 @@
   HEAD (other statuses/errors refuse), and an unborn detached HEAD that
   has no comparable old object refuses alignment rather than issuing an
   unguarded `update-ref`
-  (`crates/workloop-exec/src/workspace.rs:1651-1752`,
-  `crates/workloop-exec/src/workspace.rs:3645-3668`,
-  `crates/workloop-exec/src/workspace.rs:3801-3842`,
-  `crates/workloop-exec/src/workspace.rs:3845-3962`). Concurrent
+  (`crates/workloop-exec/src/workspace.rs:1651-1754`,
+  `crates/workloop-exec/src/workspace.rs:3647-3670`,
+  `crates/workloop-exec/src/workspace.rs:3867-3908`,
+  `crates/workloop-exec/src/workspace.rs:3911-4028`). Concurrent
   resolutions on one mirror and a moving target pin complete target
   commits and converge on the later target
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:3015-3052`).
@@ -177,7 +177,7 @@
     5 s local checks) by
     `source_refresh_lock_wait_exceeds_resolution_holder_bound`
     (`crates/workloop-exec/src/workspace.rs:92-119`,
-    `crates/workloop-exec/src/workspace.rs:3965-3973`); the latest
+    `crates/workloop-exec/src/workspace.rs:4031-4039`); the latest
     bound now includes `bounded::exchange`'s two sequential 2 s
     teardown waits per invocation, so the wait is 160 s above the
     151 s worst case (13 checks).
@@ -189,7 +189,7 @@
     is attached to the resolved target branch (keeping `HEAD`
     symbolic) and detaches only otherwise; the attached-mirror
     regression resolves twice across target movement
-    (`crates/workloop-exec/src/workspace.rs:1651-1752`,
+    (`crates/workloop-exec/src/workspace.rs:1651-1754`,
     `crates/workloop-exec/tests/request_v2_dispatch.rs:3060-3123`).
 - **Pi invariant review round on the shadow-fix working tree — three
   candidate findings, all real coverage gaps and resolved:**
@@ -199,7 +199,7 @@
     the test asserts actual calls stay within the declared under-lock
     bound plus the one pre-lock probe
     (`crates/workloop-exec/src/workspace.rs:1478-1559`,
-    `crates/workloop-exec/src/workspace.rs:3994-4068`).
+    `crates/workloop-exec/src/workspace.rs:4060-4134`).
   - *Detached candidate-resolution branches untested*: added the
     detached no-origin/HEAD regression covering main preference and
     ambiguous fail-closed
@@ -283,7 +283,7 @@
     update with no old object, and `source_align_head` refuses that
     unborn detached case instead of emitting an unguarded update
     (`crates/workloop-exec/src/workspace.rs:1651-1680`,
-    `crates/workloop-exec/src/workspace.rs:1714-1752`; regression
+    `crates/workloop-exec/src/workspace.rs:1714-1754`; regression
     `source_align_head_refuses_an_unguarded_unborn_symbolic_head`).
 - **Shadow review on `f6080ff4` — two candidate findings, both real
   and resolved:**
@@ -305,7 +305,7 @@
     fetch/resolution window (`source_observed_head`) and passes that
     pre-resolution value to the `update-ref` compare-and-swap; a stale
     expected old refuses instead of regressing HEAD
-    (`crates/workloop-exec/src/workspace.rs:1682-1752`; regression
+    (`crates/workloop-exec/src/workspace.rs:1682-1754`; regression
     `source_align_head_refuses_a_stale_observed_head_compare_and_swap`).
 - **Shadow review on `22a8df9f` — two candidate findings, both real
   and resolved:**
@@ -319,7 +319,7 @@
     wait, and `source_align_head` passes the observed old value to
     `update-ref` so any outside advancement refuses
     (`crates/workloop-exec/src/workspace.rs:1316-1463`,
-    `crates/workloop-exec/src/workspace.rs:1651-1752`; regressions
+    `crates/workloop-exec/src/workspace.rs:1651-1754`; regressions
     `cross_process_refresh_lock_contention_fails_closed_within_the_wait`
     and `source_align_head_update_args_carry_the_expected_old_value`).
   - *Stale security-review code locators*: refreshed every file:line
@@ -340,7 +340,7 @@
     unconfigured remote as `Absent`, and the unit regression configures
     an `insteadOf` alias and asserts the expanded URL is returned before
     empty/fetch-only/malformed configurations yield `Failed`
-    (`crates/workloop-exec/src/workspace.rs:1825-1900`;
+    (`crates/workloop-exec/src/workspace.rs:1827-1902`;
     `source_origin_probe_failure_refuses_and_absent_origin_is_distinct`).
 - **Shadow review on `8f8b60ff` — two candidate findings, both real and
   resolved:**
@@ -358,7 +358,7 @@
     does the first v2 base resolve fresh — it never resolves fresh over
     an existing non-empty workspace
     (`crates/workloop-exec/src/request_v2.rs:793-881`,
-    `crates/workloop-exec/src/workspace.rs:3069-3099`; regressions
+    `crates/workloop-exec/src/workspace.rs:3071-3101`; regressions
     `a_bodyless_legacy_coding_row_reuses_the_live_workspace_receipt_base`
     and
     `a_bodyless_legacy_coding_row_without_recorded_base_fails_closed`).
@@ -371,7 +371,7 @@
     `bounded::DRAIN_GRACE`
     directly; normative docs and installation notes were updated
     (`crates/workloop-exec/src/workspace.rs:92-119`,
-    `crates/workloop-exec/src/workspace.rs:3965-3973`).
+    `crates/workloop-exec/src/workspace.rs:4031-4039`).
 - **Pi invariant review round 7 — no critical findings; four consider
   and three minor items, all addressed:**
   - *Git-valid branch grammar gaps* (`INV-006`): removed the leading `-`
@@ -388,7 +388,7 @@
     (`INV-003`): `resolve_coding_base` maps a symlink/IO lock failure to
     a bounded `source refresh lock is unavailable` MissingBase refusal
     and distinguishes `InvalidRequest` from probe failure on `check_ref`
-    (`crates/workloop-exec/src/workspace.rs:1764-1814`; regression
+    (`crates/workloop-exec/src/workspace.rs:1766-1816`; regression
     `resolve_coding_base_maps_a_symlinked_refresh_lock_to_unavailable`).
   - *Worktree lock sharing* (`INV-007`): lock path now uses the git
     common dir via `commondir`, so linked worktrees sharing refs share
@@ -427,12 +427,12 @@
   - `source_origin` now calls `source_local_run` so its probe is counted,
     and `resolve_coding_base_local_check_count_within_declared_bound`
     asserts the exact `SOURCE_RESOLVE_LOCAL_CHECKS + 1` total rather than
-    an upper bound (`crates/workloop-exec/src/workspace.rs:4062-4066`).
+    an upper bound (`crates/workloop-exec/src/workspace.rs:4128-4132`).
   - `live_workspace_has_content` now maps only `NotFound` to "no
     content" and propagates every other metadata error;
     `prior_coding_base` maps receipt and content probe I/O failures to
     the bounded `request.base_unavailable` refusal instead of resolving
-    fresh (`crates/workloop-exec/src/workspace.rs:3086-3099`,
+    fresh (`crates/workloop-exec/src/workspace.rs:3088-3101`,
     `crates/workloop-exec/src/request_v2.rs:842-879`; regressions
     `live_workspace_content_probe_propagates_non_notfound_errors` and
     `a_bodyless_legacy_coding_row_without_recorded_base_fails_closed`).
@@ -458,7 +458,7 @@
     checks `remote.origin.*` keys so only a truly unconfigured remote is
     `Absent`; `resolve_coding_base` therefore never skips the required
     fetch and resolves stale local refs
-    (`crates/workloop-exec/src/workspace.rs:1825-1900`; regressions
+    (`crates/workloop-exec/src/workspace.rs:1827-1902`; regressions
     `source_origin_probe_failure_refuses_and_absent_origin_is_distinct`
     and
     `a_configured_unusable_origin_refuses_instead_of_resolving_the_stale_local_ref`).
@@ -475,9 +475,9 @@
     URL (with a relative origin symlink so the fetch succeeds) and
     asserts the exact pre-lock + 13 count, while the bound test keeps
     reading `bounded::DRAIN_GRACE` (`crates/workloop-exec/src/workspace.rs:102-120`,
-    `crates/workloop-exec/src/workspace.rs:1825-1900`,
-    `crates/workloop-exec/src/workspace.rs:3964-3974`,
-    `crates/workloop-exec/src/workspace.rs:4038-4066`).
+    `crates/workloop-exec/src/workspace.rs:1827-1902`,
+    `crates/workloop-exec/src/workspace.rs:4030-4040`,
+    `crates/workloop-exec/src/workspace.rs:4104-4132`).
 - **Shadow review on `0a6185e5` — two docs findings, both real and
   resolved:**
   - `docs/remote-executor-quickstart.md` now states the 160 s
@@ -488,6 +488,20 @@
     (`crates/workloop-exec/src/request_v2.rs:1925-1932`,
     `crates/workloop-exec/src/request_v2.rs:1938-1951`,
     `crates/workloop-exec/src/request_v2.rs:1332-1359`).
+- **Shadow review on `8f1aaefc` — one bug finding, real and resolved:**
+  - *Same-SHA foreign branch skipped HEAD alignment* (`INV-007`):
+    `source_align_head` skipped all alignment when the observed HEAD
+    commit already equalled the resolved target SHA, so a mirror
+    checked out on another branch at that commit kept a stale branch
+    hint for later no-hint resolutions. The early skip is removed:
+    alignment always checks whether HEAD is attached to the target
+    branch and either updates that branch or moves HEAD with
+    `--no-deref` (compare-and-swap against the observed old), which
+    detaches a foreign branch at the same commit. The regression
+    `source_align_head_moves_a_foreign_branch_at_the_target_commit`
+    asserts HEAD becomes non-symbolic and resolves the base
+    (`crates/workloop-exec/src/workspace.rs:1714-1754`,
+    `crates/workloop-exec/src/workspace.rs:3757-3818`).
 - **Accepted residual risks.** Cross-process contention between
   coordinator processes on one mirror is serialized by the
   `taisan-source-refresh.lock` `flock` under the same 160 s per-waiter

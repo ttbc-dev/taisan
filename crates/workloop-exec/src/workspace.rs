@@ -1720,26 +1720,28 @@ fn source_align_head(
     let fail = |detail: &str| PreparationError::MissingBase {
         detail: detail.to_string(),
     };
-    if observed_head != Some(sha) {
-        let attached_target = source_symbolic_branch(dir, "HEAD", "refs/heads/")
-            .map_err(|_| fail("source mirror HEAD branch is unreadable"))?
-            .is_some_and(|branch| branch == target_branch);
-        let reference = format!("refs/heads/{target_branch}");
-        // Compare-and-swap against the HEAD observed before the fetch /
-        // resolution window began: if an external writer advanced
-        // HEAD/branch during that window (outside the refresh lock), git
-        // refuses this update with the stale expected old value and the
-        // resolver fails closed instead of regressing HEAD to the older
-        // resolved commit. An unborn detached HEAD has no comparable old
-        // object, so the unguarded update is refused instead.
-        let args = source_align_head_update_args(attached_target, &reference, sha, observed_head)
-            .ok_or_else(|| fail("source mirror HEAD could not be advanced"))?;
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (_, code) = source_local_run(dir, &arg_refs)
-            .map_err(|_| fail("source mirror HEAD could not be advanced"))?;
-        if code != Some(0) {
-            return Err(fail("source mirror HEAD could not be advanced"));
-        }
+    // Align even when the observed HEAD commit already equals `sha`:
+    // an attached foreign branch at the same commit must be detached
+    // with `--no-deref` so it cannot survive as a stale checked-out
+    // branch hint for a later no-hint resolution.
+    let attached_target = source_symbolic_branch(dir, "HEAD", "refs/heads/")
+        .map_err(|_| fail("source mirror HEAD branch is unreadable"))?
+        .is_some_and(|branch| branch == target_branch);
+    let reference = format!("refs/heads/{target_branch}");
+    // Compare-and-swap against the HEAD observed before the fetch /
+    // resolution window began: if an external writer advanced
+    // HEAD/branch during that window (outside the refresh lock), git
+    // refuses this update with the stale expected old value and the
+    // resolver fails closed instead of regressing HEAD to the older
+    // resolved commit. An unborn detached HEAD has no comparable old
+    // object, so the unguarded update is refused instead.
+    let args = source_align_head_update_args(attached_target, &reference, sha, observed_head)
+        .ok_or_else(|| fail("source mirror HEAD could not be advanced"))?;
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (_, code) = source_local_run(dir, &arg_refs)
+        .map_err(|_| fail("source mirror HEAD could not be advanced"))?;
+    if code != Some(0) {
+        return Err(fail("source mirror HEAD could not be advanced"));
     }
     let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "HEAD"])
         .map_err(|_| fail("source mirror HEAD is unreadable"))?;
@@ -3748,6 +3750,70 @@ mod tests {
             "the lock is acquirable once the holding process releases it"
         );
         drop(reacquired);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_align_head_moves_a_foreign_branch_at_the_target_commit() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-align-foreign-branch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let origin = root.join("origin");
+        let mirror = root.join("mirror");
+        std::fs::create_dir_all(&origin).unwrap();
+        test_git(&origin, &["init", "-b", "main"]);
+        test_git(&origin, &["config", "user.email", "t@t"]);
+        test_git(&origin, &["config", "user.name", "t"]);
+        std::fs::write(origin.join("seed.txt"), "base").unwrap();
+        test_git(&origin, &["add", "."]);
+        test_git(&origin, &["commit", "-m", "base"]);
+        let base = {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&origin)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        test_git(
+            &root,
+            &[
+                "clone",
+                "--no-hardlinks",
+                origin.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        // A foreign local branch at the same commit as the resolved target.
+        test_git(&mirror, &["checkout", "-b", "other"]);
+        let resolved = resolve_coding_base(&mirror, None).expect("resolution succeeds");
+        assert_eq!(resolved, base);
+        let symbolic = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&mirror)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(
+            !symbolic.status.success(),
+            "HEAD must detach from a foreign branch at the target commit"
+        );
+        let head = {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&mirror)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(head, base, "HEAD resolves the target commit");
         let _ = std::fs::remove_dir_all(&root);
     }
 
