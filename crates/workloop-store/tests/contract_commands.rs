@@ -10709,6 +10709,88 @@ fn an_older_unbound_conclusive_result_does_not_remint() {
     );
 }
 
+/// A bound-marker row is non-authority even when its outcome field reads
+/// a terminal verdict: filtering it out of the staged request must not
+/// make the unjudged-evidence scan treat it as fresh conclusive evidence
+/// and mint rechecks forever.
+#[test]
+fn a_bound_marker_terminal_row_never_counts_as_unjudged_conclusive_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("uc5"), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(&store, &w, &e1, "uc5");
+    let artifact = "uc5-coding/artifact.json";
+    let judged = record_verification_result(
+        &store,
+        &e1,
+        artifact,
+        "verification_argv[0]",
+        VerificationOutcome::Inconclusive,
+    );
+    bind_check_request_body_on(
+        &store,
+        &w,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc5-check",
+        artifact,
+        "artifact-digest",
+        &[judged],
+    );
+    record_check_report(
+        &store,
+        &e1,
+        &format!("{}:inv:1", e1.0),
+        "uc5-check",
+        ReportClassification::Unproven,
+    );
+    record_unassessed_observation(
+        &store,
+        &w,
+        bound_to_check(inconclusive_assessment("produced-commit"), "uc5-check"),
+    );
+    // A newer terminal-looking row that is actually a deadline marker.
+    store
+        .transact(|tx| {
+            let recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: "verify-marker".into(),
+                    artifact_id: artifact.into(),
+                    requirement: "verification_argv[1]".into(),
+                    argv: vec!["verify".into()],
+                    produced: "produced-commit".into(),
+                    environment_digest: deadline_bound_marker(),
+                    result: VerificationOutcome::Pass,
+                    output: String::new(),
+                    recorded_seq,
+                },
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    let report = sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Failed,
+        "a marker row is not newer conclusive evidence: {report:?}"
+    );
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invariant_unproven"),
+        "{report:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending
+            .iter()
+            .all(|r| r.role != InvocationRole::InvariantCheck),
+        "no check re-minted: {pending:?}"
+    );
+}
+
 /// #575: a complete assessment that still carries `inconclusive`
 /// items is settled evidence — the check judged every required
 /// invariant and honestly reported the ones it cannot prove, a

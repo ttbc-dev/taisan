@@ -197,23 +197,28 @@ pub enum ObservationFact {
         log: Option<WorkerReportEvidence>,
         /// The approved-set invariant ids this report's
         /// `invariant_items` claimed `violates` (#772): the durable,
-        /// enumerable identity of a judged violation — the scope an
+        /// enumerable identity of the claim — the scope an
         /// `invariant_override` decision discharges, item by item.
-        /// Claims only, parsed under the closed member grammar and
-        /// never resolving authority by themselves. Facts recorded
+        /// Claims only, parsed under the closed member grammar; a
+        /// violation substantiates only when its cited evidence refs
+        /// resolve (#871), so an unresolved claim also enumerates
+        /// under `inconclusive_ids` and invalid `conforms` refs
+        /// invalidate the report with both sets empty. Facts recorded
         /// before the member existed carry `[]` — an unenumerable
         /// violation is fail-closed: it can never be discharged.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         violated_ids: Vec<String>,
         /// The approved-set invariant ids this report settles as
         /// unproven evidence (#772, #793): every `inconclusive` claim,
-        /// plus every `violates` claim citing no `refs` — an
+        /// plus every `violates` claim citing no `refs` or whose
+        /// cited evidence refs do not resolve (#871) — an
         /// unsubstantiated violation is adjudicated inconclusive, so
         /// it enumerates under both sets and the substantiated
-        /// violation set is `violated_ids − inconclusive_ids`. A
-        /// discharged violation must consult them before releasing
-        /// the pending publish — an inconclusive item is settled
-        /// unproven evidence, never a pass.
+        /// violation set is `violated_ids − inconclusive_ids`. An
+        /// invalid `conforms` reference invalidates the whole report
+        /// instead. A discharged violation must consult them before
+        /// releasing the pending publish — an inconclusive item is
+        /// settled unproven evidence, never a pass.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inconclusive_ids: Vec<String>,
     },

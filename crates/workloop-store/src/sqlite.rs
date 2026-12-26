@@ -510,10 +510,46 @@ pub enum StoreProbe {
     Unreadable,
 }
 
+/// The managed bodies root beside a store file: the absolute parent of
+/// the database path, resolving a bare relative filename (`workloop.db`)
+/// against the current directory rather than skipping root recording.
+fn managed_body_root_for(db_path: &std::path::Path) -> std::path::PathBuf {
+    let absolute = std::path::absolute(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    absolute
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
 impl SqliteStore {
     pub fn open(path: &std::path::Path, capacity: u32) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(internal)?;
-        Self::init(conn, capacity, BUSY_TIMEOUT)
+        let store = Self::init(conn, capacity, BUSY_TIMEOUT)?;
+        Self::record_managed_root(&store, path)?;
+        Ok(store)
+    }
+
+    /// Record the default managed bodies root beside an on-disk store
+    /// file only when none was recorded yet — a store whose explicit
+    /// BodyStore root differs from the database parent (remote/transfer
+    /// rigs) keeps its recorded root across reopen, while a legacy store
+    /// with no root metadata gains the parent default (#871).
+    fn record_managed_root(store: &Self, db_path: &std::path::Path) -> Result<(), StoreError> {
+        store.record_default_body_root(&managed_body_root_for(db_path).to_string_lossy())
+    }
+
+    fn record_default_body_root(&self, root: &str) -> Result<(), StoreError> {
+        let guard = self.conn.lock().map_err(|_| StoreError::Internal {
+            detail: "store lock poisoned".into(),
+        })?;
+        guard
+            .execute(
+                "INSERT OR IGNORE INTO store_meta (key, value) VALUES ('body_root', ?1)",
+                params![root],
+            )
+            .map_err(map_err)?;
+        Ok(())
     }
 
     /// Open with an explicit writer-lock wait budget. Mutating operator
@@ -533,7 +569,9 @@ impl SqliteStore {
         busy_timeout: Duration,
     ) -> Result<Self, StoreError> {
         let conn = Connection::open(path).map_err(internal)?;
-        Self::init(conn, capacity, busy_timeout)
+        let store = Self::init(conn, capacity, busy_timeout)?;
+        Self::record_managed_root(&store, path)?;
+        Ok(store)
     }
 
     /// In-memory store for contract tests.
@@ -4145,6 +4183,97 @@ impl ReadView for Tx<'_> {
             )
             .map_err(map_err)?;
         Ok(StoreId::trusted(s))
+    }
+
+    fn retained_body_entry(
+        &self,
+        body_id: &str,
+    ) -> Result<Option<workloop_core::store::BodyCatalogEntry>, StoreError> {
+        self.query_opt(
+            "SELECT body_id, category, path, bytes, state, pinned \
+             FROM body_catalog WHERE body_id=?1",
+            params![body_id],
+            |r| {
+                Ok(workloop_core::store::BodyCatalogEntry {
+                    body_id: r.get(0)?,
+                    category: r.get(1)?,
+                    path: r.get(2)?,
+                    bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                    state: r.get(4)?,
+                    pinned: r.get::<_, i64>(5)? != 0,
+                })
+            },
+        )
+    }
+
+    fn retained_body_entry_at(
+        &self,
+        category: &str,
+        path: &str,
+    ) -> Result<Option<workloop_core::store::BodyCatalogEntry>, StoreError> {
+        self.query_opt(
+            "SELECT body_id, category, path, bytes, state, pinned \
+             FROM body_catalog WHERE category=?1 AND path=?2",
+            params![category, path],
+            |r| {
+                Ok(workloop_core::store::BodyCatalogEntry {
+                    body_id: r.get(0)?,
+                    category: r.get(1)?,
+                    path: r.get(2)?,
+                    bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                    state: r.get(4)?,
+                    pinned: r.get::<_, i64>(5)? != 0,
+                })
+            },
+        )
+    }
+
+    fn read_retained_body(
+        &self,
+        category: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(entry) = self.retained_body_entry_at(category, path)? else {
+            return Ok(None);
+        };
+        if entry.state != "present" {
+            return Ok(None);
+        }
+        let root: Option<String> = self.query_opt(
+            "SELECT value FROM store_meta WHERE key='body_root'",
+            [],
+            |r| r.get(0),
+        )?;
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let raw = std::path::Path::new(&entry.path);
+        if raw.as_os_str().is_empty()
+            || raw.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let root = std::path::PathBuf::from(root);
+        let file = root.join(raw);
+        if file == root {
+            return Ok(None);
+        }
+        let Ok(bytes) = std::fs::read(&file) else {
+            return Ok(None);
+        };
+        if bytes.len() as u64 != entry.bytes
+            || workloop_core::store::retained_body_content_id(&bytes) != entry.body_id
+        {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
     }
 
     fn stored_decision(
@@ -8666,6 +8795,107 @@ mod tests {
             SCHEMA.contains(&format!("user_version = {FORMAT_VERSION}")),
             "schema.sql pragma comment drifted from FORMAT_VERSION"
         );
+    }
+
+    #[test]
+    fn reopening_a_store_preserves_its_recorded_managed_body_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "workloop-store-root-preserve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        {
+            let store = SqliteStore::open(&db, 1).unwrap();
+            workloop_core::store::BodyCatalog::record_body_root(&store, "/custom/state-root")
+                .unwrap();
+        }
+        let reopened = SqliteStore::open(&db, 1).unwrap();
+        let root: String = reopened
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM store_meta WHERE key='body_root'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            root, "/custom/state-root",
+            "reopening must not overwrite an explicit managed bodies root"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_a_legacy_store_records_the_parent_default_body_root() {
+        let dir =
+            std::env::temp_dir().join(format!("workloop-store-root-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        let body = b"legacy-retained-body".to_vec();
+        let body_id = workloop_core::store::retained_body_content_id(&body);
+        let path = format!("bodies/{body_id}");
+        {
+            let store = SqliteStore::open(&db, 1).unwrap();
+            // Simulate a store populated before body_root metadata existed.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM store_meta WHERE key='body_root'", [])
+                .unwrap();
+            std::fs::create_dir_all(dir.join("bodies")).unwrap();
+            std::fs::write(dir.join(&path), &body).unwrap();
+            workloop_core::store::BodyCatalog::register_body(
+                &store,
+                &workloop_core::store::NewCatalogBody {
+                    body_id: body_id.clone(),
+                    category: "cas".into(),
+                    path: path.clone(),
+                    bytes: body.len() as u64,
+                    registered_unix_seconds: 1,
+                    eligible_after_unix_seconds: None,
+                    pinned: false,
+                },
+            )
+            .unwrap();
+        }
+        let reopened = SqliteStore::open(&db, 1).unwrap();
+        let root: String = reopened
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM store_meta WHERE key='body_root'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            root,
+            managed_body_root_for(&db).to_string_lossy(),
+            "a legacy store without body_root metadata gains the database parent default"
+        );
+        let resolved = reopened
+            .transact(|tx| tx.read_retained_body("cas", &path))
+            .unwrap();
+        assert_eq!(
+            resolved.as_deref(),
+            Some(body.as_slice()),
+            "pre-existing retained bodies resolve after upgrade"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_relative_db_basename_resolves_to_the_absolute_current_directory() {
+        let root = managed_body_root_for(std::path::Path::new("workloop.db"));
+        assert!(root.is_absolute(), "{root:?}");
+        assert_eq!(root, std::env::current_dir().unwrap());
     }
 
     #[test]
