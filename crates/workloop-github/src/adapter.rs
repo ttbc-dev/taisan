@@ -2169,6 +2169,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             merge_checks: 0,
             check_epoch: new_id("merge-check"),
         };
+        // A read cut by the transport's deadline proves the shared
+        // read window is spent: the remaining issue reads defer for
+        // the next pass instead of spending empty sub-second calls
+        // that would also be cut (#881).
+        let mut read_deadline_exhausted = false;
         for task in ordered {
             match task.body {
                 PollTaskBody::Issue {
@@ -2177,9 +2182,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     source,
                 } => {
                     let key = source.issue.to_string();
-                    if let Some(d) = deadline
-                        && clock() >= d
-                    {
+                    if read_deadline_exhausted || deadline.is_some_and(|d| clock() >= d) {
                         report.deadline_cut = true;
                         report.deferred.push(key);
                         continue;
@@ -2195,7 +2198,24 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     let remote = if !served {
                         None
                     } else {
-                        self.client.read_issue(&source.issue).ok()
+                        match self.client.read_issue(&source.issue) {
+                            Ok(remote) => Some(remote),
+                            Err(error) if error.is_deadline_cut() => {
+                                // The read was cut by the read deadline,
+                                // not answered by the host. Defer the
+                                // source to the next pass rather than
+                                // recording an unavailability the host
+                                // never reported (#881). The deferral
+                                // lands before the service envelope, so
+                                // the source keeps its cursor and leads
+                                // the retry.
+                                report.deadline_cut = true;
+                                read_deadline_exhausted = true;
+                                report.deferred.push(key);
+                                continue;
+                            }
+                            Err(_) => None,
+                        }
                     };
                     let (revision, digest, state) = match &remote {
                         Some(remote) => (

@@ -39,6 +39,26 @@ pub enum ApiError {
     Unknown { reason: String },
 }
 
+impl ApiError {
+    /// Whether the call was cut by the transport's read deadline
+    /// rather than answered by the host: the deadline had elapsed
+    /// before the call could start, the bounded wait timed out, or
+    /// the output streams did not close inside the call deadline
+    /// (#881). Such a failure is not a host answer about the source —
+    /// a read caller defers it to the next pass instead of recording
+    /// the source unavailable.
+    pub fn is_deadline_cut(&self) -> bool {
+        match self {
+            ApiError::Refused { .. } => false,
+            ApiError::Unknown { reason } => {
+                reason.ends_with(": read deadline elapsed")
+                    || reason.ends_with(" timed out")
+                    || reason.ends_with("inside the call deadline")
+            }
+        }
+    }
+}
+
 /// The credential's repository permission bits — the read behind a
 /// capability report's `authorization` axis. A transport that cannot
 /// answer reports the read as failed; the adapter records

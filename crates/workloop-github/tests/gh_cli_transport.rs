@@ -998,13 +998,23 @@ exit 0
     api.set_read_deadline(Some(
         std::time::Instant::now() + std::time::Duration::from_secs(3),
     ));
+    let second = api.read_issue(&issue).unwrap_err();
     assert!(
-        matches!(api.read_issue(&issue), Err(ApiError::Unknown { .. })),
-        "the second call dies at the shared deadline, not a fresh budget"
+        matches!(second, ApiError::Unknown { .. }),
+        "the second call dies at the shared deadline, not a fresh budget: {second:?}"
     );
     assert!(
-        matches!(api.read_issue(&issue), Err(ApiError::Unknown { .. })),
-        "a later call never gets a fresh per-call budget"
+        second.is_deadline_cut(),
+        "the bounded wait timeout is a deadline cut: {second:?}"
+    );
+    let third = api.read_issue(&issue).unwrap_err();
+    assert!(
+        matches!(third, ApiError::Unknown { .. }),
+        "a later call never gets a fresh per-call budget: {third:?}"
+    );
+    assert!(
+        third.is_deadline_cut(),
+        "the elapsed deadline refusal is a deadline cut: {third:?}"
     );
     assert_eq!(
         calls(&dir).lines().count(),
@@ -1035,9 +1045,14 @@ esac
     api.set_read_deadline(Some(
         std::time::Instant::now() - std::time::Duration::from_secs(1),
     ));
+    let err = api.read_issue(&issue).unwrap_err();
     assert!(
-        matches!(api.read_issue(&issue), Err(ApiError::Unknown { .. })),
-        "an elapsed absolute deadline refuses rather than respawning"
+        matches!(err, ApiError::Unknown { .. }),
+        "an elapsed absolute deadline refuses rather than respawning: {err:?}"
+    );
+    assert!(
+        err.is_deadline_cut(),
+        "the elapsed read deadline is a deadline cut: {err:?}"
     );
     assert_eq!(
         calls(&dir).lines().count(),

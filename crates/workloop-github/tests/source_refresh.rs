@@ -1710,6 +1710,123 @@ fn github_adapter_retains_before_ingesting_and_charges_retention_to_the_deadline
     );
 }
 
+/// #881: a read cut by the read deadline — the transport's elapsed
+/// deadline or a bounded wait timeout — is deferred to the next pass
+/// and records no `IssueState::Unavailable` observation. The spent
+/// deadline also defers the remaining issue sources in the pass.
+#[test]
+fn github_adapter_defers_reads_cut_by_the_read_deadline() {
+    for (index, reason) in [
+        "gh api repos/local-repo/issues/9 --method GET: read deadline elapsed",
+        "gh api repos/local-repo/issues/9 --method GET timed out",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = SqliteStore::in_memory(4).unwrap();
+        let (w, _e) = submit_with_sources(
+            &store,
+            &format!("k-prod-deadline-{index}"),
+            vec![source(9, "rev-1", "d-1"), source(10, "rev-a", "d-a")],
+        );
+        let mut remote = InMemoryGitHub::new();
+        remote.set_viewer("pub-agent");
+        remote.set_host_instance("test-host");
+        remote.set_issue(&issue(9), "rev-1", "d-1", IssueState::Open);
+        remote.set_issue(&issue(10), "rev-a", "d-a", IssueState::Open);
+        remote.lose_response_with("read_issue", reason);
+        let mut adapter = GitHubAdapter::new(remote);
+        let report = adapter
+            .refresh_sources(&store, &config(), &mut || NOW, Some(NOW + 90), None)
+            .unwrap();
+        assert_eq!(
+            report.deferred,
+            vec![issue(9).to_string(), issue(10).to_string()],
+            "{reason}: {report:?}"
+        );
+        assert!(report.deadline_cut, "{reason}: {report:?}");
+        assert_eq!(report.ingested, 0, "{reason}: {report:?}");
+        assert!(
+            issue_observations(&store, &w).is_empty(),
+            "{reason}: a deadline-cut read records no unavailable observation: {:?}",
+            issue_observations(&store, &w)
+        );
+        assert_eq!(gate_of(&store, &w), SourceGate::NeedsCheck, "{reason}");
+
+        // The next pass retries the deferred sources and records the
+        // authoritative read instead of an unavailable phantom.
+        let next = adapter
+            .refresh_sources(&store, &config(), &mut || NOW + 1, Some(NOW + 91), None)
+            .unwrap();
+        assert_eq!(next.ingested, 2, "{reason}: {next:?}");
+        assert!(next.deferred.is_empty(), "{reason}: {next:?}");
+        assert_eq!(gate_of(&store, &w), SourceGate::Matches, "{reason}");
+        assert!(
+            issue_observations(&store, &w)
+                .iter()
+                .all(|(_, _, state)| *state != IssueState::Unavailable),
+            "{reason}"
+        );
+    }
+}
+
+/// #881: a source the host genuinely cannot serve — an unserved host
+/// instance or a read the host refuses — still records `unavailable`
+/// as before.
+#[test]
+fn github_adapter_keeps_genuinely_unavailable_reads_recorded_as_unavailable() {
+    // An unserved host instance can never be read through this
+    // transport and holds the source gate as unavailable.
+    let foreign = SourceSnapshot {
+        issue: IssueRef {
+            repository: RepositoryRef::new(
+                HostInstanceId::trusted("other-host"),
+                RepositoryId::trusted("local-repo"),
+            ),
+            issue: IssueId::trusted("issue-9"),
+            display_number: Some(9),
+        },
+        source_revision: "rev-1".into(),
+        content_digest: "d-1".into(),
+    };
+    let store = SqliteStore::in_memory(4).unwrap();
+    let (w, _e) = submit_with_sources(&store, "k-prod-unserved", vec![foreign]);
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
+    let mut adapter = GitHubAdapter::new(remote);
+    let report = adapter
+        .refresh_sources(&store, &config(), &mut || NOW, Some(NOW + 90), None)
+        .unwrap();
+    assert_eq!(report.ingested, 1, "{report:?}");
+    assert!(report.deferred.is_empty(), "{report:?}");
+    assert!(!report.deadline_cut, "{report:?}");
+    assert_eq!(
+        issue_observations(&store, &w).last(),
+        Some(&("".to_string(), "".to_string(), IssueState::Unavailable))
+    );
+    assert_eq!(gate_of(&store, &w), SourceGate::Unavailable);
+
+    // The served host refuses the read (no such issue).
+    let store = SqliteStore::in_memory(4).unwrap();
+    let (w, _e) = submit_with_sources(&store, "k-prod-missing", vec![source(9, "rev-1", "d-1")]);
+    let mut remote = InMemoryGitHub::new();
+    remote.set_viewer("pub-agent");
+    remote.set_host_instance("test-host");
+    let mut adapter = GitHubAdapter::new(remote);
+    let report = adapter
+        .refresh_sources(&store, &config(), &mut || NOW, Some(NOW + 90), None)
+        .unwrap();
+    assert_eq!(report.ingested, 1, "{report:?}");
+    assert!(report.deferred.is_empty(), "{report:?}");
+    assert!(!report.deadline_cut, "{report:?}");
+    assert_eq!(
+        issue_observations(&store, &w).last(),
+        Some(&("".to_string(), "".to_string(), IssueState::Unavailable))
+    );
+    assert_eq!(gate_of(&store, &w), SourceGate::Unavailable);
+}
+
 /// #329 review: a retention fault on the production adapter aborts
 /// the refresh before that read's observation is ingested — the
 /// faulted read never becomes dispatchable material.
