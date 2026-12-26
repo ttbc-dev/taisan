@@ -261,7 +261,7 @@
         "target": "/repos/shimpeiws/coding-worker-smoke/pulls",
         "body": {
           "base": "main",
-          "body": "",
+          "body": "## Intent\n\nsmoke replay: end-to-end remote candidate\n\n## Verification\n\n- `git rev-parse --verify HEAD`\n\nwork: {work_id}",
           "head": "{work_branch}",
           "title": "smoke replay: end-to-end remote candidate"
         }

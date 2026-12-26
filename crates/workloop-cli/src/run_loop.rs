@@ -7526,6 +7526,7 @@ mod tests {
             } else {
                 Err(ApiError::Unknown {
                     reason: "outage".into(),
+                    deadline_cut: None,
                 })
             }
         }
@@ -7553,6 +7554,7 @@ mod tests {
                 .unwrap_or_else(|| {
                     Err(ApiError::Unknown {
                         reason: "branch read unsupported".into(),
+                        deadline_cut: None,
                     })
                 })
         }
@@ -7599,6 +7601,7 @@ mod tests {
                 .unwrap_or_else(|| {
                     Err(ApiError::Unknown {
                         reason: "outage".into(),
+                        deadline_cut: None,
                     })
                 })
         }
@@ -8004,6 +8007,7 @@ mod tests {
                 .unwrap_or_else(|| {
                     Err(ApiError::Unknown {
                         reason: "outage".into(),
+                        deadline_cut: None,
                     })
                 })
         }
@@ -8462,6 +8466,7 @@ mod tests {
             cfg_key("cr-review"),
             Err(ApiError::Unknown {
                 reason: "outage".into(),
+                deadline_cut: None,
             }),
         );
         fake.branches
@@ -8499,6 +8504,7 @@ mod tests {
             cfg_key("cr-review"),
             Err(ApiError::Unknown {
                 reason: "outage".into(),
+                deadline_cut: None,
             }),
         );
         let mut adapter = production_adapter(fake);
@@ -8861,6 +8867,7 @@ mod tests {
                 "open_pull",
                 ArmedFault::Lose(ApiError::Unknown {
                     reason: "response lost".into(),
+                    deadline_cut: None,
                 }),
             );
             let mut adapter = production_adapter(fake);
@@ -9612,6 +9619,7 @@ mod tests {
             cfg_key("cr-cycle"),
             Err(ApiError::Unknown {
                 reason: "outage".into(),
+                deadline_cut: None,
             }),
         );
         run_production(&store, &settings, &mut adapter, &mut || NOW);
@@ -9646,6 +9654,7 @@ mod tests {
             cfg_key("cr-cycle"),
             Err(ApiError::Unknown {
                 reason: "outage".into(),
+                deadline_cut: None,
             }),
         );
         run_production(&store, &settings, &mut adapter, &mut || NOW);
@@ -10240,6 +10249,7 @@ mod tests {
             cfg_key("cr-report"),
             Err(ApiError::Unknown {
                 reason: "outage".into(),
+                deadline_cut: None,
             }),
         );
         let outage = adapter
@@ -10634,6 +10644,7 @@ mod tests {
             "open_pull",
             ArmedFault::Lose(ApiError::Unknown {
                 reason: "response lost".into(),
+                deadline_cut: None,
             }),
         );
         let mut adapter = production_adapter(fake);

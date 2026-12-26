@@ -1671,6 +1671,7 @@ fn a_stale_head_with_an_unobservable_fresh_position_reports_the_reads_verdict() 
         1,
         ApiError::Unknown {
             reason: "response lost".into(),
+            deadline_cut: None,
         },
     );
     adapter.apply_outbox(&store, &config, NOW).unwrap();

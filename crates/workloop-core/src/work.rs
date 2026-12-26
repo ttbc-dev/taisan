@@ -12163,6 +12163,353 @@ fn invariant_lane_gate(
     )
 }
 
+/// Byte cap for the stage-2 `open_change_request` body (#702).
+const MAX_CHANGE_REQUEST_BODY_BYTES: usize = 4000;
+/// Per-section budgets keep the rendered body deterministic and bounded
+/// below `MAX_CHANGE_REQUEST_BODY_BYTES` even before the fixed headings
+/// and trailing work-id line.
+const MAX_BODY_INTENT_BYTES: usize = 1200;
+const MAX_BODY_SOURCES_BYTES: usize = 1000;
+const MAX_BODY_VERIFICATION_BYTES: usize = 1000;
+const MAX_BODY_CHECKS_BYTES: usize = 500;
+/// Per-item byte cap for list entries (before section assembly).
+const MAX_BODY_ITEM_BYTES: usize = 300;
+/// Per-field character cap for source refs (repository, issue id,
+/// revision, digest) and the work-id line.
+const MAX_SOURCE_FIELD_CHARS: usize = 128;
+/// Character cap for the derived change-request title (#702).
+const MAX_CHANGE_REQUEST_TITLE_CHARS: usize = 70;
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a character
+/// boundary, appending one `…` when anything was dropped. Returns
+/// `(bounded, truncated)`.
+fn truncate_body_bytes(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    let ellipsis = '…';
+    let ellipsis_len = ellipsis.len_utf8();
+    if max_bytes < ellipsis_len {
+        return (String::new(), true);
+    }
+    let mut end = max_bytes - ellipsis_len;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].trim_end().to_string();
+    out.push(ellipsis);
+    (out, true)
+}
+
+/// Bound a single-line field to `max_chars` characters, ending with
+/// `…` when truncated.
+fn truncate_field_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Flatten control characters so a field renders on one template line.
+fn flatten_line_breaks(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Render `text` as a CommonMark code span, choosing a backtick fence
+/// longer than any backtick run in the text and padding when the text
+/// starts or ends with a backtick.
+fn markdown_code_span(text: &str) -> String {
+    let mut longest_run = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest_run = longest_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(longest_run + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
+/// Strip trailing sentence punctuation and whitespace from a derived
+/// title (#702: no trailing punctuation). A punctuation-only input
+/// strips to empty rather than retaining the trailing punctuation.
+fn trim_title_punctuation(s: &str) -> &str {
+    s.trim_end_matches(|c: char| c.is_whitespace() || is_title_punctuation(c))
+}
+
+/// Bound an overlong title to `MAX_CHANGE_REQUEST_TITLE_CHARS`
+/// characters: cut at the last whitespace within the first 70 chars
+/// whose prefix survives punctuation trimming, else hard-cut at 70,
+/// and append `…`. Returns empty when the first 70 chars are only
+/// punctuation/whitespace.
+fn bound_overlong_title(s: &str) -> String {
+    let prefix: String = s.chars().take(MAX_CHANGE_REQUEST_TITLE_CHARS).collect();
+    if let Some(index) = prefix.rfind(char::is_whitespace) {
+        let word_cut = trim_title_punctuation(&prefix[..index]);
+        if !word_cut.is_empty() {
+            return format!("{word_cut}…");
+        }
+    }
+    let hard_cut = trim_title_punctuation(&prefix);
+    if !hard_cut.is_empty() {
+        return format!("{hard_cut}…");
+    }
+    String::new()
+}
+
+/// Derive the stage-2 change-request title from the work intent's
+/// first non-empty line (#702): collapse whitespace, trim trailing
+/// punctuation, and when longer than 70 chars cut at the last
+/// whitespace within the first 70 chars (hard cut at 70 when none
+/// exists) and append `…`.
+fn change_request_title(intent: &str) -> String {
+    // Control characters that are not whitespace (ESC, NUL, BEL, …) would
+    // survive `split_whitespace`; flatten and punctuation-trim each line
+    // before deciding whether it is non-empty, so a line that collapses to
+    // empty (control-only or punctuation-only) is skipped rather than
+    // selected and then blanked (#702 review FIND-001, shadow review).
+    let trimmed = intent
+        .lines()
+        .map(|line| {
+            let collapsed = flatten_line_breaks(line.trim())
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            trim_title_punctuation(&collapsed).to_string()
+        })
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.chars().count() <= MAX_CHANGE_REQUEST_TITLE_CHARS {
+        return trimmed;
+    }
+    let bounded = bound_overlong_title(&trimmed);
+    if !bounded.is_empty() {
+        return bounded;
+    }
+    // Pathological: the first 70 chars are only punctuation/whitespace.
+    // Skip that run and apply the same length bound to the remaining
+    // text, including the ellipsis when the remainder still exceeds 70.
+    let Some((start, _)) = trimmed
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace() && !is_title_punctuation(*c))
+    else {
+        return String::new();
+    };
+    let remainder = &trimmed[start..];
+    if remainder.chars().count() <= MAX_CHANGE_REQUEST_TITLE_CHARS {
+        return trim_title_punctuation(remainder).to_string();
+    }
+    bound_overlong_title(remainder)
+}
+
+/// Characters stripped from a derived title's end (#702: no trailing
+/// punctuation).
+fn is_title_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | ';' | ':' | '!' | '?' | '。' | '、' | '！' | '？' | '；' | '：'
+    )
+}
+
+/// Render one source snapshot line: repository, display number/issue
+/// id, recorded revision and content digest, each field bounded.
+fn render_source_line(source: &SourceSnapshot) -> String {
+    let repository = truncate_field_chars(
+        flatten_line_breaks(&source.issue.repository.to_string()).trim(),
+        MAX_SOURCE_FIELD_CHARS,
+    );
+    let issue_id = truncate_field_chars(
+        flatten_line_breaks(source.issue.issue.as_str()).trim(),
+        MAX_SOURCE_FIELD_CHARS,
+    );
+    let issue = match source.issue.display_number {
+        Some(number) => format!("#{number} ({issue_id})"),
+        None => issue_id,
+    };
+    let revision = truncate_field_chars(
+        flatten_line_breaks(&source.source_revision).trim(),
+        MAX_SOURCE_FIELD_CHARS,
+    );
+    let digest = truncate_field_chars(
+        flatten_line_breaks(&source.content_digest).trim(),
+        MAX_SOURCE_FIELD_CHARS,
+    );
+    let line = format!("- {repository} issue {issue} @ {revision} (digest {digest})");
+    truncate_body_bytes(&line, MAX_BODY_ITEM_BYTES).0
+}
+
+/// Render one verification command argv as a single Markdown code
+/// span line, bounded to `MAX_BODY_ITEM_BYTES` without ever cutting the
+/// closing backtick fence.
+fn render_verification_line(argv: &[String]) -> String {
+    let command = argv
+        .iter()
+        .map(|arg| flatten_line_breaks(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if command.trim().is_empty() {
+        return "- (empty command)".to_string();
+    }
+    // Try the largest raw-command budget that renders a closed code
+    // span within the per-item cap. Shrinking the content shrinks the
+    // fence length too, so even a pathological backtick run converges to
+    // a valid span instead of dropping the command or its closing fence.
+    let ellipsis_bytes = '…'.len_utf8();
+    for budget in (ellipsis_bytes..=MAX_BODY_ITEM_BYTES).rev() {
+        let (bounded, _) = truncate_body_bytes(&command, budget);
+        let line = format!("- {}", markdown_code_span(&bounded));
+        if line.len() <= MAX_BODY_ITEM_BYTES {
+            return line;
+        }
+    }
+    // Budget `ellipsis_bytes` yields `…`, whose span always fits, so
+    // this is unreachable; keep a valid non-empty span defensively.
+    let first: String = command.chars().next().map(String::from).unwrap_or_default();
+    format!("- {}", markdown_code_span(&first))
+}
+
+/// Render a list section within `max_bytes`, deterministically omitting
+/// trailing items with an explicit truncation note. Items are expected
+/// to be bounded to `MAX_BODY_ITEM_BYTES` already. A list whose items
+/// all fit is rendered whole with no omission note.
+fn render_bounded_list(items: &[String], max_bytes: usize, noun: &str) -> String {
+    let note_for = |omitted: usize| format!("- … ({omitted} more {noun} omitted; list truncated)");
+    let joined_len = |count: usize| -> usize {
+        items[..count].iter().map(String::len).sum::<usize>() + count.saturating_sub(1)
+    };
+    if joined_len(items.len()) <= max_bytes {
+        return items.join("\n");
+    }
+    // Largest prefix that fits together with the omission note for the
+    // remaining items. Because the note shrinks as fewer items remain
+    // omitted, the prefix length is found by shrinking from the full
+    // list; this never reports an omission when every item would fit.
+    let mut included = items.len();
+    while included > 0 {
+        let omitted = items.len() - included;
+        let note = note_for(omitted);
+        let prefix = joined_len(included);
+        let needed = prefix + usize::from(included > 0) + note.len();
+        if needed <= max_bytes {
+            break;
+        }
+        included -= 1;
+    }
+    let omitted = items.len() - included;
+    let mut out = items[..included].join("\n");
+    let note = note_for(omitted);
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    if out.len() + note.len() <= max_bytes {
+        out.push_str(&note);
+    } else {
+        let room = max_bytes.saturating_sub(out.len());
+        out.push_str(&truncate_body_bytes(&note, room).0);
+    }
+    out
+}
+
+/// Build the deterministic stage-2 change-request body from the
+/// approved spec payload (#702): intent, source refs, verification
+/// commands, required checks when non-empty, and a trailing work id
+/// line. Only these public spec fields are rendered; the whole body is
+/// bounded to `MAX_CHANGE_REQUEST_BODY_BYTES` with explicit truncation
+/// notes.
+fn change_request_body(work_id: &str, payload: &SpecPayload) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let (intent, intent_truncated) =
+        truncate_body_bytes(payload.intent.trim(), MAX_BODY_INTENT_BYTES);
+    let mut intent_section = format!("## Intent\n\n{intent}");
+    if intent_truncated {
+        intent_section.push_str("\n\n_(intent truncated)_");
+    }
+    sections.push(intent_section);
+    if !payload.sources.is_empty() {
+        let items: Vec<String> = payload.sources.iter().map(render_source_line).collect();
+        sections.push(format!(
+            "## Sources\n\n{}",
+            render_bounded_list(&items, MAX_BODY_SOURCES_BYTES, "source reference(s)")
+        ));
+    }
+    if !payload.verification_argv.is_empty() {
+        let items: Vec<String> = payload
+            .verification_argv
+            .iter()
+            .map(|argv| render_verification_line(argv))
+            .collect();
+        sections.push(format!(
+            "## Verification\n\n{}",
+            render_bounded_list(
+                &items,
+                MAX_BODY_VERIFICATION_BYTES,
+                "verification command(s)"
+            )
+        ));
+    }
+    if !payload.required_checks.is_empty() {
+        let items: Vec<String> = payload
+            .required_checks
+            .iter()
+            .map(|check| {
+                let line = format!("- {}", flatten_line_breaks(check).trim());
+                truncate_body_bytes(&line, MAX_BODY_ITEM_BYTES).0
+            })
+            .collect();
+        sections.push(format!(
+            "## Required checks\n\n{}",
+            render_bounded_list(&items, MAX_BODY_CHECKS_BYTES, "required check(s)")
+        ));
+    }
+    let work_id = truncate_field_chars(flatten_line_breaks(work_id).trim(), MAX_SOURCE_FIELD_CHARS);
+    let trailing = format!("\n\nwork: {work_id}");
+    let mut body = sections.join("\n\n");
+    if body.len() + trailing.len() > MAX_CHANGE_REQUEST_BODY_BYTES {
+        let content_budget = MAX_CHANGE_REQUEST_BODY_BYTES.saturating_sub(trailing.len());
+        body = truncate_body_bytes(&body, content_budget).0;
+    }
+    body.push_str(&trailing);
+    debug_assert!(
+        body.len() <= MAX_CHANGE_REQUEST_BODY_BYTES,
+        "change request body exceeds bound: {} bytes",
+        body.len()
+    );
+    body
+}
+
+/// Construct the stage-2 `open_change_request` action from the work id,
+/// branch pair, and approved spec payload. Deterministic for an
+/// identical spec so the action payload participates in `payload_digest`
+/// without changing dedup/reconciliation semantics.
+fn open_change_request_action(
+    work_id: &str,
+    source_branch: String,
+    target_branch: String,
+    payload: &SpecPayload,
+) -> HostAction {
+    HostAction::OpenChangeRequest {
+        source_branch,
+        target_branch,
+        title: change_request_title(&payload.intent),
+        body: change_request_body(work_id, payload),
+    }
+}
+
 /// Once the producing Invocation's evidence is complete — and, when
 /// the invariant lane is enabled, a completed invariant-check
 /// Invocation recorded after it — record the next stage effect intent:
@@ -12529,12 +12876,7 @@ fn maybe_publish(
         tx,
         &work,
         ActorRole::Publication,
-        HostAction::OpenChangeRequest {
-            source_branch: branch,
-            target_branch: "main".into(),
-            title: spec.payload.intent.chars().take(70).collect(),
-            body: String::new(),
-        },
+        open_change_request_action(&work.id.0, branch, "main".into(), &spec.payload),
         execution,
     )
     .map(|_| ())
@@ -16635,5 +16977,262 @@ mod lifecycle_tests {
                 i.action.name()
             );
         }
+    }
+
+    fn sample_payload(intent: &str) -> SpecPayload {
+        SpecPayload {
+            intent: intent.into(),
+            sources: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+            verification_writable_paths: None,
+            required_checks: vec![],
+            lanes: LanePolicy::default(),
+            invariant_set: None,
+        }
+    }
+
+    fn sample_source(number: u64, revision: &str, digest: &str) -> SourceSnapshot {
+        let repository = RepositoryRef::new(
+            HostInstanceId::trusted("github.com"),
+            crate::identity::RepositoryId::trusted("R_kgDO123"),
+        );
+        SourceSnapshot {
+            issue: IssueRef {
+                repository,
+                issue: crate::identity::IssueId::trusted(format!("I_kwDO{number}")),
+                display_number: Some(number),
+            },
+            source_revision: revision.into(),
+            content_digest: digest.into(),
+        }
+    }
+
+    #[test]
+    fn change_request_title_flattens_control_characters() {
+        let title = change_request_title("Fix \u{1b}[31m bug\u{7}\nsecond line");
+        assert!(!title.chars().any(char::is_control), "title: {title:?}");
+        assert_eq!(title, "Fix [31m bug");
+        // A first line of only control characters is skipped rather than
+        // selected and blanked.
+        assert_eq!(
+            change_request_title("\u{1b}\u{7}\nActual title"),
+            "Actual title"
+        );
+        assert_eq!(change_request_title("\u{1b}\u{7}"), "");
+        // No trailing punctuation survives even when the line is all
+        // punctuation, and a long punctuation-only prefix never collapses
+        // to a bare ellipsis.
+        assert_eq!(change_request_title("!!!"), "");
+        assert_eq!(change_request_title(&"!".repeat(90)), "");
+        // A punctuation-only line is skipped in favor of a later title.
+        assert_eq!(change_request_title("...\nReal title"), "Real title");
+        assert_eq!(change_request_title("!!!\nReal title"), "Real title");
+        // A >70-char line whose only early whitespace follows a
+        // punctuation-only token still yields a non-empty title.
+        assert_eq!(
+            change_request_title(&format!("!!! {}", "w".repeat(80))),
+            format!("!!! {}…", "w".repeat(66))
+        );
+        assert_eq!(
+            change_request_title(&format!("{}word", "!".repeat(70))),
+            "word"
+        );
+        // After skipping a pathological punctuation-only 70-char prefix,
+        // a remainder that still exceeds 70 chars uses the same
+        // word-boundary/hard-cut rule and appends `…`.
+        assert_eq!(
+            change_request_title(&format!("{}{}", "!".repeat(70), "a".repeat(80))),
+            format!("{}…", "a".repeat(70))
+        );
+        assert_eq!(
+            change_request_title(&format!(
+                "{}{} {}",
+                "!".repeat(70),
+                "a".repeat(50),
+                "b".repeat(40)
+            )),
+            format!("{}…", "a".repeat(50))
+        );
+    }
+
+    #[test]
+    fn change_request_body_bounds_items_without_breaking_code_spans() {
+        let long_command = "x".repeat(1000);
+        let line = render_verification_line(std::slice::from_ref(&long_command));
+        assert!(
+            line.len() <= MAX_BODY_ITEM_BYTES,
+            "line: {} bytes",
+            line.len()
+        );
+        assert!(line.starts_with("- `"), "line: {line}");
+        assert!(line.ends_with('`'), "closing fence intact: {line}");
+        assert_eq!(
+            render_verification_line(&["a".into(), "b".into()]),
+            "- `a b`"
+        );
+        assert_eq!(render_verification_line(&[]), "- (empty command)");
+        let mid_command = "m".repeat(200);
+        let mid = render_verification_line(std::slice::from_ref(&mid_command));
+        assert!(
+            mid.contains(&mid_command) && !mid.contains('…'),
+            "a fitting command is never truncated: {mid}"
+        );
+        assert!(mid.len() <= MAX_BODY_ITEM_BYTES);
+        let backticks = "`".repeat(400);
+        let fenced = render_verification_line(&[backticks]);
+        assert!(fenced.len() <= MAX_BODY_ITEM_BYTES);
+        assert_ne!(fenced, "- ``", "empty command must not yield a broken span");
+        let fence = fenced.trim_start_matches("- ");
+        let opening: String = fence.chars().take_while(|c| *c == '`').collect();
+        assert!(opening.len() >= 2, "fence opens: {fenced}");
+        assert!(
+            fence[opening.len()..].ends_with(&opening),
+            "fence closes: {fenced}"
+        );
+        let interior = &fence[opening.len()..fence.len() - opening.len()];
+        assert!(
+            !interior.trim().is_empty(),
+            "span keeps command content: {fenced}"
+        );
+        assert!(
+            interior.contains('…'),
+            "long command truncated explicitly: {fenced}"
+        );
+        // A list that fits exactly renders whole with no omission note.
+        let items: Vec<String> = (0..10)
+            .map(|i| format!("- {i}-{}", "y".repeat(45)))
+            .collect();
+        let rendered = render_bounded_list(&items, 500, "check(s)");
+        assert_eq!(rendered, items.join("\n"));
+        assert!(!rendered.contains("omitted"));
+        assert!(rendered.len() <= 500);
+    }
+
+    #[test]
+    fn change_request_body_renders_full_template() {
+        let mut payload = sample_payload("Implement #702 body template\nwith a second line");
+        payload.sources = vec![sample_source(702, "rev-abc123", "digest-def456")];
+        payload.verification_argv = vec![
+            vec!["cargo".into(), "test".into(), "--workspace".into()],
+            vec!["cargo".into(), "clippy".into(), "--all-targets".into()],
+        ];
+        payload.required_checks = vec!["ci".into(), "security".into()];
+        let body = change_request_body("w-126", &payload);
+        let expected = "## Intent\n\nImplement #702 body template\nwith a second line\n\n## Sources\n\n- github.com/R_kgDO123 issue #702 (I_kwDO702) @ rev-abc123 (digest digest-def456)\n\n## Verification\n\n- `cargo test --workspace`\n- `cargo clippy --all-targets`\n\n## Required checks\n\n- ci\n- security\n\nwork: w-126";
+        assert_eq!(body, expected);
+        assert_eq!(
+            change_request_title(&payload.intent),
+            "Implement #702 body template"
+        );
+    }
+
+    #[test]
+    fn change_request_body_bounds_long_intent_and_lists() {
+        let mut payload = sample_payload(&"long intent words ".repeat(400));
+        payload.sources = (0..40)
+            .map(|i| sample_source(i, &"r".repeat(300), &"d".repeat(300)))
+            .collect();
+        // A source line whose fields exceed the per-field cap is bounded
+        // to the per-item byte cap with an explicit `…`.
+        let long_source = render_source_line(&sample_source(1, &"r".repeat(200), &"d".repeat(200)));
+        assert!(long_source.contains('…'));
+        let bounded_source = render_bounded_list(
+            &[long_source],
+            MAX_BODY_SOURCES_BYTES,
+            "source reference(s)",
+        );
+        assert!(bounded_source.len() <= MAX_BODY_ITEM_BYTES);
+        assert!(bounded_source.ends_with('…'));
+        payload.verification_argv = (0..40)
+            .map(|i| vec!["echo".into(), format!("command-{i}-{}", "x".repeat(300))])
+            .collect();
+        payload.required_checks = (0..40)
+            .map(|i| format!("check-{i}-{}", "c".repeat(200)))
+            .collect();
+        let body = change_request_body("w-9", &payload);
+        assert!(
+            body.len() <= MAX_CHANGE_REQUEST_BODY_BYTES,
+            "body is {} bytes",
+            body.len()
+        );
+        assert!(body.contains("_(intent truncated)_"));
+        assert!(body.contains("list truncated"));
+        assert!(body.contains("more source reference(s) omitted; list truncated"));
+        assert!(body.ends_with("\n\nwork: w-9"));
+        assert_eq!(body, change_request_body("w-9", &payload), "deterministic");
+    }
+
+    #[test]
+    fn change_request_body_omits_empty_optional_lists() {
+        let payload = sample_payload("Do the thing");
+        let body = change_request_body("w-1", &payload);
+        assert_eq!(body, "## Intent\n\nDo the thing\n\nwork: w-1");
+        assert!(!body.contains("## Sources"));
+        assert!(!body.contains("## Verification"));
+        assert!(!body.contains("## Required checks"));
+    }
+
+    #[test]
+    fn change_request_title_boundary_cases() {
+        assert_eq!(change_request_title("Fix the bug"), "Fix the bug");
+        assert_eq!(change_request_title("  Fix   the\nsecond line"), "Fix the");
+        assert_eq!(change_request_title("Fix the bug."), "Fix the bug");
+        assert_eq!(change_request_title("Fix the bug, "), "Fix the bug");
+        assert_eq!(
+            change_request_title("\n\nActual title\nmore"),
+            "Actual title"
+        );
+        let exactly = "a".repeat(70);
+        assert_eq!(change_request_title(&exactly), exactly);
+        let hard = "z".repeat(80);
+        assert_eq!(change_request_title(&hard), format!("{}…", "z".repeat(70)));
+        let long_words = vec!["word"; 20].join(" ");
+        assert_eq!(
+            change_request_title(&long_words),
+            format!("{}…", vec!["word"; 14].join(" "))
+        );
+        let mid_word = format!("{} {}", "x".repeat(50), "y".repeat(40));
+        assert_eq!(
+            change_request_title(&mid_word),
+            format!("{}…", "x".repeat(50))
+        );
+    }
+
+    #[test]
+    fn change_request_payload_is_deterministic_for_identical_spec() {
+        let mut payload = sample_payload("Deterministic title\nbody line");
+        payload.sources = vec![sample_source(7, "rev", "digest")];
+        payload.verification_argv = vec![vec!["cargo".into(), "test".into()]];
+        payload.required_checks = vec!["ci".into()];
+        let action = |p: &SpecPayload| {
+            open_change_request_action("w-7", "work/w-7".into(), "main".into(), p)
+        };
+        let first = serde_json::to_value(action(&payload)).unwrap();
+        let second = serde_json::to_value(action(&payload.clone())).unwrap();
+        assert_eq!(first, second);
+        let digest = |value: &serde_json::Value| sha256_hex("intent-v1", &canonical_json(value));
+        assert_eq!(digest(&first), digest(&second));
+    }
+
+    #[test]
+    fn change_request_body_sanitizes_lines_and_code_spans() {
+        let mut payload = sample_payload("Title\nwith newline");
+        let mut source = sample_source(3, "rev\nline", "digest\tvalue");
+        source.issue.display_number = None;
+        payload.sources = vec![source];
+        payload.verification_argv =
+            vec![vec!["sh".into(), "-c".into(), "echo `x`\necho `y`".into()]];
+        payload.required_checks = vec!["check\ninjected".into()];
+        let body = change_request_body("w-3", &payload);
+        assert!(
+            body.contains("- github.com/R_kgDO123 issue I_kwDO3 @ rev line (digest digest value)")
+        );
+        assert!(body.contains("- `` sh -c echo `x` echo `y` ``"));
+        assert!(body.contains("- check injected"));
+        assert!(!body.lines().any(|line| line == "injected"));
+        payload.constraints = vec!["SECRET-DO-NOT-ECHO".into()];
+        let body2 = change_request_body("w-3", &payload);
+        assert!(!body2.contains("SECRET-DO-NOT-ECHO"));
     }
 }

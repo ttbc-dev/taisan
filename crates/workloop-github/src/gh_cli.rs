@@ -52,9 +52,10 @@ use workloop_core::identity::{
 use workloop_core::observation::{CheckConclusion, IssueState};
 
 use crate::api::{
-    ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteCheckRun,
-    RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview, RemoteReviewFinding,
-    RemoteReviewThread, RemoteThreadComment, RemoteThreadOwner, RepositoryPermissions,
+    ApiError, DeadlineCut, GitHubApi, PermissionEvidence, PullState, ReadyAttribution,
+    RemoteCheckRun, RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview,
+    RemoteReviewFinding, RemoteReviewThread, RemoteThreadComment, RemoteThreadOwner,
+    RepositoryPermissions,
 };
 use crate::credential::{AccessLevel, CredentialError, InstallationAssertion, ResolvedCredential};
 
@@ -415,9 +416,10 @@ impl GhCliApi {
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(ApiError::Unknown {
-                        reason: format!("{label}: read deadline elapsed"),
-                    });
+                    return Err(ApiError::deadline_cut(
+                        format!("{label}: read deadline elapsed"),
+                        DeadlineCut::SharedReadDeadline,
+                    ));
                 }
                 Ok(remaining.min(self.timeout))
             }
@@ -460,6 +462,14 @@ impl GhCliApi {
         label: &str,
         cap: u64,
     ) -> Result<GhOutput, ApiError> {
+        // Which deadline anchor owns this call: the shared read
+        // deadline when it is the tighter bound (or exactly the call
+        // deadline), else the per-call timeout ceiling. A cut on the
+        // per-call ceiling leaves the shared window open (#881).
+        let cut = match self.read_deadline {
+            Some(read_deadline) if read_deadline <= deadline => DeadlineCut::SharedReadDeadline,
+            _ => DeadlineCut::PerCallTimeout,
+        };
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
         let stdout_eof = Arc::new(AtomicBool::new(false));
@@ -495,9 +505,7 @@ impl GhCliApi {
                     let _ = std::thread::Builder::new().spawn(move || {
                         let _ = child.wait();
                     });
-                    return Err(ApiError::Unknown {
-                        reason: format!("{label} timed out"),
-                    });
+                    return Err(ApiError::deadline_cut(format!("{label} timed out"), cut));
                 }
                 Ok(Some(status)) => break status,
                 Ok(None) => {
@@ -512,6 +520,7 @@ impl GhCliApi {
                     });
                     return Err(ApiError::Unknown {
                         reason: format!("{label} wait failed: {e}"),
+                        deadline_cut: None,
                     });
                 }
             }
@@ -521,14 +530,19 @@ impl GhCliApi {
             eof.load(Ordering::SeqCst) && !overflow.load(Ordering::SeqCst)
         };
         if !complete(&stdout_eof, &stdout_overflow) || !complete(&stderr_eof, &stderr_overflow) {
-            let reason = if stdout_overflow.load(Ordering::SeqCst)
-                || stderr_overflow.load(Ordering::SeqCst)
-            {
-                format!("{label}: output exceeded the capture cap inside the call deadline")
-            } else {
-                format!("{label}: output streams did not close inside the call deadline")
-            };
-            return Err(ApiError::Unknown { reason });
+            // Output capture overflow is a retained-prefix failure, not
+            // a deadline cut: the host may have answered in time while
+            // the response simply exceeded the capture cap. Only a
+            // stream still open at the deadline is a deadline cut.
+            if stdout_overflow.load(Ordering::SeqCst) || stderr_overflow.load(Ordering::SeqCst) {
+                return Err(ApiError::unknown(format!(
+                    "{label}: output exceeded the capture cap inside the call deadline"
+                )));
+            }
+            return Err(ApiError::deadline_cut(
+                format!("{label}: output streams did not close inside the call deadline"),
+                cut,
+            ));
         }
         let stdout = buffer_string(&stdout_buf);
         let stderr = buffer_string(&stderr_buf);
@@ -568,6 +582,7 @@ impl GhCliApi {
         if output.success {
             return serde_json::from_str(&output.stdout).map_err(|e| ApiError::Unknown {
                 reason: format!("gh api {endpoint}: unparseable response: {e}"),
+                deadline_cut: None,
             });
         }
         Err(self.classify_err(endpoint, &output))
@@ -591,6 +606,7 @@ impl GhCliApi {
         if output.success {
             let value = serde_json::from_str(&output.stdout).map_err(|e| ApiError::Unknown {
                 reason: format!("gh api {endpoint}: unparseable response: {e}"),
+                deadline_cut: None,
             })?;
             return Ok(Ok(value));
         }
@@ -602,6 +618,7 @@ impl GhCliApi {
         match output.http_status {
             Some(status) if transient_http_status(status, &detail) => Err(ApiError::Unknown {
                 reason: format!("gh api {endpoint}: HTTP {status}: {detail}"),
+                deadline_cut: None,
             }),
             Some(status) => Ok(Err(status)),
             None => Err(self.classify_err(endpoint, &output)),
@@ -641,6 +658,7 @@ impl GhCliApi {
         let value: serde_json::Value =
             serde_json::from_str(&output.stdout).map_err(|e| ApiError::Unknown {
                 reason: format!("gh api {endpoint}: unparseable response: {e}"),
+                deadline_cut: None,
             })?;
         let mut items = Vec::new();
         match value {
@@ -666,15 +684,18 @@ impl GhCliApi {
         match output.http_status {
             Some(status) if transient_http_status(status, &detail) => ApiError::Unknown {
                 reason: format!("gh api {endpoint}: HTTP {status}: {detail}"),
+                deadline_cut: None,
             },
             Some(status) if (400..500).contains(&status) => ApiError::Refused {
                 reason: format!("gh api {endpoint}: {detail}"),
             },
             Some(status) => ApiError::Unknown {
                 reason: format!("gh api {endpoint}: HTTP {status}: {detail}"),
+                deadline_cut: None,
             },
             None => ApiError::Unknown {
                 reason: format!("gh api {endpoint}: {detail}"),
+                deadline_cut: None,
             },
         }
     }
@@ -842,6 +863,7 @@ impl GhCliApi {
         let value: serde_json::Value =
             serde_json::from_str(&output.stdout).map_err(|e| ApiError::Unknown {
                 reason: format!("gh api graphql: unparseable response: {e}"),
+                deadline_cut: None,
             })?;
         value
             .pointer("/data/viewer/login")
@@ -849,6 +871,7 @@ impl GhCliApi {
             .map(|login| login.to_string())
             .ok_or_else(|| ApiError::Unknown {
                 reason: "gh api graphql: viewer response missing login".into(),
+                deadline_cut: None,
             })
     }
 
@@ -990,6 +1013,7 @@ impl GhCliApi {
         let value: serde_json::Value =
             serde_json::from_str(&output.stdout).map_err(|e| ApiError::Unknown {
                 reason: format!("gh api graphql {label}: unparseable response: {e}"),
+                deadline_cut: None,
             })?;
         // `gh` exits nonzero when the response carries `errors`; a
         // success-exit body still carrying them is unclassifiable —
@@ -1036,7 +1060,10 @@ impl GhCliApi {
             return if DEFINITE_GRAPHQL_TYPES.contains(&error_type.as_str()) {
                 ApiError::Refused { reason }
             } else {
-                ApiError::Unknown { reason }
+                ApiError::Unknown {
+                    reason,
+                    deadline_cut: None,
+                }
             };
         }
         self.classify_err(&format!("graphql {label}"), output)
@@ -1080,6 +1107,7 @@ impl GhCliApi {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| ApiError::Unknown {
                 reason: "pull node missing number".into(),
+                deadline_cut: None,
             })
     }
 
@@ -1129,6 +1157,7 @@ impl GhCliApi {
         if node_id.is_empty() {
             return Err(ApiError::Unknown {
                 reason: "pull response missing node_id".into(),
+                deadline_cut: None,
             });
         }
         let number = value
@@ -1136,6 +1165,7 @@ impl GhCliApi {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| ApiError::Unknown {
                 reason: "pull response missing number".into(),
+                deadline_cut: None,
             })?;
         let head = value.get("head").cloned().unwrap_or_default();
         let base = value.get("base").cloned().unwrap_or_default();
@@ -1333,6 +1363,7 @@ fn classify_push(output: &GhOutput) -> ApiError {
     {
         return ApiError::Unknown {
             reason: format!("git push: {detail}"),
+            deadline_cut: None,
         };
     }
     for marker in [
@@ -1357,6 +1388,7 @@ fn classify_push(output: &GhOutput) -> ApiError {
     }
     ApiError::Unknown {
         reason: format!("git push: {detail}"),
+        deadline_cut: None,
     }
 }
 
@@ -1509,6 +1541,7 @@ fn graphql_response_error(label: &str, body: &serde_json::Value) -> Option<ApiEr
         .unwrap_or_default();
     Some(ApiError::Unknown {
         reason: format!("gh api graphql {label}: untyped error: {message}"),
+        deadline_cut: None,
     })
 }
 
@@ -1530,6 +1563,7 @@ fn graphql_typed_error(label: &str, error_type: String, body: &serde_json::Value
     } else {
         ApiError::Unknown {
             reason: format!("gh api graphql {label}: {error_type}: {message}"),
+            deadline_cut: None,
         }
     }
 }
@@ -1553,6 +1587,7 @@ impl GitHubApi for GhCliApi {
                 .map(|login| login.to_string())
                 .ok_or_else(|| ApiError::Unknown {
                     reason: "gh api user: response missing login".into(),
+                    deadline_cut: None,
                 })?,
             Err(_) => self.graphql_viewer(None)?,
         };
@@ -1650,6 +1685,7 @@ impl GitHubApi for GhCliApi {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ApiError::Unknown {
                 reason: "repository response missing default_branch".into(),
+                deadline_cut: None,
             })?;
         self.read_branch(repository, default_branch)
     }
@@ -1712,6 +1748,7 @@ impl GitHubApi for GhCliApi {
                 // success, never proof the branch is absent.
                 None => Err(ApiError::Unknown {
                     reason: format!("gh api {endpoint}: response missing object.sha"),
+                    deadline_cut: None,
                 }),
             },
             Err(404) => Ok(None),
@@ -1722,6 +1759,7 @@ impl GitHubApi for GhCliApi {
             }),
             Err(status) => Err(ApiError::Unknown {
                 reason: format!("gh api {endpoint}: HTTP {status}"),
+                deadline_cut: None,
             }),
         }
     }
@@ -1886,6 +1924,7 @@ impl GitHubApi for GhCliApi {
                 .map(|v| v.to_string())
                 .ok_or_else(|| ApiError::Unknown {
                     reason: "comment response missing id".into(),
+                    deadline_cut: None,
                 })?;
         Ok(RemoteComment {
             comment_id,
@@ -1919,6 +1958,7 @@ impl GitHubApi for GhCliApi {
                     .map(|id| id.to_string())
                     .ok_or_else(|| ApiError::Unknown {
                         reason: "issue comment response missing numeric id".into(),
+                        deadline_cut: None,
                     })?;
                 Ok(RemoteIssueComment {
                     comment_id,
@@ -2291,6 +2331,7 @@ impl GitHubApi for GhCliApi {
             .map(|id| id.to_string())
             .ok_or_else(|| ApiError::Unknown {
                 reason: "review response missing id".into(),
+                deadline_cut: None,
             })?;
         Ok(RemoteReview {
             review_id,
@@ -2331,10 +2372,12 @@ impl GitHubApi for GhCliApi {
             .and_then(|data| data.as_object())
             .ok_or_else(|| ApiError::Unknown {
                 reason: format!("thread {thread_id} read response missing data object"),
+                deadline_cut: None,
             })?;
         let Some(node_value) = data.get("node") else {
             return Err(ApiError::Unknown {
                 reason: format!("thread {thread_id} read response missing node field"),
+                deadline_cut: None,
             });
         };
         if node_value.is_null() {
@@ -2344,6 +2387,7 @@ impl GitHubApi for GhCliApi {
         let Some(node) = node_value.as_object().map(|_| node_value) else {
             return Err(ApiError::Unknown {
                 reason: format!("thread {thread_id} read response carried a malformed node"),
+                deadline_cut: None,
             });
         };
         // A node typed as something other than a review thread is
@@ -2360,6 +2404,7 @@ impl GitHubApi for GhCliApi {
         let Some(resolved) = node.get("isResolved").and_then(|v| v.as_bool()) else {
             return Err(ApiError::Unknown {
                 reason: format!("thread {thread_id} read response missing isResolved"),
+                deadline_cut: None,
             });
         };
         // Bind the global node id to the repository this call names:
@@ -2523,6 +2568,7 @@ impl GitHubApi for GhCliApi {
             .filter(|comment| !comment.is_null())
             .ok_or_else(|| ApiError::Unknown {
                 reason: "reply response missing comment".into(),
+                deadline_cut: None,
             })?;
         let reply_id = comment
             .get("id")
@@ -2530,6 +2576,7 @@ impl GitHubApi for GhCliApi {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| ApiError::Unknown {
                 reason: "reply response missing comment id".into(),
+                deadline_cut: None,
             })?;
         Ok(RemoteThreadComment {
             reply_id: reply_id.to_string(),
@@ -2670,6 +2717,7 @@ impl GitHubApi for GhCliApi {
             Err(status) => {
                 return Err(ApiError::Unknown {
                     reason: format!("gh api {endpoint}: HTTP {status}"),
+                    deadline_cut: None,
                 });
             }
         };
@@ -2681,6 +2729,7 @@ impl GitHubApi for GhCliApi {
             // authorize the write.
             _ => Err(ApiError::Unknown {
                 reason: format!("gh api {endpoint}: response missing comparison status"),
+                deadline_cut: None,
             }),
         }
     }
@@ -2955,6 +3004,10 @@ mod tests {
             matches!(err, ApiError::Unknown { .. }),
             "a deadline already spent never presents an exit status: {err:?}"
         );
+        assert!(
+            err.is_deadline_cut(),
+            "a spent call deadline is a deadline cut: {err:?}"
+        );
     }
 
     /// INV-001: a returned output is only an answer when both drains
@@ -2975,12 +3028,23 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(400);
         let start = Instant::now();
         let result = GhCliApi::new().wait_bounded(child, deadline, "test");
-        let Err(ApiError::Unknown { reason }) = result else {
+        let Err(err) = result else {
             panic!("an open stream leaves the output unproven")
+        };
+        let ApiError::Unknown { reason, .. } = &err else {
+            panic!("an open stream leaves the output unproven: {err:?}");
         };
         assert!(
             reason.contains("streams did not close"),
             "the completeness gate rejects the unproven stream: {reason}"
+        );
+        assert!(
+            err.is_deadline_cut(),
+            "a stream still open at the call deadline is a deadline cut: {err:?}"
+        );
+        assert!(
+            !err.exhausts_read_deadline(),
+            "no shared read deadline was installed, so only the call was cut: {err:?}"
         );
         assert!(
             start.elapsed() < Duration::from_secs(2),
@@ -3032,12 +3096,19 @@ mod tests {
             "test",
             4,
         );
-        let Err(ApiError::Unknown { reason }) = result else {
+        let Err(err) = result else {
             panic!("a cap-truncated stream is a prefix, not the response")
+        };
+        let ApiError::Unknown { reason, .. } = &err else {
+            panic!("a cap-truncated stream is a prefix, not the response: {err:?}");
         };
         assert!(
             reason.contains("exceeded the capture cap"),
             "the completeness gate rejects the truncated stream: {reason}"
+        );
+        assert!(
+            !err.is_deadline_cut(),
+            "output-capture overflow is not a deadline cut: {err:?}"
         );
     }
 
@@ -3087,6 +3158,10 @@ mod tests {
         assert!(
             matches!(err, ApiError::Unknown { .. }),
             "the child is killed when the shared deadline lands: {err:?}"
+        );
+        assert!(
+            err.is_deadline_cut(),
+            "the shared deadline cut the wait: {err:?}"
         );
         assert!(
             elapsed >= Duration::from_millis(DEADLINE_MS - 100),
