@@ -20,7 +20,7 @@
 
 - **Only the operator-configured mirror and its own `origin` are
   touched.** The base source is `V2Dispatch::source_for`, matched to
-  the Work's repository binding (`crates/workloop-exec/src/request_v2.rs:1990-1997`).
+  the Work's repository binding (`crates/workloop-exec/src/request_v2.rs:2003-2010`).
   The fetch target is the literal `origin` remote with a fixed
   refspec (`crates/workloop-exec/src/workspace.rs:1617-1644`); no
   request-supplied URL, path, refspec, or `HEAD` reaches git argv.
@@ -46,7 +46,7 @@
   exit, timeout, missing status, or launch failure refuses
   `request.base_unavailable` before the request body is frozen
   (`crates/workloop-exec/src/workspace.rs:1617-1644`,
-  `crates/workloop-exec/src/request_v2.rs:2003-2016`). Every origin,
+  `crates/workloop-exec/src/request_v2.rs:2016-2029`). Every origin,
   branch, and ref probe distinguishes its documented absent answer
   from a git execution/probe failure, and a probe failure refuses with
   a fixed bounded diagnostic instead of reading as "no origin" or
@@ -357,7 +357,7 @@
     absent or empty workspace content (or an unavailable workspace root)
     does the first v2 base resolve fresh — it never resolves fresh over
     an existing non-empty workspace
-    (`crates/workloop-exec/src/request_v2.rs:793-881`,
+    (`crates/workloop-exec/src/request_v2.rs:794-882`,
     `crates/workloop-exec/src/workspace.rs:3071-3101`; regressions
     `a_bodyless_legacy_coding_row_reuses_the_live_workspace_receipt_base`
     and
@@ -433,7 +433,7 @@
     `prior_coding_base` maps receipt and content probe I/O failures to
     the bounded `request.base_unavailable` refusal instead of resolving
     fresh (`crates/workloop-exec/src/workspace.rs:3088-3101`,
-    `crates/workloop-exec/src/request_v2.rs:842-879`; regressions
+    `crates/workloop-exec/src/request_v2.rs:843-880`; regressions
     `live_workspace_content_probe_propagates_non_notfound_errors` and
     `a_bodyless_legacy_coding_row_without_recorded_base_fails_closed`).
 - **Shadow review on `94cafcca` — two candidate findings, both real
@@ -446,9 +446,9 @@
     placeholder with a fresh digest and final validation. Expired or
     invalid requests now return their deterministic `request.invalid`
     refusal without fetching or mutating the mirror
-    (`crates/workloop-exec/src/request_v2.rs:1246-1279`,
-    `crates/workloop-exec/src/request_v2.rs:1397-1424`,
-    `crates/workloop-exec/src/request_v2.rs:1984-2020`; regressions
+    (`crates/workloop-exec/src/request_v2.rs:1249-1282`,
+    `crates/workloop-exec/src/request_v2.rs:1400-1427`,
+    `crates/workloop-exec/src/request_v2.rs:1997-2033`; regressions
     `a_deadline_elapsed_coding_dispatch_refuses_before_refresh_or_head_mutation`
     and `an_invalid_coding_request_refuses_before_refresh_or_head_mutation`).
   - *Configured-but-unusable origin read as absent* (`INV-003`):
@@ -485,9 +485,9 @@
     docs (`docs/remote-executor-quickstart.md:486-487`).
   - The security-review record's `request_v2.rs` locators now point at
     the actual source lookup and fail-closed resolution blocks
-    (`crates/workloop-exec/src/request_v2.rs:1990-1997`,
-    `crates/workloop-exec/src/request_v2.rs:2003-2016`,
-    `crates/workloop-exec/src/request_v2.rs:1397-1424`).
+    (`crates/workloop-exec/src/request_v2.rs:2003-2010`,
+    `crates/workloop-exec/src/request_v2.rs:2016-2029`,
+    `crates/workloop-exec/src/request_v2.rs:1400-1427`).
 - **Shadow review on `8f1aaefc` — one bug finding, real and resolved:**
   - *Same-SHA foreign branch skipped HEAD alignment* (`INV-007`):
     `source_align_head` skipped all alignment when the observed HEAD
@@ -515,9 +515,9 @@
     therefore wins before source availability too; an expired legacy
     Coding request with an unreadable receipt now returns the
     deterministic deadline refusal
-    (`crates/workloop-exec/src/request_v2.rs:1180-1224`,
-    `crates/workloop-exec/src/request_v2.rs:1246-1306`,
-    `crates/workloop-exec/src/request_v2.rs:1984-2020`; regressions
+    (`crates/workloop-exec/src/request_v2.rs:1183-1227`,
+    `crates/workloop-exec/src/request_v2.rs:1249-1309`,
+    `crates/workloop-exec/src/request_v2.rs:1997-2033`; regressions
     extend
     `a_bodyless_legacy_coding_row_without_recorded_base_fails_closed`
     and
