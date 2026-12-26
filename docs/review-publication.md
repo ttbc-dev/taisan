@@ -116,9 +116,12 @@ evidence: <position>
 - At most 20 findings are listed, each rendered visible field
   truncated to 200 chars (an ellipsis is included in the bound), and
   the whole findings block capped at 4000 bytes. Each entry carries its
-  own hidden marker, so the byte cap can stop the list before 20.
-  Deterministic, explicit truncation: when findings are omitted or the
-  byte cap stops the list, the block ends with
+  own hidden marker, so the byte cap can stop the list before 20. The
+  marker fields are bounded on the emitted escaped JSON so expansion
+  under JSON/unicode escaping (`@`, quotes, backslashes, hyphens)
+  cannot consume the block cap; a non-empty findings list always lists
+  the first finding. Deterministic, explicit truncation: when findings
+  are omitted or the byte cap stops the list, the block ends with
   `… and N more finding(s) (see taisan store)` naming the omitted
   count.
 - Each finding entry is followed by a hidden
@@ -129,9 +132,19 @@ evidence: <position>
   under domain `wl-shadow-finding-v1`), and the shared obligation
   identity `head`, `head_sha`, `publication_id`, `run`, `work`, and
   `round` when present. The finding fields (`category`, `claim`,
-  `evidence`, `severity`) are bounded to 200 bytes, and `<`, `>`, `@`
-  are unicode-escaped (`\u003c`, `\u003e`, `\u0040`) so marker data can
-  neither forge markup nor mention-notify on any surface that reads it.
+  `evidence`, `severity`) are bounded to 200 bytes of the emitted
+  marker JSON after canonical JSON and unicode escaping, and `<`, `>`,
+  `@`, and `-` are unicode-escaped (`\u003c`, `\u003e`, `\u0040`,
+  `\u002d`). The shared identity string fields are bounded by the same
+  emitted-byte rule (under normal bounded identities their values are
+  carried in full), and if a first entry with adversarial visible or
+  identity values would still exceed 4000 bytes its marker fields are
+  deterministically shrunk further so at least one finding is listed.
+  Escaping every `-` leaves no literal `--` in the payload, which
+  CommonMark rejects inside an HTML comment and which could otherwise
+  expose the marker body as visible Markdown; the escapes also keep
+  marker data from forging markup or mention-notifying on any surface
+  that reads it.
 - A `pass` or `inconclusive` verdict (and a `findings` verdict handed no
   occurrences) carries the same heading, verdict metadata, and one
   comment-level `<!-- shadow-review {...} -->` marker carrying
@@ -176,11 +189,12 @@ advisory content for the hermes consumers and are never the delivery
 identity. Each obligation's idempotency marker is unique
 (`wl-review-verdict-<publication_id>`); the GitHub transport appends it
 as the trailing `<!-- wl-review-verdict-<publication_id> -->` envelope
-after the body, and the reconcile scan (`logical_comment_body` /
-`find_one_comment`) strips exactly that tail to compare the body and
-match the marker. A retried vehicle's comment can therefore only ever
-be adopted as this row's own delivery — never a duplicate post and
-never a foreign comment. The renderer never puts the
+after the body. The GitHub reconcile path finds the obligation's own
+comment with `find_comment`, which matches the trailing marker envelope
+with `body.contains`; `logical_comment_body` strips exactly that tail
+to compare the stored body. A retried vehicle's comment can therefore
+only ever be adopted as this row's own delivery — never a duplicate
+post and never a foreign comment. The renderer never puts the
 `<!-- wl-review-verdict-... -->` envelope inside the body, and finding
 field text cannot emit the `<!--`/`-->` delimiters that would forge it.
 

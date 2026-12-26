@@ -200,6 +200,8 @@ const SHADOW_REVIEW_HEADER: &str =
 const MAX_LISTED_FINDINGS: usize = 20;
 const MAX_FINDING_FIELD_CHARS: usize = 200;
 const MAX_FINDINGS_BLOCK_BYTES: usize = 4000;
+const MAX_MARKER_FIELD_BYTES: usize = 200;
+const FIRST_ENTRY_MARKER_FIELD_CAPS: [usize; 7] = [MAX_MARKER_FIELD_BYTES, 100, 50, 25, 12, 6, 3];
 
 /// Render one finding field as a single plain-text line: control and
 /// format characters (newlines, bidi/invisible controls included)
@@ -304,66 +306,90 @@ fn advisory_field(value: Option<&str>, placeholder: &str) -> String {
         .unwrap_or_else(|| placeholder.to_string())
 }
 
-/// Bound a marker field to 200 bytes so the per-finding marker stays
-/// compact even when a rendered field is 200 multibyte chars (up to
-/// 600 bytes). Keeping the marker fields byte-bounded guarantees at
-/// least one finding entry still fits under the 4000-byte block cap.
-fn truncate_marker_field(value: &str) -> String {
-    const MAX_MARKER_FIELD_BYTES: usize = 200;
-    if value.len() <= MAX_MARKER_FIELD_BYTES {
+/// Escape canonical JSON text so it stays inside the hidden HTML
+/// comment marker and remains inert on Markdown surfaces: `<`, `>`,
+/// `@`, and `-` are unicode-escaped. Escaping every `-` removes any
+/// literal `--` sequence, which CommonMark rejects inside an HTML
+/// comment and could otherwise make the supposedly hidden marker
+/// render visibly.
+fn escape_marker_json_text(json: &str) -> String {
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('@', "\\u0040")
+        .replace('-', "\\u002d")
+}
+
+/// Byte length of one marker field after canonical JSON string
+/// escaping and the marker's unicode escapes — the bytes actually
+/// emitted inside the marker line, not the pre-escape value length.
+/// Uses the same `canonical_json` serializer path as marker emission.
+fn marker_escaped_field_len(value: &str) -> usize {
+    let json = String::from_utf8(canonical_json(&serde_json::Value::String(
+        value.to_string(),
+    )))
+    .expect("canonical json is UTF-8");
+    let content = &json[1..json.len() - 1];
+    escape_marker_json_text(content).len()
+}
+
+/// Bound a marker field so its emitted escaped JSON stays within
+/// `max_bytes` even when a rendered field is 200 multibyte chars or
+/// expands under JSON/unicode escaping (`@`, quotes, backslashes,
+/// hyphens). Measuring the emitted encoding keeps the per-field bound
+/// and lets the first finding entry shrink its marker fields if needed
+/// to stay under the 4000-byte findings-block cap.
+fn truncate_marker_field_to(value: &str, max_bytes: usize) -> String {
+    if marker_escaped_field_len(value) <= max_bytes {
         return value.to_string();
     }
+    let ellipsis = marker_escaped_field_len("…");
+    if max_bytes <= ellipsis {
+        return "…".to_string();
+    }
+    let budget = max_bytes - ellipsis;
     let mut out = String::new();
+    let mut used = 0;
     for ch in value.chars() {
-        if out.len() + ch.len_utf8() + '…'.len_utf8() > MAX_MARKER_FIELD_BYTES {
+        let mut encoded = [0u8; 4];
+        let ch_len = marker_escaped_field_len(ch.encode_utf8(&mut encoded));
+        if used + ch_len > budget {
             break;
         }
         out.push(ch);
+        used += ch_len;
     }
     out.push('…');
     out
 }
 
 /// Serialize one shadow-review JSON marker deterministically. `<`, `>`,
-/// and `@` are unicode-escaped so a marker payload can never forge
-/// comment markup or a mention on any surface that renders it.
+/// `@`, and `-` are unicode-escaped so a marker payload can never forge
+/// comment markup, a mention, or a CommonMark-invalid `--` sequence on
+/// any surface that renders it.
 fn shadow_review_marker(payload: &serde_json::Value) -> String {
     let json = String::from_utf8(canonical_json(payload)).expect("canonical json is UTF-8");
-    let escaped = json
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('@', "\\u0040");
+    let escaped = escape_marker_json_text(&json);
     format!("<!-- shadow-review {escaped} -->")
 }
 
 /// The shared head/run/work/round fields every shadow-review marker
 /// carries so a consumer can bind it to the obligation that posted it.
+/// String fields use the same emitted-byte bound as finding fields so
+/// an overlong identity cannot evict every finding entry.
 fn marker_base_payload(
     publication: &ReviewPublication,
+    max_marker_bytes: usize,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut payload = serde_json::Map::new();
-    payload.insert(
-        "head".into(),
-        serde_json::Value::String(publication.head.to_string()),
-    );
-    payload.insert(
-        "head_sha".into(),
-        serde_json::Value::String(publication.head.object.clone()),
-    );
-    payload.insert(
-        "publication_id".into(),
-        serde_json::Value::String(publication.publication_id.clone()),
-    );
-    payload.insert(
-        "run".into(),
-        serde_json::Value::String(publication.run_id.clone()),
-    );
-    payload.insert(
-        "work".into(),
-        serde_json::Value::String(publication.work_id.0.clone()),
-    );
+    let field =
+        |value: &str| serde_json::Value::String(truncate_marker_field_to(value, max_marker_bytes));
+    payload.insert("head".into(), field(&publication.head.to_string()));
+    payload.insert("head_sha".into(), field(&publication.head.object));
+    payload.insert("publication_id".into(), field(&publication.publication_id));
+    payload.insert("run".into(), field(&publication.run_id));
+    payload.insert("work".into(), field(&publication.work_id.0));
     if let Some(round_id) = &publication.round_id {
-        payload.insert("round".into(), serde_json::Value::String(round_id.clone()));
+        payload.insert("round".into(), field(round_id));
     }
     payload
 }
@@ -373,7 +399,7 @@ fn marker_base_payload(
 /// occurrence list). It carries no `finding_key`, so shadow-verdict
 /// finding inventories skip it while still reading its status fields.
 fn verdict_marker(publication: &ReviewPublication) -> String {
-    let mut payload = marker_base_payload(publication);
+    let mut payload = marker_base_payload(publication, MAX_MARKER_FIELD_BYTES);
     let verdict = publication.verdict.rendered(publication.findings_count);
     payload.insert(
         "category".into(),
@@ -387,23 +413,27 @@ fn verdict_marker(publication: &ReviewPublication) -> String {
 /// One finding entry in the shadow-review body shape: a severity icon
 /// and bold severity/category + claim, an evidence line, and the
 /// per-finding `<!-- shadow-review {...} -->` marker.
-fn render_finding_entry(publication: &ReviewPublication, finding: &FindingOccurrence) -> String {
+fn render_finding_entry(
+    publication: &ReviewPublication,
+    finding: &FindingOccurrence,
+    max_marker_bytes: usize,
+) -> String {
     let severity = advisory_field(finding.severity.as_deref(), "unspecified");
     let position = advisory_field(finding.position.as_deref(), "(no position)");
     let summary = advisory_field(finding.summary.as_deref(), "(no summary)");
     let icon = severity_icon(&severity);
-    let mut payload = marker_base_payload(publication);
+    let mut payload = marker_base_payload(publication, max_marker_bytes);
     payload.insert(
         "category".into(),
-        serde_json::Value::String(truncate_marker_field(&severity)),
+        serde_json::Value::String(truncate_marker_field_to(&severity, max_marker_bytes)),
     );
     payload.insert(
         "claim".into(),
-        serde_json::Value::String(truncate_marker_field(&summary)),
+        serde_json::Value::String(truncate_marker_field_to(&summary, max_marker_bytes)),
     );
     payload.insert(
         "evidence".into(),
-        serde_json::Value::String(truncate_marker_field(&position)),
+        serde_json::Value::String(truncate_marker_field_to(&position, max_marker_bytes)),
     );
     payload.insert(
         "finding_key".into(),
@@ -414,7 +444,7 @@ fn render_finding_entry(publication: &ReviewPublication, finding: &FindingOccurr
     );
     payload.insert(
         "severity".into(),
-        serde_json::Value::String(truncate_marker_field(&severity)),
+        serde_json::Value::String(truncate_marker_field_to(&severity, max_marker_bytes)),
     );
     let marker = shadow_review_marker(&serde_json::Value::Object(payload));
     format!("\n\n{icon} **{severity}** — {summary}\n\nevidence: {position}\n\n{marker}")
@@ -439,7 +469,6 @@ fn findings_block(
     let mut block = String::new();
     let mut listed = 0usize;
     for finding in findings.iter().take(MAX_LISTED_FINDINGS) {
-        let entry = render_finding_entry(publication, finding);
         // Reserve the note for every finding still omitted if this
         // entry lands, so the cap holds for the final block including
         // the note line.
@@ -449,12 +478,34 @@ fn findings_block(
         } else {
             0
         };
+        let entry = if listed == 0 {
+            // A non-empty findings list must never collapse to only an
+            // omission note: shrink the first entry's marker fields
+            // deterministically until it fits, even if untrusted fields
+            // or overlong identity values expand under escaping.
+            FIRST_ENTRY_MARKER_FIELD_CAPS
+                .iter()
+                .find_map(|&cap| {
+                    let entry = render_finding_entry(publication, finding, cap);
+                    (block.len() + entry.len() + note_len <= MAX_FINDINGS_BLOCK_BYTES)
+                        .then_some(entry)
+                })
+                .unwrap_or_else(|| {
+                    let cap = *FIRST_ENTRY_MARKER_FIELD_CAPS
+                        .last()
+                        .expect("caps non-empty");
+                    render_finding_entry(publication, finding, cap)
+                })
+        } else {
+            render_finding_entry(publication, finding, MAX_MARKER_FIELD_BYTES)
+        };
         if block.len() + entry.len() + note_len > MAX_FINDINGS_BLOCK_BYTES {
             break;
         }
         block.push_str(&entry);
         listed += 1;
     }
+    debug_assert!(total == 0 || listed > 0, "first finding entry must fit");
     let omitted = total - listed;
     if omitted > 0 {
         let note = omission_note(omitted);
@@ -1203,6 +1254,29 @@ mod tests {
             .collect()
     }
 
+    /// Raw JSON-string content bytes for one field in an emitted marker line.
+    fn raw_marker_field<'a>(marker_line: &'a str, field: &str) -> &'a str {
+        let needle = format!("\"{field}\":\"");
+        let start = marker_line
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {field} in {marker_line}"))
+            + needle.len();
+        let rest = &marker_line[start..];
+        let mut escaped = false;
+        for (i, byte) in rest.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => return &rest[..i],
+                _ => {}
+            }
+        }
+        panic!("unterminated {field} in {marker_line}")
+    }
+
     #[test]
     fn findings_block_lists_multiple_severities_in_recorded_order() {
         let p = publication(PublicationVerdict::Findings, 3);
@@ -1340,6 +1414,177 @@ mod tests {
             let expected_note =
                 format!("\n… and {expected_omitted} more finding(s) (see taisan store)");
             assert!(body.ends_with(&expected_note), "{body}");
+        }
+    }
+
+    #[test]
+    fn marker_payload_never_breaks_commonmark_comments_or_json() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let findings = vec![occurrence(
+            Some("--sev"),
+            Some("-path --foo"),
+            Some("--claim with --dashes"),
+        )];
+        let body = artifact_body(&p, &findings);
+        let marker_line = body
+            .lines()
+            .find(|line| line.starts_with("<!-- shadow-review "))
+            .expect("finding marker");
+        let payload = marker_line
+            .strip_prefix("<!-- shadow-review ")
+            .and_then(|rest| rest.strip_suffix(" -->"))
+            .expect("marker envelope");
+        // CommonMark does not accept an HTML comment whose content
+        // contains `--`; the marker payload must never carry one.
+        assert!(!payload.contains("--"), "payload: {payload}");
+        assert!(
+            !payload.contains(['<', '>', '@']),
+            "unescaped marker syntax: {payload}"
+        );
+        let markers = shadow_markers(&body);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0]["category"], "--sev");
+        assert_eq!(markers[0]["severity"], "--sev");
+        assert_eq!(markers[0]["claim"], "--claim with --dashes");
+        assert_eq!(markers[0]["evidence"], "-path --foo");
+    }
+
+    #[test]
+    fn expanding_marker_fields_never_suppress_the_first_finding() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        for expanding in [
+            "@".repeat(500),
+            "\"".repeat(500),
+            "\\".repeat(500),
+            "-".repeat(500),
+            "あ".repeat(500),
+        ] {
+            let findings = vec![occurrence(
+                Some(&expanding),
+                Some(&expanding),
+                Some(&expanding),
+            )];
+            let block = findings_block(&p, &findings).expect("findings block");
+            assert!(
+                block.len() <= MAX_FINDINGS_BLOCK_BYTES,
+                "{} bytes for expanding field",
+                block.len()
+            );
+            let markers = shadow_markers(&block);
+            assert_eq!(markers.len(), 1, "first finding suppressed: {block}");
+            assert!(!block.contains("more finding(s)"), "{block}");
+            for field in ["category", "claim", "evidence", "severity"] {
+                let value = markers[0][field].as_str().expect("string marker field");
+                assert!(value.ends_with('…'), "{field} not truncated: {value}");
+                assert!(
+                    value.chars().count() < MAX_FINDING_FIELD_CHARS,
+                    "{field} kept too much of the expanding value"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expanding_marker_fields_with_multiple_findings_list_the_first_and_exact_note() {
+        let total = MAX_LISTED_FINDINGS;
+        let p = publication(PublicationVerdict::Findings, total as u32);
+        for expanding in [
+            "@".repeat(500),
+            "\"".repeat(500),
+            "\\".repeat(500),
+            "-".repeat(500),
+            "あ".repeat(500),
+        ] {
+            let mut findings = vec![occurrence(
+                Some(&expanding),
+                Some(&expanding),
+                Some(&expanding),
+            )];
+            findings.extend((1..total).map(|i| {
+                occurrence(
+                    Some("low"),
+                    Some(&format!("file:{i}")),
+                    Some(&format!("issue {i}")),
+                )
+            }));
+            let block = findings_block(&p, &findings).expect("findings block");
+            assert!(
+                block.len() <= MAX_FINDINGS_BLOCK_BYTES,
+                "{} bytes for expanding field",
+                block.len()
+            );
+            let listed = shadow_markers(&block).len();
+            assert!(listed >= 1, "first finding suppressed: {block}");
+            assert!(listed < total, "expected omission note: {block}");
+            let expected_note = format!(
+                "\n… and {} more finding(s) (see taisan store)",
+                total - listed
+            );
+            assert!(block.ends_with(&expected_note), "{block}");
+        }
+    }
+
+    #[test]
+    fn marker_field_bounds_hold_on_the_emitted_json_bytes() {
+        let p = publication(PublicationVerdict::Findings, 1);
+        let long = "@\"\\-&<".repeat(200);
+        let findings = vec![occurrence(Some(&long), Some(&long), Some(&long))];
+        let block = findings_block(&p, &findings).expect("findings block");
+        let marker_line = block
+            .lines()
+            .find(|line| line.starts_with("<!-- shadow-review "))
+            .expect("finding marker");
+        for field in ["category", "claim", "evidence", "severity"] {
+            let raw = raw_marker_field(marker_line, field);
+            assert!(
+                raw.len() <= MAX_MARKER_FIELD_BYTES,
+                "{field} emitted {} bytes (> {MAX_MARKER_FIELD_BYTES}): {raw}",
+                raw.len()
+            );
+        }
+    }
+
+    #[test]
+    fn expanding_visible_fields_and_identity_never_suppress_first_finding() {
+        let total = MAX_LISTED_FINDINGS;
+        for (severity, position, summary) in [
+            ("&".repeat(500), "<".repeat(500), "😀".repeat(500)),
+            ("😀".repeat(500), "😀".repeat(500), "😀".repeat(500)),
+            (
+                "@\"\\-".repeat(200),
+                "@\"\\-".repeat(200),
+                "@\"\\-".repeat(200),
+            ),
+        ] {
+            let mut p = publication(PublicationVerdict::Findings, total as u32);
+            let long = "-".repeat(500);
+            p.head = CommitRevision::new(p.repository.clone(), &long).unwrap();
+            p.publication_id = long.clone();
+            p.run_id = long.clone();
+            p.work_id = WorkId(long.clone());
+            p.round_id = Some(long.clone());
+            let mut findings = vec![occurrence(Some(&severity), Some(&position), Some(&summary))];
+            findings.extend((1..total).map(|i| {
+                occurrence(
+                    Some("low"),
+                    Some(&format!("file:{i}")),
+                    Some(&format!("issue {i}")),
+                )
+            }));
+            let block = findings_block(&p, &findings).expect("findings block");
+            assert!(
+                block.len() <= MAX_FINDINGS_BLOCK_BYTES,
+                "{} bytes for expanding visible/identity field",
+                block.len()
+            );
+            let listed = shadow_markers(&block).len();
+            assert!(listed >= 1, "first finding suppressed: {block}");
+            assert!(listed < total, "expected omission note: {block}");
+            let expected_note = format!(
+                "\n… and {} more finding(s) (see taisan store)",
+                total - listed
+            );
+            assert!(block.ends_with(&expected_note), "{block}");
         }
     }
 
