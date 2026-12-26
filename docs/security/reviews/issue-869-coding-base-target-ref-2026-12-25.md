@@ -20,7 +20,7 @@
 
 - **Only the operator-configured mirror and its own `origin` are
   touched.** The base source is `V2Dispatch::source_for`, matched to
-  the Work's repository binding (`crates/workloop-exec/src/request_v2.rs:1332-1333`).
+  the Work's repository binding (`crates/workloop-exec/src/request_v2.rs:1925-1932`).
   The fetch target is the literal `origin` remote with a fixed
   refspec (`crates/workloop-exec/src/workspace.rs:1617-1644`); no
   request-supplied URL, path, refspec, or `HEAD` reaches git argv.
@@ -46,7 +46,7 @@
   exit, timeout, missing status, or launch failure refuses
   `request.base_unavailable` before the request body is frozen
   (`crates/workloop-exec/src/workspace.rs:1617-1644`,
-  `crates/workloop-exec/src/request_v2.rs:1353-1359`). Every origin,
+  `crates/workloop-exec/src/request_v2.rs:1938-1951`). Every origin,
   branch, and ref probe distinguishes its documented absent answer
   from a git execution/probe failure, and a probe failure refuses with
   a fixed bounded diagnostic instead of reading as "no origin" or
@@ -433,7 +433,7 @@
     `prior_coding_base` maps receipt and content probe I/O failures to
     the bounded `request.base_unavailable` refusal instead of resolving
     fresh (`crates/workloop-exec/src/workspace.rs:3086-3099`,
-    `crates/workloop-exec/src/request_v2.rs:846-877`; regressions
+    `crates/workloop-exec/src/request_v2.rs:842-879`; regressions
     `live_workspace_content_probe_propagates_non_notfound_errors` and
     `a_bodyless_legacy_coding_row_without_recorded_base_fails_closed`).
 - **Shadow review on `94cafcca` — two candidate findings, both real
@@ -447,7 +447,7 @@
     invalid requests now return their deterministic `request.invalid`
     refusal without fetching or mutating the mirror
     (`crates/workloop-exec/src/request_v2.rs:1218-1231`,
-    `crates/workloop-exec/src/request_v2.rs:1332-1352`,
+    `crates/workloop-exec/src/request_v2.rs:1332-1359`,
     `crates/workloop-exec/src/request_v2.rs:1919-1955`; regressions
     `a_deadline_elapsed_coding_dispatch_refuses_before_refresh_or_head_mutation`
     and `an_invalid_coding_request_refuses_before_refresh_or_head_mutation`).
@@ -478,6 +478,16 @@
     `crates/workloop-exec/src/workspace.rs:1825-1900`,
     `crates/workloop-exec/src/workspace.rs:3964-3974`,
     `crates/workloop-exec/src/workspace.rs:4038-4066`).
+- **Shadow review on `0a6185e5` — two docs findings, both real and
+  resolved:**
+  - `docs/remote-executor-quickstart.md` now states the 160 s
+    per-mirror lock wait, matching the implementation and normative
+    docs (`docs/remote-executor-quickstart.md:486-487`).
+  - The security-review record's `request_v2.rs` locators now point at
+    the actual source lookup and fail-closed resolution blocks
+    (`crates/workloop-exec/src/request_v2.rs:1925-1932`,
+    `crates/workloop-exec/src/request_v2.rs:1938-1951`,
+    `crates/workloop-exec/src/request_v2.rs:1332-1359`).
 - **Accepted residual risks.** Cross-process contention between
   coordinator processes on one mirror is serialized by the
   `taisan-source-refresh.lock` `flock` under the same 160 s per-waiter
