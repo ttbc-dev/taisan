@@ -17211,6 +17211,17 @@ fn an_applied_push_receipt_records_the_next_stage_intent() {
                 .find(|i| matches!(i.action, HostAction::OpenChangeRequest { .. }))
                 .expect("the receipt recorded the open intent");
             assert_eq!(open.status, HostActionStatus::Pending);
+            let HostAction::OpenChangeRequest { title, body, .. } = &open.action else {
+                unreachable!();
+            };
+            assert_eq!(title, "do the thing");
+            assert_eq!(
+                body,
+                &format!(
+                    "## Intent\n\ndo the thing\n\n## Required checks\n\n- ci\n\nwork: {}",
+                    w.0
+                )
+            );
             Ok(())
         })
         .unwrap();
