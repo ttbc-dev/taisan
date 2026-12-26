@@ -47,8 +47,9 @@ impl ReportRefAdjudication {
 
 /// Re-adjudicate one retained InvariantCheck report body against the
 /// current durable evidence. Any unavailable report/request/evidence
-/// body, malformed report member set, or invalid `conforms` reference
-/// yields the fail-closed `unverifiable` verdict.
+/// or approved invariant-set body, malformed report member set, or
+/// invalid `conforms` reference yields the fail-closed `unverifiable`
+/// verdict.
 pub(crate) fn adjudicate_report_body(
     tx: &dyn ReadView,
     request_id: &str,
@@ -75,6 +76,9 @@ pub(crate) fn adjudicate_report_body(
     let Some(mut resolver) = Resolver::new(tx, &wire) else {
         return Ok(ReportRefAdjudication::unverifiable());
     };
+    if !resolver.bound_set_standing() {
+        return Ok(ReportRefAdjudication::unverifiable());
+    }
     let mut violated_ids = Vec::new();
     let mut inconclusive_ids = Vec::new();
     let mut invalid_conforms = false;
@@ -150,6 +154,23 @@ impl<'a> Resolver<'a> {
         } else {
             RefsStanding::Invalid
         }
+    }
+
+    /// The request-bound approved invariant-set body must still resolve
+    /// and verify at decision time: an unavailable or corrupted set
+    /// makes the report's coverage unverifiable even when every member
+    /// cites no refs or only refs that still resolve (#871).
+    fn bound_set_standing(&self) -> bool {
+        let path = format!("bodies/invariant-set/{}", self.invariant_set.digest);
+        let Ok(Some(bytes)) = self.tx.read_retained_body(CAS_CATEGORY, &path) else {
+            return false;
+        };
+        let Ok(body) = InvariantSetBody::parse(&bytes) else {
+            return false;
+        };
+        body.id == self.invariant_set.id
+            && body.revision == self.invariant_set.revision
+            && invariant_set_digest(&body) == self.invariant_set.digest
     }
 
     fn valid_ref(&mut self, evidence_ref: &EvidenceRef) -> bool {

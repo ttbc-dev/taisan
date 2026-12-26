@@ -23253,3 +23253,232 @@ fn an_invalid_report_classification_never_suppresses_a_bound_violation() {
         "an invalid stored classification never suppresses the genuine bound violation"
     );
 }
+
+/// Shadow-review verdict `11646179ffd5` (#871): decision-time report
+/// adjudication re-resolves the request's approved invariant-set body.
+/// Once that body is reclaimed, a previously accepted `conforms` report
+/// never authorizes publication of the pending revision.
+#[test]
+fn a_missing_invariant_set_body_never_publishes_a_pending_revision() {
+    let mut cfg = stamped_cfg(&["no-todo".into(), "tests-pass".into()]);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.allowed_effects.host_write = true;
+    let rig = assess_rig_cfg(
+        "ic-871-missing-set-pending",
+        ic_argv(IC_CONFORMS),
+        false,
+        &cfg,
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    authorize_push(&rig.store);
+    std::fs::create_dir_all(rig.sup.workspace_of(&rig.work_id)).unwrap();
+    let rid = format!("{}:inv:1", rig.execution_id.0);
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &rid,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    rig.sup.consume_requests(&rig.store, NOW).unwrap();
+    let invocation = invocation_for(&rig.store, &rid).expect("check invocation");
+    let ws_root = rig
+        .state_root
+        .parent()
+        .expect("state root parent")
+        .join("ws");
+    let report_path = invocation_io_root(&ws_root)
+        .join(workloop_exec::isolation::sanitize_key(&invocation.id.0))
+        .join("out")
+        .join("report.json");
+    wait_for(|| report_path.is_file(), "report.json on disk");
+    record_required_process_observations(&rig.store, &rig.work_id, &rig.execution_id, &invocation);
+    let request = rig
+        .store
+        .transact(|tx| tx.request(&rid))
+        .unwrap()
+        .expect("request recorded");
+    let bodies = BodyStore::new(rig.state_root.clone());
+    let fact = workloop_exec::report_v2::collect(
+        &rig.store,
+        Some(&bodies),
+        &ws_root,
+        &invocation,
+        &request,
+        NOW,
+    )
+    .unwrap()
+    .expect("report collected");
+    let ObservationFact::WorkerReport { classification, .. } = &fact else {
+        panic!("expected WorkerReport, got {fact:?}")
+    };
+    assert_eq!(*classification, ReportClassification::Success);
+    let set_digest = cfg
+        .invariant_set
+        .as_ref()
+        .expect("approved invariant set")
+        .digest
+        .clone();
+    std::fs::remove_file(
+        rig.state_root
+            .join(format!("bodies/invariant-set/{set_digest}")),
+    )
+    .unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact,
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "an unavailable approved set body re-drives the bounded check: {e:?}"
+    );
+    assert!(
+        work_intents(&rig)
+            .iter()
+            .all(|intent| !matches!(intent.action, HostAction::PushRef { .. })),
+        "a missing invariant-set body never authorizes publication"
+    );
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::InvariantCheck),
+        "a fresh check is minted under the bounded recheck"
+    );
+}
+
+/// Shadow-review verdict `11646179ffd5` (#871): completion re-adjudicates
+/// the approved invariant-set body as well, so an accepted `conforms`
+/// report and previously bound positive Assessment cannot settle
+/// Succeeded after that body becomes unavailable.
+#[test]
+fn a_missing_invariant_set_body_never_settles_completion() {
+    let mut cfg = stamped_cfg(&["no-todo".into(), "tests-pass".into()]);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_cfg(
+        "ic-871-missing-set-completion",
+        ic_argv(IC_CONFORMS),
+        true,
+        &cfg,
+    );
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..10 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        if newest_assessment(&rig.store, &rig.work_id).is_some() {
+            break;
+        }
+    }
+    let (complete, _, items) =
+        newest_assessment(&rig.store, &rig.work_id).expect("the check binds an Assessment");
+    assert!(
+        complete,
+        "the valid conforms report binds complete: {items:?}"
+    );
+    assert!(
+        items
+            .iter()
+            .all(|(_, verdict)| *verdict == AssessmentVerdict::Positive),
+        "the valid report binds positive items: {items:?}"
+    );
+    rig.store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-push-missing-set-completion".into(),
+                    work_id: rig.work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: config().host.actors[0].actor.clone(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        expected_prior: None,
+                    },
+                    payload_digest: "digest".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::RefPublished {
+                        repository: repo(),
+                        branch: format!("work/{}", rig.work_id.0),
+                        produced: rig.head.clone(),
+                        observed: rig.head.clone(),
+                        relation: RefRelation::Equal,
+                    }],
+                    created_seq,
+                },
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let set_digest = cfg
+        .invariant_set
+        .as_ref()
+        .expect("approved invariant set")
+        .digest
+        .clone();
+    std::fs::remove_file(
+        rig.state_root
+            .join(format!("bodies/invariant-set/{set_digest}")),
+    )
+    .unwrap();
+    park_waiting(&rig.store, &rig.execution_id);
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::Check {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+                check_id: "probe".into(),
+                producer: config().host.actors[0].actor.clone(),
+                conclusion: CheckConclusion::Success,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "an unavailable approved set body never settles completion: {e:?}"
+    );
+    assert_ne!(
+        e.terminal_code.as_deref(),
+        Some("succeeded"),
+        "the stale success classification never completes the lane"
+    );
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Ready,
+        "the unavailable set body re-drives the bounded check: {e:?}"
+    );
+}
