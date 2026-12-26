@@ -314,6 +314,20 @@ workspace root when the launch could have run contained — finds no
 process attributable to it — honest that no writer exists, never that
 the spawn never ran (#758, §8).
 
+Executor operation receipts for a worker task may carry a bounded
+`lifecycle` member (`taisan.invocation.lifecycle/1`, #888): the durable
+endpoint-held record of identity, process identity, start time, role,
+lifecycle phase, last meaningful progress, explicit exit/signal/timeout
+evidence, interruption class (including executor restart), report/log
+presence, artifact custody, and collection/recovery state. It is incremental
+and survives worker crash, report-write interruption, collection failure, and
+executor reboot; the endpoint retains it as metadata after body reclamation.
+The coordinator validates identity and bounds and persists it as durable
+observation evidence; an identical snapshot replays as a duplicate. The
+member is diagnostic only — it never authorizes collection, replaces a stop
+proof, binds an artifact, or changes recovery budgets, and omission or
+malformation never changes a receipt's verdict.
+
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the
 executor inspects the recorded descendant set. It returns `stopped` with a

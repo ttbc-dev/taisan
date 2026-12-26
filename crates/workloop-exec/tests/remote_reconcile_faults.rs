@@ -19,6 +19,9 @@ use workloop_core::executor::{
     OperationKind,
 };
 use workloop_core::identity::*;
+use workloop_core::lifecycle_evidence::{
+    InvocationLifecycle, LifecycleMilestoneKind, LifecycleObserver, LifecyclePhase,
+};
 use workloop_core::observation::{
     DeliveryId, DeliveryScope, Observation, ObservationFact, RemoteFenceClass,
 };
@@ -565,6 +568,81 @@ fn land_observation(store: &SqliteStore, seeded: &Seeded, event_id: &str, fact: 
 /// verbatim — the endpoint answers under the original identity and the
 /// writer is adopted. Never a second start, never a replacement
 /// dispatch.
+#[test]
+fn receipt_lifecycle_evidence_is_persisted_and_duplicate_reconcile_dedupes() {
+    let store = rig("lifecycle-evidence");
+    let seeded = seed(&store, "lifecycle-evidence", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: INCARNATION.into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Running);
+    lifecycle.record_milestone(LifecycleMilestoneKind::ProcessSpawned, NOW, None);
+    lifecycle.process = Some(workloop_core::lifecycle_evidence::LifecycleProcess {
+        evidence_ref: Some("ev-1".into()),
+        leader_pid: Some(41),
+        leader_started_at: Some("start-41".into()),
+        leader_pgid: Some(41),
+        identity_digest: Some("f".repeat(64)),
+        descendant_count: 0,
+    });
+    let lifecycle_value = serde_json::to_value(&lifecycle).unwrap();
+    let running_with_lifecycle = json!({
+        "status": "running",
+        "sequence": 1,
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": lifecycle_value,
+    });
+
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![
+            Step::Answer(running_with_lifecycle.clone()),
+            // Duplicate reconciliation: a later observe carries the
+            // same lifecycle snapshot under the same invocation digest.
+            Step::Answer(running_with_lifecycle),
+        ],
+    );
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap();
+    let lifecycles: Vec<_> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(evidence.as_ref().clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "identical lifecycle snapshots reconcile as one durable observation"
+    );
+    assert_eq!(lifecycles[0].role, Some(InvocationRole::Coding));
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
+    assert_eq!(
+        lifecycles[0].process.as_ref().and_then(|p| p.leader_pid),
+        Some(41)
+    );
+}
+
 #[test]
 fn lost_start_answer_replays_verbatim_and_adopts() {
     let store = rig("lost-start");

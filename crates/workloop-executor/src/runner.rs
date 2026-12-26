@@ -32,6 +32,7 @@ use workloop_core::worker_v2::WorkerRequestV2;
 use workloop_exec::supervisor::UNIDENTIFIED_LAUNCH_ABSENT_SECONDS;
 use workloop_exec::{adapter, bounded, containment, isolation, self_effect};
 
+use crate::lifecycle as lifecycle_evidence;
 use crate::state::{
     CollectionItemRecord, CollectionRecord, EndpointState, ProcessRecord, RequestRecord,
     StateError, StopProof, write_atomic, write_atomic_private,
@@ -2319,6 +2320,7 @@ impl Runner {
             }
         }
         if record.bound_incarnation_id != current_incarnation {
+            self.note_executor_restart(record, current_incarnation);
             return ObserveOutcome::Unknown {
                 code: "incarnation_mismatch",
                 detail: format!(
@@ -2357,6 +2359,7 @@ impl Runner {
             }
         };
         let leader_state = self.port.inspect(&process.leader);
+        let out_dir = self.request_dir(record).join("out");
         match leader_state {
             ProcessEvidence::Alive { .. } => {
                 // The deadline is an authorized-runtime bound, not a
@@ -2364,6 +2367,11 @@ impl Runner {
                 if let Some(outcome) = self.enforce_deadline(record, &process) {
                     return outcome;
                 }
+                let now = Self::now_seconds();
+                let identity = lifecycle_evidence::process_identity(&process);
+                let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+                    lifecycle_evidence::note_running(lc, Some(identity), &out_dir, now);
+                });
                 ObserveOutcome::Running {
                     evidence_ref: process.evidence_ref,
                     identity_digest: process.identity_digest,
@@ -2377,6 +2385,11 @@ impl Runner {
                     updated.leader_exit_code = Some(exit_code);
                     let _ = self.state.put_process(&record.request_id, &updated);
                 }
+                let exit_for_evidence = updated.leader_exit_code.flatten();
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+                    lifecycle_evidence::note_exit(lc, &out_dir, exit_for_evidence, now);
+                });
                 match self.remaining_identities(&updated) {
                     Ok(alive) if alive.is_empty() => {
                         let proof = self.prove_stopped(record, &updated, "exit", "");
@@ -2401,10 +2414,16 @@ impl Runner {
                     },
                 }
             }
-            ProcessEvidence::Unknown { reason } => ObserveOutcome::Unknown {
-                code: "unknown",
-                detail: format!("leader inspection inconclusive: {reason}"),
-            },
+            ProcessEvidence::Unknown { reason } => {
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+                    lifecycle_evidence::note_inspection_unknown(lc, now, false);
+                });
+                ObserveOutcome::Unknown {
+                    code: "unknown",
+                    detail: format!("leader inspection inconclusive: {reason}"),
+                }
+            }
         }
     }
 
@@ -2421,6 +2440,10 @@ impl Runner {
         if deadline <= 0 || Self::now_ms() <= deadline {
             return None;
         }
+        let now = Self::now_seconds();
+        let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+            lifecycle_evidence::note_deadline_enforced(lc, now, deadline);
+        });
         match self.stop_escalation(record, process) {
             StopOutcome::Stopped { proof } => Some(ObserveOutcome::Stopped { proof }),
             StopOutcome::StopRequested => Some(ObserveOutcome::Running {
@@ -2460,9 +2483,19 @@ impl Runner {
                         if Self::now_seconds()
                             >= collection
                                 .collected_at_unix_seconds
-                                .saturating_add(COLLECTION_RETENTION_SECONDS) =>
+                                .saturating_add(COLLECTION_RETENTION_SECONDS)
+                            && self.state.reclaim_bodies(&record.request_id).is_ok() =>
                     {
-                        let _ = self.state.reclaim_bodies(&record.request_id);
+                        let now = Self::now_seconds();
+                        let collection_id = collection.collection_id.clone();
+                        let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+                            lifecycle_evidence::note_reclaimed(
+                                lc,
+                                Some(collection_id),
+                                "retention_expired",
+                                now,
+                            );
+                        });
                     }
                     // An unreadable or absent collection record
                     // proves no timestamp — retention fails closed
@@ -2482,6 +2515,7 @@ impl Runner {
             // pid-absence, elapsed time, or incarnation identity
             // alone.
             if record.bound_incarnation_id != current_incarnation {
+                self.note_executor_restart(&record, current_incarnation);
                 self.settle_dead_incarnation(&record);
                 continue;
             }
@@ -2536,6 +2570,38 @@ impl Runner {
     ///   enumeration across all three. An occupant, a signature
     ///   match, or a scan that cannot prove completeness stays
     ///   fail-closed.
+    fn note_executor_restart(&self, record: &RequestRecord, current_incarnation: &str) {
+        // Only a writer/prepared record can be interrupted by the
+        // executor restart; an already-stopped or collected record is
+        // not rewriting its settled outcome.
+        if !(record.is_live()
+            || record.state == "prepared"
+            || matches!(
+                self.state.lifecycle(&record.request_id).ok().flatten(),
+                Some(lifecycle)
+                    if matches!(
+                        lifecycle.phase,
+                        workloop_core::lifecycle_evidence::LifecyclePhase::Prepared
+                            | workloop_core::lifecycle_evidence::LifecyclePhase::Starting
+                            | workloop_core::lifecycle_evidence::LifecyclePhase::Running
+                            | workloop_core::lifecycle_evidence::LifecyclePhase::Stopping
+                            | workloop_core::lifecycle_evidence::LifecyclePhase::Exited
+                    )
+            ))
+        {
+            return;
+        }
+        let now = Self::now_seconds();
+        let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+            lifecycle_evidence::note_executor_restart(
+                lc,
+                &record.bound_incarnation_id,
+                current_incarnation,
+                now,
+            );
+        });
+    }
+
     fn settle_dead_incarnation(&self, record: &RequestRecord) {
         // A durable proof is terminal evidence — replay-safe no-op
         // except repairing what a pass torn between proof commit and
@@ -3225,6 +3291,18 @@ impl Runner {
             advanced.state = "stopped".into();
             let _ = self.state.put_request(&advanced);
         }
+        let exit_code = self
+            .state
+            .process(&record.request_id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.leader_exit_code)
+            .flatten();
+        let now = Self::now_seconds();
+        let out_dir = self.request_dir(record).join("out");
+        let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+            lifecycle_evidence::note_stopped(lc, &out_dir, manner, exit_code, now);
+        });
         proof
     }
 
@@ -3306,6 +3384,11 @@ impl Runner {
         let mut advanced = record.clone();
         advanced.state = "stopped".into();
         let _ = self.state.put_request(&advanced);
+        let now = Self::now_seconds();
+        let out_dir = self.request_dir(record).join("out");
+        let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+            lifecycle_evidence::note_stopped(lc, &out_dir, manner, None, now);
+        });
         proof
     }
 

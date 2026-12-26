@@ -53,7 +53,9 @@ use workloop_core::observation::{
 use workloop_core::store::{Effect, Store, StoreError};
 use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
 
+use crate::remote_dispatch::RemoteStore;
 use crate::supervisor::ExecError;
+use workloop_core::lifecycle_evidence::InvocationLifecycle;
 
 /// The replay fan-out one pass admits for one request — a restart
 /// behind many unreceipted operations drains them across passes, so a
@@ -552,6 +554,82 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
         }
         Err(_) => Ok(Answer::Fault),
     }
+}
+
+/// Build the durable `InvocationLifecycle` observation one operation
+/// receipt carries (#888), validating identity and bounds. A missing,
+/// malformed, or foreign snapshot is ignored — lifecycle evidence is
+/// supplemental and never fabricates an identity or blocks a receipt.
+pub(crate) fn lifecycle_observation(
+    request: &InvocationRequest,
+    invocation: &Invocation,
+    receipt: &ExecutorReceiptV1,
+    now_unix_seconds: i64,
+    source: &str,
+) -> Option<Observation> {
+    let raw = receipt.result.get("lifecycle")?.clone();
+    let evidence: InvocationLifecycle = serde_json::from_value(raw).ok()?;
+    if evidence.validate().is_err()
+        || evidence.request_id != request.request_id
+        || evidence.invocation_id != invocation.id.0
+    {
+        return None;
+    }
+    let event_id = format!("rec:{}:lifecycle:{}", request.request_id, evidence.digest());
+    Some(Observation {
+        delivery: Some(DeliveryId {
+            scope: DeliveryScope::Local,
+            source: source.to_string(),
+            event_id,
+        }),
+        subject_work_id: Some(request.work_id.clone()),
+        subject_execution_id: Some(request.execution_id.clone()),
+        fact: ObservationFact::InvocationLifecycle {
+            evidence: Box::new(evidence),
+        },
+        observed_unix_seconds: now_unix_seconds,
+    })
+}
+
+/// Persist one lifecycle observation durably into the coordinator
+/// store; an identical snapshot replay is an idempotent duplicate.
+pub(crate) fn record_lifecycle_observation(
+    store: &dyn RemoteStore,
+    observation: &Observation,
+) -> Result<(), ExecError> {
+    match store.transact(&mut |tx| {
+        tx.apply(&Effect::InsertObservation {
+            observation: observation.clone(),
+        })
+    }) {
+        Ok(()) => Ok(()),
+        Err(StoreError::ConstraintConflict { detail })
+            if detail.contains("observations.delivery_event_id") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(ExecError::Store(e)),
+    }
+}
+
+/// Persist the lifecycle snapshot a receipt carries, if any.
+pub(crate) fn record_receipt_lifecycle(
+    store: &dyn RemoteStore,
+    request: &InvocationRequest,
+    invocation: &Invocation,
+    receipt: &ExecutorReceiptV1,
+    now_unix_seconds: i64,
+) -> Result<(), ExecError> {
+    if let Some(observation) = lifecycle_observation(
+        request,
+        invocation,
+        receipt,
+        now_unix_seconds,
+        "remote_reconcile",
+    ) {
+        record_lifecycle_observation(store, &observation)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn attach_receipt<S: crate::remote_dispatch::RemoteStore + ?Sized>(
@@ -1467,23 +1545,27 @@ fn drive_stop(
     let op = ExecutorOperation::new(&stop)
         .map_err(|e| ExecError::Fault(format!("request_stop command cannot seal: {e}")))?;
     match record_and_issue(store, transport, op)? {
-        Some(receipt)
+        Some(receipt) => {
+            if let (Some(request), Some(invocation)) = (request, invocation) {
+                let remote: &dyn RemoteStore = store;
+                record_receipt_lifecycle(remote, request, invocation, &receipt, now_unix_seconds)?;
+            }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
-                && proof_binds(&receipt, &fields.bound_incarnation_id) =>
-        {
-            adopt_terminal(
-                store,
-                config,
-                request,
-                invocation,
-                fields,
-                &receipt,
-                now_unix_seconds,
-                report,
-            )?;
-            return reset_cursor(store, &request_id, prior);
+                && proof_binds(&receipt, &fields.bound_incarnation_id)
+            {
+                adopt_terminal(
+                    store,
+                    config,
+                    request,
+                    invocation,
+                    fields,
+                    &receipt,
+                    now_unix_seconds,
+                    report,
+                )?;
+                return reset_cursor(store, &request_id, prior);
+            }
         }
-        Some(_) => {}
         None => {
             return count_fault(
                 store,
@@ -1511,34 +1593,40 @@ fn drive_stop(
     let op = ExecutorOperation::new(&observe)
         .map_err(|e| ExecError::Fault(format!("observe command cannot seal: {e}")))?;
     match record_and_issue(store, transport, op)? {
-        Some(receipt)
+        Some(receipt) => {
+            if let (Some(request), Some(invocation)) = (request, invocation) {
+                let remote: &dyn RemoteStore = store;
+                record_receipt_lifecycle(remote, request, invocation, &receipt, now_unix_seconds)?;
+            }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
-                && proof_binds(&receipt, &fields.bound_incarnation_id) =>
-        {
-            adopt_terminal(
-                store,
-                config,
-                request,
-                invocation,
-                fields,
-                &receipt,
-                now_unix_seconds,
-                report,
-            )?;
-            reset_cursor(store, &request_id, prior)
+                && proof_binds(&receipt, &fields.bound_incarnation_id)
+            {
+                adopt_terminal(
+                    store,
+                    config,
+                    request,
+                    invocation,
+                    fields,
+                    &receipt,
+                    now_unix_seconds,
+                    report,
+                )?;
+                reset_cursor(store, &request_id, prior)
+            } else {
+                count_fault(
+                    store,
+                    config,
+                    &request_id,
+                    prior,
+                    policy,
+                    max_faults,
+                    RemoteFenceClass::Unanswerable,
+                    "stop intent accepted but the recorded writer is not provably stopped",
+                    now_unix_seconds,
+                    report,
+                )
+            }
         }
-        Some(_) => count_fault(
-            store,
-            config,
-            &request_id,
-            prior,
-            policy,
-            max_faults,
-            RemoteFenceClass::Unanswerable,
-            "stop intent accepted but the recorded writer is not provably stopped",
-            now_unix_seconds,
-            report,
-        ),
         None => count_fault(
             store,
             config,
@@ -1582,6 +1670,10 @@ fn drive_observe(
         .map_err(|e| ExecError::Fault(format!("observe command cannot seal: {e}")))?;
     match record_and_issue(store, transport, op)? {
         Some(receipt) => {
+            if let (Some(request), Some(invocation)) = (request, invocation) {
+                let remote: &dyn RemoteStore = store;
+                record_receipt_lifecycle(remote, request, invocation, &receipt, now_unix_seconds)?;
+            }
             let status = receipt
                 .result
                 .get("status")
@@ -1762,6 +1854,10 @@ pub(crate) fn adopt_terminal(
     now_unix_seconds: i64,
     report: &mut ReconcileReport,
 ) -> Result<(), ExecError> {
+    if let (Some(request), Some(invocation)) = (request, invocation) {
+        let remote: &dyn RemoteStore = store;
+        record_receipt_lifecycle(remote, request, invocation, receipt, now_unix_seconds)?;
+    }
     if let (Some(request), Some(invocation)) = (request, invocation)
         && invocation.state.is_unresolved_writer()
     {

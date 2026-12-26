@@ -23,6 +23,7 @@ use workloop_exec::remote_transfer::{ChunkOutcome, TransferBound, TransferError,
 use crate::auth::{CredentialAck, CredentialDelivery};
 use crate::channel::{self, FrameClass, SessionError};
 use crate::config::EndpointConfig;
+use crate::lifecycle as lifecycle_evidence;
 use crate::runner::{
     CollectChunkRequest, CollectOutcome, CollectTransferOutcome, LaunchOutcome, ObserveOutcome,
     Runner, StageItem, StopOutcome,
@@ -470,6 +471,18 @@ impl ExecutorService {
                 .take(workloop_core::executor::MAX_DIAGNOSTIC_CHARS)
                 .collect();
             result["diagnostic"] = json!(truncated);
+        }
+        // Attach the bounded durable lifecycle snapshot to worker
+        // operation receipts (#888). The snapshot is supplemental
+        // evidence; a missing/corrupt record never fabricates one.
+        if let Ok(Some(record)) = self.state.request(&command.request_id)
+            && record.task_kind == "worker"
+            && let Ok(Some(lifecycle)) = self.state.lifecycle(&command.request_id)
+            && let Some(map) = result.as_object_mut()
+            && !map.contains_key("lifecycle")
+            && let Ok(value) = serde_json::to_value(lifecycle)
+        {
+            map.insert("lifecycle".into(), value);
         }
         let build = |result: serde_json::Value| -> Result<Vec<u8>, EnvelopeError> {
             ExecutorReceiptV1::new(
@@ -1127,6 +1140,26 @@ impl ExecutorService {
         };
         let mut record = record;
         record.input_manifest_digest = manifest_digest;
+        // Durable incremental lifecycle evidence: the Prepared snapshot
+        // commits with the request's own binding before any process can
+        // exist (#888).
+        let request_body = items
+            .iter()
+            .find(|i| i.dest == "request")
+            .map(|i| i.bytes.as_slice());
+        if let Err(e) = lifecycle_evidence::initial(
+            &self.state,
+            &record,
+            request_body,
+            &self.incarnation,
+            Self::now_seconds(),
+        ) {
+            return json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": format!("lifecycle record could not be committed: {e}"),
+            });
+        }
         // Identity before answer: the binding commits before the
         // `prepared` receipt exists.
         if let Err(e) = self.state.put_request(&record) {
@@ -1706,6 +1739,16 @@ impl ExecutorService {
                 "diagnostic": format!("start intent could not be committed: {e}"),
             });
         }
+        let now = Self::now_seconds();
+        if let Err(e) = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+            lifecycle_evidence::note_start_intent(lc, now);
+        }) {
+            return json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": format!("lifecycle start intent could not be committed: {e}"),
+            });
+        }
         match self.runner.launch(&record) {
             LaunchOutcome::Started {
                 evidence_ref,
@@ -1717,6 +1760,12 @@ impl ExecutorService {
                 // start, while the durable process record replays
                 // this spawn's identity.
                 let _ = self.state.put_request(&record);
+                if let Ok(Some(process)) = self.state.process(&record.request_id) {
+                    let now = Self::now_seconds();
+                    let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+                        lifecycle_evidence::note_spawned(lc, &process, now);
+                    });
+                }
                 json!({
                     "status": "started",
                     "process": {"evidence_ref": evidence_ref, "identity_digest": identity_digest},
@@ -1738,6 +1787,10 @@ impl ExecutorService {
                         "diagnostic": format!("start intent could not be released: {e}"),
                     });
                 }
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+                    lifecycle_evidence::note_launch_refused(lc, now, Some(code));
+                });
                 json!({
                     "status": "known_not_started",
                     "reason": code,
@@ -1748,6 +1801,10 @@ impl ExecutorService {
                 // The committed `live_unknown` already records the
                 // unproven outcome — a second start can never spawn a
                 // replacement writer.
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+                    lifecycle_evidence::note_start_unknown(lc, now);
+                });
                 json!({
                     "status": "unknown",
                     "reason": code,
@@ -1905,6 +1962,12 @@ impl ExecutorService {
                 "diagnostic": format!("stop intent could not be persisted: {e}"),
             });
         }
+        {
+            let now = Self::now_seconds();
+            let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+                lifecycle_evidence::note_stop_requested(lc, now, Some(&command.operation_id));
+            });
+        }
         match self.runner.stop(&record, &self.incarnation) {
             StopOutcome::Stopped { proof } => {
                 let _ = self
@@ -1994,6 +2057,21 @@ impl ExecutorService {
                 let mut record = record;
                 record.state = "collected".into();
                 let _ = self.state.put_request(&record);
+                let now = Self::now_seconds();
+                let item_names: Vec<String> =
+                    items.iter().map(|(item, _)| item.item_id.clone()).collect();
+                let out_dir = self.state.request_path(&record.request_id).join("out");
+                let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+                    lifecycle_evidence::note_collection_collected(
+                        lc,
+                        &collection_id,
+                        &collection_digest,
+                        item_names.len() as u64,
+                        &out_dir,
+                        &item_names,
+                        now,
+                    );
+                });
                 let items_json: Vec<serde_json::Value> = items
                     .iter()
                     .map(|(item, body)| {
@@ -2013,21 +2091,33 @@ impl ExecutorService {
                     "items": items_json,
                 })
             }
-            CollectOutcome::Incomplete { code, detail } => json!({
-                "status": "incomplete",
-                "reason": code,
-                "diagnostic": detail,
-            }),
-            CollectOutcome::Invalid { code, detail } => json!({
-                "status": "invalid",
-                "reason": code,
-                "diagnostic": detail,
-            }),
-            CollectOutcome::Unknown { code, detail } => json!({
-                "status": "unknown",
-                "reason": code,
-                "diagnostic": detail,
-            }),
+            CollectOutcome::Incomplete { code, detail } => {
+                self.note_collect_failure(&record, true, code);
+                json!({
+                    "status": "incomplete",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectOutcome::Invalid { code, detail } => {
+                self.note_collect_failure(&record, false, code);
+                json!({
+                    "status": "invalid",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectOutcome::Unknown { code, detail } => {
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+                    lifecycle_evidence::note_collection_unknown(lc, code, now);
+                });
+                json!({
+                    "status": "unknown",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
         }
     }
 
@@ -2135,6 +2225,14 @@ impl ExecutorService {
     /// its body — and `finalize` answers the `collected` seal whose
     /// item descriptors carry no bodies (the coordinator already
     /// holds them under its own transfer store).
+    fn note_collect_failure(&self, record: &RequestRecord, incomplete: bool, code: &str) {
+        let now = Self::now_seconds();
+        let out_dir = self.state.request_path(&record.request_id).join("out");
+        let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+            lifecycle_evidence::note_collection_failure(lc, &out_dir, incomplete, code, now);
+        });
+    }
+
     fn collect_transfer_result(
         &self,
         record: &RequestRecord,
@@ -2167,6 +2265,21 @@ impl ExecutorService {
                 let mut record = record.clone();
                 record.state = "collected".into();
                 let _ = self.state.put_request(&record);
+                let now = Self::now_seconds();
+                let item_names: Vec<String> =
+                    items.iter().map(|item| item.item_id.clone()).collect();
+                let out_dir = self.state.request_path(&record.request_id).join("out");
+                let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+                    lifecycle_evidence::note_collection_collected(
+                        lc,
+                        &collection_id,
+                        &collection_digest,
+                        item_names.len() as u64,
+                        &out_dir,
+                        &item_names,
+                        now,
+                    );
+                });
                 let items_json: Vec<serde_json::Value> = items
                     .iter()
                     .map(|item| {
@@ -2185,21 +2298,33 @@ impl ExecutorService {
                     "items": items_json,
                 })
             }
-            CollectTransferOutcome::Incomplete { code, detail } => json!({
-                "status": "incomplete",
-                "reason": code,
-                "diagnostic": detail,
-            }),
-            CollectTransferOutcome::Invalid { code, detail } => json!({
-                "status": "invalid",
-                "reason": code,
-                "diagnostic": detail,
-            }),
-            CollectTransferOutcome::Unknown { code, detail } => json!({
-                "status": "unknown",
-                "reason": code,
-                "diagnostic": detail,
-            }),
+            CollectTransferOutcome::Incomplete { code, detail } => {
+                self.note_collect_failure(record, true, code);
+                json!({
+                    "status": "incomplete",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectTransferOutcome::Invalid { code, detail } => {
+                self.note_collect_failure(record, false, code);
+                json!({
+                    "status": "invalid",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
+            CollectTransferOutcome::Unknown { code, detail } => {
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+                    lifecycle_evidence::note_collection_unknown(lc, code, now);
+                });
+                json!({
+                    "status": "unknown",
+                    "reason": code,
+                    "diagnostic": detail,
+                })
+            }
         }
     }
 
@@ -2267,6 +2392,10 @@ impl ExecutorService {
         let mut record = record;
         record.state = "acknowledged".into();
         let _ = self.state.put_request(&record);
+        let now = Self::now_seconds();
+        let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+            lifecycle_evidence::note_acknowledged(lc, now);
+        });
         // Remote retention releases under the tombstone: bodies are
         // reclaimed, metadata stays.
         if self.state.reclaim_bodies(&record.request_id).is_ok() {

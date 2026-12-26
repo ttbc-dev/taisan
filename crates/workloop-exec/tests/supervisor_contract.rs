@@ -3800,3 +3800,76 @@ fn the_supervision_deadline_excludes_recorded_pause_time() {
         "the open pause span shifts the reported deadline too"
     );
 }
+
+/// #888: the local supervisor persists bounded lifecycle evidence at
+/// meaningful transitions (prepared, spawned, exited) so an abnormal
+/// exit leaves durable facts even when the final report is absent or a
+/// later pass crashes before report collection.
+#[test]
+fn local_supervisor_persists_bounded_lifecycle_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-local");
+    let sup = supervisor("clean-exit", tmp_root("lifecycle-local"));
+    sup.consume_requests(&store, NOW).unwrap();
+    // Wait for the fixture worker to exit and the supervisor's poll to
+    // settle the Invocation.
+    let mut settled = false;
+    for _ in 0..200 {
+        sup.poll_invocations(&store, NOW).unwrap();
+        let invocations = store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap();
+        if invocations.iter().all(|i| !i.state.is_unresolved_writer()) {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(settled, "the clean-exit fixture worker settled");
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap();
+    let lifecycles: Vec<_> = observations
+        .iter()
+        .filter_map(|o| match &o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(evidence.as_ref().clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !lifecycles.is_empty(),
+        "lifecycle evidence is durable in the observation log"
+    );
+    let latest = lifecycles.last().unwrap();
+    assert_eq!(latest.format_version, "taisan.invocation.lifecycle/1");
+    assert_eq!(latest.role, Some(InvocationRole::Coding));
+    assert!(latest.process.as_ref().and_then(|p| p.leader_pid).is_some());
+    assert!(latest.started_at_unix_seconds.is_some());
+    assert_eq!(
+        latest.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+    assert!(matches!(
+        latest.termination.exit_status,
+        workloop_core::lifecycle_evidence::ExitStatusEvidence::Exited { code: 0 }
+    ));
+    let kinds: Vec<_> = latest.milestones.iter().map(|m| m.kind).collect();
+    assert!(kinds.contains(&workloop_core::lifecycle_evidence::LifecycleMilestoneKind::Prepared));
+    assert!(
+        kinds.contains(&workloop_core::lifecycle_evidence::LifecycleMilestoneKind::ProcessSpawned)
+    );
+    assert!(
+        kinds.contains(&workloop_core::lifecycle_evidence::LifecycleMilestoneKind::ProcessExited)
+    );
+    // A later poll of the settled Invocation reports no duplicate
+    // lifecycle snapshots.
+    let before = lifecycles.len();
+    sup.poll_invocations(&store, NOW + 1).unwrap();
+    let after = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap()
+        .iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+    assert_eq!(before, after);
+}

@@ -806,7 +806,18 @@ fn attention_views(
     execution: &Execution,
     now_unix_seconds: i64,
 ) -> Result<Vec<DerivedAttention>, StoreError> {
-    let execution_evidence = tx.observations_for_execution(&execution.id)?.len();
+    let execution_evidence = tx
+        .observations_for_execution(&execution.id)?
+        .into_iter()
+        .filter(|observation| {
+            // Lifecycle evidence is diagnostic history; a snapshot write
+            // never changes a decision and must not resurface Attention.
+            !matches!(
+                observation.fact,
+                ObservationFact::InvocationLifecycle { .. }
+            )
+        })
+        .count();
     let work_evidence = tx
         .observations_for_work(work_id)?
         .into_iter()
@@ -823,7 +834,9 @@ fn attention_views(
             observation.subject_execution_id.is_none()
                 && !matches!(
                     observation.fact,
-                    ObservationFact::MergeCheck { .. } | ObservationFact::CapabilityReport { .. }
+                    ObservationFact::MergeCheck { .. }
+                        | ObservationFact::CapabilityReport { .. }
+                        | ObservationFact::InvocationLifecycle { .. }
                 )
         })
         .count();
@@ -1466,6 +1479,12 @@ pub fn work_detail(
             ObservationFact::Issue { issue, state, .. } => {
                 evidence.push(format!("issue:{issue}:{state:?}"))
             }
+            ObservationFact::InvocationLifecycle {
+                evidence: lifecycle,
+            } => evidence.push(format!(
+                "invocation_lifecycle:{}:{:?}:{:?}",
+                lifecycle.invocation_id, lifecycle.phase, lifecycle.last_progress.kind
+            )),
             _ => {}
         }
     }

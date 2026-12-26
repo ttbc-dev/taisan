@@ -471,6 +471,444 @@ fn full_lifecycle_over_one_session() {
 }
 
 // ---------------------------------------------------------------------
+// #888: durable invocation lifecycle evidence
+// ---------------------------------------------------------------------
+
+fn lifecycle_prepare(
+    fx: &Fixture,
+    body: &[u8],
+    op: &str,
+    config: &serde_json::Value,
+) -> ExecutorReceiptV1 {
+    issue_v2(
+        &fx.service,
+        body,
+        op,
+        OperationKind::Prepare,
+        json!({
+            "launch_config": config,
+            "launch_config_digest": launch_config_digest_of(config),
+            "items": [{
+                "item_id": "request",
+                "dest": "request",
+                "path": "",
+                "digest": item_content_digest(body),
+                "bytes": body.len(),
+                "data_b64": workloop_executor::auth::base64_nopad_encode(body),
+            }]
+        }),
+    )
+    .expect("prepare receipt")
+}
+
+fn lifecycle_start(
+    fx: &Fixture,
+    body: &[u8],
+    op: &str,
+    config: &serde_json::Value,
+    prepared: &ExecutorReceiptV1,
+) -> ExecutorReceiptV1 {
+    issue_v2(
+        &fx.service,
+        body,
+        op,
+        OperationKind::Start,
+        json!({
+            "prepared_id": prepared.result["prepared_id"],
+            "launch_config_digest": launch_config_digest_of(config),
+        }),
+    )
+    .expect("start receipt")
+}
+
+#[test]
+fn normal_completion_persists_lifecycle_evidence_and_retains_it_after_ack() {
+    let fx = fixture("lifecycle-normal");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    assert_eq!(prepared.result["status"], "prepared");
+    assert_eq!(
+        prepared.result["lifecycle"]["phase"], "prepared",
+        "prepare persists the initial durable lifecycle snapshot"
+    );
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let lc = started.result["lifecycle"]
+        .as_object()
+        .expect("start receipt carries lifecycle evidence");
+    assert_eq!(lc["format_version"], "taisan.invocation.lifecycle/1");
+    assert_eq!(lc["request_id"], REQUEST_ID);
+    assert_eq!(lc["invocation_id"], INVOCATION_ID);
+    assert_eq!(lc["execution_id"], EXECUTION_ID);
+    assert_eq!(lc["role"], "coding");
+    assert_eq!(lc["phase"], "running");
+    assert_eq!(lc["observer"]["kind"], "executor");
+    assert!(lc["process"]["leader_pid"].as_i64().is_some());
+    assert!(lc["started_at_unix_seconds"].as_i64().is_some());
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    std::fs::write(request_dir.join("out/runtime.log"), b"log line\n").unwrap();
+    fx.port.exit_all(0);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["phase"], "stopped");
+    assert_eq!(lc["termination"]["exit_status"]["state"], "exited");
+    assert_eq!(lc["termination"]["exit_status"]["code"], 0);
+    assert_eq!(lc["termination"]["timeout"]["state"], "not_timed_out");
+    assert_eq!(lc["report"]["state"], "present");
+    assert_eq!(lc["log"]["state"], "present");
+    assert_eq!(
+        lc["artifact"]["state"]["state"], "missing",
+        "a writable run with no handoff member records artifact custody missing, never success"
+    );
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"process_spawned"));
+    assert!(kinds.contains(&"process_exited"));
+    assert!(kinds.contains(&"stop_proof_committed"));
+
+    let proof = stopped.receipt_digest.clone();
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("collect");
+    assert_eq!(collected.result["status"], "collected");
+    assert_eq!(collected.result["lifecycle"]["phase"], "collected");
+    assert_eq!(
+        collected.result["lifecycle"]["collection"]["state"],
+        "collected"
+    );
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue_v2(
+        &fx.service,
+        &body,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("acknowledge");
+    assert_eq!(ack.result["status"], "acknowledged");
+    assert_eq!(ack.result["lifecycle"]["phase"], "acknowledged");
+    assert_eq!(
+        ack.result["lifecycle"]["collection"]["state"],
+        "acknowledged"
+    );
+    // Lifecycle metadata survives body reclamation and re-verifies on read.
+    assert!(!request_dir.join("out").exists());
+    assert!(request_dir.join("lifecycle.json").exists());
+    let persisted = fx.state.lifecycle(REQUEST_ID).unwrap().expect("lifecycle");
+    assert_eq!(persisted.validate(), Ok(()));
+    assert_eq!(
+        persisted.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Acknowledged
+    );
+}
+
+#[test]
+fn abnormal_termination_distinguishes_worker_exit_from_absent_report_and_artifact() {
+    let fx = fixture("lifecycle-abnormal");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    fx.port.exit_all(7);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["phase"], "stopped");
+    assert_eq!(lc["termination"]["exit_status"]["state"], "exited");
+    assert_eq!(lc["termination"]["exit_status"]["code"], 7);
+    assert_eq!(lc["report"]["state"], "absent");
+    assert_eq!(lc["log"]["state"], "absent");
+    assert_eq!(lc["artifact"]["state"]["state"], "missing");
+    assert_eq!(lc["artifact"]["handoff"]["state"], "absent");
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"process_exited"));
+    assert!(kinds.contains(&"report_absent_at_exit"));
+
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(collected.result["status"], "incomplete");
+    assert_eq!(collected.result["reason"], "collection_incomplete");
+    assert_eq!(
+        collected.result["lifecycle"]["collection"]["state"],
+        "incomplete"
+    );
+    assert_eq!(
+        collected.result["lifecycle"]["report"]["state"], "absent",
+        "missing evidence is never filled in by collection"
+    );
+}
+
+#[test]
+fn timeout_termination_is_recorded_as_timeout_with_explicit_unknown_exit() {
+    let fx = fixture("lifecycle-timeout");
+    let deadline = now_seconds() + 2;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    while now_ms() <= deadline * 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    assert_eq!(stopped.result["proof"]["manner"], "signaled");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["termination"]["timeout"]["state"], "timed_out");
+    assert_eq!(
+        lc["termination"]["exit_status"]["state"], "unknown",
+        "a signaled leader exposes exit status as explicit unknown, never a fabricated code"
+    );
+    assert_eq!(lc["interruption"]["state"], "deadline_enforced");
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"deadline_enforced"));
+    assert!(kinds.contains(&"stop_proof_committed"));
+}
+
+#[test]
+fn executor_restart_during_an_invocation_is_recorded_without_losing_prior_evidence() {
+    let dir = test_dir("lifecycle-restart");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let old_incarnation = fx.service.incarnation().to_string();
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port.clone()))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let lifecycle = fx
+        .state
+        .lifecycle(REQUEST_ID)
+        .unwrap()
+        .expect("lifecycle survives restart");
+    match &lifecycle.interruption {
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart {
+            previous_incarnation_id,
+            observer_incarnation_id,
+            ..
+        } => {
+            assert_eq!(previous_incarnation_id, &old_incarnation);
+            assert_eq!(observer_incarnation_id, restarted.incarnation());
+        }
+        other => panic!("expected executor restart interruption, got {other:?}"),
+    }
+    let kinds: Vec<String> = lifecycle
+        .milestones
+        .iter()
+        .map(|m| format!("{:?}", m.kind))
+        .collect();
+    assert!(kinds.iter().any(|k| k == "ProcessSpawned"));
+    assert!(kinds.iter().any(|k| k == "ExecutorRestartObserved"));
+    assert!(
+        lifecycle
+            .process
+            .as_ref()
+            .and_then(|p| p.leader_pid)
+            .is_some(),
+        "the pre-restart process identity is preserved"
+    );
+}
+
+#[test]
+fn interrupted_report_write_is_present_not_absent_and_evidence_is_redacted() {
+    let fx = fixture("lifecycle-report-write");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    let partial = br#"{"format_version":"taisan.worker.report/2","secret":"SECRET-TOKEN-888""#;
+    std::fs::write(request_dir.join("out/report.json"), partial).unwrap();
+    fx.port.exit_all(1);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["report"]["state"], "present");
+    assert_eq!(lc["report"]["bytes"], partial.len() as u64);
+    assert_ne!(lc["report"]["state"], "absent");
+    let serialized = serde_json::to_string(lc).unwrap();
+    assert!(
+        !serialized.contains("SECRET-TOKEN-888"),
+        "worker report content never enters lifecycle evidence: {serialized}"
+    );
+    let file = std::fs::read_to_string(request_dir.join("lifecycle.json")).unwrap();
+    assert!(!file.contains("SECRET-TOKEN-888"));
+}
+
+#[test]
+fn duplicate_observe_and_collect_reconciliation_is_idempotent() {
+    let fx = fixture("lifecycle-duplicate");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+
+    let command = ExecutorCommandV1::new(
+        v2_identity(&fx.service, &body),
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .unwrap();
+    let first = issue_raw(&fx.service, &command).expect("first observe");
+    let second = issue_raw(&fx.service, &command).expect("replayed observe");
+    assert_eq!(first, second, "replayed receipt bytes stay identical");
+    let stopped = ExecutorReceiptV1::parse(&first).unwrap();
+    let lifecycle_after_stop = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+
+    let collect = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(collect.result["status"], "collected");
+    let lifecycle_after_collect = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    let replayed_collect = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect-2",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("second collect");
+    assert_eq!(
+        replayed_collect.result["collection_id"],
+        collect.result["collection_id"]
+    );
+    let lifecycle_after_replay = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        lifecycle_after_collect.revision, lifecycle_after_replay.revision,
+        "idempotent recollection does not grow lifecycle evidence"
+    );
+    assert!(lifecycle_after_replay.revision >= lifecycle_after_stop.revision);
+}
+
+// ---------------------------------------------------------------------
 // Replay and fencing
 // ---------------------------------------------------------------------
 

@@ -1026,6 +1026,13 @@ impl RemoteDispatch for ProtocolDriver {
             required_artifacts: crate::supervisor::required_artifacts(request),
             evidence_refs: vec![],
         };
+        let lifecycle = crate::remote_reconcile::lifecycle_observation(
+            request,
+            &invocation,
+            &receipt,
+            launch.now_unix_seconds,
+            "remote_dispatch",
+        );
         rs_write(store, |tx| {
             tx.apply(&Effect::InsertInvocation {
                 invocation: invocation.clone(),
@@ -1033,6 +1040,11 @@ impl RemoteDispatch for ProtocolDriver {
             tx.apply(&Effect::MarkRequestConsumed {
                 request_id: request.request_id.clone(),
             })?;
+            if let Some(observation) = &lifecycle {
+                tx.apply(&Effect::InsertObservation {
+                    observation: observation.clone(),
+                })?;
+            }
             Ok(())
         })
         .map_err(|e| fault(e.to_string()))?;
@@ -1893,6 +1905,16 @@ fn drive_collection(
         )?;
         return Ok(false);
     };
+    {
+        let remote: &dyn RemoteStore = store;
+        crate::remote_reconcile::record_receipt_lifecycle(
+            remote,
+            &request,
+            &invocation,
+            &receipt,
+            now_unix_seconds,
+        )?;
+    }
     let status = receipt
         .result
         .get("status")
@@ -3045,6 +3067,16 @@ fn collect_items(
     report: &mut ReconcileReport,
 ) -> Result<bool, ExecError> {
     let request_id = &fields.request_id;
+    {
+        let remote: &dyn RemoteStore = store;
+        crate::remote_reconcile::record_receipt_lifecycle(
+            remote,
+            request,
+            invocation,
+            receipt,
+            now_unix_seconds,
+        )?;
+    }
     let wire = store
         .transact(|tx| tx.worker_request_body(request_id))?
         .and_then(|b| WorkerRequestV2::parse(&b.canonical_body).ok())

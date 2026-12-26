@@ -357,6 +357,37 @@ Durable acknowledgement means the store row is `acknowledged` **and** the ref re
 
 Each recovery attempt counts against the existing artifact-recovery bound (3 attempts / 30 min by default), not `max_invocations`. A writer that may still be alive blocks export entirely.
 
+### Durable invocation lifecycle evidence (#888)
+
+Abnormal termination must leave more than the final report and artifact. The
+supervisor and a remote executor endpoint therefore persist one bounded,
+credential-free `taisan.invocation.lifecycle/1` record per Invocation,
+incrementally at meaningful transitions (prepared, start intent, process
+spawned, running progress, report/log/handoff observed, stop requested,
+deadline enforced, exit observed, stop proof, collection, acknowledgement,
+executor restart). The record carries the Invocation identity, role and task
+kind, process identity, observed start time, lifecycle phase, bounded
+milestone history (last meaningful progress), explicit exit-status / signal /
+timeout states (`unknown` when unobtainable), interruption evidence, report
+and log presence, artifact custody state, and collection/recovery state.
+
+The endpoint writes the sealed record under its request directory
+(`lifecycle.json`) before an effect-bearing transition is treated as settled,
+retains it as durable metadata through acknowledgement/body reclamation and
+retention (#336), and attaches the bounded snapshot to worker operation
+receipts. The coordinator persists the snapshot as an observation when it
+reconciles receipts; identical snapshots dedupe by digest. The local
+supervisor writes the same snapshot shape directly to the observation log.
+Report/log content, credentials, argv, and workspace bytes never enter the
+record — only bounded identities, closed tokens, timestamps, sizes, and
+durations.
+
+Lifecycle evidence is diagnostic evidence only. It never satisfies a gate,
+never replaces writer-stop proof, never binds an artifact, and never relaxes
+artifact-recovery or retention bounds. Missing lifecycle evidence is never
+read as success; a corrupt sealed record fails closed rather than reading as
+absent.
+
 ### Evidence validity
 
 | Evidence | Absent | Valid for the exact schema/identity/revision | Invalid (retain record and reason) |
