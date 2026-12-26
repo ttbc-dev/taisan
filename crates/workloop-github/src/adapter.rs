@@ -189,7 +189,7 @@ use crate::fixture::{
     declared_sources_with_position, hold_deferred_outbox, latest_recorded_head,
     latest_recorded_issue, latest_recorded_merge, latest_recorded_merge_check,
     latest_recorded_mergeability, next_poll_pass, record_outbox_hold, recorded_change_pairs,
-    recorded_change_target_branch, register_poll_targets, retire_poll_enqueues,
+    register_poll_targets, retire_poll_enqueues, store_merge_obligations,
 };
 
 /// One delivered GitHub webhook: the transport GUID GitHub assigned,
@@ -2704,48 +2704,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         }
         // Open unmerged changes on a target branch are the sibling
         // conflict-repair obligations that keep a recorded merge's
-        // target scan alive (#885). A branch-named change with no
-        // durable target yet is treated conservatively as an obligation
-        // on every branch rather than silently retiring a real scan.
-        struct OpenObligation {
-            repository: RepositoryRef,
-            target: Option<String>,
-            live: bool,
-        }
-        let mut open_obligations: Vec<OpenObligation> = Vec::new();
-        for (live, candidate) in &candidates {
-            let all_recorded = candidate
-                .members
-                .iter()
-                .all(|member| member.recorded.is_some());
-            if all_recorded {
-                continue;
-            }
-            let all_closed = {
-                let mut closed = true;
-                for member in &candidate.members {
-                    if !change_currently_closed(store, &member.work_id, &candidate.change)? {
-                        closed = false;
-                        break;
-                    }
-                }
-                closed
-            };
-            if all_closed {
-                continue;
-            }
-            let target = match candidate.members.first() {
-                Some(member) => {
-                    recorded_change_target_branch(store, &member.work_id, &candidate.change)?
-                }
-                None => None,
-            };
-            open_obligations.push(OpenObligation {
-                repository: candidate.change.repository.clone(),
-                target,
-                live: *live,
-            });
-        }
+        // target scan alive (#885). They are read store-wide without
+        // the pass scope: a scoped `--work` refresh must never retire a
+        // target whose obligation lives on an out-of-scope Work. A
+        // branch-named change with no durable target yet is treated
+        // conservatively as an obligation on every branch rather than
+        // silently retiring a real scan.
+        let open_obligations = store_merge_obligations(store, config, self.bound_host.as_ref())?;
         let mut worklist = MergeWorklist {
             detections: Vec::new(),
             scans: Vec::new(),

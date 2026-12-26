@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use workloop_core::command::{CommandBody, CommandDecision, CommandRequest};
 use workloop_core::domain::{
-    Actor, ActorKind, AllowedEffects, ExecutionBudget, ExecutionState, LanePolicy, Origin, WorkId,
-    WorkPolicy,
+    Actor, ActorKind, AllowedEffects, ExecutionBudget, ExecutionState, LanePolicy, Origin,
+    PollTarget, WorkId, WorkPolicy, WorkUsage,
 };
 use workloop_core::identity::{
     ActorRole, AdapterId, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef,
@@ -920,5 +920,446 @@ fn rate_limit_failure_stamps_cursor_and_does_not_block_other_targets() {
     assert!(
         first.deferred.len() + second.deferred.len() <= 2,
         "bounded retries leave no unbounded deferral: {first:?} {second:?}"
+    );
+}
+
+#[test]
+fn scoped_refresh_keeps_out_of_scope_sibling_obligation_and_enqueue() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let mut api = remote();
+    api.seed_branch(&repo(), "main", "new-base");
+
+    // A terminal Work whose merge is fully recorded on the target.
+    let merged_work = submit(&store, "scoped-merged");
+    let merged_change = change("cr-scoped-merged");
+    record_change(&store, &merged_work, &merged_change, "main");
+    ingest_head(&store, &merged_work, &merged_change, "merged-head", NOW);
+    ingest_merged(
+        &store,
+        &merged_work,
+        &merged_change,
+        "merged-head",
+        "old-base",
+        "main",
+    );
+    finish_execution(&store, &merged_work);
+
+    // An out-of-scope live sibling with an open unmerged change on the
+    // same target keeps the merge target's settlement obligation alive.
+    let outside_work = submit(&store, "scoped-outside");
+    api.seed_branch(&repo(), "work/scoped-outside", "outside-head");
+    let outside_pull = api
+        .open_pull(&repo(), "work/scoped-outside", "main", "scoped-outside", "")
+        .unwrap();
+    let outside_change = change(&outside_pull.id);
+    record_change(&store, &outside_work, &outside_change, "main");
+    ingest_head(&store, &outside_work, &outside_change, "outside-head", NOW);
+
+    // Seed a durable arrival record for the scoped merge-check target:
+    // a scoped pass must not delete it as a side effect of retiring a
+    // target that still has a store-wide obligation.
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&merged_work)?
+                .unwrap_or_else(|| WorkUsage::new(&merged_work));
+            usage.record_poll_enqueue(PollTarget::MergeCheck(merged_change.clone()), NOW, 1);
+            tx.apply(&Effect::UpdateWorkUsage { usage })?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut adapter = GitHubAdapter::new(api);
+    // A past-deadline scoped pass registers nothing and can service
+    // nothing, so any retirement/deletion here is purely the scoped
+    // obligation decision under test.
+    let first = adapter
+        .refresh_sources(
+            &store,
+            &config(),
+            &mut || NOW,
+            Some(NOW),
+            Some(&merged_work),
+        )
+        .unwrap();
+    assert_eq!(
+        first.retired, 0,
+        "the target still owes the out-of-scope sibling a conflict-repair scan: {first:?}"
+    );
+    let enqueue_present = store
+        .transact(|tx| {
+            Ok(tx.work_usage(&merged_work)?.is_some_and(|usage| {
+                usage
+                    .poll_enqueues
+                    .iter()
+                    .any(|e| e.target == PollTarget::MergeCheck(merged_change.clone()))
+            }))
+        })
+        .unwrap();
+    assert!(
+        enqueue_present,
+        "the scoped pass preserved the target's durable arrival record"
+    );
+
+    let second = adapter
+        .refresh_sources(&store, &config(), &mut || NOW + 1, None, Some(&merged_work))
+        .unwrap();
+    assert_eq!(second.retired, 0, "{second:?}");
+    assert!(
+        merge_check_count(&store, &merged_work) > 0,
+        "the kept obligation services the target on the next scoped pass: {second:?}"
+    );
+    assert_eq!(
+        merge_check_count(&store, &outside_work),
+        0,
+        "the scoped pass still records nothing for the out-of-scope Work"
+    );
+}
+
+#[test]
+fn fixture_retires_recorded_merge_from_durable_evidence_without_remote_merged_flag() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let work = submit(&store, "fixture-restart-merged");
+    let change = change("cr-fixture-restart-merged");
+    record_change(&store, &work, &change, "main");
+    ingest_head(&store, &work, &change, "restart-head", NOW);
+    ingest_merged(&store, &work, &change, "restart-head", "old-base", "main");
+    finish_execution(&store, &work);
+    // A fresh fixture after restart has no remote in-memory merged flag
+    // and no change_sources entry; only the durable store evidence
+    // proves the merge is already recorded.
+    let fixture = FixtureGithub::new();
+    let report = fixture
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert!(
+        report.retired >= 1,
+        "recorded merge with no open obligation retires from durable evidence: {report:?}"
+    );
+    assert_eq!(
+        merge_check_count(&store, &work),
+        0,
+        "the retired fixture target stamps no service cursor"
+    );
+}
+
+#[test]
+fn fixture_branch_state_uses_durable_target_branch_without_remote_sources() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let work = submit(&store, "fixture-branch-target");
+    let change = change("cr-fixture-branch-target");
+    record_change(&store, &work, &change, "release");
+    ingest_head(&store, &work, &change, "branch-head", NOW);
+    let mut fixture = FixtureGithub::new();
+    // Remote knows the change head/updated head but never the target
+    // branch tuple; the durable applied ChangeOpened effect carries it.
+    fixture.set_change_head(&change, "branch-head-moved", &actor());
+    fixture.set_branch(&repo(), "release", "release-sha", &actor());
+    fixture.set_branch(&repo(), "main", "main-sha", &actor());
+    fixture
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    let branch_states: Vec<(String, String)> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&work)?
+                .into_iter()
+                .filter_map(|o| match o.fact {
+                    ObservationFact::BranchState {
+                        branch,
+                        state: BranchState::At { revision },
+                        ..
+                    } => Some((branch, revision.object)),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+    assert!(
+        branch_states
+            .iter()
+            .any(|(branch, revision)| branch == "release" && revision == "release-sha"),
+        "durable target branch and revision observed: {branch_states:?}"
+    );
+    assert!(
+        !branch_states
+            .iter()
+            .any(|(branch, revision)| branch == "main" && revision == "main-sha"),
+        "the fixture did not guess main over durable target evidence: {branch_states:?}"
+    );
+}
+
+#[test]
+fn fixture_merge_group_uses_durable_target_branch_from_non_first_bound_work() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    // First bound Work attributes the change through a discussion intent
+    // with no target-branch evidence.
+    let first = submit(&store, "bound-no-target");
+    let shared = change("cr-shared-release");
+    store
+        .transact(|tx| {
+            let action_id = tx.alloc_id("act")?;
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id,
+                    work_id: first.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor(),
+                    action: HostAction::PostComment {
+                        change: shared.clone(),
+                        expected_head: rev("shared-head"),
+                        marker: "m".into(),
+                        body: "attribution".into(),
+                    },
+                    payload_digest: "attr-only".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    // A second bound Work carries the durable target branch on release.
+    let second = submit(&store, "bound-with-target");
+    record_change(&store, &second, &shared, "release");
+    // A peer change on release proves grouping uses the resolved branch.
+    let peer_work = submit(&store, "bound-peer-release");
+    let peer = change("cr-peer-release");
+    record_change(&store, &peer_work, &peer, "release");
+    for work in [&first, &second, &peer_work] {
+        finish_execution(&store, work);
+    }
+    let mut fixture = FixtureGithub::new();
+    fixture.set_change_head(&shared, "shared-head", &actor());
+    fixture.set_change_head(&peer, "peer-head", &actor());
+    fixture.set_branch(&repo(), "release", "release-base", &actor());
+    fixture.set_branch(&repo(), "main", "main-base", &actor());
+    fixture.set_merged(&shared);
+    fixture.set_merged(&peer);
+    let report = fixture
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        report.poll_tasks, 1,
+        "both release-target merges group into one scan task: {report:?}"
+    );
+    let emitted_targets: Vec<String> = store
+        .transact(|tx| {
+            let mut out = Vec::new();
+            for work in [&first, &second, &peer_work] {
+                for o in tx.observations_for_work(work)? {
+                    if let ObservationFact::ChangeMerged { target_branch, .. } = o.fact {
+                        out.push(target_branch);
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .unwrap();
+    assert!(
+        emitted_targets.iter().any(|target| target == "release"),
+        "merge evidence binds the durable release target: {emitted_targets:?}"
+    );
+}
+
+#[test]
+fn fixture_branch_state_uses_durable_target_branch_from_non_first_bound_work() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let first = submit(&store, "branch-bound-no-target");
+    let shared = change("cr-branch-shared-release");
+    store
+        .transact(|tx| {
+            let action_id = tx.alloc_id("act")?;
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id,
+                    work_id: first.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor(),
+                    action: HostAction::PostComment {
+                        change: shared.clone(),
+                        expected_head: rev("shared-head"),
+                        marker: "m".into(),
+                        body: "attribution".into(),
+                    },
+                    payload_digest: "attr-only".into(),
+                    // A pending intent carrying a stale effect must not
+                    // become durable target-branch evidence.
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![NormalizedEffectFact::ChangeOpened {
+                        change: shared.clone(),
+                        head: rev("shared-head"),
+                        source_branch: "work/branch-bound-no-target".into(),
+                        target_branch: "wrong-branch".into(),
+                    }],
+                    created_seq,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let second = submit(&store, "branch-bound-with-target");
+    record_change(&store, &second, &shared, "release");
+    let mut fixture = FixtureGithub::new();
+    fixture.set_change_head(&shared, "shared-head", &actor());
+    fixture.set_branch(&repo(), "release", "release-sha", &actor());
+    fixture.set_branch(&repo(), "main", "main-sha", &actor());
+    fixture
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    let branch_states: Vec<(String, String)> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&first)?
+                .into_iter()
+                .filter_map(|o| match o.fact {
+                    ObservationFact::BranchState {
+                        branch,
+                        state: BranchState::At { revision },
+                        ..
+                    } => Some((branch, revision.object)),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+    assert!(
+        branch_states
+            .iter()
+            .any(|(branch, revision)| branch == "release" && revision == "release-sha"),
+        "non-first bound Work durable target branch observed: {branch_states:?}"
+    );
+    assert!(
+        !branch_states.iter().any(
+            |(branch, revision)| branch == "main" && revision == "main-sha"
+                || branch == "wrong-branch"
+        ),
+        "no guess from main or an un-applied intent effect: {branch_states:?}"
+    );
+}
+
+#[test]
+fn host_error_issue_read_stamps_attempt_cursor_and_records_unavailable() {
+    let store = SqliteStore::in_memory(4).unwrap();
+    let work = submit_with_sources(
+        &store,
+        "host-error-source",
+        vec![source(401, "rev-1", "d-1")],
+    );
+    let mut api = remote();
+    api.set_issue(&issue(401), "rev-1", "d-1", IssueState::Open);
+    api.lose_response_with("read_issue", "HTTP 429: rate limit exceeded");
+    let mut adapter = GitHubAdapter::new(api);
+    let report = adapter
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert!(!report.deadline_cut, "{report:?}");
+    let attempts = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .map(|usage| usage.source_refresh_services.len())
+        .unwrap_or(0);
+    assert_eq!(
+        attempts, 1,
+        "a failed attempt stamps its durable rotation cursor"
+    );
+    let observations: Vec<IssueState> = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&work)?
+                .into_iter()
+                .filter_map(|o| match o.fact {
+                    ObservationFact::Issue { state, .. } => Some(state),
+                    _ => None,
+                })
+                .collect())
+        })
+        .unwrap();
+    assert_eq!(
+        observations.last(),
+        Some(&IssueState::Unavailable),
+        "a host answer failure still records unavailable: {observations:?}"
+    );
+}
+
+#[test]
+fn fixture_scoped_refresh_keeps_out_of_scope_sibling_obligation_and_enqueue() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let merged_work = submit(&store, "fixture-scoped-merged");
+    let merged_change = change("cr-fixture-scoped-merged");
+    record_change(&store, &merged_work, &merged_change, "main");
+    ingest_head(&store, &merged_work, &merged_change, "merged-head", NOW);
+    ingest_merged(
+        &store,
+        &merged_work,
+        &merged_change,
+        "merged-head",
+        "old-base",
+        "main",
+    );
+    finish_execution(&store, &merged_work);
+    let outside_work = submit(&store, "fixture-scoped-outside");
+    let outside_change = change("cr-fixture-scoped-outside");
+    record_change(&store, &outside_work, &outside_change, "main");
+    ingest_head(&store, &outside_work, &outside_change, "outside-head", NOW);
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(&merged_work)?
+                .unwrap_or_else(|| WorkUsage::new(&merged_work));
+            usage.record_poll_enqueue(PollTarget::MergeCheck(merged_change.clone()), NOW, 1);
+            tx.apply(&Effect::UpdateWorkUsage { usage })?;
+            Ok(())
+        })
+        .unwrap();
+    let mut fixture = FixtureGithub::new();
+    fixture.set_change_head(&merged_change, "merged-head", &actor());
+    fixture.set_change_head(&outside_change, "outside-head", &actor());
+    fixture.set_branch(&repo(), "main", "new-base", &actor());
+    let first = fixture
+        .refresh_sources(
+            &store,
+            &config(),
+            &mut || NOW,
+            Some(NOW),
+            Some(&merged_work),
+        )
+        .unwrap();
+    assert_eq!(
+        first.retired, 0,
+        "fixture scoped pass preserves the out-of-scope sibling obligation: {first:?}"
+    );
+    let enqueue_present = store
+        .transact(|tx| {
+            Ok(tx.work_usage(&merged_work)?.is_some_and(|usage| {
+                usage
+                    .poll_enqueues
+                    .iter()
+                    .any(|e| e.target == PollTarget::MergeCheck(merged_change.clone()))
+            }))
+        })
+        .unwrap();
+    assert!(
+        enqueue_present,
+        "fixture scoped pass preserved the arrival record"
+    );
+    let second = fixture
+        .refresh_sources(&store, &config(), &mut || NOW + 1, None, Some(&merged_work))
+        .unwrap();
+    assert_eq!(second.retired, 0, "{second:?}");
+    assert!(merge_check_count(&store, &merged_work) > 0, "{second:?}");
+    assert_eq!(
+        merge_check_count(&store, &outside_work),
+        0,
+        "fixture scoped pass records nothing for the out-of-scope Work"
     );
 }

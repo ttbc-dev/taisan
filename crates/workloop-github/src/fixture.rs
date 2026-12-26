@@ -14,7 +14,7 @@ use workloop_core::coverage::{CoverageReport, ObservedPull, ScanBounds};
 use workloop_core::domain::{ExecutionId, ExecutionState, PollTarget, WorkId, new_id};
 use workloop_core::identity::{
     ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget, HostActorRef,
-    IssueRef, RepositoryRef, SourceSnapshot,
+    HostInstanceId, IssueRef, RepositoryRef, SourceSnapshot,
 };
 use workloop_core::mergeability::{
     MAX_CONFLICT_RECHECKS_PER_PASS, MAX_MERGE_CHECKS_PER_PASS, MAX_MERGE_RECHECKS_PER_PASS,
@@ -502,7 +502,9 @@ pub struct SourceRefreshReport {
     /// Poll tasks retired because the target no longer carries a
     /// settlement obligation — a closed change already observed on every
     /// bound Work, or a fully recorded merge with no open managed
-    /// sibling on its target branch.
+    /// sibling on its target branch. A shared change is one poll task
+    /// and counts once while every bound member's arrival record is
+    /// cleared.
     pub retired: usize,
     /// Progress-critical poll tasks serviced this pass (live change
     /// pairs and live merge/settlement/conflict-repair observations).
@@ -2830,11 +2832,7 @@ impl FixtureGithub {
                         .get(change_id)
                         .map(|(_, target)| target.clone())
                 })
-                .or_else(|| {
-                    recorded_change_target_branch(store, &bound[0], change)
-                        .ok()
-                        .flatten()
-                })
+                .or(recorded_change_target_branch(store, change)?)
                 .unwrap_or_else(|| "main".to_string());
             merge_entries.push(FixtureMergeEntry {
                 change: change.clone(),
@@ -2847,22 +2845,7 @@ impl FixtureGithub {
                 target_branch,
             });
         }
-        struct FixtureOpenObligation {
-            repository: RepositoryRef,
-            target_branch: String,
-            live: bool,
-        }
-        let mut open_obligations: Vec<FixtureOpenObligation> = Vec::new();
-        for entry in &merge_entries {
-            if entry.merged || entry.all_closed {
-                continue;
-            }
-            open_obligations.push(FixtureOpenObligation {
-                repository: entry.change.repository.clone(),
-                target_branch: entry.target_branch.clone(),
-                live: entry.live,
-            });
-        }
+        let open_obligations = store_merge_obligations(store, config, self.bound_host.as_ref())?;
         let mut scan_ports: BTreeMap<(String, String), usize> = BTreeMap::new();
         for entry in merge_entries {
             if entry.all_closed {
@@ -2877,7 +2860,8 @@ impl FixtureGithub {
             if scan_obligation {
                 let open_obligation = open_obligations.iter().any(|open| {
                     open.repository == entry.change.repository
-                        && open.target_branch == entry.target_branch
+                        && (open.target.is_none()
+                            || open.target.as_deref() == Some(&entry.target_branch))
                 });
                 if entry.all_recorded && !open_obligation {
                     retired += 1;
@@ -2890,7 +2874,8 @@ impl FixtureGithub {
                 let target_live = open_obligations.iter().any(|open| {
                     open.live
                         && open.repository == entry.change.repository
-                        && open.target_branch == entry.target_branch
+                        && (open.target.is_none()
+                            || open.target.as_deref() == Some(&entry.target_branch))
                 });
                 let live = entry.live || target_live;
                 let key = (
@@ -3253,11 +3238,11 @@ impl FixtureGithub {
                     // progression-critical change refresh the
                     // production adapter emits, so a Work's dispatch
                     // target is observable without guessing (#885).
-                    let target_branch = self
-                        .change_sources
-                        .get(&change_id)
-                        .map(|(_, target)| target.clone())
-                        .unwrap_or_else(|| "main".to_string());
+                    let target_branch = match self.change_sources.get(&change_id) {
+                        Some((_, target)) => target.clone(),
+                        None => recorded_change_target_branch(store, change_ref)?
+                            .unwrap_or_else(|| "main".to_string()),
+                    };
                     let branch_state = match self
                         .branches
                         .get(&(change_ref.repository.to_string(), target_branch.clone()))
@@ -3522,6 +3507,7 @@ impl FixtureGithub {
                         .get(change_id)
                         .map(|(_, target)| target.clone())
                 })
+                .or(recorded_change_target_branch(store, &change)?)
                 .unwrap_or_else(|| "main".to_string());
             let Some(head_object) = recorded
                 .as_ref()
@@ -5001,25 +4987,28 @@ pub(crate) fn recorded_change_pairs(
     })
 }
 
-/// The target branch a recorded `(Work, change)` pair belongs to — read
-/// from the Work's adoption binding, the applied `ChangeOpened` effect,
-/// or the durable merge evidence. `None` means no durable record names
-/// the target yet; callers treat that conservatively rather than
-/// guessing a branch.
+/// The target branch a recorded change belongs to — read store-wide
+/// from any bound Work's adoption binding, applied `ChangeOpened`
+/// effect, or durable merge evidence. `None` means no durable record
+/// names the target yet; callers treat that conservatively rather than
+/// guessing a branch. The lookup is store-wide so a scoped `--work`
+/// pass still resolves the target from another bound member (#885).
 pub(crate) fn recorded_change_target_branch(
     store: &impl Store,
-    work_id: &WorkId,
     change: &ChangeRequestRef,
 ) -> Result<Option<String>, StoreError> {
     store.transact(|tx| {
-        if let Some(work) = tx.work(work_id)?
-            && let Some(binding) = &work.change_binding
-            && binding.change == *change
-        {
-            return Ok(Some(binding.target_branch.clone()));
+        for work in tx.works()? {
+            if let Some(binding) = &work.change_binding
+                && binding.change == *change
+            {
+                return Ok(Some(binding.target_branch.clone()));
+            }
         }
         for intent in tx.action_intents()? {
-            if intent.work_id != *work_id {
+            // Only an applied receipt's effect names observed remote
+            // state; a pending intent's un-applied effect never does.
+            if intent.status != HostActionStatus::Applied {
                 continue;
             }
             for effect in &intent.effects {
@@ -5034,7 +5023,7 @@ pub(crate) fn recorded_change_target_branch(
                 }
             }
         }
-        for observation in tx.observations_for_work(work_id)? {
+        for observation in tx.all_observations()? {
             if let ObservationFact::ChangeMerged {
                 change: merged,
                 target_branch,
@@ -5047,6 +5036,82 @@ pub(crate) fn recorded_change_target_branch(
         }
         Ok(None)
     })
+}
+
+/// One store-wide open settlement obligation on a repository/target
+/// branch: an unmerged change with at least one bound Work lacking
+/// recorded merge evidence, and at least one bound Work not yet
+/// observing its close. Shared by the production adapter and fixture so
+/// scoped passes never retire a target whose obligation lives on an
+/// out-of-scope or remote-restarted Work (#885).
+pub(crate) struct MergeObligation {
+    pub repository: RepositoryRef,
+    pub target: Option<String>,
+    pub live: bool,
+}
+
+/// Collect the store-wide open merge obligations for this installation,
+/// ignoring `scope`: a scoped `--work` refresh may service only its own
+/// Works, but retirement and durable arrival cleanup must never be
+/// computed from that filtered view (#885).
+pub(crate) fn store_merge_obligations(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    bound_host: Option<&HostInstanceId>,
+) -> Result<Vec<MergeObligation>, StoreError> {
+    struct ObligationMember {
+        recorded: bool,
+        closed: bool,
+        live: bool,
+    }
+    let live: BTreeSet<WorkId> = store.transact(|tx| {
+        Ok(tx
+            .nonterminal_executions()?
+            .into_iter()
+            .map(|execution| execution.work_id)
+            .collect())
+    })?;
+    let mut groups: Vec<(ChangeRequestRef, Vec<ObligationMember>)> = Vec::new();
+    let mut positions: BTreeMap<ChangeRequestRef, usize> = BTreeMap::new();
+    for (work_id, change) in recorded_change_pairs(store, None)? {
+        if change.repository != config.host.repository
+            || !crate::adapter::work_bound_to_config(store, config, bound_host, &work_id)?
+        {
+            continue;
+        }
+        let recorded = latest_recorded_merge(store, &work_id, &change)?.is_some();
+        let closed = change_currently_closed(store, &work_id, &change)?;
+        let member = ObligationMember {
+            live: live.contains(&work_id),
+            recorded,
+            closed,
+        };
+        match positions.entry(change.clone()) {
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                groups[*slot.get()].1.push(member);
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(groups.len());
+                groups.push((change, vec![member]));
+            }
+        }
+    }
+    let mut obligations = Vec::new();
+    for (change, members) in groups {
+        let all_recorded = members.iter().all(|member| member.recorded);
+        let all_closed = members.iter().all(|member| member.closed);
+        if all_recorded || all_closed {
+            continue;
+        }
+        let live = members.iter().any(|member| member.live);
+        let target = recorded_change_target_branch(store, &change)?;
+        obligations.push(MergeObligation {
+            repository: change.repository,
+            target,
+            live,
+        });
+    }
+    Ok(obligations)
 }
 
 /// Drop durable poll arrival records for retired poll targets so a
