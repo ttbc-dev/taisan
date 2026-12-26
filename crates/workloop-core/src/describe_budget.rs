@@ -15,23 +15,44 @@
 //! `issue_862_outer_bound_covers_post_deadline_teardown`):
 //!
 //! ```text
-//! outer >= inner + teardown_budget + retry_budget + overhead_margin
+//! outer >= worst_shim_attempt + retry_budget + overhead_margin
 //! ```
 //!
 //! A retry is only started while the remainder covers a full worst-case
 //! shim attempt (`DESCRIBE_ATTEMPT_WORST_BOUND`) plus the retry delay, so a
-//! fresh shim with its own 10 s inner deadline is never launched and then
+//! fresh shim with its own bounded inner deadline is never launched and then
 //! killed as an opaque whole-describe timeout (#862 FIND-004).
+//!
+//! The cloud-review shim's delegate probe is bounded by a per-attempt wait
+//! derived from the shared inner sub-probe budget plus a short post-deadline
+//! handoff window, and is retried at most twice on a timed-out probe with
+//! bounded backoff (#810). Its worst case is therefore
+//! `cwctl wait + two delegate attempt waits + delegate backoff + one
+//! teardown per timed-out attempt`; the endpoint outer bound covers that
+//! whole sequence so a wedged adapter is still detected inside one finite
+//! probe sequence.
 
 use std::time::Duration;
 
-/// The total inner budget one `describe` process may spend on its
-/// sub-probes (for example the cloud-review shim's `cwctl --version`
-/// plus delegate `describe`, or the reference adapter's runtime
-/// `--version` probe). Shims anchor one deadline at this budget and give
-/// each sub-probe the remaining time, so the sum of sub-probe waits can
-/// never exceed it.
+/// The inner budget one `describe` sub-probe attempt may spend waiting
+/// for its child (for example the reference adapter's runtime `--version`
+/// probe, or one cloud-review delegate `describe` attempt). The
+/// cloud-review shim gives each delegate attempt its own bounded wait
+/// derived from this budget; it is not shared across retried attempts.
 pub const DESCRIBE_INNER_BUDGET_SECONDS: u64 = 10;
+
+/// Bounded `cwctl --version` wait inside the cloud-review `describe`. The
+/// production failure that motivated #810 showed the healthy cwctl probe
+/// answering in ~0.19 s under six-slot load; 3 s keeps ample headroom
+/// while still bounding a wedged cwctl separately from the delegate.
+pub const CWCTL_DESCRIBE_PROBE_TIMEOUT_MILLIS: u64 = 3000;
+
+/// One cloud-review delegate `describe` attempt's wait: the full inner
+/// sub-probe budget plus a short handoff allowance so the delegate shim
+/// can report its own classified sub-probe refusal before the parent
+/// kills it as an opaque timeout.
+pub const DELEGATE_DESCRIBE_ATTEMPT_TIMEOUT_MILLIS: u64 =
+    DESCRIBE_INNER_BUDGET_SECONDS * 1000 + 1000;
 
 /// Total `describe` attempts before the endpoint refuses on an
 /// unanswered probe (#580). The bound counts attempts, not retries: `3`
@@ -39,12 +60,17 @@ pub const DESCRIBE_INNER_BUDGET_SECONDS: u64 = 10;
 pub const DESCRIBE_PROBE_ATTEMPTS: usize = 3;
 
 /// Bounded attempts of the cloud-review shim's delegate `describe`
-/// sub-probe inside one shared inner budget (#870). A transient fast
-/// failure (non-zero exit, unparseable declaration) is retried with
-/// bounded backoff; a timed-out attempt has spent the shared inner
-/// deadline and is reported as `adapter.declaration_unavailable`
-/// without a retry.
+/// sub-probe inside one shared inner budget (#870/#810). A transient
+/// fast failure (non-zero exit, unparseable declaration) is retried with
+/// bounded backoff up to three attempts; a timed-out attempt is a
+/// `probe_timeout` readiness failure retried up to two attempts before
+/// refusing, never converted into a reduced capability declaration.
 pub const DELEGATE_DESCRIBE_ATTEMPTS: usize = 3;
+
+/// Maximum timed-out delegate attempts before refusing (#810): the first
+/// wait plus one bounded retry. Fast declaration failures still use the
+/// full `DELEGATE_DESCRIBE_ATTEMPTS` budget.
+pub const DELEGATE_DESCRIBE_TIMEOUT_ATTEMPTS: usize = 2;
 
 /// Initial pause before retrying a fast delegate `describe` failure;
 /// the pause doubles per retry (200 ms, 400 ms) and stays inside the
@@ -82,6 +108,21 @@ const fn delegate_backoff_total_millis() -> u64 {
 /// (200 ms + 400 ms for the default three attempts).
 pub const DELEGATE_DESCRIBE_BACKOFF_TOTAL_MILLIS: u64 = delegate_backoff_total_millis();
 
+/// Total wait budget for delegate attempts inside one cloud-review
+/// `describe`: two timeout-attempt windows plus the bounded backoff. Every
+/// attempt deadline is capped by this budget, so a retry never replenishes
+/// the shim's bound.
+pub const DELEGATE_DESCRIBE_TOTAL_WAIT_MILLIS: u64 = DELEGATE_DESCRIBE_TIMEOUT_ATTEMPTS as u64
+    * DELEGATE_DESCRIBE_ATTEMPT_TIMEOUT_MILLIS
+    + DELEGATE_DESCRIBE_BACKOFF_TOTAL_MILLIS;
+
+/// Total sub-probe wait budget for the cloud-review `describe` shim:
+/// the cwctl probe plus the delegate retry sequence. Teardown is
+/// accounted separately because each timed-out sub-probe child gets the
+/// bounded SIGTERM→SIGKILL grace plus drain.
+pub const CLOUD_REVIEW_DESCRIBE_INNER_BUDGET_MILLIS: u64 =
+    CWCTL_DESCRIBE_PROBE_TIMEOUT_MILLIS + DELEGATE_DESCRIBE_TOTAL_WAIT_MILLIS;
+
 /// The fixed pause between describe-probe attempts — the crate's
 /// bounded-retry shape (named count, named delay).
 pub const DESCRIBE_PROBE_RETRY_DELAY_MILLIS: u64 = 200;
@@ -113,10 +154,25 @@ pub const DESCRIBE_SUBPROBE_DRAIN_GRACE_MILLIS: u64 = 500;
 pub const DESCRIBE_TEARDOWN_BUDGET_MILLIS: u64 =
     DESCRIBE_SUBPROBE_KILL_GRACE_SECONDS * 1000 + DESCRIBE_SUBPROBE_DRAIN_GRACE_MILLIS;
 
-/// The worst-case runtime of one bounded shim `describe` attempt: the
-/// inner sub-probe budget plus the bounded post-deadline teardown.
-pub const DESCRIBE_ATTEMPT_WORST_BOUND_MILLIS: u64 =
+/// The worst-case runtime of a one-shot shim `describe` attempt (the
+/// reference adapter): one inner sub-probe wait plus one bounded teardown.
+pub const DESCRIBE_ONE_SHOT_WORST_BOUND_MILLIS: u64 =
     DESCRIBE_INNER_BUDGET_SECONDS * 1000 + DESCRIBE_TEARDOWN_BUDGET_MILLIS;
+
+/// The teardown budget of the cloud-review delegate timeout retries:
+/// each timed-out attempt may spend the bounded render grace.
+pub const DELEGATE_DESCRIBE_RETRY_TEARDOWN_BUDGET_MILLIS: u64 =
+    DELEGATE_DESCRIBE_TIMEOUT_ATTEMPTS as u64 * DESCRIBE_TEARDOWN_BUDGET_MILLIS;
+
+/// The worst-case runtime of the cloud-review `describe` shim: its total
+/// sub-probe wait budget plus the bounded teardown of every timed-out
+/// delegate attempt.
+pub const CLOUD_REVIEW_DESCRIBE_SHIM_WORST_BOUND_MILLIS: u64 =
+    CLOUD_REVIEW_DESCRIBE_INNER_BUDGET_MILLIS + DELEGATE_DESCRIBE_RETRY_TEARDOWN_BUDGET_MILLIS;
+
+/// The worst-case runtime of one bounded shim `describe` attempt: the
+/// maximum over the shipped shims (the cloud-review retry sequence).
+pub const DESCRIBE_ATTEMPT_WORST_BOUND_MILLIS: u64 = CLOUD_REVIEW_DESCRIBE_SHIM_WORST_BOUND_MILLIS;
 
 /// Margin for endpoint-side work around a shim attempt — process spawn,
 /// containment setup, parse — so the outer bound can never cut off a
@@ -130,8 +186,20 @@ pub const DESCRIBE_PROBE_TIMEOUT_MILLIS: u64 = DESCRIBE_ATTEMPT_WORST_BOUND_MILL
     + DESCRIBE_RETRY_BUDGET_MILLIS
     + DESCRIBE_OUTER_MARGIN_MILLIS;
 
-/// The shims' total `describe` sub-probe budget.
+/// One shim `describe` sub-probe attempt budget.
 pub const DESCRIBE_INNER_BUDGET: Duration = Duration::from_secs(DESCRIBE_INNER_BUDGET_SECONDS);
+
+/// The cloud-review shim's total `describe` sub-probe wait budget.
+pub const CLOUD_REVIEW_DESCRIBE_INNER_BUDGET: Duration =
+    Duration::from_millis(CLOUD_REVIEW_DESCRIBE_INNER_BUDGET_MILLIS);
+
+/// One cloud-review delegate `describe` attempt wait.
+pub const DELEGATE_DESCRIBE_ATTEMPT_TIMEOUT: Duration =
+    Duration::from_millis(DELEGATE_DESCRIBE_ATTEMPT_TIMEOUT_MILLIS);
+
+/// Total delegate wait budget inside one cloud-review `describe`.
+pub const DELEGATE_DESCRIBE_TOTAL_WAIT: Duration =
+    Duration::from_millis(DELEGATE_DESCRIBE_TOTAL_WAIT_MILLIS);
 
 /// The pause between bounded describe attempts.
 pub const DESCRIBE_PROBE_RETRY_DELAY: Duration =
@@ -164,6 +232,62 @@ pub const DESCRIBE_RETRY_MIN_REMAINING: Duration =
 
 /// The endpoint's outer `describe` probe bound.
 pub const DESCRIBE_PROBE_TIMEOUT: Duration = Duration::from_millis(DESCRIBE_PROBE_TIMEOUT_MILLIS);
+
+/// The two refusal classes a failed describe probe can carry (#810):
+/// a transient readiness timeout (retry/backoff, environmental) versus a
+/// declaration failure (non-zero/parse/shape/exit, deterministic repair).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescribeProbeFailureClass {
+    ProbeTimeout,
+    DeclarationFailed,
+}
+
+impl DescribeProbeFailureClass {
+    /// The stable reason-code token carried in refusal details and shim
+    /// stderr so each boundary can classify the failure without losing
+    /// the underlying diagnostic.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ProbeTimeout => "probe_timeout",
+            Self::DeclarationFailed => "declaration_failed",
+        }
+    }
+}
+
+/// Attach the failure-class token to a probe failure detail.
+pub fn classified_describe_failure(
+    class: DescribeProbeFailureClass,
+    detail: impl Into<String>,
+) -> String {
+    format!("{}: {}", class.code(), detail.into())
+}
+
+/// Classify a rendered probe failure detail or shim stderr note by its
+/// leading class token. Unknown/unclassified failures stay fail-closed
+/// as `declaration_failed`.
+pub fn classify_describe_failure_message(message: &str) -> DescribeProbeFailureClass {
+    let mut rest = message.trim_start();
+    let mut peeled = true;
+    while peeled {
+        peeled = false;
+        for prefix in [
+            "adapter.declaration_unavailable:",
+            "runtime probe failed:",
+            "worker declaration unavailable:",
+        ] {
+            if let Some(after) = rest.strip_prefix(prefix) {
+                rest = after.trim_start();
+                peeled = true;
+                break;
+            }
+        }
+    }
+    if rest.starts_with(DescribeProbeFailureClass::ProbeTimeout.code()) {
+        DescribeProbeFailureClass::ProbeTimeout
+    } else {
+        DescribeProbeFailureClass::DeclarationFailed
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -222,15 +346,88 @@ mod tests {
             DESCRIBE_SUBPROBE_KILL_GRACE + DESCRIBE_SUBPROBE_DRAIN_GRACE
         );
         assert_eq!(
-            DESCRIBE_ATTEMPT_WORST_BOUND,
-            DESCRIBE_INNER_BUDGET + DESCRIBE_TEARDOWN_BUDGET
+            DESCRIBE_ONE_SHOT_WORST_BOUND_MILLIS,
+            DESCRIBE_INNER_BUDGET_SECONDS * 1000 + DESCRIBE_TEARDOWN_BUDGET_MILLIS
         );
+        // #810: the cloud-review shim may time out and retry the delegate
+        // probe once; its worst case accounts for both waits, both
+        // backoffs, and one bounded teardown per timed-out attempt.
+        assert_eq!(
+            CLOUD_REVIEW_DESCRIBE_INNER_BUDGET_MILLIS,
+            CWCTL_DESCRIBE_PROBE_TIMEOUT_MILLIS + DELEGATE_DESCRIBE_TOTAL_WAIT_MILLIS
+        );
+        assert_eq!(
+            DELEGATE_DESCRIBE_TOTAL_WAIT_MILLIS,
+            2 * DELEGATE_DESCRIBE_ATTEMPT_TIMEOUT_MILLIS + DELEGATE_DESCRIBE_BACKOFF_TOTAL_MILLIS
+        );
+        assert_eq!(
+            CLOUD_REVIEW_DESCRIBE_SHIM_WORST_BOUND_MILLIS,
+            CLOUD_REVIEW_DESCRIBE_INNER_BUDGET_MILLIS + 2 * DESCRIBE_TEARDOWN_BUDGET_MILLIS
+        );
+        const { assert!(DESCRIBE_ATTEMPT_WORST_BOUND_MILLIS >= DESCRIBE_ONE_SHOT_WORST_BOUND_MILLIS) };
         assert!(
             DESCRIBE_PROBE_TIMEOUT >= DESCRIBE_ATTEMPT_WORST_BOUND + DESCRIBE_RETRY_BUDGET,
             "outer {:?} must cover worst attempt {:?} + retry {:?}",
             DESCRIBE_PROBE_TIMEOUT,
             DESCRIBE_ATTEMPT_WORST_BOUND,
             DESCRIBE_RETRY_BUDGET
+        );
+    }
+
+    /// #810: the timeout-retry budget is bounded, derived from the
+    /// measured cold-start envelope, and a timed-out attempt does not
+    /// replenish the total delegate wait.
+    #[test]
+    fn issue_810_timeout_retry_is_bounded_and_latency_derived() {
+        const { assert!(DELEGATE_DESCRIBE_TIMEOUT_ATTEMPTS >= 2) };
+        const { assert!(DELEGATE_DESCRIBE_TIMEOUT_ATTEMPTS < DELEGATE_DESCRIBE_ATTEMPTS + 1) };
+        // The attempt window keeps the full inner sub-probe budget so a
+        // cold Node/runtime probe is not cut short by the earlier cwctl
+        // probe, plus a handoff allowance for the shim's own classified
+        // refusal.
+        const {
+            assert!(
+                DELEGATE_DESCRIBE_ATTEMPT_TIMEOUT_MILLIS
+                    >= DESCRIBE_INNER_BUDGET_SECONDS * 1000 + 1000
+            )
+        };
+        const {
+            assert!(
+                CLOUD_REVIEW_DESCRIBE_INNER_BUDGET_MILLIS
+                    <= DELEGATE_DESCRIBE_TOTAL_WAIT_MILLIS + CWCTL_DESCRIBE_PROBE_TIMEOUT_MILLIS
+            )
+        };
+    }
+
+    /// #810: the refusal classification tokens are distinct and unknown
+    /// text falls closed to `declaration_failed`.
+    #[test]
+    fn issue_810_failure_classification_distinguishes_timeout_from_declaration_failure() {
+        let timeout = classified_describe_failure(
+            DescribeProbeFailureClass::ProbeTimeout,
+            "delegate describe did not answer",
+        );
+        let failed = classified_describe_failure(
+            DescribeProbeFailureClass::DeclarationFailed,
+            "delegate describe exited exit 3",
+        );
+        assert_eq!(
+            classify_describe_failure_message(&timeout),
+            DescribeProbeFailureClass::ProbeTimeout
+        );
+        assert_eq!(
+            classify_describe_failure_message(&format!(
+                "adapter.declaration_unavailable: {timeout}"
+            )),
+            DescribeProbeFailureClass::ProbeTimeout
+        );
+        assert_eq!(
+            classify_describe_failure_message(&failed),
+            DescribeProbeFailureClass::DeclarationFailed
+        );
+        assert_eq!(
+            classify_describe_failure_message("unclassified failure"),
+            DescribeProbeFailureClass::DeclarationFailed
         );
     }
 }

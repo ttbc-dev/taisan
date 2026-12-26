@@ -63,6 +63,7 @@ use std::{
 use serde_json::{Value, json};
 use workloop_core::describe_budget::{
     DESCRIBE_INNER_BUDGET, DESCRIBE_SUBPROBE_DRAIN_GRACE, DESCRIBE_SUBPROBE_KILL_GRACE,
+    DescribeProbeFailureClass, classified_describe_failure,
 };
 use workloop_core::{
     domain::{VerificationExitContract, canonical_json, sha256_hex, verification_outcome_contract},
@@ -241,9 +242,9 @@ fn cmd_describe(cfg: &Config) -> i32 {
         Ok(v) => v,
         Err(e) => {
             // A failed probe is `adapter.declaration_unavailable` at the
-            // probe boundary — a non-zero exit with a stderr note, never
-            // a fabricated declaration.
-            eprintln!("runtime probe failed: {e}");
+            // probe boundary — a non-zero exit with a classified stderr
+            // note, never a fabricated declaration.
+            eprintln!("adapter.declaration_unavailable: {e}");
             return 1;
         }
     };
@@ -303,7 +304,12 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        classified_describe_failure(
+            DescribeProbeFailureClass::DeclarationFailed,
+            format!("spawn: {e}"),
+        )
+    })?;
     // The probe drains stdout on a reader thread from the start: a
     // --version that floods past the pipe capacity would otherwise
     // deadlock the child until the deadline, and a descendant holding
@@ -333,9 +339,17 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
     }
     let deadline = Instant::now() + DESCRIBE_INNER_BUDGET;
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
+        if let Some(status) = child.try_wait().map_err(|e| {
+            classified_describe_failure(
+                DescribeProbeFailureClass::DeclarationFailed,
+                format!("wait: {e}"),
+            )
+        })? {
             if !status.success() {
-                return Err(format!("--version exited {status}"));
+                return Err(classified_describe_failure(
+                    DescribeProbeFailureClass::DeclarationFailed,
+                    format!("--version exited {status}"),
+                ));
             }
             // Bounded post-exit grace for bytes already in flight. A
             // descendant holding the pipe open stops this at the grace
@@ -357,13 +371,19 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
             let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
             let version: String = line.trim().chars().take(256).collect();
             if version.is_empty() {
-                return Err("empty --version output".into());
+                return Err(classified_describe_failure(
+                    DescribeProbeFailureClass::DeclarationFailed,
+                    "empty --version output",
+                ));
             }
             return Ok(version);
         }
         if Instant::now() > deadline {
             kill_tree(&mut child);
-            return Err("version probe timed out".into());
+            return Err(classified_describe_failure(
+                DescribeProbeFailureClass::ProbeTimeout,
+                "version probe timed out",
+            ));
         }
         thread::sleep(POLL);
     }

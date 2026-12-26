@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use workloop_core::describe_budget::{
     DESCRIBE_PROBE_ATTEMPTS, DESCRIBE_PROBE_RETRY_DELAY, DESCRIBE_PROBE_TIMEOUT,
-    DESCRIBE_RETRY_MIN_REMAINING,
+    DESCRIBE_RETRY_MIN_REMAINING, DescribeProbeFailureClass, classified_describe_failure,
+    classify_describe_failure_message,
 };
 use workloop_core::domain::{WorkerAdapterBinding, canonical_json, sha256_hex};
 use workloop_core::identity::AdapterId;
@@ -240,16 +241,30 @@ fn run_probe_argv(
                 stderr,
                 stderr_truncated,
                 ..
-            }) => describe_exit_detail(exit_code, &stderr, stderr_truncated),
-            Ok(ProbeOutcome::Bounded) => {
-                format!("describe did not answer within {budget:?}")
+            }) => {
+                // A shim that already classified its own sub-probe
+                // timeout carries the token in stderr (the cloud-review
+                // delegate probe, #810); preserve that class across the
+                // process boundary instead of flattening it into an
+                // opaque non-zero declaration failure.
+                let class = classify_describe_failure_message(&String::from_utf8_lossy(&stderr));
+                classified_describe_failure(
+                    class,
+                    describe_exit_detail(exit_code, &stderr, stderr_truncated),
+                )
             }
-            Err(SpawnError::Refused { reason }) => {
-                format!("describe spawn refused: {reason}")
-            }
-            Err(SpawnError::Unknown { reason, .. }) => {
-                format!("describe spawn unknown: {reason}")
-            }
+            Ok(ProbeOutcome::Bounded) => classified_describe_failure(
+                DescribeProbeFailureClass::ProbeTimeout,
+                format!("describe did not answer within {budget:?}"),
+            ),
+            Err(SpawnError::Refused { reason }) => classified_describe_failure(
+                DescribeProbeFailureClass::DeclarationFailed,
+                format!("describe spawn refused: {reason}"),
+            ),
+            Err(SpawnError::Unknown { reason, .. }) => classified_describe_failure(
+                DescribeProbeFailureClass::DeclarationFailed,
+                format!("describe spawn unknown: {reason}"),
+            ),
         };
         failures.push(failure);
         // A retry is worthwhile only while the bound still has room
@@ -282,9 +297,23 @@ fn describe_attempts_exhausted(failures: &[String]) -> String {
     if failures.iter().all(|f| f == last) {
         format!("{last} ({attempts} describe attempts exhausted)")
     } else {
-        format!(
-            "describe failed {attempts}/{DESCRIBE_PROBE_ATTEMPTS} bounded attempts: {}",
-            failures.join("; ")
+        // Mixed attempts keep their per-attempt class tokens; the
+        // aggregate class is `declaration_failed` when any attempt
+        // observed a real declaration failure, and `probe_timeout` only
+        // when every attempt was a bounded timeout (#810).
+        let class = if failures.iter().all(|f| {
+            classify_describe_failure_message(f) == DescribeProbeFailureClass::ProbeTimeout
+        }) {
+            DescribeProbeFailureClass::ProbeTimeout
+        } else {
+            DescribeProbeFailureClass::DeclarationFailed
+        };
+        classified_describe_failure(
+            class,
+            format!(
+                "describe failed {attempts}/{DESCRIBE_PROBE_ATTEMPTS} bounded attempts: {}",
+                failures.join("; ")
+            ),
         )
     }
 }
@@ -405,6 +434,7 @@ fn observe_worker_declaration_v2_within(
 > {
     let stdout = run_describe_probe(port, argv, cwd, env, timeout)?;
     parse_declaration_v2(&stdout)
+        .map_err(|e| classified_describe_failure(DescribeProbeFailureClass::DeclarationFailed, e))
 }
 
 fn observe_worker_declaration_v2_with_argv_within(
@@ -422,6 +452,7 @@ fn observe_worker_declaration_v2_with_argv_within(
 > {
     let stdout = run_probe_argv(port, argv, cwd, env, timeout)?;
     parse_declaration_v2(&stdout)
+        .map_err(|e| classified_describe_failure(DescribeProbeFailureClass::DeclarationFailed, e))
 }
 
 /// The strict `taisan.worker.declaration/1` parse plus the
@@ -490,6 +521,7 @@ fn observe_worker_declaration_within(
 ) -> Result<WorkerDeclaration, String> {
     let stdout = run_describe_probe(port, argv, cwd, env, timeout)?;
     parse_declaration_v1(&stdout)
+        .map_err(|e| classified_describe_failure(DescribeProbeFailureClass::DeclarationFailed, e))
 }
 
 fn observe_worker_declaration_with_argv_within(
@@ -501,6 +533,7 @@ fn observe_worker_declaration_with_argv_within(
 ) -> Result<WorkerDeclaration, String> {
     let stdout = run_probe_argv(port, argv, cwd, env, timeout)?;
     parse_declaration_v1(&stdout)
+        .map_err(|e| classified_describe_failure(DescribeProbeFailureClass::DeclarationFailed, e))
 }
 
 /// The lenient declaration parse shared by both probe shapes.
@@ -1213,7 +1246,7 @@ mod tests {
             &["worker".into()],
             Path::new("/tmp"),
             &WorkerEnv::default(),
-            Duration::from_secs(30),
+            DESCRIBE_PROBE_TIMEOUT,
         );
         let timeouts = port.timeouts.borrow();
         assert_eq!(timeouts.len(), 3);
@@ -1268,6 +1301,115 @@ mod tests {
         .expect_err("a non-declaration body refuses");
         assert_eq!(port.calls.get(), 1, "content outcomes stay single-shot");
         assert!(why.contains("not JSON"), "{why}");
+    }
+
+    /// #810: a bound-elapsed probe is classified `probe_timeout`; a
+    /// non-zero exit without a shim timeout classification is a
+    /// `declaration_failed`. The remediation differs even though both
+    /// remain fail-closed `adapter.declaration_unavailable` refusals.
+    #[test]
+    fn issue_810_probe_timeout_and_declaration_failure_are_classified() {
+        let timeout_port = SlowBounded {
+            calls: std::cell::Cell::new(0),
+        };
+        let timeout = observe_worker_declaration_within(
+            &timeout_port,
+            &["worker".into()],
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+            Duration::from_millis(120),
+        )
+        .expect_err("a wedged probe has no declaration");
+        assert!(timeout.starts_with("probe_timeout:"), "{timeout}");
+        assert!(!timeout.contains("declaration_failed:"), "{timeout}");
+
+        let failed_port = Sequenced::new(vec![
+            exited_failure(7, "missing runtime"),
+            exited_failure(7, "missing runtime"),
+            exited_failure(7, "missing runtime"),
+        ]);
+        let failed = observe_worker_declaration(
+            &failed_port,
+            &["worker".into()],
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+        )
+        .expect_err("a failing probe has no declaration");
+        assert!(failed.starts_with("declaration_failed:"), "{failed}");
+        assert!(!failed.starts_with("probe_timeout:"), "{failed}");
+
+        // A shim sub-probe timeout crosses the process boundary as its
+        // own class token instead of flattening into declaration_failed.
+        let inner_timeout_port = Sequenced::new(vec![
+            exited_failure(
+                1,
+                "adapter.declaration_unavailable: probe_timeout: delegate describe did not answer within 11s",
+            ),
+            exited_failure(
+                1,
+                "adapter.declaration_unavailable: probe_timeout: delegate describe did not answer within 11s",
+            ),
+            exited_failure(
+                1,
+                "adapter.declaration_unavailable: probe_timeout: delegate describe did not answer within 11s",
+            ),
+        ]);
+        let inner_timeout = observe_worker_declaration(
+            &inner_timeout_port,
+            &["worker".into()],
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+        )
+        .expect_err("an inner timeout has no declaration");
+        assert!(
+            inner_timeout.starts_with("probe_timeout:"),
+            "{inner_timeout}"
+        );
+        assert!(
+            inner_timeout.contains("delegate describe did not answer"),
+            "{inner_timeout}"
+        );
+    }
+
+    /// #810: a timeout retry that observes a genuinely changed capability
+    /// still surfaces the changed declaration; binding selection then
+    /// refuses the drift — a transient timeout is never converted into a
+    /// reduced binding that silently passes.
+    #[test]
+    fn issue_810_timeout_retry_capability_change_still_fails_binding_check() {
+        let argv = vec!["worker".into()];
+        let stored = declaration("adapter-a", "1.0.0").binding(&argv);
+        let mut changed = declaration("adapter-a", "1.0.0");
+        changed.roles = vec!["review".into()];
+        let port = Sequenced::new(vec![
+            Ok(ProbeOutcome::Bounded),
+            Ok(ProbeOutcome::Exited {
+                stdout: serde_json::to_vec(&serde_json::json!({
+                    "adapter": "adapter-a",
+                    "adapter_version": "1.0.0",
+                    "runtime_version": "1.0.0",
+                    "protocol_versions": ["taisan.worker/1"],
+                    "roles": ["review"],
+                    "capabilities": ["workspace_write"],
+                }))
+                .unwrap(),
+                success: true,
+                exit_code: Some(0),
+                stderr: Vec::new(),
+                stderr_truncated: false,
+            }),
+        ]);
+        let observed =
+            observe_worker_declaration(&port, &argv, Path::new("/tmp"), &WorkerEnv::default())
+                .expect("the fresh retry declares its actual capability surface");
+        assert_eq!(observed.roles, vec!["review".to_string()]);
+        assert_eq!(port.calls.get(), 2);
+        match select_adapter(&observed, &stored) {
+            AdapterSelection::ConfigurationRepair { reason } => {
+                assert!(reason.contains("capability.digest_mismatch"), "{reason}");
+            }
+            other => panic!("expected configuration repair, got {other:?}"),
+        }
     }
 
     #[test]

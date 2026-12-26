@@ -474,8 +474,9 @@ each):
 
 - A remote `start` can be refused `input_invalid` or `limit_exceeded`
   on first dispatch — the endpoint's describe-probe is bounded by the
-  shared describe budget (10 s inner sub-probe budget plus retry,
-  teardown, and spawn margin; `workloop-core::describe_budget`, #862)
+  shared describe budget (10 s per-attempt inner sub-probe budget plus
+  bounded timeout retries, teardown, and spawn margin;
+  `workloop-core::describe_budget`, #862/#810)
   and the endpoint holds a single execution slot whose release can lag
   the collection acknowledgement. `resume` redispatches cleanly.
 - The coordinator's local git mirror must observe a produced head
