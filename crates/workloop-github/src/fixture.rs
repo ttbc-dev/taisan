@@ -497,6 +497,34 @@ pub struct SourceRefreshReport {
     /// produced pushes the same `deferred` list but stops no window,
     /// so it never sets this flag.
     pub deadline_cut: bool,
+    /// Eligible poll tasks the pass considered before retirement (#885).
+    pub poll_tasks: usize,
+    /// Poll tasks retired because the target no longer carries a
+    /// settlement obligation — a closed change already observed on every
+    /// bound Work, or a fully recorded merge with no open managed
+    /// sibling on its target branch.
+    pub retired: usize,
+    /// Progress-critical poll tasks serviced this pass (live change
+    /// pairs and live merge/settlement/conflict-repair observations).
+    pub progress_processed: usize,
+    /// Progress-critical poll tasks left for a later pass.
+    pub progress_deferred: usize,
+    /// Live issue-source intake poll tasks serviced this pass.
+    pub intake_processed: usize,
+    /// Live issue-source intake poll tasks left for a later pass.
+    pub intake_deferred: usize,
+    /// Historical-maintenance poll tasks serviced this pass.
+    pub maintenance_processed: usize,
+    /// Historical-maintenance poll tasks left for a later pass.
+    pub maintenance_deferred: usize,
+    /// Age in seconds of the oldest still-eligible progress-critical task
+    /// at pass start (0 when none is eligible).
+    pub oldest_progress_age_seconds: i64,
+    /// Age in seconds of the oldest still-eligible live intake task.
+    pub oldest_intake_age_seconds: i64,
+    /// Age in seconds of the oldest still-eligible historical-maintenance
+    /// task.
+    pub oldest_maintenance_age_seconds: i64,
 }
 
 /// One merge-check/merge-scan candidate in the fixture: derived per
@@ -506,6 +534,21 @@ struct FixtureMergeService {
     change: ChangeRequestRef,
     members: Vec<WorkId>,
     merged: bool,
+}
+
+/// One owned change considered for the fixture's merge worklist: its
+/// durable merge evidence, target branch, liveness and settlement
+/// obligations, so grouping and retirement mirror the production
+/// adapter (#885).
+struct FixtureMergeEntry {
+    change: ChangeRequestRef,
+    bound: Vec<WorkId>,
+    live: bool,
+    merged: bool,
+    recorded: Option<(CommitRevision, CommitRevision, String)>,
+    all_recorded: bool,
+    all_closed: bool,
+    target_branch: String,
 }
 
 /// Pass-wide merge budgets and scanned-target set carried across the
@@ -518,11 +561,22 @@ struct FixtureMergeState {
     check_epoch: String,
 }
 
+/// The fixture's mirror of the three-class source-refresh scheduler
+/// (#885): progress-critical observations lead, live intake issue reads
+/// follow, and historical maintenance keeps a bounded rotating share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FixturePollClass {
+    Progress,
+    Intake,
+    Maintenance,
+}
+
 /// One queue item the fixture's source-refresh scheduler orders by its
 /// durable least-recently-serviced key across every polled kind (#852).
 struct FixturePollTask {
     position: (i64, i64),
     live: bool,
+    class: FixturePollClass,
     kind: u8,
     body: FixturePollTaskBody,
 }
@@ -541,6 +595,9 @@ enum FixturePollTaskBody {
     },
     Merge {
         service: FixtureMergeService,
+    },
+    MergeScan {
+        services: Vec<FixtureMergeService>,
     },
 }
 
@@ -2538,6 +2595,8 @@ impl FixtureGithub {
         // re-reading every pass.
         let mut deduped = BTreeSet::new();
         let mut tasks: Vec<FixturePollTask> = Vec::new();
+        let mut retired_targets: Vec<(WorkId, PollTarget)> = Vec::new();
+        let mut retired = 0usize;
         for (_position, work_id, execution_id, source) in
             declared_sources_with_position(store, scope)?
         {
@@ -2556,6 +2615,7 @@ impl FixtureGithub {
             tasks.push(FixturePollTask {
                 position: (i64::MIN, 0),
                 live: true,
+                class: FixturePollClass::Intake,
                 kind: 0,
                 body: FixturePollTaskBody::Issue {
                     work_id,
@@ -2689,9 +2749,19 @@ impl FixtureGithub {
                 )? {
                     continue;
                 }
+                // A close already observed retires the dead change's
+                // live-head poll; publication re-mints a fresh open
+                // rather than watching the closed request forever
+                // (#578, #885).
+                if change_currently_closed(store, member, change)? {
+                    retired += 1;
+                    retired_targets.push((member.clone(), PollTarget::ChangePoll(change.clone())));
+                    continue;
+                }
                 tasks.push(FixturePollTask {
                     position: (i64::MIN, 0),
                     live: true,
+                    class: FixturePollClass::Progress,
                     kind: 1,
                     body: FixturePollTaskBody::Change {
                         change_id: change_id.clone(),
@@ -2708,14 +2778,11 @@ impl FixtureGithub {
         // consumed detection read and a consumed scan slot both stamp
         // the same durable service cursor, so the deferred tail is
         // reached on a later pass instead of the same leading set
-        // re-scanning or re-reading every pass.
+        // re-scanning or re-reading every pass. Recorded merges on the
+        // same target branch are grouped into one scan task and retired
+        // when no settlement obligation remains (#744, #885).
+        let mut merge_entries: Vec<FixtureMergeEntry> = Vec::new();
         for (change_id, (_, change)) in &owners {
-            // The same repo + binding filters the production merge
-            // leg applies to recorded pairs — terminal Works stay
-            // eligible here because a finished Work's change can
-            // still merge, but a change this installation's binding
-            // cannot serve never enters the service ordering and
-            // never arms the window (#329 review).
             if change.repository != config.host.repository {
                 continue;
             }
@@ -2736,16 +2803,150 @@ impl FixtureGithub {
             if bound.is_empty() {
                 continue;
             }
-            let live_bound = bound.iter().any(|member| live.contains(member));
+            let mut recorded = None;
+            let mut all_recorded = true;
+            for member in &bound {
+                match latest_recorded_merge(store, member, change)? {
+                    Some(evidence) => {
+                        if recorded.is_none() {
+                            recorded = Some(evidence);
+                        }
+                    }
+                    None => all_recorded = false,
+                }
+            }
+            let mut all_closed = true;
+            for member in &bound {
+                if !change_currently_closed(store, member, change)? {
+                    all_closed = false;
+                    break;
+                }
+            }
+            let target_branch = recorded
+                .as_ref()
+                .map(|(.., target)| target.clone())
+                .or_else(|| {
+                    self.change_sources
+                        .get(change_id)
+                        .map(|(_, target)| target.clone())
+                })
+                .or_else(|| {
+                    recorded_change_target_branch(store, &bound[0], change)
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_else(|| "main".to_string());
+            merge_entries.push(FixtureMergeEntry {
+                change: change.clone(),
+                live: bound.iter().any(|member| live.contains(member)),
+                bound,
+                merged: self.merged_changes.contains(change_id.as_str()),
+                recorded,
+                all_recorded,
+                all_closed,
+                target_branch,
+            });
+        }
+        struct FixtureOpenObligation {
+            repository: RepositoryRef,
+            target_branch: String,
+            live: bool,
+        }
+        let mut open_obligations: Vec<FixtureOpenObligation> = Vec::new();
+        for entry in &merge_entries {
+            if entry.merged || entry.all_closed {
+                continue;
+            }
+            open_obligations.push(FixtureOpenObligation {
+                repository: entry.change.repository.clone(),
+                target_branch: entry.target_branch.clone(),
+                live: entry.live,
+            });
+        }
+        let mut scan_ports: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for entry in merge_entries {
+            if entry.all_closed {
+                retired += 1;
+                for member in &entry.bound {
+                    retired_targets
+                        .push((member.clone(), PollTarget::MergeCheck(entry.change.clone())));
+                }
+                continue;
+            }
+            let scan_obligation = entry.merged || entry.recorded.is_some();
+            if scan_obligation {
+                let open_obligation = open_obligations.iter().any(|open| {
+                    open.repository == entry.change.repository
+                        && open.target_branch == entry.target_branch
+                });
+                if entry.all_recorded && !open_obligation {
+                    retired += 1;
+                    for member in &entry.bound {
+                        retired_targets
+                            .push((member.clone(), PollTarget::MergeCheck(entry.change.clone())));
+                    }
+                    continue;
+                }
+                let target_live = open_obligations.iter().any(|open| {
+                    open.live
+                        && open.repository == entry.change.repository
+                        && open.target_branch == entry.target_branch
+                });
+                let live = entry.live || target_live;
+                let key = (
+                    entry.change.repository.to_string(),
+                    entry.target_branch.clone(),
+                );
+                let service = FixtureMergeService {
+                    change: entry.change,
+                    members: entry.bound,
+                    merged: true,
+                };
+                match scan_ports.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(slot) => {
+                        let group_index = *slot.get();
+                        let group = &mut tasks[group_index];
+                        if let FixturePollTaskBody::MergeScan { services } = &mut group.body {
+                            services.push(service);
+                            group.live = group.live || live;
+                            if group.live {
+                                group.class = FixturePollClass::Progress;
+                            }
+                        }
+                    }
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(tasks.len());
+                        tasks.push(FixturePollTask {
+                            position: (i64::MIN, 0),
+                            live,
+                            class: if live {
+                                FixturePollClass::Progress
+                            } else {
+                                FixturePollClass::Maintenance
+                            },
+                            kind: 2,
+                            body: FixturePollTaskBody::MergeScan {
+                                services: vec![service],
+                            },
+                        });
+                    }
+                }
+                continue;
+            }
             tasks.push(FixturePollTask {
                 position: (i64::MIN, 0),
-                live: live_bound,
+                live: entry.live,
+                class: if entry.live {
+                    FixturePollClass::Progress
+                } else {
+                    FixturePollClass::Maintenance
+                },
                 kind: 2,
                 body: FixturePollTaskBody::Merge {
                     service: FixtureMergeService {
-                        change: change.clone(),
-                        members: bound.clone(),
-                        merged: self.merged_changes.contains(change_id.as_str()),
+                        change: entry.change,
+                        members: entry.bound,
+                        merged: false,
                     },
                 },
             });
@@ -2780,6 +2981,16 @@ impl FixtureGithub {
                             ));
                         }
                     }
+                    FixturePollTaskBody::MergeScan { services } => {
+                        for service in services {
+                            for member in &service.members {
+                                registration.push((
+                                    member.clone(),
+                                    PollTarget::MergeCheck(service.change.clone()),
+                                ));
+                            }
+                        }
+                    }
                 }
                 ranges[index] = (start, registration.len());
             }
@@ -2795,24 +3006,91 @@ impl FixtureGithub {
                     .unwrap_or((i64::MIN, 0));
             }
         }
-        let (mut live_tasks, mut dead_tasks): (Vec<FixturePollTask>, Vec<FixturePollTask>) =
-            tasks.into_iter().partition(|task| task.live);
-        live_tasks.sort_by_key(|task| (task.position, task.kind));
-        dead_tasks.sort_by_key(|task| (task.position, task.kind));
-        let mut live_iter = live_tasks.into_iter();
-        let mut dead_iter = dead_tasks.into_iter();
-        let mut ordered: Vec<FixturePollTask> = Vec::new();
-        loop {
-            match (live_iter.next(), dead_iter.next()) {
-                (Some(live), Some(dead)) => {
-                    ordered.push(live);
-                    ordered.push(dead);
+        // Bounded three-class fair scheduling mirroring the production
+        // adapter (#885): progress-critical observations first, live
+        // intake issue reads next, and historical maintenance on a
+        // durable rotating bounded share. Within each class the
+        // durable least-recently-serviced key still rotates targets.
+        let (mut progress_tasks, mut intake_tasks, mut maintenance_tasks): (
+            Vec<FixturePollTask>,
+            Vec<FixturePollTask>,
+            Vec<FixturePollTask>,
+        ) = (Vec::new(), Vec::new(), Vec::new());
+        for task in tasks {
+            let age = if task.position.0 == i64::MIN {
+                0
+            } else {
+                now.saturating_sub(task.position.0).max(0)
+            };
+            match task.class {
+                FixturePollClass::Progress => {
+                    report.oldest_progress_age_seconds =
+                        report.oldest_progress_age_seconds.max(age);
+                    progress_tasks.push(task);
                 }
-                (Some(live), None) => ordered.push(live),
-                (None, Some(dead)) => ordered.push(dead),
-                (None, None) => break,
+                FixturePollClass::Intake => {
+                    report.oldest_intake_age_seconds = report.oldest_intake_age_seconds.max(age);
+                    intake_tasks.push(task);
+                }
+                FixturePollClass::Maintenance => {
+                    report.oldest_maintenance_age_seconds =
+                        report.oldest_maintenance_age_seconds.max(age);
+                    maintenance_tasks.push(task);
+                }
             }
         }
+        for class_tasks in [
+            &mut progress_tasks,
+            &mut intake_tasks,
+            &mut maintenance_tasks,
+        ] {
+            class_tasks.sort_by_key(|task| (task.position, task.kind));
+        }
+        let total_tasks = progress_tasks.len() + intake_tasks.len() + maintenance_tasks.len();
+        let pass_seq = if total_tasks > 0 {
+            next_poll_pass(store)?
+        } else {
+            0
+        };
+        let cycle = [
+            FixturePollClass::Progress,
+            FixturePollClass::Progress,
+            FixturePollClass::Intake,
+            FixturePollClass::Maintenance,
+        ];
+        let offset = if pass_seq == 0 {
+            0
+        } else {
+            ((pass_seq - 1) % cycle.len() as u64) as usize
+        };
+        let mut progress_iter = progress_tasks.into_iter();
+        let mut intake_iter = intake_tasks.into_iter();
+        let mut maintenance_iter = maintenance_tasks.into_iter();
+        let mut ordered: Vec<FixturePollTask> = Vec::with_capacity(total_tasks);
+        while ordered.len() < total_tasks {
+            let mut progressed = false;
+            for step in 0..cycle.len() {
+                let class = cycle[(offset + step) % cycle.len()];
+                let task = match class {
+                    FixturePollClass::Progress => progress_iter.next(),
+                    FixturePollClass::Intake => intake_iter.next(),
+                    FixturePollClass::Maintenance => maintenance_iter.next(),
+                };
+                if let Some(task) = task {
+                    ordered.push(task);
+                    progressed = true;
+                    if ordered.len() == total_tasks {
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        retire_poll_enqueues(store, &retired_targets)?;
+        report.poll_tasks = total_tasks;
+        report.retired = retired;
         let mut merge_state = FixtureMergeState {
             scanned_targets: BTreeMap::new(),
             merge_scans: 0,
@@ -2821,6 +3099,7 @@ impl FixtureGithub {
             check_epoch: new_id("merge-check"),
         };
         for task in ordered {
+            let task_class = task.class;
             match task.body {
                 FixturePollTaskBody::Issue {
                     work_id,
@@ -2832,6 +3111,7 @@ impl FixtureGithub {
                         let tick_now = clock();
                         if tick_now >= d {
                             report.deadline_cut = true;
+                            report.intake_deferred += 1;
                             report.deferred.push(key);
                             continue;
                         }
@@ -2875,6 +3155,7 @@ impl FixtureGithub {
                         },
                         now,
                     )?;
+                    report.intake_processed += 1;
                     let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
                     if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
                         deduped.insert(work_id);
@@ -2910,6 +3191,7 @@ impl FixtureGithub {
                         let tick_now = clock();
                         if tick_now >= d {
                             report.deadline_cut = true;
+                            report.progress_deferred += 1;
                             report.deferred.push(format!("{}:{change}", work_id.0));
                             continue;
                         }
@@ -2940,6 +3222,7 @@ impl FixtureGithub {
                     if self.closed_changes.contains(&change_id) {
                         if change_currently_closed(store, &work_id, change_ref)? {
                             report.unchanged += 1;
+                            report.progress_processed += 1;
                             continue;
                         }
                         let execution = store.transact(|tx| {
@@ -2963,11 +3246,51 @@ impl FixtureGithub {
                             now,
                         )?;
                         report.ingested += 1;
+                        report.progress_processed += 1;
                         continue;
                     }
+                    // The target-branch revision rides the same
+                    // progression-critical change refresh the
+                    // production adapter emits, so a Work's dispatch
+                    // target is observable without guessing (#885).
+                    let target_branch = self
+                        .change_sources
+                        .get(&change_id)
+                        .map(|(_, target)| target.clone())
+                        .unwrap_or_else(|| "main".to_string());
+                    let branch_state = match self
+                        .branches
+                        .get(&(change_ref.repository.to_string(), target_branch.clone()))
+                    {
+                        Some(object) => BranchState::At {
+                            revision: CommitRevision::new(
+                                change_ref.repository.clone(),
+                                object.clone(),
+                            )
+                            .map_err(|detail| StoreError::Internal { detail })?,
+                        },
+                        None => BranchState::Absent,
+                    };
+                    self.emit(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::BranchState {
+                                repository: change_ref.repository.clone(),
+                                branch: target_branch,
+                                state: branch_state,
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
                     let latest = latest_recorded_head(store, &work_id, change_ref)?;
                     if latest.as_deref() == Some(head.as_str()) {
                         report.unchanged += 1;
+                        report.progress_processed += 1;
                         continue;
                     }
                     let execution = store.transact(|tx| {
@@ -2995,8 +3318,10 @@ impl FixtureGithub {
                         now,
                     )?;
                     report.ingested += 1;
+                    report.progress_processed += 1;
                 }
                 FixturePollTaskBody::Merge { service } => {
+                    let before_deferred = report.deferred.len();
                     self.service_fixture_merge(
                         store,
                         config,
@@ -3008,6 +3333,46 @@ impl FixtureGithub {
                         &mut merge_state,
                         service,
                     )?;
+                    let deferred = report.deferred.len() - before_deferred;
+                    if task_class == FixturePollClass::Progress {
+                        if deferred > 0 {
+                            report.progress_deferred += deferred;
+                        } else {
+                            report.progress_processed += 1;
+                        }
+                    } else if deferred > 0 {
+                        report.maintenance_deferred += deferred;
+                    } else {
+                        report.maintenance_processed += 1;
+                    }
+                }
+                FixturePollTaskBody::MergeScan { services } => {
+                    let before_deferred = report.deferred.len();
+                    for service in services {
+                        self.service_fixture_merge(
+                            store,
+                            config,
+                            &owners,
+                            deadline,
+                            clock,
+                            now,
+                            &mut report,
+                            &mut merge_state,
+                            service,
+                        )?;
+                    }
+                    let deferred = report.deferred.len() - before_deferred;
+                    if task_class == FixturePollClass::Progress {
+                        if deferred > 0 {
+                            report.progress_deferred += deferred;
+                        } else {
+                            report.progress_processed += 1;
+                        }
+                    } else if deferred > 0 {
+                        report.maintenance_deferred += deferred;
+                    } else {
+                        report.maintenance_processed += 1;
+                    }
                 }
             }
         }
@@ -4634,6 +4999,95 @@ pub(crate) fn recorded_change_pairs(
         }
         Ok(out)
     })
+}
+
+/// The target branch a recorded `(Work, change)` pair belongs to — read
+/// from the Work's adoption binding, the applied `ChangeOpened` effect,
+/// or the durable merge evidence. `None` means no durable record names
+/// the target yet; callers treat that conservatively rather than
+/// guessing a branch.
+pub(crate) fn recorded_change_target_branch(
+    store: &impl Store,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<Option<String>, StoreError> {
+    store.transact(|tx| {
+        if let Some(work) = tx.work(work_id)?
+            && let Some(binding) = &work.change_binding
+            && binding.change == *change
+        {
+            return Ok(Some(binding.target_branch.clone()));
+        }
+        for intent in tx.action_intents()? {
+            if intent.work_id != *work_id {
+                continue;
+            }
+            for effect in &intent.effects {
+                if let NormalizedEffectFact::ChangeOpened {
+                    change: opened,
+                    target_branch,
+                    ..
+                } = effect
+                    && opened == change
+                {
+                    return Ok(Some(target_branch.clone()));
+                }
+            }
+        }
+        for observation in tx.observations_for_work(work_id)? {
+            if let ObservationFact::ChangeMerged {
+                change: merged,
+                target_branch,
+                ..
+            } = &observation.fact
+                && merged == change
+            {
+                return Ok(Some(target_branch.clone()));
+            }
+        }
+        Ok(None)
+    })
+}
+
+/// Drop durable poll arrival records for retired poll targets so a
+/// retired target no longer occupies the queue's arrival order (#885).
+pub(crate) fn retire_poll_enqueues(
+    store: &impl Store,
+    targets: &[(WorkId, PollTarget)],
+) -> Result<(), StoreError> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mut by_work: BTreeMap<WorkId, Vec<PollTarget>> = BTreeMap::new();
+    for (work_id, target) in targets {
+        by_work
+            .entry(work_id.clone())
+            .or_default()
+            .push(target.clone());
+    }
+    store.transact(|tx| {
+        for (work_id, retired) in by_work {
+            let Some(mut usage) = tx.work_usage(&work_id)? else {
+                continue;
+            };
+            let before = usage.poll_enqueues.len();
+            for target in &retired {
+                usage.clear_poll_enqueue(target);
+            }
+            if usage.poll_enqueues.len() != before {
+                tx.write_poll_enqueues(&work_id, &usage.poll_enqueues)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The durable source-refresh pass counter: a per-pass ordering phase
+/// that is preserved across coordinator restarts so bounded service
+/// opportunities for lower-priority classes cannot be reset by a
+/// process restart (#885).
+pub(crate) fn next_poll_pass(store: &impl Store) -> Result<u64, StoreError> {
+    store.transact(|tx| Ok(tx.next_counter("poll-pass")? as u64))
 }
 
 /// The latest recorded `ChangeMerged` observation for one change: the

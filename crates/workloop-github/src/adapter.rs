@@ -118,11 +118,49 @@ struct MergeRecheckState {
     check_epoch: String,
 }
 
+/// The scheduling class of one source-refresh poll task (#885).
+///
+/// Progress-critical observations (live change-pair refreshes carrying
+/// target-branch revision, head, CI checks, reviews and conflict-repair
+/// sources; live merge/settlement observations) lead the bounded pass.
+/// Live intake issue-source reads follow, and historical maintenance
+/// (terminal-Work merge checks and scans) is bounded by a fair share and
+/// a durable per-pass rotation so it can never be starved either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PollClass {
+    Progress,
+    Intake,
+    Maintenance,
+}
+
+/// Recorded merges grouped by `(repository, target_branch)`: one fresh
+/// target-branch read and one sibling-conflict scan serve every merged
+/// change on that branch in the pass, instead of one candidate per
+/// historical change (#885).
+struct MergeScanGroup {
+    repository: RepositoryRef,
+    target_branch: String,
+    candidates: Vec<MergeCandidate>,
+    key: (i64, i64),
+    live: bool,
+}
+
+/// The pass's derived merge worklist: unrecorded detections per change,
+/// recorded merges grouped per repository/target branch, and the retired
+/// target count/arrivals (#744, #885).
+struct MergeWorklist {
+    detections: Vec<(bool, MergeCandidate)>,
+    scans: Vec<MergeScanGroup>,
+    retired: usize,
+    retired_targets: Vec<(WorkId, PollTarget)>,
+}
+
 /// One queue item the source-refresh pass schedules by its durable
 /// least-recently-serviced key across every polled kind (#852).
 struct PollTask {
     position: (i64, i64),
     live: bool,
+    class: PollClass,
     kind: u8,
     body: PollTaskBody,
 }
@@ -141,13 +179,17 @@ enum PollTaskBody {
     Merge {
         candidate: MergeCandidate,
     },
+    MergeScan {
+        group: MergeScanGroup,
+    },
 }
 use crate::fixture::{
     AttemptOutcome, CredentialBlock, OutboxReport, ReconcileReport, SkippedIntent,
     SourceRefreshReport, change_currently_closed, clear_outbox_hold,
     declared_sources_with_position, hold_deferred_outbox, latest_recorded_head,
     latest_recorded_issue, latest_recorded_merge, latest_recorded_merge_check,
-    latest_recorded_mergeability, record_outbox_hold, recorded_change_pairs, register_poll_targets,
+    latest_recorded_mergeability, next_poll_pass, record_outbox_hold, recorded_change_pairs,
+    recorded_change_target_branch, register_poll_targets, retire_poll_enqueues,
 };
 
 /// One delivered GitHub webhook: the transport GUID GitHub assigned,
@@ -2020,6 +2062,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // the deferred tail rotates instead of the same leading set
         // winning every pass while trail kinds starve.
         let mut tasks: Vec<PollTask> = Vec::new();
+        let mut retired_targets: Vec<(WorkId, PollTarget)> = Vec::new();
+        let mut retired = 0usize;
         for (_position, work_id, execution_id, source) in
             declared_sources_with_position(store, scope)?
         {
@@ -2029,6 +2073,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             tasks.push(PollTask {
                 position: (i64::MIN, 0),
                 live: true,
+                class: PollClass::Intake,
                 kind: 0,
                 body: PollTaskBody::Issue {
                     work_id,
@@ -2061,9 +2106,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             {
                 continue;
             }
+            // A close already observed on this Work retires the change
+            // from the live-head poll queue (#578, #885): the lane's
+            // publication path re-mints a fresh open rather than
+            // watching the dead request forever.
+            if change_currently_closed(store, &work_id, &change)? {
+                retired += 1;
+                retired_targets.push((work_id.clone(), PollTarget::ChangePoll(change.clone())));
+                continue;
+            }
             tasks.push(PollTask {
                 position: (i64::MIN, 0),
                 live: true,
+                class: PollClass::Progress,
                 kind: 1,
                 body: PollTaskBody::ChangePair {
                     work_id,
@@ -2072,14 +2127,35 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 },
             });
         }
-        for (live, candidate) in
-            self.recorded_merge_candidates(store, config, scope, &live_executions)?
-        {
+        let merge_worklist =
+            self.recorded_merge_candidates(store, config, scope, &live_executions)?;
+        retired += merge_worklist.retired;
+        retired_targets.extend(merge_worklist.retired_targets.iter().cloned());
+        for (live, candidate) in merge_worklist.detections {
             tasks.push(PollTask {
                 position: (i64::MIN, 0),
                 live,
+                class: if live {
+                    PollClass::Progress
+                } else {
+                    PollClass::Maintenance
+                },
                 kind: 2,
                 body: PollTaskBody::Merge { candidate },
+            });
+        }
+        for group in merge_worklist.scans {
+            let live = group.live;
+            tasks.push(PollTask {
+                position: (i64::MIN, 0),
+                live,
+                class: if live {
+                    PollClass::Progress
+                } else {
+                    PollClass::Maintenance
+                },
+                kind: 2,
+                body: PollTaskBody::MergeScan { group },
             });
         }
         // Register never-serviced targets in live-before-dead order so
@@ -2119,6 +2195,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             ));
                         }
                     }
+                    PollTaskBody::MergeScan { group } => {
+                        for candidate in &group.candidates {
+                            for member in &candidate.members {
+                                registration.push((
+                                    member.work_id.clone(),
+                                    PollTarget::MergeCheck(candidate.change.clone()),
+                                ));
+                            }
+                        }
+                    }
                 }
                 ranges[index] = (start, registration.len());
             }
@@ -2133,35 +2219,104 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .min()
                     .unwrap_or((i64::MIN, 0));
                 tasks[index].position = position;
-                if let PollTaskBody::Merge { candidate } = &mut tasks[index].body {
-                    candidate.key = position;
+                match &mut tasks[index].body {
+                    PollTaskBody::Merge { candidate } => candidate.key = position,
+                    PollTaskBody::MergeScan { group } => {
+                        group.key = position;
+                        for candidate in &mut group.candidates {
+                            candidate.key = position;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        // Within each liveness class, order every polled kind by the
-        // same durable least-recently-serviced key (#852); the live
-        // lane leads and the two lanes interleave so a terminal-Work
-        // backlog can never push a live target past the pass bound,
-        // while dead maintenance still advances instead of starving
-        // (#794).
-        let (mut live_tasks, mut dead_tasks): (Vec<PollTask>, Vec<PollTask>) =
-            tasks.into_iter().partition(|task| task.live);
-        live_tasks.sort_by_key(|task| (task.position, task.kind));
-        dead_tasks.sort_by_key(|task| (task.position, task.kind));
-        let mut live_iter = live_tasks.into_iter();
-        let mut dead_iter = dead_tasks.into_iter();
-        let mut ordered: Vec<PollTask> = Vec::new();
-        loop {
-            match (live_iter.next(), dead_iter.next()) {
-                (Some(live), Some(dead)) => {
-                    ordered.push(live);
-                    ordered.push(dead);
+        // Bounded fair scheduling across the three classes (#885):
+        // progress-critical observations lead, live intake issue reads
+        // follow, and historical maintenance gets a durable bounded
+        // service share rotated by the persisted pass counter. Within
+        // each class the durable least-recently-serviced key (#852)
+        // still rotates every target, so no kind or Work is starved.
+        let (mut progress_tasks, mut intake_tasks, mut maintenance_tasks): (
+            Vec<PollTask>,
+            Vec<PollTask>,
+            Vec<PollTask>,
+        ) = (Vec::new(), Vec::new(), Vec::new());
+        for task in tasks {
+            let age = if task.position.0 == i64::MIN {
+                0
+            } else {
+                now.saturating_sub(task.position.0).max(0)
+            };
+            match task.class {
+                PollClass::Progress => {
+                    report.oldest_progress_age_seconds =
+                        report.oldest_progress_age_seconds.max(age);
+                    progress_tasks.push(task);
                 }
-                (Some(live), None) => ordered.push(live),
-                (None, Some(dead)) => ordered.push(dead),
-                (None, None) => break,
+                PollClass::Intake => {
+                    report.oldest_intake_age_seconds = report.oldest_intake_age_seconds.max(age);
+                    intake_tasks.push(task);
+                }
+                PollClass::Maintenance => {
+                    report.oldest_maintenance_age_seconds =
+                        report.oldest_maintenance_age_seconds.max(age);
+                    maintenance_tasks.push(task);
+                }
             }
         }
+        for class_tasks in [
+            &mut progress_tasks,
+            &mut intake_tasks,
+            &mut maintenance_tasks,
+        ] {
+            class_tasks.sort_by_key(|task| (task.position, task.kind));
+        }
+        let total_tasks = progress_tasks.len() + intake_tasks.len() + maintenance_tasks.len();
+        let pass_seq = if total_tasks > 0 {
+            next_poll_pass(store)?
+        } else {
+            0
+        };
+        let cycle = [
+            PollClass::Progress,
+            PollClass::Progress,
+            PollClass::Intake,
+            PollClass::Maintenance,
+        ];
+        let offset = if pass_seq == 0 {
+            0
+        } else {
+            ((pass_seq - 1) % cycle.len() as u64) as usize
+        };
+        let mut progress_iter = progress_tasks.into_iter();
+        let mut intake_iter = intake_tasks.into_iter();
+        let mut maintenance_iter = maintenance_tasks.into_iter();
+        let mut ordered: Vec<PollTask> = Vec::with_capacity(total_tasks);
+        while ordered.len() < total_tasks {
+            let mut progressed = false;
+            for step in 0..cycle.len() {
+                let class = cycle[(offset + step) % cycle.len()];
+                let task = match class {
+                    PollClass::Progress => progress_iter.next(),
+                    PollClass::Intake => intake_iter.next(),
+                    PollClass::Maintenance => maintenance_iter.next(),
+                };
+                if let Some(task) = task {
+                    ordered.push(task);
+                    progressed = true;
+                    if ordered.len() == total_tasks {
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        retire_poll_enqueues(store, &retired_targets)?;
+        report.poll_tasks = total_tasks;
+        report.retired = retired;
         let mut merge_state = MergeRecheckState {
             scanned_targets: HashMap::new(),
             merge_scans: 0,
@@ -2186,6 +2341,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     let key = source.issue.to_string();
                     if read_deadline_exhausted || deadline.is_some_and(|d| clock() >= d) {
                         report.deadline_cut = true;
+                        report.intake_deferred += 1;
                         report.deferred.push(key);
                         continue;
                     }
@@ -2207,11 +2363,26 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 // not answered by the host. Defer the
                                 // source to the next pass rather than
                                 // recording an unavailability the host
-                                // never reported (#881). The deferral
-                                // lands before the service envelope, so
-                                // the source keeps its cursor and leads
-                                // the retry.
+                                // never reported (#881). The attempted
+                                // slot stamps the durable attempt cursor
+                                // (#885) so one slow/unavailable source
+                                // rotates behind the rest of the queue
+                                // instead of pinning its head forever.
                                 report.deadline_cut = true;
+                                self.ingest(
+                                    store,
+                                    config,
+                                    Observation {
+                                        delivery: None,
+                                        subject_work_id: Some(work_id.clone()),
+                                        subject_execution_id: None,
+                                        fact: ObservationFact::SourceRefresh {
+                                            issue: source.issue.clone(),
+                                        },
+                                        observed_unix_seconds: now,
+                                    },
+                                    now,
+                                )?;
                                 // Only a spent shared read deadline
                                 // defers the remaining reads: a cut on
                                 // the transport's per-call ceiling
@@ -2220,6 +2391,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 if error.exhausts_read_deadline() {
                                     read_deadline_exhausted = true;
                                 }
+                                report.intake_deferred += 1;
                                 report.deferred.push(key);
                                 continue;
                             }
@@ -2278,6 +2450,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         },
                         now,
                     )?;
+                    report.intake_processed += 1;
                     let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
                     if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
                         // The read itself still happened: the recorded gate
@@ -2316,6 +2489,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         && clock() >= d
                     {
                         report.deadline_cut = true;
+                        report.progress_deferred += 1;
                         report.deferred.push(key);
                         continue;
                     }
@@ -2352,8 +2526,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     } else {
                         report.unchanged += 1;
                     }
+                    report.progress_processed += 1;
                 }
                 PollTaskBody::Merge { candidate } => {
+                    let before_deferred = report.deferred.len();
                     self.service_merge_candidate(
                         store,
                         config,
@@ -2365,6 +2541,44 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         &mut merge_state,
                         candidate,
                     )?;
+                    let deferred = report.deferred.len() - before_deferred;
+                    if task.class == PollClass::Progress {
+                        if deferred > 0 {
+                            report.progress_deferred += deferred;
+                        } else {
+                            report.progress_processed += 1;
+                        }
+                    } else if deferred > 0 {
+                        report.maintenance_deferred += deferred;
+                    } else {
+                        report.maintenance_processed += 1;
+                    }
+                }
+                PollTaskBody::MergeScan { group } => {
+                    let before_deferred = report.deferred.len();
+                    self.service_merge_scan_group(
+                        store,
+                        config,
+                        scope,
+                        deadline,
+                        clock,
+                        now,
+                        &mut report,
+                        &mut merge_state,
+                        group,
+                    )?;
+                    let deferred = report.deferred.len() - before_deferred;
+                    if task.class == PollClass::Progress {
+                        if deferred > 0 {
+                            report.progress_deferred += deferred;
+                        } else {
+                            report.progress_processed += 1;
+                        }
+                    } else if deferred > 0 {
+                        report.maintenance_deferred += deferred;
+                    } else {
+                        report.maintenance_processed += 1;
+                    }
                 }
             }
         }
@@ -2431,18 +2645,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         )
     }
 
-    /// Every merge-check/merge-scan candidate for the pass, derived per
-    /// change (#744), paired with whether any bound Work is live so the
-    /// shared fair scheduler can interleave the live and dead lanes
-    /// (#794, #852).
+    /// Every merge-check/merge-scan work item for the pass, derived per
+    /// change (#744), grouped recorded merges per repository/target
+    /// branch, and retired where no settlement obligation remains
+    /// (#794, #852, #885).
     fn recorded_merge_candidates(
         &self,
         store: &impl Store,
         config: &WorkloopConfig,
         scope: Option<&WorkId>,
         live_executions: &HashMap<WorkId, ExecutionId>,
-    ) -> Result<Vec<(bool, MergeCandidate)>, StoreError> {
-        let mut candidates: Vec<MergeCandidate> = Vec::new();
+    ) -> Result<MergeWorklist, StoreError> {
+        let mut candidates: Vec<(bool, MergeCandidate)> = Vec::new();
         let mut positions: HashMap<ChangeRequestRef, usize> = HashMap::new();
         for (work_id, change) in recorded_change_pairs(store, scope)? {
             if change.repository != config.host.repository
@@ -2466,29 +2680,185 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     // first-seen order so the sort is fully
                     // deterministic.
                     let candidate = &mut candidates[*slot.get()];
-                    candidate.key = candidate.key.min(key);
-                    candidate.members.push(member);
+                    candidate.1.key = candidate.1.key.min(key);
+                    candidate.1.members.push(member);
                 }
                 Entry::Vacant(slot) => {
                     slot.insert(candidates.len());
-                    candidates.push(MergeCandidate {
-                        key,
-                        change,
-                        members: vec![member],
+                    candidates.push((
+                        false,
+                        MergeCandidate {
+                            key,
+                            change,
+                            members: vec![member],
+                        },
+                    ));
+                }
+            }
+        }
+        for (live, candidate) in &mut candidates {
+            *live = candidate
+                .members
+                .iter()
+                .any(|member| live_executions.contains_key(&member.work_id));
+        }
+        // Open unmerged changes on a target branch are the sibling
+        // conflict-repair obligations that keep a recorded merge's
+        // target scan alive (#885). A branch-named change with no
+        // durable target yet is treated conservatively as an obligation
+        // on every branch rather than silently retiring a real scan.
+        struct OpenObligation {
+            repository: RepositoryRef,
+            target: Option<String>,
+            live: bool,
+        }
+        let mut open_obligations: Vec<OpenObligation> = Vec::new();
+        for (live, candidate) in &candidates {
+            let all_recorded = candidate
+                .members
+                .iter()
+                .all(|member| member.recorded.is_some());
+            if all_recorded {
+                continue;
+            }
+            let all_closed = {
+                let mut closed = true;
+                for member in &candidate.members {
+                    if !change_currently_closed(store, &member.work_id, &candidate.change)? {
+                        closed = false;
+                        break;
+                    }
+                }
+                closed
+            };
+            if all_closed {
+                continue;
+            }
+            let target = match candidate.members.first() {
+                Some(member) => {
+                    recorded_change_target_branch(store, &member.work_id, &candidate.change)?
+                }
+                None => None,
+            };
+            open_obligations.push(OpenObligation {
+                repository: candidate.change.repository.clone(),
+                target,
+                live: *live,
+            });
+        }
+        let mut worklist = MergeWorklist {
+            detections: Vec::new(),
+            scans: Vec::new(),
+            retired: 0,
+            retired_targets: Vec::new(),
+        };
+        let mut scan_ports: HashMap<(String, String), usize> = HashMap::new();
+        for (live, candidate) in candidates {
+            let all_closed = {
+                let mut closed = true;
+                for member in &candidate.members {
+                    if !change_currently_closed(store, &member.work_id, &candidate.change)? {
+                        closed = false;
+                        break;
+                    }
+                }
+                closed
+            };
+            if all_closed {
+                worklist.retired += 1;
+                for member in &candidate.members {
+                    worklist.retired_targets.push((
+                        member.work_id.clone(),
+                        PollTarget::MergeCheck(candidate.change.clone()),
+                    ));
+                }
+                continue;
+            }
+            let recorded = candidate
+                .members
+                .iter()
+                .find_map(|member| member.recorded.clone());
+            let Some((_, _, target_branch)) = recorded else {
+                worklist.detections.push((live, candidate));
+                continue;
+            };
+            let all_recorded = candidate
+                .members
+                .iter()
+                .all(|member| member.recorded.is_some());
+            if all_recorded {
+                let obligation = open_obligations.iter().any(|open| {
+                    open.repository == candidate.change.repository
+                        && (open.target.is_none() || open.target.as_deref() == Some(&target_branch))
+                });
+                if !obligation {
+                    worklist.retired += 1;
+                    for member in &candidate.members {
+                        worklist.retired_targets.push((
+                            member.work_id.clone(),
+                            PollTarget::MergeCheck(candidate.change.clone()),
+                        ));
+                    }
+                    continue;
+                }
+            }
+            let target_live = open_obligations.iter().any(|open| {
+                open.live
+                    && open.repository == candidate.change.repository
+                    && (open.target.is_none() || open.target.as_deref() == Some(&target_branch))
+            });
+            let key = (
+                candidate.change.repository.to_string(),
+                target_branch.clone(),
+            );
+            let group_live = live || target_live;
+            match scan_ports.entry(key) {
+                Entry::Occupied(slot) => {
+                    let group = &mut worklist.scans[*slot.get()];
+                    group.key = group.key.min(candidate.key);
+                    group.live = group.live || group_live;
+                    group.candidates.push(candidate);
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(worklist.scans.len());
+                    worklist.scans.push(MergeScanGroup {
+                        repository: candidate.change.repository.clone(),
+                        target_branch: target_branch.clone(),
+                        key: candidate.key,
+                        live: group_live,
+                        candidates: vec![candidate],
                     });
                 }
             }
         }
-        Ok(candidates
-            .into_iter()
-            .map(|candidate| {
-                let live = candidate
-                    .members
-                    .iter()
-                    .any(|member| live_executions.contains_key(&member.work_id));
-                (live, candidate)
-            })
-            .collect())
+        Ok(worklist)
+    }
+
+    /// Service one grouped recorded-merge scan: the per-target branch
+    /// read and sibling scan run once in the group's first candidate;
+    /// the remaining recorded merges on the branch mint any missing
+    /// evidence and stamp their cursors from the scanned base without
+    /// another remote read (#885).
+    #[allow(clippy::too_many_arguments)]
+    fn service_merge_scan_group(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        scope: Option<&WorkId>,
+        deadline: Option<i64>,
+        clock: &mut dyn FnMut() -> i64,
+        now: i64,
+        report: &mut SourceRefreshReport,
+        state: &mut MergeRecheckState,
+        group: MergeScanGroup,
+    ) -> Result<(), StoreError> {
+        let _ = (&group.repository, &group.target_branch);
+        for candidate in group.candidates {
+            self.service_merge_candidate(
+                store, config, scope, deadline, clock, now, report, state, candidate,
+            )?;
+        }
+        Ok(())
     }
 
     /// Service one merge candidate: detection read for an unobserved
