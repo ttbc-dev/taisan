@@ -1663,12 +1663,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
     /// profile. Requests already consumed under v1 keep replaying
     /// their recorded Invocation — the format is fixed at consumption,
     /// never upgraded in place.
-    pub fn with_v2_dispatch(mut self, dispatch: V2Dispatch) -> Self {
+    pub fn with_v2_dispatch(mut self, mut dispatch: V2Dispatch) -> Self {
         // Report collection retains into the same CAS root the
         // dispatch profile writes request bodies to, unless the
         // composition root installed a body store explicitly.
         if self.body_store.is_none() {
             self.body_store = Some(dispatch.bodies.clone());
+        }
+        if dispatch.workspace_root.is_none() {
+            dispatch.workspace_root = Some(self.workspace_root.clone());
         }
         self.v2 = Some(dispatch);
         self

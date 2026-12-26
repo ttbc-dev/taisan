@@ -94,16 +94,30 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Ceiling for the local git checks a refresh runs under its mirror
-/// lock (`cat-file`, `remote get-url`): they touch only the local
-/// mirror, so a hung git must not hold the lock for the general
-/// 120 s git ceiling.
+/// lock (`cat-file`, `config --get`, ref probes, `check-ref-format`,
+/// `update-ref`): they touch only the local mirror, so a hung git must
+/// not hold the lock for the general 120 s git ceiling.
 const SOURCE_LOCAL_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum number of local git invocations the Coding base resolution
+/// path can run while holding the per-mirror refresh lock (origin
+/// probe including the fallback `remote.origin.url` check when
+/// `get-url` returns the literal remote name `origin`, target-branch
+/// probes, ref-format validation, commit resolution, HEAD alignment
+/// and readback). Together with the fetch ceiling it bounds the
+/// holder; the unit test pins the wait above it.
+#[cfg(test)]
+const SOURCE_RESOLVE_LOCAL_CHECKS: u32 = 13;
+
 /// Bounded wait for one mirror's refresh lock. It exceeds the lock
-/// holder's worst-case hold time (two local checks plus one fetch
-/// ceiling: 5 + 5 + 30 = 40 s) so a waiter never times out before a
-/// healthy holder finishes and re-checks the fetched object.
-const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(45);
+/// holder's worst-case hold time — one 30 s fetch ceiling plus at most
+/// `SOURCE_RESOLVE_LOCAL_CHECKS` bounded 5 s local git checks on the
+/// resolution path, each invocation also bounded by `bounded::exchange`'s
+/// two sequential `DRAIN_GRACE` teardown waits after its deadline
+/// ((30 + 2×2) + 13×(5 + 2×2) = 151 s; the missing-object refresh path
+/// runs fewer) — so a waiter never times out before a healthy holder
+/// finishes and re-checks the fetched object.
+const SOURCE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(160);
 
 /// Rendered byte ceiling for a refresh/import diagnostic's git stderr
 /// excerpt (#867), matching the 200-byte probe-detail convention.
@@ -277,15 +291,6 @@ fn is_ancestor(dir: &Path, base: &str, produced: &str) -> Result<bool, Preparati
     }
 }
 
-/// The source repository's current `HEAD` commit — the base a fresh
-/// Coding workspace pins at dispatch-materialization time. Read under
-/// the same scrubbed git environment every other supervisor-side git
-/// call uses; the result is a commit id the durable request body then
-/// freezes, never a live re-read at launch.
-pub(crate) fn git_head(dir: &Path) -> Result<String, PreparationError> {
-    git(dir, &["rev-parse", "HEAD"])
-}
-
 fn is_hex_sha1(s: &str) -> bool {
     s.len() == 40
         && s.bytes()
@@ -306,14 +311,50 @@ fn valid_ref_components(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && s.split('/').all(valid_component)
 }
 
-fn check_ref(dir: &Path, reference: &str) -> Result<(), PreparationError> {
-    let (_, code) = git_run(dir, &["check-ref-format", reference])?;
-    if code == Some(0) {
-        Ok(())
-    } else {
-        Err(PreparationError::InvalidRequest {
-            detail: "identifier does not form a valid git ref".into(),
+/// A target branch name this resolver will interpolate after the
+/// literal `refs/heads/` or `refs/remotes/origin/` prefix. It accepts
+/// the full git branch grammar a remote branch or adopted binding may
+/// carry (`+`, `@`, a `refs/…`-looking component, leading `-`, and
+/// other git-valid characters), unlike the stricter wire-identifier
+/// predicate, while still refusing shapes git rejects or that cannot
+/// name a branch (`HEAD`, empty, leading/trailing `/`, trailing `.`,
+/// double slash, `..`, `@{`, control/space/`~^:?*[`, backslash, empty
+/// or dot-leading or `.lock` components). Every caller prefixes the
+/// branch before passing it to git, so a full-ref-looking or
+/// dash-leading component never reaches argv bare.
+fn valid_source_branch_name(s: &str) -> bool {
+    !s.is_empty()
+        && s != "HEAD"
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.ends_with('.')
+        && !s.contains("//")
+        && !s.contains("..")
+        && !s.contains("@{")
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        && s.split('/').all(|component| {
+            !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
         })
+}
+
+fn check_ref(dir: &Path, reference: &str) -> Result<(), PreparationError> {
+    let (_, code) = source_local_run(dir, &["check-ref-format", reference]).map_err(|_| {
+        PreparationError::Git {
+            detail: "git check-ref-format failed".into(),
+        }
+    })?;
+    match code {
+        Some(0) => Ok(()),
+        // `git check-ref-format` exits 1 for an invalid ref name; any
+        // other status or missing status is a probe failure.
+        Some(1) => Err(PreparationError::InvalidRequest {
+            detail: "identifier does not form a valid git ref".into(),
+        }),
+        _ => Err(PreparationError::Git {
+            detail: "git check-ref-format failed".into(),
+        }),
     }
 }
 
@@ -759,6 +800,7 @@ fn acquire_flock(path: &Path) -> Result<std::fs::File, PreparationError> {
     }
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -1264,11 +1306,13 @@ fn gates(
     })
 }
 
-/// Per-mirror in-process serialization of source-mirror refreshes:
-/// two concurrent preparations on one mirror must not race `origin`
-/// ref/object updates, while an unrelated mirror never waits on a slow
-/// one. Multi-process contention remains git's own lock problem — the
-/// losing refresh fails closed into the existing refusal.
+/// Per-mirror serialization of source-mirror refreshes: two concurrent
+/// preparations on one mirror (in this process or another coordinator
+/// process) must not race `origin` ref/object updates or mirror `HEAD`
+/// alignment, while an unrelated mirror never waits on a slow one.
+/// The process-local mutex avoids same-process file-lock contention;
+/// the cross-process side is an exclusive `flock` on a lock file in
+/// the mirror's git dir, bounded by the same wait deadline.
 fn source_refresh_lock(path: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let locks = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -1279,24 +1323,143 @@ fn source_refresh_lock(path: &Path) -> Arc<Mutex<()>> {
     Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
+fn source_git_dir(dir: &Path) -> PathBuf {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return dot_git;
+    }
+    if dot_git.is_file()
+        && let Ok(contents) = std::fs::read_to_string(&dot_git)
+        && let Some(rest) = contents.trim().strip_prefix("gitdir:")
+    {
+        let raw = rest.trim();
+        if !raw.is_empty() {
+            let path = PathBuf::from(raw);
+            return if path.is_absolute() {
+                path
+            } else {
+                dir.join(path)
+            };
+        }
+    }
+    if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+        return dir.to_path_buf();
+    }
+    dot_git
+}
+
+/// The git dir whose shared refs the mirror lock must cover. A linked
+/// worktree's per-worktree gitdir carries a `commondir` pointer to the
+/// shared git dir; locking there serializes every worktree checkout of
+/// the same mirror, not just one worktree directory.
+fn source_common_git_dir(dir: &Path) -> PathBuf {
+    let git_dir = source_git_dir(dir);
+    let common = git_dir.join("commondir");
+    if common.is_file()
+        && let Ok(contents) = std::fs::read_to_string(&common)
+    {
+        let raw = contents.trim();
+        if !raw.is_empty() {
+            let path = PathBuf::from(raw);
+            return if path.is_absolute() {
+                path
+            } else {
+                git_dir.join(path)
+            };
+        }
+    }
+    git_dir
+}
+
+fn source_refresh_lock_path(dir: &Path) -> PathBuf {
+    source_common_git_dir(dir).join("taisan-source-refresh.lock")
+}
+
+/// Hold the cross-process mirror lock on one open file description.
+/// The descriptor is opened `O_NOFOLLOW` (a symlink at the lock path is
+/// refused) and the exclusive `flock` is polled until `deadline`, so a
+/// waiter fails closed without spending its fetch budget on the wait.
+fn acquire_refresh_file_lock(
+    dir: &Path,
+    deadline: Instant,
+) -> Result<Option<std::fs::File>, PreparationError> {
+    let path = source_refresh_lock_path(dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(PreparationError::WorkspaceConflict {
+                detail: "source refresh lock path is a symlink".into(),
+            });
+        }
+        _ => {}
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                PreparationError::WorkspaceConflict {
+                    detail: "source refresh lock path is a symlink".into(),
+                }
+            } else {
+                PreparationError::Io(e)
+            }
+        })?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(PreparationError::Io(error));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+struct SourceRefreshLock<'a> {
+    _local: std::sync::MutexGuard<'a, ()>,
+    _file: std::fs::File,
+}
+
 /// Acquire one mirror's refresh lock within a bounded wait — a holder
 /// is itself bounded by the local-check and fetch ceilings, and a
 /// waiter that cannot acquire in time fails closed without spending
-/// its fetch budget on the wait.
-fn acquire_refresh_lock(lock: &Mutex<()>, wait: Duration) -> Option<std::sync::MutexGuard<'_, ()>> {
+/// its fetch budget on the wait. The process-local mutex and the
+/// cross-process `flock` share one deadline, so a same-host contender
+/// never waits twice the declared bound.
+fn acquire_refresh_lock<'a>(
+    dir: &Path,
+    lock: &'a Mutex<()>,
+    wait: Duration,
+) -> Result<Option<SourceRefreshLock<'a>>, PreparationError> {
     let deadline = Instant::now() + wait;
-    loop {
+    let local = loop {
         match lock.try_lock() {
-            Ok(guard) => return Some(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
-                    return None;
+                    return Ok(None);
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
-    }
+    };
+    let Some(file) = acquire_refresh_file_lock(dir, deadline)? else {
+        return Ok(None);
+    };
+    Ok(Some(SourceRefreshLock {
+        _local: local,
+        _file: file,
+    }))
 }
 
 fn source_commit_present(dir: &Path, object: &str) -> bool {
@@ -1307,6 +1470,350 @@ fn source_commit_present(dir: &Path, object: &str) -> bool {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static SOURCE_LOCAL_RUN_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn source_local_run(dir: &Path, args: &[&str]) -> Result<(String, Option<i32>), PreparationError> {
+    #[cfg(test)]
+    SOURCE_LOCAL_RUN_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let argv = git_argv(dir, GIT_CONFIG_ARGS, args);
+    bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT)
+}
+
+fn source_ref_commit(dir: &Path, reference: &str) -> Result<Option<String>, PreparationError> {
+    let target = format!("{reference}^{{commit}}");
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "--quiet", &target])
+        .map_err(|_| PreparationError::MissingBase {
+            detail: "source target ref probe failed".into(),
+        })?;
+    match code {
+        Some(0) => {
+            let sha = out.trim();
+            if !is_hex_sha1(sha) {
+                return Err(PreparationError::MissingBase {
+                    detail: "source target ref does not resolve to a commit".into(),
+                });
+            }
+            Ok(Some(sha.to_string()))
+        }
+        // `rev-parse --verify --quiet` exits 1 for an absent or non-commit
+        // target; any other status is a failed probe, not an answer.
+        Some(1) => Ok(None),
+        _ => Err(PreparationError::MissingBase {
+            detail: "source target ref probe failed".into(),
+        }),
+    }
+}
+
+fn source_symbolic_branch(
+    dir: &Path,
+    reference: &str,
+    prefix: &str,
+) -> Result<Option<String>, PreparationError> {
+    let (out, code) =
+        source_local_run(dir, &["symbolic-ref", "--quiet", reference]).map_err(|_| {
+            PreparationError::MissingBase {
+                detail: "source branch probe failed".into(),
+            }
+        })?;
+    match code {
+        Some(0) => {
+            let Some(branch) = out.trim().strip_prefix(prefix) else {
+                return Ok(None);
+            };
+            Ok(valid_source_branch_name(branch).then(|| branch.to_string()))
+        }
+        // `symbolic-ref --quiet` exits 1 when the ref is not symbolic.
+        Some(1) => Ok(None),
+        _ => Err(PreparationError::MissingBase {
+            detail: "source branch probe failed".into(),
+        }),
+    }
+}
+
+fn source_branch_candidates(dir: &Path, remote: bool) -> Result<Vec<String>, PreparationError> {
+    let prefix = if remote {
+        "refs/remotes/origin/"
+    } else {
+        "refs/heads/"
+    };
+    let format = "--format=%(refname)";
+    let (out, code) = source_local_run(dir, &["for-each-ref", format, prefix]).map_err(|_| {
+        PreparationError::MissingBase {
+            detail: "source branch candidates probe failed".into(),
+        }
+    })?;
+    if code != Some(0) {
+        return Err(PreparationError::MissingBase {
+            detail: "source branch candidates probe failed".into(),
+        });
+    }
+    Ok(out
+        .lines()
+        .filter_map(|line| line.strip_prefix(prefix))
+        .filter(|branch| valid_source_branch_name(branch))
+        .map(str::to_string)
+        .collect())
+}
+
+/// Resolve the target branch name for a Coding base read. The caller
+/// supplies the Work's recorded target branch when it has one (adopted
+/// change bindings); otherwise the mirror's `origin/HEAD`, checked-out
+/// branch, or unambiguous declared branch names the target. A detached
+/// mirror with neither `origin/HEAD` nor a single remote branch fails
+/// closed rather than guessing from mutable `HEAD`.
+fn source_target_branch(
+    dir: &Path,
+    hint: Option<&str>,
+    remote: bool,
+) -> Result<Option<String>, PreparationError> {
+    if let Some(hint) = hint {
+        let hint = hint.trim();
+        if valid_source_branch_name(hint) {
+            return Ok(Some(hint.to_string()));
+        }
+        // A supplied hint that cannot name a branch is a refusal — never
+        // silently fall back to origin/HEAD, HEAD, or the main heuristic
+        // and pin a different branch.
+        return Ok(None);
+    }
+    if remote
+        && let Some(branch) =
+            source_symbolic_branch(dir, "refs/remotes/origin/HEAD", "refs/remotes/origin/")?
+        && source_ref_commit(dir, &format!("refs/remotes/origin/{branch}"))?.is_some()
+    {
+        return Ok(Some(branch));
+    }
+    if let Some(branch) = source_symbolic_branch(dir, "HEAD", "refs/heads/")? {
+        let reference = if remote {
+            format!("refs/remotes/origin/{branch}")
+        } else {
+            format!("refs/heads/{branch}")
+        };
+        if source_ref_commit(dir, &reference)?.is_some() {
+            return Ok(Some(branch));
+        }
+    }
+    let candidates = source_branch_candidates(dir, remote)?;
+    if candidates.iter().any(|branch| branch == "main") {
+        return Ok(Some("main".into()));
+    }
+    if candidates.len() == 1 {
+        return Ok(Some(candidates[0].clone()));
+    }
+    Ok(None)
+}
+
+const SOURCE_TARGET_REFSPEC: &str = "+refs/heads/*:refs/remotes/origin/*";
+
+/// One bounded fetch of the mirror's origin heads under the hardened
+/// refresh configuration. Unlike the missing-object refresh, this path
+/// requires a definitive answer: a failed or timed-out fetch refuses
+/// instead of falling back to an older cached ref or mirror `HEAD`.
+/// `--prune` drops remote-tracking refs whose branch left origin so a
+/// deleted target branch cannot keep resolving to a stale commit.
+fn source_fetch_checked(
+    dir: &Path,
+    refspec: &str,
+    origin_url: Option<&str>,
+) -> Result<(), PreparationError> {
+    match source_fetch(
+        dir,
+        &[
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "origin",
+            refspec,
+        ],
+        SOURCE_REFRESH_TIMEOUT,
+        origin_url,
+    ) {
+        Ok(()) => Ok(()),
+        Err(failure) => Err(PreparationError::MissingBase {
+            detail: format!(
+                "source target ref refresh failed: fetch_refs: {}",
+                failure.render()
+            ),
+        }),
+    }
+}
+
+/// Build the `update-ref` arguments for one alignment. A non-attached
+/// update with no observed old object has no compare-and-swap guard
+/// (git rejects an all-zero old object on a dangling symbolic HEAD), so
+/// such a call is refused by returning `None` rather than issuing an
+/// unguarded update.
+fn source_align_head_update_args(
+    attached_target: bool,
+    reference: &str,
+    sha: &str,
+    expected: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut args = if attached_target {
+        vec![
+            "update-ref".to_string(),
+            reference.to_string(),
+            sha.to_string(),
+        ]
+    } else {
+        vec![
+            "update-ref".to_string(),
+            "--no-deref".to_string(),
+            "HEAD".to_string(),
+            sha.to_string(),
+        ]
+    };
+    match expected {
+        Some(expected) => args.push(expected.to_string()),
+        // An attached unborn branch can be created only if it is still
+        // absent: the all-zero old object is git's compare-and-swap
+        // sentinel for "must not exist".
+        None if attached_target => args.push("0000000000000000000000000000000000000000".into()),
+        None => return None,
+    }
+    Some(args)
+}
+
+fn source_observed_head(dir: &Path) -> Result<Option<String>, PreparationError> {
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .map_err(|_| PreparationError::MissingBase {
+            detail: "source mirror HEAD is unreadable".into(),
+        })?;
+    match code {
+        Some(0) => {
+            let sha = out.trim();
+            if !is_hex_sha1(sha) {
+                return Err(PreparationError::MissingBase {
+                    detail: "source mirror HEAD is unreadable".into(),
+                });
+            }
+            Ok(Some(sha.to_string()))
+        }
+        // `rev-parse --verify --quiet HEAD` exits 1 only for an unborn /
+        // absent HEAD; any other status or execution error is a probe
+        // failure, never an absent HEAD.
+        Some(1) => Ok(None),
+        _ => Err(PreparationError::MissingBase {
+            detail: "source mirror HEAD is unreadable".into(),
+        }),
+    }
+}
+
+/// Advance the mirror's local `HEAD` to the resolved immutable target
+/// SHA and read it back. When `HEAD` is attached to the resolved
+/// target branch, advance that branch ref so `HEAD` stays symbolic and
+/// the checked-out-branch hint survives for later resolutions;
+/// otherwise move `HEAD` with a no-deref ref update. Neither path
+/// rewrites the recorded request base or workspace of any existing
+/// Work.
+fn source_align_head(
+    dir: &Path,
+    sha: &str,
+    target_branch: &str,
+    observed_head: Option<&str>,
+) -> Result<(), PreparationError> {
+    let fail = |detail: &str| PreparationError::MissingBase {
+        detail: detail.to_string(),
+    };
+    // Align even when the observed HEAD commit already equals `sha`:
+    // an attached foreign branch at the same commit must be detached
+    // with `--no-deref` so it cannot survive as a stale checked-out
+    // branch hint for a later no-hint resolution.
+    let attached_target = source_symbolic_branch(dir, "HEAD", "refs/heads/")
+        .map_err(|_| fail("source mirror HEAD branch is unreadable"))?
+        .is_some_and(|branch| branch == target_branch);
+    let reference = format!("refs/heads/{target_branch}");
+    // Compare-and-swap against the HEAD observed before the fetch /
+    // resolution window began: if an external writer advanced
+    // HEAD/branch during that window (outside the refresh lock), git
+    // refuses this update with the stale expected old value and the
+    // resolver fails closed instead of regressing HEAD to the older
+    // resolved commit. An unborn detached HEAD has no comparable old
+    // object, so the unguarded update is refused instead.
+    let args = source_align_head_update_args(attached_target, &reference, sha, observed_head)
+        .ok_or_else(|| fail("source mirror HEAD could not be advanced"))?;
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (_, code) = source_local_run(dir, &arg_refs)
+        .map_err(|_| fail("source mirror HEAD could not be advanced"))?;
+    if code != Some(0) {
+        return Err(fail("source mirror HEAD could not be advanced"));
+    }
+    let (out, code) = source_local_run(dir, &["rev-parse", "--verify", "HEAD"])
+        .map_err(|_| fail("source mirror HEAD is unreadable"))?;
+    if code != Some(0) || out.trim() != sha {
+        return Err(fail(
+            "source mirror HEAD does not match the resolved target",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a fresh Coding Work's immutable base from the configured
+/// source mirror's target ref (#869). With an `origin` remote, the
+/// mirror's remote-tracking refs are refreshed under the mirror lock
+/// first and any fetch/resolution failure refuses with a bounded
+/// diagnostic; the resolved commit is then advanced into the mirror
+/// `HEAD` and verified. Without an `origin` remote the target branch's
+/// local ref is resolved explicitly — never mutable detached `HEAD` —
+/// and the mirror `HEAD` is aligned to the same immutable commit. The
+/// returned object id is frozen by the durable request body; a later
+/// target movement never rewrites it.
+pub fn resolve_coding_base(
+    dir: &Path,
+    target_branch_hint: Option<&str>,
+) -> Result<String, PreparationError> {
+    let unavailable = |detail: &str| PreparationError::MissingBase {
+        detail: detail.to_string(),
+    };
+    if !dir.is_dir() {
+        return Err(unavailable("repository source path is unavailable"));
+    }
+    if !matches!(
+        source_local_run(dir, &["rev-parse", "--git-dir"]),
+        Ok((_, Some(0)))
+    ) {
+        return Err(unavailable("repository source is not a git repository"));
+    }
+    let lock = source_refresh_lock(dir);
+    let Some(_guard) = acquire_refresh_lock(dir, &lock, SOURCE_REFRESH_LOCK_WAIT)
+        .map_err(|_| unavailable("source refresh lock is unavailable"))?
+    else {
+        return Err(unavailable("source refresh lock wait timed out"));
+    };
+    let observed_head = source_observed_head(dir)?;
+    let origin_url = match source_origin(dir) {
+        OriginCheck::Configured(url) => Some(url),
+        OriginCheck::Absent => None,
+        OriginCheck::Failed(_) => return Err(unavailable("source origin probe failed")),
+    };
+    let remote = origin_url.is_some();
+    if remote {
+        source_fetch_checked(dir, SOURCE_TARGET_REFSPEC, origin_url.as_deref())?;
+    }
+    let branch = source_target_branch(dir, target_branch_hint, remote)?
+        .ok_or_else(|| unavailable("source target branch is not resolvable"))?;
+    let reference = if remote {
+        format!("refs/remotes/origin/{branch}")
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    match check_ref(dir, &reference) {
+        Ok(()) => {}
+        Err(PreparationError::InvalidRequest { .. }) => {
+            return Err(unavailable("source target ref is not a valid git ref"));
+        }
+        Err(_) => return Err(unavailable("source target ref probe failed")),
+    }
+    let sha = source_ref_commit(dir, &reference)?
+        .ok_or_else(|| unavailable("source target ref does not resolve to a commit"))?;
+    source_align_head(dir, &sha, &branch, observed_head.as_deref())?;
+    Ok(sha)
+}
 /// The mirror's configured `origin` URL as a bounded local git read:
 /// `Absent` is a genuinely unconfigured remote, `Failed` a bounded
 /// local-check failure (timeout, overflow, non-git repo) that must not
@@ -1317,18 +1824,75 @@ enum OriginCheck {
     Failed(String),
 }
 
+fn source_origin_configured(dir: &Path) -> Result<bool, ()> {
+    // Status only: the entries may carry raw URL values and are never
+    // echoed or formatted into a diagnostic. Exit 1 is "no
+    // remote.origin.* key"; any other status is a probe failure.
+    match source_local_run(dir, &["config", "--get-regexp", "^remote\\.origin\\."]) {
+        Ok((_, Some(0))) => Ok(true),
+        Ok((_, Some(1))) => Ok(false),
+        _ => Err(()),
+    }
+}
+
+fn source_origin_url_config(dir: &Path) -> Result<Option<String>, ()> {
+    // Exact `remote.origin.url` presence check for the `get-url`
+    // fallback case; the value is only tested for emptiness and never
+    // enters an error or diagnostic.
+    match source_local_run(dir, &["config", "--get", "remote.origin.url"]) {
+        Ok((url, Some(0))) => Ok(Some(url)),
+        Ok((_, Some(1))) => Ok(None),
+        _ => Err(()),
+    }
+}
+
+fn classify_origin_exit2(configured: Result<bool, ()>) -> OriginCheck {
+    match configured {
+        Ok(true) => {
+            OriginCheck::Failed("origin check failed for a configured-but-unusable remote".into())
+        }
+        Ok(false) => OriginCheck::Absent,
+        Err(()) => OriginCheck::Failed("origin configuration probe failed".into()),
+    }
+}
+
 fn source_origin(dir: &Path) -> OriginCheck {
-    let argv = git_argv(dir, GIT_CONFIG_ARGS, &["remote", "get-url", "origin"]);
-    match bounded_run(&argv, dir, SOURCE_LOCAL_CHECK_TIMEOUT) {
+    // `remote get-url` returns the expanded fetch URL after `url.*.insteadOf`
+    // rewriting — the same URL `git fetch origin` resolves and may echo on
+    // failure — so the diagnostic redactor knows the real secret-bearing
+    // path/URL, not just an unexpanded alias.
+    match source_local_run(dir, &["remote", "get-url", "origin"]) {
         Ok((url, Some(0))) => {
             let url = url.trim();
             if url.is_empty() {
-                OriginCheck::Absent
-            } else {
-                OriginCheck::Configured(url.to_string())
+                return OriginCheck::Failed("origin check returned an empty URL".into());
             }
+            // `git remote get-url` falls back to the remote name when the
+            // remote has no configured URL (or its URL is empty); verify
+            // the configured URL before trusting that literal name so a
+            // configured-but-unusable remote never reads as configured.
+            if url == "origin" {
+                return match source_origin_url_config(dir) {
+                    Ok(Some(configured)) if !configured.trim().is_empty() => {
+                        OriginCheck::Configured(url.to_string())
+                    }
+                    Ok(Some(_)) => {
+                        OriginCheck::Failed("origin check returned an empty configured URL".into())
+                    }
+                    Ok(None) => OriginCheck::Failed("configured origin has no URL".into()),
+                    Err(()) => OriginCheck::Failed("origin configuration probe failed".into()),
+                };
+            }
+            OriginCheck::Configured(url.to_string())
         }
-        Ok((_, Some(_))) => OriginCheck::Absent,
+        // `git remote get-url` exits 2 for an unknown remote, but a
+        // configured remote can also be unusable (for example a broken
+        // remote definition). Check whether remote.origin.* keys exist:
+        // only a truly unconfigured remote is Absent; a configured one
+        // refuses as a failed probe so the required fetch is never
+        // skipped in favor of stale local refs.
+        Ok((_, Some(2))) => classify_origin_exit2(source_origin_configured(dir)),
+        Ok((_, Some(_))) => OriginCheck::Failed("origin check exited non-zero".into()),
         Ok((_, None)) => OriginCheck::Failed("origin check terminated by signal".into()),
         Err(PreparationError::Git { detail }) => {
             OriginCheck::Failed(format!("origin check failed: {detail}"))
@@ -1701,15 +2265,25 @@ impl<'a> SourceRefresh<'a> {
             return;
         }
         let lock = source_refresh_lock(&self.source.path);
-        let Some(_guard) = acquire_refresh_lock(&lock, self.lock_wait) else {
-            self.diagnostic = Some(RefreshDiagnostic::skipped(
-                "lock",
-                format!(
-                    "refresh lock not acquired within {}s",
-                    self.lock_wait.as_secs()
-                ),
-            ));
-            return;
+        let _guard = match acquire_refresh_lock(&self.source.path, &lock, self.lock_wait) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                self.diagnostic = Some(RefreshDiagnostic::skipped(
+                    "lock",
+                    format!(
+                        "refresh lock not acquired within {}s",
+                        self.lock_wait.as_secs()
+                    ),
+                ));
+                return;
+            }
+            Err(_) => {
+                self.diagnostic = Some(RefreshDiagnostic::skipped(
+                    "lock",
+                    "refresh lock is unavailable",
+                ));
+                return;
+            }
         };
         // Re-check under the lock: a concurrent preparation may already
         // have fetched the object.
@@ -2120,6 +2694,15 @@ fn build_staging(
             detail: "checkout did not land on the pinned head".into(),
         });
     }
+    if git(
+        staging,
+        &["rev-parse", "--verify", "refs/heads/taisan-base"],
+    )? != base
+    {
+        return Err(PreparationError::Git {
+            detail: "staged workspace base differs from the pinned base".into(),
+        });
+    }
     if !git(staging, &["status", "--porcelain"])?.is_empty() {
         return Err(PreparationError::Git {
             detail: "staging is not clean after checkout".into(),
@@ -2477,6 +3060,44 @@ pub fn live_request_digest(workspace_root: &Path, work_id: &str) -> Option<Strin
         .ok()
         .flatten()
         .map(|r| r.request_digest)
+}
+
+/// The base commit pinned by the live `ws-<work>` prepare receipt, if
+/// one exists and names this Work. Used when a v2 Coding request
+/// retries a Work whose only prior Coding invocations are bodyless
+/// legacy v1 rows: the existing workspace receipt's base is reused
+/// instead of resolving a moved target fresh and provoking a
+/// `same_pin` WorkspaceConflict.
+pub(crate) fn live_receipt_base(
+    workspace_root: &Path,
+    work_id: &str,
+) -> Result<Option<String>, PreparationError> {
+    let control = control_area(workspace_root);
+    match read_receipt(&control, work_id)? {
+        Some(receipt) if receipt.work_id == work_id && is_hex_sha1(&receipt.base) => {
+            Ok(Some(receipt.base))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether a live `ws-<work>` path exists and is not an empty residue
+/// directory. Used to fail closed when a bodyless legacy Coding history
+/// has an existing workspace but neither its receipt nor a handoff
+/// records the pinned base.
+pub(crate) fn live_workspace_has_content(
+    workspace_root: &Path,
+    work_id: &str,
+) -> Result<bool, PreparationError> {
+    let path = workspace_root.join(format!("ws-{work_id}"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Ok(true),
+        Ok(_) => Ok(std::fs::read_dir(&path)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(true)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(PreparationError::Io(error)),
+    }
 }
 
 /// Reclaim archived preserved trees no incomplete handoff row still
@@ -2859,5 +3480,656 @@ mod tests {
         assert_eq!(declared_porcelain_path("/abs.json"), None);
         assert_eq!(declared_porcelain_path("../escape.json"), None);
         assert_eq!(declared_porcelain_path("a/../../escape"), None);
+    }
+
+    #[test]
+    fn live_workspace_content_probe_propagates_non_notfound_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-ws-content-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            !live_workspace_has_content(&root, "w-none").unwrap(),
+            "a missing ws-<work> is the only absent answer"
+        );
+        let not_a_dir = root.join("not-a-dir");
+        std::fs::write(&not_a_dir, "x").unwrap();
+        let err = live_workspace_has_content(&not_a_dir, "w-1")
+            .expect_err("non-NotFound metadata errors must propagate, never read as no content");
+        assert!(matches!(err, PreparationError::Io(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_origin_probe_failure_refuses_and_absent_origin_is_distinct() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-origin-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        assert!(
+            matches!(source_origin(&root), OriginCheck::Absent),
+            "a repo with no origin remote is the only absent-origin answer"
+        );
+        test_git(&root, &["remote", "add", "origin", "/tmp/example-origin"]);
+        assert!(
+            matches!(source_origin(&root), OriginCheck::Configured(_)),
+            "a configured origin is reported with its URL"
+        );
+        test_git(
+            &root,
+            &["config", "url.https://expanded.invalid/.insteadOf", "gh:"],
+        );
+        test_git(&root, &["remote", "set-url", "origin", "gh:owner/repo.git"]);
+        match source_origin(&root) {
+            OriginCheck::Configured(url) => assert_eq!(
+                url, "https://expanded.invalid/owner/repo.git",
+                "source_origin reports the expanded URL fetch will use"
+            ),
+            _ => panic!("expected configured expanded origin"),
+        }
+        // An empty configured URL is a configured-but-unusable remote,
+        // never "no origin remote".
+        test_git(&root, &["config", "remote.origin.url", ""]);
+        assert!(
+            matches!(source_origin(&root), OriginCheck::Failed(_)),
+            "an empty configured origin URL must fail closed"
+        );
+        // A fetch-only remote with no URL is likewise configured but
+        // unusable (get-url falls back to the remote name).
+        test_git(&root, &["config", "--unset", "remote.origin.url"]);
+        test_git(
+            &root,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        assert!(
+            matches!(source_origin(&root), OriginCheck::Failed(_)),
+            "a remote with no configured URL must fail closed"
+        );
+        // Exit 2 is Absent only when no remote.origin.* key exists; a
+        // configured-but-unusable remote refuses as Failed.
+        assert!(matches!(
+            classify_origin_exit2(Ok(false)),
+            OriginCheck::Absent
+        ));
+        assert!(matches!(
+            classify_origin_exit2(Ok(true)),
+            OriginCheck::Failed(_)
+        ));
+        assert!(matches!(
+            classify_origin_exit2(Err(())),
+            OriginCheck::Failed(_)
+        ));
+        let config = root.join(".git/config");
+        let mut bytes = std::fs::read(&config).unwrap();
+        bytes.extend_from_slice(b"\n[bad]\ninvalid config line\n");
+        std::fs::write(&config, bytes).unwrap();
+        assert!(
+            matches!(source_origin(&root), OriginCheck::Failed(_)),
+            "a failed origin probe must refuse, never read as no remote"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_probe_failures_propagate_instead_of_falling_back() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-branch-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("seed.txt"), "base").unwrap();
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-m", "base"]);
+
+        assert!(check_ref(&root, "refs/heads/main").is_ok());
+        assert!(matches!(
+            check_ref(&root, "refs/heads/bad ref"),
+            Err(PreparationError::InvalidRequest { .. })
+        ));
+        let origin_head = root.join(".git/refs/remotes/origin/HEAD");
+        std::fs::create_dir_all(origin_head.parent().unwrap()).unwrap();
+        std::fs::write(&origin_head, "garbage\n").unwrap();
+        let err = source_symbolic_branch(&root, "refs/remotes/origin/HEAD", "refs/remotes/origin/")
+            .expect_err("a corrupt symref probe is an error, not an absent branch");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+        let err = source_target_branch(&root, None, true)
+            .expect_err("a failed branch probe refuses instead of falling back to main");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+
+        let config = root.join(".git/config");
+        let mut bytes = std::fs::read(&config).unwrap();
+        bytes.extend_from_slice(b"\n[bad]\ninvalid config line\n");
+        std::fs::write(&config, bytes).unwrap();
+        assert!(matches!(
+            source_ref_commit(&root, "refs/heads/main"),
+            Err(PreparationError::MissingBase { .. })
+        ));
+        assert!(matches!(
+            source_branch_candidates(&root, false),
+            Err(PreparationError::MissingBase { .. })
+        ));
+        assert!(matches!(
+            check_ref(&root.join("missing-dir"), "refs/heads/main"),
+            Err(PreparationError::Git { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_align_head_update_args_carry_the_expected_old_value() {
+        let attached = source_align_head_update_args(true, "refs/heads/main", "aa", Some("bb"))
+            .expect("an observed old object builds the guarded update");
+        assert_eq!(attached, ["update-ref", "refs/heads/main", "aa", "bb"]);
+        let detached = source_align_head_update_args(false, "refs/heads/main", "aa", Some("bb"))
+            .expect("an observed old object builds the guarded update");
+        assert_eq!(detached, ["update-ref", "--no-deref", "HEAD", "aa", "bb"]);
+        let unborn = source_align_head_update_args(true, "refs/heads/main", "aa", None)
+            .expect("an attached unborn branch creates only if absent");
+        assert_eq!(
+            unborn,
+            [
+                "update-ref",
+                "refs/heads/main",
+                "aa",
+                "0000000000000000000000000000000000000000"
+            ]
+        );
+        assert_eq!(
+            source_align_head_update_args(false, "refs/heads/main", "aa", None),
+            None,
+            "an unguarded detached unborn update is refused rather than emitted"
+        );
+    }
+
+    #[test]
+    fn source_refresh_lock_child_holder() {
+        let Ok(lock_path) = std::env::var("WORKLOOP_TEST_REFRESH_LOCK_PATH") else {
+            return;
+        };
+        let ready = std::env::var("WORKLOOP_TEST_REFRESH_LOCK_READY").unwrap();
+        let release = std::env::var("WORKLOOP_TEST_REFRESH_LOCK_RELEASE").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        std::fs::write(&ready, "ready").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !Path::new(&release).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn cross_process_refresh_lock_contention_fails_closed_within_the_wait() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-refresh-flock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        let lock_path = source_refresh_lock_path(&root);
+        assert_eq!(
+            lock_path,
+            root.join(".git/taisan-source-refresh.lock"),
+            "the cross-process lock lives in the mirror's git dir"
+        );
+        let ready = root.join("ready");
+        let release = root.join("release");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "workspace::tests::source_refresh_lock_child_holder",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("WORKLOOP_TEST_REFRESH_LOCK_PATH", &lock_path)
+            .env("WORKLOOP_TEST_REFRESH_LOCK_READY", &ready)
+            .env("WORKLOOP_TEST_REFRESH_LOCK_RELEASE", &release)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..500 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            ready.exists(),
+            "child holder acquired the cross-process lock"
+        );
+        let contended =
+            acquire_refresh_file_lock(&root, Instant::now() + Duration::from_millis(200)).unwrap();
+        assert!(
+            contended.is_none(),
+            "a second process fails closed within the bounded wait while the child holds the flock"
+        );
+        std::fs::write(&release, "go").unwrap();
+        assert!(child.wait().unwrap().success());
+        let reacquired =
+            acquire_refresh_file_lock(&root, Instant::now() + Duration::from_secs(2)).unwrap();
+        assert!(
+            reacquired.is_some(),
+            "the lock is acquirable once the holding process releases it"
+        );
+        drop(reacquired);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_align_head_moves_a_foreign_branch_at_the_target_commit() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-align-foreign-branch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let origin = root.join("origin");
+        let mirror = root.join("mirror");
+        std::fs::create_dir_all(&origin).unwrap();
+        test_git(&origin, &["init", "-b", "main"]);
+        test_git(&origin, &["config", "user.email", "t@t"]);
+        test_git(&origin, &["config", "user.name", "t"]);
+        std::fs::write(origin.join("seed.txt"), "base").unwrap();
+        test_git(&origin, &["add", "."]);
+        test_git(&origin, &["commit", "-m", "base"]);
+        let base = {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&origin)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        test_git(
+            &root,
+            &[
+                "clone",
+                "--no-hardlinks",
+                origin.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        // A foreign local branch at the same commit as the resolved target.
+        test_git(&mirror, &["checkout", "-b", "other"]);
+        let resolved = resolve_coding_base(&mirror, None).expect("resolution succeeds");
+        assert_eq!(resolved, base);
+        let symbolic = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&mirror)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(
+            !symbolic.status.success(),
+            "HEAD must detach from a foreign branch at the target commit"
+        );
+        let head = {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&mirror)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(head, base, "HEAD resolves the target commit");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_refresh_lock_path_resolves_a_gitfile_checkout() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-gitfile-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        test_git(&repo, &["init", "-b", "main"]);
+        test_git(&repo, &["config", "user.email", "t@t"]);
+        test_git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("seed.txt"), "base").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-m", "base"]);
+        let wt = root.join("worktree");
+        let wt_arg = wt.to_string_lossy().into_owned();
+        test_git(&repo, &["worktree", "add", "-b", "wt", &wt_arg]);
+        assert!(
+            wt.join(".git").is_file(),
+            "fixture: linked worktree has a gitfile, not a .git directory"
+        );
+        let lock_path = source_refresh_lock_path(&wt);
+        assert!(
+            lock_path.parent().is_some_and(|parent| parent.is_dir()),
+            "the lock file resolves into the shared git dir: {lock_path:?}"
+        );
+        assert_eq!(
+            lock_path.parent().unwrap().canonicalize().unwrap(),
+            repo.join(".git").canonicalize().unwrap(),
+            "linked worktrees lock the common git dir, not their per-worktree gitdir"
+        );
+        assert_ne!(lock_path, wt.join(".git/taisan-source-refresh.lock"));
+        let acquired =
+            acquire_refresh_file_lock(&wt, Instant::now() + Duration::from_secs(2)).unwrap();
+        assert!(
+            acquired.is_some(),
+            "the gitfile checkout's lock file opens and locks without ENOTDIR"
+        );
+        drop(acquired);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_align_head_refuses_a_stale_observed_head_compare_and_swap() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-align-cas-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        let mut shas = Vec::new();
+        for name in ["a", "b", "c"] {
+            std::fs::write(root.join(format!("{name}.txt")), name).unwrap();
+            test_git(&root, &["add", "."]);
+            test_git(&root, &["commit", "-m", name]);
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            shas.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        let (target, observed, current) = (&shas[0], &shas[1], &shas[2]);
+        let err = source_align_head(&root, target, "main", Some(observed))
+            .expect_err("a stale observed HEAD must fail the update-ref compare-and-swap");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+        let now = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&now.stdout).trim(), current);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_observed_head_distinguishes_unborn_from_probe_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-observe-head-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("seed.txt"), "base").unwrap();
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-m", "base"]);
+        let sha = source_observed_head(&root)
+            .unwrap()
+            .expect("a committed HEAD resolves");
+        test_git(&root, &["update-ref", "-d", "refs/heads/main"]);
+        assert_eq!(
+            source_observed_head(&root).unwrap(),
+            None,
+            "a genuinely unborn HEAD is the only absent answer"
+        );
+        test_git(&root, &["update-ref", "refs/heads/main", &sha]);
+        let config = root.join(".git/config");
+        let mut bytes = std::fs::read(&config).unwrap();
+        bytes.extend_from_slice(b"\n[bad]\ninvalid config line\n");
+        std::fs::write(&config, bytes).unwrap();
+        let err = source_observed_head(&root)
+            .expect_err("a probe failure must refuse, never read as an absent HEAD");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_align_head_refuses_an_unguarded_unborn_symbolic_head() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-unborn-detach-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("seed.txt"), "base").unwrap();
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-m", "base"]);
+        let sha = source_observed_head(&root)
+            .unwrap()
+            .expect("the target commit exists");
+        test_git(&root, &["checkout", "--orphan", "other"]);
+        assert_eq!(
+            source_observed_head(&root).unwrap(),
+            None,
+            "HEAD is symbolic to the unborn other branch"
+        );
+        let err = source_align_head(&root, &sha, "main", None)
+            .expect_err("a detached update without an observed old object must refuse");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "{err:?}"
+        );
+        let symbolic = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&symbolic.stdout).trim(),
+            "refs/heads/other",
+            "the refused update leaves the unborn symbolic HEAD untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_coding_base_maps_a_symlinked_refresh_lock_to_unavailable() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-symlink-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        test_git(&root, &["init", "-b", "main"]);
+        test_git(&root, &["config", "user.email", "t@t"]);
+        test_git(&root, &["config", "user.name", "t"]);
+        std::fs::write(root.join("seed.txt"), "base").unwrap();
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-m", "base"]);
+        let lock_path = source_refresh_lock_path(&root);
+        let target = root.join("not-a-lock");
+        std::fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        let err = resolve_coding_base(&root, None)
+            .expect_err("a symlinked refresh lock refuses as unavailable");
+        assert!(
+            matches!(err, PreparationError::MissingBase { .. }),
+            "the lock error maps to a typed base unavailable refusal: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("source refresh lock is unavailable")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_refresh_lock_wait_exceeds_resolution_holder_bound() {
+        let teardown = bounded::DRAIN_GRACE * 2;
+        let bound = (SOURCE_REFRESH_TIMEOUT + teardown)
+            + (SOURCE_LOCAL_CHECK_TIMEOUT + teardown) * SOURCE_RESOLVE_LOCAL_CHECKS;
+        assert!(
+            SOURCE_REFRESH_LOCK_WAIT > bound,
+            "lock wait {SOURCE_REFRESH_LOCK_WAIT:?} must exceed the resolution holder bound {bound:?}"
+        );
+    }
+
+    fn test_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn resolve_coding_base_local_check_count_within_declared_bound() {
+        let root = std::env::temp_dir().join(format!(
+            "workloop-resolve-count-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let origin = root.join("origin");
+        let mirror = root.join("mirror");
+        std::fs::create_dir_all(&origin).unwrap();
+        test_git(&origin, &["init", "-b", "main"]);
+        test_git(&origin, &["config", "user.email", "t@t"]);
+        test_git(&origin, &["config", "user.name", "t"]);
+        std::fs::write(origin.join("seed.txt"), "base").unwrap();
+        test_git(&origin, &["add", "."]);
+        test_git(&origin, &["commit", "-m", "base"]);
+        test_git(&origin, &["checkout", "-b", "release"]);
+        std::fs::write(origin.join("release.txt"), "release").unwrap();
+        test_git(&origin, &["add", "."]);
+        test_git(&origin, &["commit", "-m", "release"]);
+        test_git(&origin, &["checkout", "main"]);
+        test_git(
+            &root,
+            &[
+                "clone",
+                "--no-hardlinks",
+                origin.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        // Force the resolver's longest branch path: a broken origin/HEAD
+        // symref plus a checked-out branch with no matching remote ref,
+        // so both probes run and fall through to candidate selection.
+        test_git(&mirror, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        test_git(
+            &mirror,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/missing",
+            ],
+        );
+        // Exercise the longest origin probe too: `remote get-url origin`
+        // returns the literal remote name when the configured URL is the
+        // relative path `origin`, which triggers the second
+        // `remote.origin.url` confirmation probe before normal resolution.
+        std::os::unix::fs::symlink(&origin, mirror.join("origin")).unwrap();
+        test_git(&mirror, &["remote", "set-url", "origin", "origin"]);
+        test_git(&mirror, &["checkout", "-b", "local"]);
+        std::fs::write(origin.join("fresh.txt"), "fresh").unwrap();
+        test_git(&origin, &["add", "."]);
+        test_git(&origin, &["commit", "-m", "fresh"]);
+        let expected = {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&origin)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        SOURCE_LOCAL_RUN_CALLS.with(|calls| calls.set(0));
+        let resolved = resolve_coding_base(&mirror, None).expect("resolution succeeds");
+        let calls = SOURCE_LOCAL_RUN_CALLS.with(|calls| calls.get());
+        assert_eq!(resolved, expected);
+        assert_eq!(
+            calls,
+            SOURCE_RESOLVE_LOCAL_CHECKS + 1,
+            "resolution must run exactly the pre-lock git-dir probe plus all {SOURCE_RESOLVE_LOCAL_CHECKS} declared under-lock local git calls, including source_origin's literal `origin` second URL probe"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

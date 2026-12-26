@@ -50,7 +50,8 @@ use workloop_core::worker_v2::*;
 use workloop_exec::bodies::{BodyStore, CAS_CATEGORY};
 use workloop_exec::handoff::{HandoffLayout, artifact_ref};
 use workloop_exec::request_v2::{
-    InvariantSetConfig, V2BudgetBounds, V2Dispatch, build_request_body, invocation_io_root,
+    BuildError, InvariantSetConfig, V2BudgetBounds, V2Dispatch, build_request_body,
+    invocation_io_root,
 };
 use workloop_exec::supervisor::{PosixProcessControl, StopRecord, Supervisor};
 use workloop_exec::workspace::RepositorySource;
@@ -191,6 +192,69 @@ fn git_source(root: &Path) -> (PathBuf, String, String) {
     git(&dir, &["commit", "-m", "newer"]);
     let newer = git(&dir, &["rev-parse", "HEAD"]);
     (dir, base, newer)
+}
+
+fn commit_file(dir: &Path, name: &str, content: &str, message: &str) -> String {
+    std::fs::write(dir.join(name), content).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", message]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// Resolve a ref to its commit id, `None` when it does not resolve.
+fn git_ref(dir: &Path, reference: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "--quiet", reference])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+fn has_commit(dir: &Path, object: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "-t", object])
+        .output()
+        .map(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "commit")
+        .unwrap_or(false)
+}
+
+/// An origin repository with one `main` commit and a mirror clone whose
+/// `origin` remote points at it.
+fn origin_and_mirror(root: &Path) -> (PathBuf, PathBuf, String) {
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    let base = commit_file(&origin, "INVARIANTS.md", "canonical invariants\n", "base");
+    let mirror = root.join("mirror");
+    git(
+        root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    (origin, mirror, base)
+}
+
+/// Like `origin_and_mirror`, with one more commit on the origin target
+/// after the clone so an unblocked target-ref refresh moves the mirror's
+/// remote-tracking ref and `HEAD` to `newer`.
+fn advanced_origin_and_mirror(root: &Path) -> (PathBuf, PathBuf, String, String) {
+    let (origin, mirror, base) = origin_and_mirror(root);
+    let newer = commit_file(&origin, "next.txt", "next\n", "next");
+    (origin, mirror, base, newer)
 }
 
 fn issue(number: u64) -> IssueRef {
@@ -358,6 +422,7 @@ fn retained_issue_source(
 
 fn dispatch_profile(state_root: &Path, src: &Path) -> V2Dispatch {
     V2Dispatch {
+        workspace_root: state_root.parent().map(|root| root.join("ws")),
         bodies: BodyStore::new(state_root.to_path_buf()),
         sources: vec![RepositorySource {
             repository: repo(),
@@ -1711,9 +1776,12 @@ fn a_conflict_repair_with_an_unrefreshable_target_pauses_with_the_existing_refus
     );
 }
 
-/// #867: a Coding base absent from the stale mirror but present on
-/// its configured origin is fetched by the on-demand refresh and the
-/// launch prepares end to end against the local origin fixture.
+/// #867/#869: a Coding base absent from the stale mirror but present on
+/// its configured origin is refreshed at request build by
+/// `resolve_coding_base` (the target-ref refresh must verify and freeze
+/// the SHA) and the launch prepares end to end against the local origin
+/// fixture. The workspace::prepare missing-object refresh path itself is
+/// covered by the direct/conflict-repair preparation regressions.
 #[test]
 fn issue_867_missing_coding_base_is_refreshed_from_origin_end_to_end() {
     let root = tmp_root("v2-coding-base-refresh");
@@ -1731,9 +1799,9 @@ fn issue_867_missing_coding_base_is_refreshed_from_origin_end_to_end() {
             src.to_str().unwrap(),
         ],
     );
-    // Keep the mirror's ref but remove its object store: `git rev-parse
-    // HEAD` still pins the base at request build while the preparation
-    // must refresh the commit from origin.
+    // Keep the mirror's target ref but remove its object store:
+    // request-build base resolution must refresh the commit from origin
+    // before freezing the body.
     let objects = src.join(".git").join("objects");
     std::fs::remove_dir_all(&objects).unwrap();
     std::fs::create_dir_all(&objects).unwrap();
@@ -1754,12 +1822,196 @@ fn issue_867_missing_coding_base_is_refreshed_from_origin_end_to_end() {
     assert!(has_object(&src, &base), "the mirror refreshed the base");
 }
 
-/// #867: a refresh failure is a durable bounded diagnostic — the
-/// LaunchRefused observation and launch-refusal detail both name the
-/// refresh stage and the git error excerpt, without echoing the
-/// mirror's secret-shaped origin path.
+/// An already-expired Coding request refuses at the deadline check
+/// before any target-ref fetch or mirror `HEAD` mutation: even with an
+/// origin that would advance the target, the mirror stays untouched and
+/// the deterministic `request.invalid` deadline refusal is recorded.
 #[test]
-fn issue_867_refresh_failure_is_durable_in_the_launch_refusal_observation() {
+fn a_deadline_elapsed_coding_dispatch_refuses_before_refresh_or_head_mutation() {
+    let root = tmp_root("deadline-before-refresh");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_origin, mirror, base, newer) = advanced_origin_and_mirror(&root);
+    let (_w, e, rid) = admit(&store, "v2-deadline-before-refresh", vec![]);
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&e)?.expect("execution");
+            exec.started_unix_seconds = Some(NOW);
+            exec.budget.runtime_limit_seconds = 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: ExecutionState::Ready,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid)
+        .expect("request pending");
+
+    let err = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &mirror),
+        &request,
+        "inv-deadline-before-refresh",
+        NOW + 2,
+    )
+    .expect_err("expired request must refuse at the deadline check");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::RequestInvalid { detail })
+            if detail == "request deadline has already elapsed"),
+        "{err:?}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        base,
+        "the expired request must not mutate the mirror HEAD"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main").as_deref(),
+        Some(base.as_str()),
+        "the expired request must not fetch the advanced target"
+    );
+    assert_eq!(
+        git_ref(&_origin, "refs/heads/main").as_deref(),
+        Some(newer.as_str()),
+        "fixture origin target advanced"
+    );
+}
+
+/// A request whose closed envelope fails validation refuses as
+/// `request.invalid` before base resolution, so it never fetches the
+/// target ref or mutates the mirror `HEAD` first.
+#[test]
+fn an_invalid_coding_request_refuses_before_refresh_or_head_mutation() {
+    let root = tmp_root("invalid-before-refresh");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_origin, mirror, base, _newer) = advanced_origin_and_mirror(&root);
+    let argv: Vec<Vec<String>> = (0..5).map(|i| vec!["true".into(), i.to_string()]).collect();
+    let (_w, _e, rid) = admit_ex(&store, "v2-invalid-before-refresh", vec![], argv, vec![]);
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid)
+        .expect("request pending");
+
+    let err = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &mirror),
+        &request,
+        "inv-invalid-before-refresh",
+        NOW,
+    )
+    .expect_err("invalid request must refuse at envelope validation");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::RequestInvalid { detail })
+            if detail.starts_with("built request failed validation")),
+        "{err:?}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        base,
+        "the invalid request must not mutate the mirror HEAD"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main").as_deref(),
+        Some(base.as_str()),
+        "the invalid request must not fetch the advanced target"
+    );
+    // Envelope invalidity also wins over source availability, proving the
+    // preflight runs before the source probe/resolution (and before any
+    // adopted-artifact mint/source manifest read).
+    let mut missing_source_dispatch = dispatch_profile(&state_root, &mirror);
+    missing_source_dispatch.sources[0].path = root.join("no-such-source");
+    let err = build_request_body(
+        &store,
+        &missing_source_dispatch,
+        &request,
+        "inv-invalid-before-source-probe",
+        NOW,
+    )
+    .expect_err("invalid request must refuse before source availability");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::RequestInvalid { detail })
+            if detail.starts_with("built request failed validation")),
+        "{err:?}"
+    );
+}
+
+/// A configured-but-unusable origin (an empty URL or a fetch-only
+/// remote with no URL) fails closed `request.base_unavailable` instead
+/// of reading as "no origin" and resolving the stale local remote ref.
+#[test]
+fn a_configured_unusable_origin_refuses_instead_of_resolving_the_stale_local_ref() {
+    let root = tmp_root("unusable-origin");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_origin, mirror, base, _newer) = advanced_origin_and_mirror(&root);
+    let (_w, _e, rid) = admit(&store, "v2-unusable-origin", vec![]);
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_id == rid)
+        .expect("request pending");
+    let dispatch = dispatch_profile(&state_root, &mirror);
+
+    git(&mirror, &["config", "remote.origin.url", ""]);
+    let err = build_request_body(
+        &store,
+        &dispatch,
+        &request,
+        "inv-unusable-origin-empty",
+        NOW,
+    )
+    .expect_err("empty configured origin URL must refuse");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::BaseUnavailable { detail })
+            if detail == "source origin probe failed"),
+        "{err:?}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        base,
+        "refused unusable origin must not resolve/mutate the mirror HEAD"
+    );
+
+    git(&mirror, &["config", "--unset", "remote.origin.url"]);
+    let err = build_request_body(
+        &store,
+        &dispatch,
+        &request,
+        "inv-unusable-origin-no-url",
+        NOW,
+    )
+    .expect_err("fetch-only configured origin must refuse");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::BaseUnavailable { detail })
+            if detail == "source origin probe failed"),
+        "{err:?}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        base,
+        "refused unusable origin must not resolve/mutate the mirror HEAD"
+    );
+}
+
+/// #867 + #869: a Coding target-ref refresh failure is a durable
+/// bounded `request.base_unavailable` dispatch refusal naming the
+/// refresh stage and a redacted git error excerpt, without creating an
+/// Invocation/workspace or echoing the mirror's secret-shaped origin
+/// path.
+#[test]
+fn issue_867_coding_target_refresh_failure_is_a_durable_dispatch_refusal() {
     let root = tmp_root("v2-refresh-diag");
     let state_root = root.join("state");
     std::fs::create_dir_all(&state_root).unwrap();
@@ -1781,45 +2033,42 @@ fn issue_867_refresh_failure_is_durable_in_the_launch_refusal_observation() {
     let secret_origin = "file:///nonexistent/secret-token-origin";
     git(&src, &["remote", "set-url", "origin", secret_origin]);
 
-    let (w, _e, _rid) = admit(&store, "v2-refresh-diag", vec![]);
+    let (w, _e, rid) = admit(&store, "v2-refresh-diag", vec![]);
     let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
     sup.consume_requests(&store, NOW).unwrap();
 
-    let facts: Vec<Observation> = store
-        .transact(|tx| tx.observations_for_work(&w))
-        .unwrap()
-        .into_iter()
-        .filter(|o| matches!(o.fact, ObservationFact::LaunchRefused { .. }))
-        .collect();
-    assert_eq!(facts.len(), 1, "{facts:?}");
-    let ObservationFact::LaunchRefused {
-        reason,
-        invocation_id,
-    } = &facts[0].fact
-    else {
-        unreachable!();
-    };
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.base_unavailable", "{refusals:?}");
     assert!(
-        reason.starts_with(
-            "workspace preparation refused: missing base: base object is not present in the source; \
-             refresh failed at fetch_refs: exit "
-        ),
-        "durable refusal names the stage and git exit: {reason}"
+        refusals[0]
+            .1
+            .starts_with("source target ref refresh failed: fetch_refs: exit "),
+        "durable refusal names the stage and git exit: {}",
+        refusals[0].1
     );
     assert!(
-        reason.contains("does not appear to be a git repository"),
-        "durable refusal carries the bounded git excerpt: {reason}"
+        refusals[0]
+            .1
+            .contains("does not appear to be a git repository"),
+        "durable refusal carries the bounded redacted git excerpt: {}",
+        refusals[0].1
     );
     assert!(
-        !reason.contains("secret-token-origin"),
-        "the durable refusal never echoes the origin URL/path: {reason}"
+        !refusals[0].1.contains("secret-token-origin"),
+        "the durable refusal never echoes the origin URL/path: {}",
+        refusals[0].1
     );
     assert!(
-        reason.len() < 700,
+        refusals[0].1.len() < 700,
         "the durable refusal stays bounded: {} bytes",
-        reason.len()
+        refusals[0].1.len()
     );
-    assert!(!invocation_id.0.is_empty());
+    assert!(invocation_for(&store, &rid).is_none(), "no invocation runs");
+    assert!(
+        !sup.workspace_of(&w).exists(),
+        "a refused Coding dispatch creates no workspace"
+    );
     assert!(
         !has_object(&src, &base),
         "a failed refresh leaves the mirror without the base"
@@ -1835,34 +2084,26 @@ fn issue_867_workspace_preparation_refusal_keeps_the_attempt_charged_intentional
     let state_root = root.join("state");
     std::fs::create_dir_all(&state_root).unwrap();
     let store = SqliteStore::in_memory(1).unwrap();
-    let (origin, _base) = local_origin_with_base(&root);
-    let src = root.join("mirror");
-    git(
-        &root,
-        &[
-            "clone",
-            "--no-hardlinks",
-            origin.to_str().unwrap(),
-            src.to_str().unwrap(),
-        ],
-    );
-    let objects = src.join(".git").join("objects");
-    std::fs::remove_dir_all(&objects).unwrap();
-    std::fs::create_dir_all(&objects).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-refresh-charge", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let lo = layout(&root);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&lo, &src, &artifact_id, &produced);
     git(
         &src,
         &[
             "remote",
-            "set-url",
+            "add",
             "origin",
             root.join("no-such-origin").to_str().unwrap(),
         ],
     );
-
-    let (w, e, _rid) = admit(&store, "v2-refresh-charge", vec![]);
+    let target_revision = "1".repeat(40);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_conflict_request(&store, &w, &e, &rid1, &produced, &target_revision);
     let before = execution(&store, &e);
     let charged_before = before.invocations_used;
-    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
     sup.consume_requests(&store, NOW).unwrap();
 
     let fact = store
@@ -1880,7 +2121,7 @@ fn issue_867_workspace_preparation_refusal_keeps_the_attempt_charged_intentional
     );
     assert_eq!(
         after.next_role,
-        Some(InvocationRole::Coding),
+        Some(InvocationRole::Fix),
         "the refused attempt's role re-arms for resume"
     );
 }
@@ -1987,6 +2228,1197 @@ fn a_conflict_pair_without_exact_commit_ids_is_head_stale() {
     assert_eq!(refusals[0].0, "request.head_stale", "{refusals:?}");
     assert!(invocation_for(&store, &rid1).is_none());
     assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// #869: a Coding dispatch resolves the base from the target ref
+/// (`refs/remotes/origin/<target>`) after a bounded refresh — never
+/// the mirror's mutable detached `HEAD`. The resolved SHA is frozen
+/// into the request body and the workspace, and the mirror HEAD is
+/// advanced to it.
+#[test]
+fn a_coding_dispatch_resolves_the_target_ref_not_a_stale_detached_mirror_head() {
+    let root = tmp_root("coding-target-detached");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (origin, mirror, stale) = origin_and_mirror(&root);
+    git(&mirror, &["checkout", "--detach", &stale]);
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), stale);
+    let target = commit_file(&origin, "fresh.txt", "fresh target", "fresh target");
+    assert_ne!(stale, target);
+
+    let (w, _e, rid) = admit(&store, "v2-coding-target-detached", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let wire = WorkerRequestV2::parse(&request_body(&store, &rid).canonical_body).unwrap();
+    assert_eq!(
+        wire.base.object, target,
+        "the base is the refreshed target commit, not the stale detached HEAD"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        target,
+        "the mirror HEAD advances to the resolved target"
+    );
+    let invocation = invocation_for(&store, &rid).expect("invocation recorded");
+    assert_ne!(
+        invocation.state,
+        InvocationState::Abandoned,
+        "the launch is not refused: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let ws = sup.workspace_of(&w);
+    assert_eq!(git(&ws, &["rev-parse", "HEAD"]), target);
+    assert_eq!(git(&ws, &["rev-parse", "refs/heads/taisan-base"]), target);
+    assert!(
+        ws.join("fresh.txt").is_file(),
+        "the fresh target tree is checked out"
+    );
+    assert!(ws.join("INVARIANTS.md").is_file());
+}
+
+/// #869: a mirror with no cached remote-tracking refs resolves the
+/// target after the refresh creates `refs/remotes/origin/<target>`.
+#[test]
+fn a_coding_dispatch_resolves_a_freshly_fetched_remote_ref() {
+    let root = tmp_root("coding-target-fresh-ref");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    let _base = commit_file(&origin, "INVARIANTS.md", "canonical invariants\n", "base");
+    let target = commit_file(&origin, "fresh.txt", "fresh target", "fresh target");
+
+    let mirror = root.join("mirror");
+    std::fs::create_dir_all(&mirror).unwrap();
+    git(&mirror, &["init", "-b", "local"]);
+    git(&mirror, &["config", "user.email", "t@t"]);
+    git(&mirror, &["config", "user.name", "t"]);
+    let stale = commit_file(&mirror, "stale.txt", "stale local", "stale local");
+    git(
+        &mirror,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main"),
+        None,
+        "fixture: the mirror has never fetched a remote ref"
+    );
+    assert!(!has_commit(&mirror, &target));
+
+    let (w, _e, rid) = admit(&store, "v2-coding-target-fresh", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let wire = WorkerRequestV2::parse(&request_body(&store, &rid).canonical_body).unwrap();
+    assert_eq!(
+        wire.base.object, target,
+        "the freshly fetched target is the base"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main"),
+        Some(target.clone()),
+        "the refresh created the remote-tracking ref"
+    );
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), target);
+    assert_ne!(stale, target);
+    let ws = sup.workspace_of(&w);
+    assert_eq!(git(&ws, &["rev-parse", "refs/heads/taisan-base"]), target);
+    assert!(ws.join("fresh.txt").is_file());
+}
+
+/// #869: a failed target refresh refuses with a bounded diagnostic
+/// instead of silently falling back to the stale mirror HEAD or its
+/// cached remote ref.
+#[test]
+fn a_coding_dispatch_with_a_failing_refresh_refuses_instead_of_using_the_stale_head() {
+    let root = tmp_root("coding-target-fetch-fail");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_origin, mirror, stale) = origin_and_mirror(&root);
+    git(&mirror, &["checkout", "--detach", &stale]);
+    let missing_origin = "file:///nonexistent/secret-token-origin";
+    git(&mirror, &["remote", "set-url", "origin", missing_origin]);
+
+    let (w, e, rid) = admit(&store, "v2-coding-target-fetch-fail", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.base_unavailable", "{refusals:?}");
+    assert!(
+        refusals[0].1.contains("source target ref refresh failed"),
+        "the refusal names the failed refresh: {}",
+        refusals[0].1
+    );
+    assert!(
+        refusals[0].1.len() < 700,
+        "the diagnostic stays bounded: {}",
+        refusals[0].1
+    );
+    assert!(
+        !refusals[0].1.contains("secret-token-origin"),
+        "the refusal never echoes the mirror's remote URL: {}",
+        refusals[0].1
+    );
+    assert!(invocation_for(&store, &rid).is_none(), "no invocation runs");
+    assert!(
+        store
+            .transact(|tx| tx.worker_request_body(&rid))
+            .unwrap()
+            .is_none(),
+        "no request body freezes the stale head"
+    );
+    assert!(
+        !sup.workspace_of(&w).exists(),
+        "a refused dispatch creates no workspace"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        stale,
+        "the mirror stays at the unadvanced stale head"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main"),
+        Some(stale),
+        "the cached old ref is not silently selected"
+    );
+    assert_eq!(execution(&store, &e).state, ExecutionState::Paused);
+}
+
+/// #869: target movement pins each new Work at the SHA resolved during
+/// its own refresh while an existing Work's frozen base and workspace
+/// stay untouched.
+#[test]
+fn a_target_move_resolves_a_new_work_without_rewriting_an_existing_works() {
+    let root = tmp_root("coding-target-move");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (origin, mirror, old_base) = origin_and_mirror(&root);
+
+    let (w1, _e1, rid1) = admit(&store, "v2-coding-target-move-1", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+    let first_body = request_body(&store, &rid1);
+    let first = WorkerRequestV2::parse(&first_body.canonical_body).unwrap();
+    assert_eq!(first.base.object, old_base);
+    let ws1 = sup.workspace_of(&w1);
+    assert_eq!(
+        git(&ws1, &["rev-parse", "refs/heads/taisan-base"]),
+        old_base
+    );
+
+    let moved = commit_file(&origin, "moved.txt", "moved target", "moved target");
+    assert_ne!(old_base, moved);
+    let (w2, _e2, rid2) = admit(&store, "v2-coding-target-move-2", vec![]);
+    sup.consume_requests(&store, NOW + 1).unwrap();
+
+    let second = WorkerRequestV2::parse(&request_body(&store, &rid2).canonical_body).unwrap();
+    assert_eq!(
+        second.base.object, moved,
+        "the new Work pins the moved target SHA"
+    );
+    let ws2 = sup.workspace_of(&w2);
+    assert_eq!(git(&ws2, &["rev-parse", "refs/heads/taisan-base"]), moved);
+    assert!(ws2.join("moved.txt").is_file());
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), moved);
+
+    let replayed_first = request_body(&store, &rid1);
+    assert_eq!(
+        replayed_first.canonical_body, first_body.canonical_body,
+        "the existing Work's recorded base is not rewritten by the target move"
+    );
+    assert_eq!(
+        WorkerRequestV2::parse(&replayed_first.canonical_body)
+            .unwrap()
+            .base
+            .object,
+        old_base
+    );
+    assert_eq!(
+        git(&ws1, &["rev-parse", "refs/heads/taisan-base"]),
+        old_base
+    );
+    assert_eq!(git(&ws1, &["rev-parse", "HEAD"]), old_base);
+    assert!(
+        !ws1.join("moved.txt").exists(),
+        "the existing workspace keeps its fixed old-base tree"
+    );
+}
+
+/// #869: a restart replays the recorded immutable base without
+/// re-resolving it, and a Work dispatched after the restart refreshes
+/// and pins the moved target.
+#[test]
+fn a_restart_preserves_the_recorded_base_and_resolves_the_next_work_fresh() {
+    let root = tmp_root("coding-target-restart");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let db = root.join("store.db");
+    let (origin, mirror, stale) = origin_and_mirror(&root);
+
+    let (rid1, first_body, first_ws) = {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (w, _e, rid) = admit(&store, "v2-coding-target-restart-1", vec![]);
+        let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+        sup.consume_requests(&store, NOW).unwrap();
+        let body = request_body(&store, &rid);
+        let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+        assert_eq!(wire.base.object, stale);
+        let ws = sup.workspace_of(&w);
+        assert_eq!(git(&ws, &["rev-parse", "refs/heads/taisan-base"]), stale);
+        let _ = w;
+        (rid, body, ws)
+    };
+
+    let moved = commit_file(&origin, "after-restart.txt", "moved", "moved while stopped");
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+
+    let replayed = request_body(&store, &rid1);
+    assert_eq!(
+        replayed.canonical_body, first_body.canonical_body,
+        "restart replays the recorded immutable body"
+    );
+    assert_eq!(
+        git(&first_ws, &["rev-parse", "refs/heads/taisan-base"]),
+        stale
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        stale,
+        "restart alone does not re-resolve an already recorded base"
+    );
+
+    let (w2, _e2, rid2) = admit(&store, "v2-coding-target-restart-2", vec![]);
+    sup.consume_requests(&store, NOW + 1).unwrap();
+    let second = WorkerRequestV2::parse(&request_body(&store, &rid2).canonical_body).unwrap();
+    assert_eq!(
+        second.base.object, moved,
+        "the post-restart Work resolves the moved target"
+    );
+    let ws2 = sup.workspace_of(&w2);
+    assert_eq!(git(&ws2, &["rev-parse", "refs/heads/taisan-base"]), moved);
+    assert!(ws2.join("after-restart.txt").is_file());
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), moved);
+    assert_eq!(
+        git(&first_ws, &["rev-parse", "refs/heads/taisan-base"]),
+        stale
+    );
+    assert_eq!(
+        git(&first_ws, &["rev-parse", "HEAD"]),
+        stale,
+        "the existing Work's fixed base survives the target move and restart"
+    );
+    assert_eq!(
+        request_body(&store, &rid1).canonical_body,
+        first_body.canonical_body
+    );
+}
+
+/// #869 shadow finding: retrying or re-admitting an existing Work's
+/// Coding request after the target moved must reuse the base frozen at
+/// the Work's first Coding dispatch — never re-resolve the moved target
+/// and contradict the live `ws-<work>` receipt, which would wedge the
+/// retry in `WorkspaceConflict`.
+#[test]
+fn a_retried_coding_request_reuses_the_existing_works_frozen_base() {
+    let root = tmp_root("coding-existing-work-retry-base");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (origin, mirror, old_base) = origin_and_mirror(&root);
+    let (w, e, rid1) = admit(&store, "v2-coding-existing-work-retry", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "exit-no-artifact", true);
+    sup.consume_requests(&store, NOW).unwrap();
+    let first = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(first.base.object, old_base);
+    drive_to_done(&sup, &store, &rid1);
+    for _ in 0..40 {
+        sup.run_once(&store, NOW).unwrap();
+        sweep(&store, &config(), NOW).unwrap();
+        if execution(&store, &e).state == ExecutionState::Failed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        execution(&store, &e).state,
+        ExecutionState::Failed,
+        "bounded artifact recovery fails the first Coding Execution"
+    );
+
+    let moved = commit_file(&origin, "moved.txt", "moved target", "moved target");
+    assert_ne!(old_base, moved);
+
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let d = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: actor(),
+            origin: Origin("cli".into()),
+            idempotency_key: "v2-coding-existing-work-retry-1".into(),
+            body: CommandBody::Retry {
+                work_id: w.clone(),
+                expected_work_version: version,
+                expected_execution_id: e.clone(),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let e2 = match d {
+        CommandDecision::Accepted {
+            effect: CommandEffect::ExecutionCreated { execution_id },
+            ..
+        } => execution_id,
+        other => panic!("retry rejected: {other:?}"),
+    };
+    assert!(
+        store
+            .transact(|tx| admit_queued(tx, &config(), &e2, NOW))
+            .unwrap()
+            .is_some(),
+        "the retry successor admits"
+    );
+    let rid2 = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e2)
+        .expect("the retry minted a Coding request")
+        .request_id;
+    sup.consume_requests(&store, NOW + 1).unwrap();
+
+    let second = WorkerRequestV2::parse(&request_body(&store, &rid2).canonical_body).unwrap();
+    assert_eq!(
+        second.base.object, old_base,
+        "the retry reuses the existing Work's frozen base instead of pinning the moved target"
+    );
+    assert_eq!(second.base.object, first.base.object);
+    assert!(
+        launch_refusals(&store, &w).is_empty(),
+        "the retry is not refused by the existing workspace pin: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let invocation = invocation_for(&store, &rid2).expect("the retry invocation recorded");
+    assert_ne!(
+        invocation.state,
+        InvocationState::Abandoned,
+        "workspace preparation accepts the reused pin: {:?}",
+        launch_refusals(&store, &w)
+    );
+    let ws = sup.workspace_of(&w);
+    assert_eq!(git(&ws, &["rev-parse", "refs/heads/taisan-base"]), old_base);
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        old_base,
+        "the reused-base retry does not advance the mirror to the moved target"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main"),
+        Some(old_base),
+        "the reused-base retry does not re-resolve the moved target ref"
+    );
+}
+
+/// Record a prior Coding Invocation together with its durable v2 body.
+fn record_prior_coding_body(
+    store: &SqliteStore,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    invocation_id: &str,
+    body: WorkerRequestBody,
+) {
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody { body })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(invocation_id.into()),
+                    request_id: request_id.into(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A Work's prior Coding bodies are read newest-first by explicit
+/// execution ordinal and committed request order — never by storage
+/// iteration accident — and a newer bodyless Coding Invocation over an
+/// older v2 body faults instead of silently reusing or re-resolving.
+#[test]
+fn a_prior_coding_base_prefers_the_newest_body_and_faults_on_bodyless_shadowing() {
+    let root = tmp_root("prior-coding-body-order");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, older_base, newer_base) = git_source(&root);
+    let (w, e, _rid0) = admit(&store, "v2-prior-coding-order", vec![]);
+    let dispatch = dispatch_profile(&state_root, &src);
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-old",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req_old = store
+        .transact(|tx| tx.request("req-old"))
+        .unwrap()
+        .expect("req-old recorded");
+    let body_old = build_request_body(&store, &dispatch, &req_old, "inv-old", NOW).unwrap();
+    let wire_old = WorkerRequestV2::parse(&body_old.canonical_body).unwrap();
+    assert_eq!(wire_old.base.object, newer_base);
+    record_prior_coding_body(&store, &e, "req-old", "inv-old", body_old.clone());
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-new",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    // A divergent legacy-shaped body with a different base, recorded
+    // after req-old: the newest body must win.
+    let mut wire_new = WorkerRequestV2::parse(&body_old.canonical_body).unwrap();
+    wire_new.request_id = "req-new".into();
+    wire_new.invocation_id = "inv-new".into();
+    wire_new.base.object = older_base.clone();
+    wire_new.request_digest = wire_new.digest();
+    let body_new = WorkerRequestBody {
+        request_id: "req-new".into(),
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        canonical_body: wire_new.to_canonical_bytes(),
+        body_digest: wire_new.digest(),
+    };
+    assert!(body_new.verifies());
+    record_prior_coding_body(&store, &e, "req-new", "inv-new", body_new);
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-current",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req_current = store
+        .transact(|tx| tx.request("req-current"))
+        .unwrap()
+        .expect("req-current recorded");
+    let body_current =
+        build_request_body(&store, &dispatch, &req_current, "inv-current", NOW).unwrap();
+    let wire_current = WorkerRequestV2::parse(&body_current.canonical_body).unwrap();
+    assert_eq!(
+        wire_current.base.object, older_base,
+        "the newest prior Coding body wins, not the oldest recorded or a fresh target resolution"
+    );
+
+    // A newer invoked Coding request with no body shadows the older v2
+    // body: fail closed rather than resurrect the stale pin or re-resolve.
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-bodyless",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-bodyless".into()),
+                    request_id: "req-bodyless".into(),
+                    execution_id: e.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })
+        })
+        .unwrap();
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-after",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req_after = store
+        .transact(|tx| tx.request("req-after"))
+        .unwrap()
+        .expect("req-after recorded");
+    let err = build_request_body(&store, &dispatch, &req_after, "inv-after", NOW)
+        .expect_err("a bodyless Coding invocation shadowing an older v2 body faults");
+    assert!(
+        matches!(&err, BuildError::Fault(detail) if detail.contains("has no durable request body")),
+        "{err:?}"
+    );
+}
+
+/// A Work whose only prior Coding invocation is a bodyless legacy v1
+/// row must reuse the live `ws-<work>` prepare receipt's base on its
+/// first v2 Coding retry, never resolve a moved target fresh and hit a
+/// `same_pin` WorkspaceConflict against the existing workspace.
+#[test]
+fn a_bodyless_legacy_coding_row_reuses_the_live_workspace_receipt_base() {
+    let root = tmp_root("legacy-bodyless-receipt-base");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (origin, mirror, old_base) = origin_and_mirror(&root);
+    let (w, e, rid0) = admit(&store, "v2-legacy-bodyless", vec![]);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-legacy".into()),
+                    request_id: rid0.clone(),
+                    execution_id: e.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: rid0.clone(),
+            })
+        })
+        .unwrap();
+    let workspace_root = root.join("ws");
+    let control = workspace_root.join(".prepare");
+    std::fs::create_dir_all(&control).unwrap();
+    let receipt = control.join(format!(
+        "{}.receipt.json",
+        workloop_exec::isolation::sanitize_key(&w.0)
+    ));
+    std::fs::write(
+        &receipt,
+        serde_json::json!({
+            "version": 1,
+            "request_digest": "ab".repeat(32),
+            "work_id": w.0,
+            "repository": {"host": "fixture", "repository": "repo"},
+            "branch": format!("work/{}", w.0),
+            "base": old_base,
+            "head": old_base,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let moved = commit_file(&origin, "moved.txt", "moved target", "moved target");
+    assert_ne!(old_base, moved);
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-v2-retry",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req = store
+        .transact(|tx| tx.request("req-v2-retry"))
+        .unwrap()
+        .expect("retry request recorded");
+    let dispatch = dispatch_profile(&state_root, &mirror);
+    let body = build_request_body(&store, &dispatch, &req, "inv-v2-retry", NOW).unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    assert_eq!(
+        wire.base.object, old_base,
+        "the live workspace receipt base is reused, not the moved target"
+    );
+}
+
+/// A bodyless legacy Coding history with no live receipt or acknowledged
+/// handoff base must fail closed instead of resolving a moved target
+/// fresh and pinning a base that may contradict the previous workspace.
+#[test]
+fn a_bodyless_legacy_coding_row_without_recorded_base_fails_closed() {
+    let root = tmp_root("legacy-bodyless-no-base");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (origin, mirror, old_base) = origin_and_mirror(&root);
+    let (w, e, rid0) = admit(&store, "v2-legacy-bodyless-no-base", vec![]);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-legacy".into()),
+                    request_id: rid0.clone(),
+                    execution_id: e.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: rid0.clone(),
+            })
+        })
+        .unwrap();
+    let moved = commit_file(&origin, "moved.txt", "moved target", "moved target");
+    assert_ne!(old_base, moved);
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-v2-retry-no-base",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req = store
+        .transact(|tx| tx.request("req-v2-retry-no-base"))
+        .unwrap()
+        .expect("retry request recorded");
+    let workspace = root.join("ws").join(format!("ws-{}", w.0));
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("legacy.txt"), "legacy").unwrap();
+    let dispatch = dispatch_profile(&state_root, &mirror);
+    let err = build_request_body(&store, &dispatch, &req, "inv-v2-retry-no-base", NOW)
+        .expect_err("bodyless legacy history without a recorded base must fail closed");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::BaseUnavailable { detail })
+            if detail.contains("legacy coding history has no recorded workspace base")),
+        "{err:?}"
+    );
+
+    // An unreadable workspace root (metadata probe failure) also fails
+    // closed as request.base_unavailable instead of resolving fresh.
+    let bad_root = root.join("bad-workspace-root");
+    std::fs::write(&bad_root, "not a directory").unwrap();
+    let mut bad_dispatch = dispatch.clone();
+    bad_dispatch.workspace_root = Some(bad_root);
+    let err = build_request_body(&store, &bad_dispatch, &req, "inv-v2-retry-bad-probe", NOW)
+        .expect_err("unreadable workspace state must fail closed");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::BaseUnavailable { detail })
+            if detail.contains("legacy coding history workspace state is unreadable")),
+        "{err:?}"
+    );
+
+    // An expired request checks its deadline before the unreadable legacy
+    // receipt probe, so it returns the deterministic deadline refusal
+    // instead of `request.base_unavailable`.
+    store
+        .transact(|tx| {
+            let mut exec = tx.execution(&e)?.expect("execution");
+            exec.started_unix_seconds = Some(NOW);
+            exec.budget.runtime_limit_seconds = 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state: ExecutionState::Ready,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let err = build_request_body(
+        &store,
+        &bad_dispatch,
+        &req,
+        "inv-v2-retry-bad-probe-expired",
+        NOW + 2,
+    )
+    .expect_err("expired request must refuse before reading the workspace receipt");
+    assert!(
+        matches!(&err, BuildError::Refusal(DispatchRefusal::RequestInvalid { detail })
+            if detail == "request deadline has already elapsed"),
+        "{err:?}"
+    );
+}
+
+/// The prior Coding base is chosen by explicit execution ordinal, not
+/// storage arrival order: a newer Execution's body wins over an older
+/// Execution's differing base.
+#[test]
+fn a_prior_coding_base_prefers_the_newer_execution_ordinal() {
+    let root = tmp_root("prior-coding-ordinal");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, older_base, newer_base) = git_source(&root);
+    let (w, e, _rid0) = admit(&store, "v2-prior-coding-ordinal", vec![]);
+    let dispatch = dispatch_profile(&state_root, &src);
+
+    insert_request(
+        &store,
+        &w,
+        &e,
+        "req-e1",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let req_e1 = store
+        .transact(|tx| tx.request("req-e1"))
+        .unwrap()
+        .expect("req-e1 recorded");
+    let body_e1 = build_request_body(&store, &dispatch, &req_e1, "inv-e1", NOW).unwrap();
+    let wire_e1 = WorkerRequestV2::parse(&body_e1.canonical_body).unwrap();
+    assert_eq!(wire_e1.base.object, newer_base);
+    // Re-encode the older Execution's body with the other base.
+    let mut older_wire = WorkerRequestV2::parse(&body_e1.canonical_body).unwrap();
+    older_wire.base.object = older_base.clone();
+    older_wire.request_digest = older_wire.digest();
+    let older_body = WorkerRequestBody {
+        request_id: "req-e1".into(),
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        canonical_body: older_wire.to_canonical_bytes(),
+        body_digest: older_wire.digest(),
+    };
+    assert!(older_body.verifies());
+    record_prior_coding_body(&store, &e, "req-e1", "inv-e1", older_body);
+
+    let mut e2 = execution(&store, &e);
+    e2.id = ExecutionId("exec-ordinal-2".into());
+    e2.ordinal += 1;
+    e2.state = ExecutionState::Succeeded;
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertExecution {
+                execution: e2.clone(),
+            })
+        })
+        .unwrap();
+    insert_request(
+        &store,
+        &w,
+        &e2.id,
+        "req-e2",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    // The newer Execution carries a different base; ordinal order must win.
+    let mut new_wire = WorkerRequestV2::parse(&body_e1.canonical_body).unwrap();
+    new_wire.request_id = "req-e2".into();
+    new_wire.invocation_id = "inv-e2".into();
+    new_wire.base.object = newer_base.clone();
+    new_wire.request_digest = new_wire.digest();
+    let newer_body = WorkerRequestBody {
+        request_id: "req-e2".into(),
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        canonical_body: new_wire.to_canonical_bytes(),
+        body_digest: new_wire.digest(),
+    };
+    assert!(newer_body.verifies());
+    record_prior_coding_body(&store, &e2.id, "req-e2", "inv-e2", newer_body);
+
+    insert_request(
+        &store,
+        &w,
+        &e2.id,
+        "req-e2-current",
+        InvocationRole::Coding,
+        serde_json::json!({}),
+    );
+    let current = store
+        .transact(|tx| tx.request("req-e2-current"))
+        .unwrap()
+        .expect("req-e2-current recorded");
+    let body = build_request_body(&store, &dispatch, &current, "inv-e2-current", NOW).unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    assert_eq!(
+        wire.base.object, newer_base,
+        "the higher execution ordinal's body wins over the older execution's base"
+    );
+}
+
+/// #869: two concurrent Coding base resolutions on one mirror are
+/// serialized by the mirror refresh lock, and a target movement that
+/// lands while they run cannot produce a partial or non-target base:
+/// every resolution pins a complete target commit and a later
+/// resolution observes the moved target.
+#[test]
+fn concurrent_coding_base_resolution_pins_complete_target_commits() {
+    let root = tmp_root("coding-target-concurrent");
+    let (origin, mirror, _base) = origin_and_mirror(&root);
+    let before = commit_file(&origin, "before.txt", "before", "before");
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let barrier = std::sync::Arc::clone(&barrier);
+        let mirror = mirror.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            workloop_exec::workspace::resolve_coding_base(&mirror, None)
+        }));
+    }
+    barrier.wait();
+    let after = commit_file(&origin, "after.txt", "after", "after");
+    assert_ne!(before, after);
+
+    for handle in handles {
+        let resolved = handle
+            .join()
+            .unwrap()
+            .expect("concurrent resolution succeeds");
+        assert!(
+            resolved == before || resolved == after,
+            "resolved base is one complete target commit, got {resolved}"
+        );
+        assert!(
+            has_commit(&mirror, &resolved),
+            "the resolved commit is present in the mirror"
+        );
+    }
+
+    let fresh = workloop_exec::workspace::resolve_coding_base(&mirror, None).unwrap();
+    assert_eq!(fresh, after, "a later resolution observes the moved target");
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), after);
+}
+
+/// #869 shadow finding: advancing an attached mirror HEAD to the
+/// resolved target must not detach it and lose the checked-out branch
+/// hint. With no origin/HEAD and multiple remote branches, repeated
+/// resolutions must keep following the attached target branch rather
+/// than switching to the `main` preference.
+#[test]
+fn an_attached_mirror_keeps_its_target_branch_across_repeated_resolutions() {
+    let root = tmp_root("coding-target-attached-branch");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(2).unwrap();
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    commit_file(&origin, "INVARIANTS.md", "canonical invariants\n", "base");
+    git(&origin, &["checkout", "-b", "release"]);
+    let _release_old = commit_file(&origin, "release.txt", "old", "release old");
+    git(&origin, &["checkout", "main"]);
+    let main_tip = commit_file(&origin, "main.txt", "main", "main tip");
+
+    let mirror = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    git(&mirror, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    assert_eq!(git_ref(&mirror, "refs/remotes/origin/HEAD"), None);
+    git(&mirror, &["checkout", "-b", "release", "origin/release"]);
+
+    git(&origin, &["checkout", "release"]);
+    let target1 = commit_file(&origin, "release.txt", "one", "release one");
+    assert_ne!(target1, main_tip);
+
+    let (_w1, _e1, rid1) = admit(&store, "v2-coding-attached-release-1", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+    let first = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(
+        first.base.object, target1,
+        "the first resolution follows the attached release branch, not main"
+    );
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), target1);
+    assert_eq!(
+        git(&mirror, &["symbolic-ref", "--short", "HEAD"]),
+        "release",
+        "HEAD stays attached so the branch hint survives"
+    );
+
+    let target2 = commit_file(&origin, "release.txt", "two", "release two");
+    assert_ne!(target2, target1);
+    let (_w2, _e2, rid2) = admit(&store, "v2-coding-attached-release-2", vec![]);
+    sup.consume_requests(&store, NOW + 1).unwrap();
+    let second = WorkerRequestV2::parse(&request_body(&store, &rid2).canonical_body).unwrap();
+    assert_eq!(
+        second.base.object, target2,
+        "the second resolution still follows release instead of switching to main"
+    );
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), target2);
+    assert_eq!(
+        git(&mirror, &["symbolic-ref", "--short", "HEAD"]),
+        "release"
+    );
+}
+
+/// #869 shadow finding: with no origin/HEAD and a detached mirror HEAD,
+/// candidate resolution prefers `main`, and once `main` is gone the
+/// remaining multiple branches are ambiguous and fail closed rather
+/// than guessing.
+#[test]
+fn a_detached_mirror_without_origin_head_prefers_main_and_fails_closed_when_ambiguous() {
+    let root = tmp_root("coding-target-detached-candidates");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(2).unwrap();
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    let main_tip = commit_file(&origin, "INVARIANTS.md", "canonical\n", "base");
+    git(&origin, &["checkout", "-b", "release"]);
+    commit_file(&origin, "release.txt", "release", "release");
+    git(&origin, &["checkout", "main"]);
+    git(&origin, &["checkout", "-b", "other"]);
+    commit_file(&origin, "other.txt", "other", "other");
+    git(&origin, &["checkout", "main"]);
+
+    let mirror = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    git(&mirror, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    assert_eq!(git_ref(&mirror, "refs/remotes/origin/HEAD"), None);
+    git(&mirror, &["checkout", "--detach", &main_tip]);
+
+    let (_w1, _e1, rid1) = admit(&store, "v2-coding-detached-candidates-1", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &mirror, "clean-exit", true);
+    sup.consume_requests(&store, NOW).unwrap();
+    let first = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(
+        first.base.object, main_tip,
+        "a detached mirror without origin/HEAD prefers main"
+    );
+
+    git(&origin, &["checkout", "release"]);
+    git(&origin, &["branch", "-D", "main"]);
+    let (_w2, _e2, rid2) = admit(&store, "v2-coding-detached-candidates-2", vec![]);
+    sup.consume_requests(&store, NOW + 1).unwrap();
+    let refusals = dispatch_refusals(&store, &_w2);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.base_unavailable", "{refusals:?}");
+    assert!(
+        refusals[0]
+            .1
+            .contains("source target branch is not resolvable"),
+        "ambiguous remaining branches fail closed: {}",
+        refusals[0].1
+    );
+    assert!(
+        invocation_for(&store, &rid2).is_none(),
+        "no invocation runs"
+    );
+}
+
+/// #869 shadow finding: a target branch deleted from origin is refused
+/// instead of silently pinning the last cached remote-tracking commit;
+/// the refresh's `--prune` drops the stale cached ref.
+#[test]
+fn a_deleted_target_branch_refuses_instead_of_pinning_the_cached_remote_ref() {
+    let root = tmp_root("coding-target-deleted-branch");
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    let old = commit_file(&origin, "seed.txt", "base", "base");
+    let mirror = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main"),
+        Some(old.clone())
+    );
+    git(&origin, &["checkout", "-b", "release"]);
+    git(&origin, &["branch", "-D", "main"]);
+
+    let err = workloop_exec::workspace::resolve_coding_base(&mirror, Some("main"))
+        .expect_err("a deleted target branch must refuse");
+    assert!(
+        err.to_string()
+            .contains("source target ref does not resolve to a commit"),
+        "the refusal names the unresolved target ref: {err}"
+    );
+    assert_eq!(
+        git_ref(&mirror, "refs/remotes/origin/main"),
+        None,
+        "the refresh prunes the deleted branch's cached remote ref"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        old,
+        "the deleted target does not advance the mirror to a cached commit"
+    );
+}
+
+/// #869 shadow finding: a recorded target-branch hint must never be
+/// silently discarded. A git-valid branch name with `+` is honored (not
+/// replaced by `origin/HEAD`'s branch), and an unusable hint refuses
+/// instead of falling back to another branch.
+#[test]
+fn a_target_branch_hint_is_never_silently_discarded() {
+    let root = tmp_root("coding-target-branch-hint");
+    let origin = root.join("origin");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.email", "t@t"]);
+    git(&origin, &["config", "user.name", "t"]);
+    let main_sha = commit_file(&origin, "main.txt", "main", "main");
+    git(&origin, &["checkout", "-b", "release+1"]);
+    let release_sha = commit_file(&origin, "release.txt", "release", "release");
+    git(&origin, &["checkout", "-b", "fix@2"]);
+    let at_sha = commit_file(&origin, "at.txt", "at", "at");
+    git(&origin, &["checkout", "-b", "dash-src"]);
+    let dash_sha = commit_file(&origin, "dash.txt", "dash", "dash");
+    git(&origin, &["checkout", "main"]);
+    git(&origin, &["update-ref", "refs/heads/-topic", &dash_sha]);
+    git(&origin, &["branch", "-D", "dash-src"]);
+    git(&origin, &["update-ref", "refs/heads/refs/alias", &at_sha]);
+    let mirror = root.join("mirror");
+    git(
+        &root,
+        &[
+            "clone",
+            "--no-hardlinks",
+            origin.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+
+    let resolved = workloop_exec::workspace::resolve_coding_base(&mirror, Some("release+1"))
+        .expect("a git-valid recorded branch hint resolves");
+    assert_eq!(
+        resolved, release_sha,
+        "the recorded target branch is honored, not origin/HEAD's main"
+    );
+    assert_ne!(resolved, main_sha);
+
+    let at_resolved = workloop_exec::workspace::resolve_coding_base(&mirror, Some("fix@2"))
+        .expect("a git-valid branch hint containing @ resolves");
+    assert_eq!(at_resolved, at_sha, "the @ branch hint is honored");
+
+    let dash_resolved = workloop_exec::workspace::resolve_coding_base(&mirror, Some("-topic"))
+        .expect("a dash-leading branch hint resolves");
+    assert_eq!(dash_resolved, dash_sha, "the dash-leading hint is honored");
+
+    let ref_like_hint = workloop_exec::workspace::resolve_coding_base(&mirror, Some("refs/alias"))
+        .expect("a refs/…-looking branch hint resolves");
+    assert_eq!(ref_like_hint, at_sha, "the refs/…-looking hint is honored");
+
+    git(
+        &mirror,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/release+1",
+        ],
+    );
+    let from_origin_head = workloop_exec::workspace::resolve_coding_base(&mirror, None)
+        .expect("a git-valid origin/HEAD branch resolves");
+    assert_eq!(
+        from_origin_head, release_sha,
+        "a git-valid origin/HEAD branch is not filtered out into the main fallback"
+    );
+
+    // A branch whose name looks like a full ref is still a valid branch
+    // component under refs/heads/; origin/HEAD must not silently fall
+    // back to main for it.
+    git(
+        &mirror,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/refs/alias",
+        ],
+    );
+    let from_ref_like_branch = workloop_exec::workspace::resolve_coding_base(&mirror, None)
+        .expect("a refs/…-looking branch under origin/HEAD resolves");
+    assert_eq!(
+        from_ref_like_branch, at_sha,
+        "a refs/…-looking origin/HEAD branch is honored, not replaced by main"
+    );
+
+    // Candidate resolution (no origin/HEAD, detached HEAD) must also
+    // accept git-valid '+' and dash-leading / refs-looking sole branches.
+    for (index, branch) in ["topic+x", "-solo", "refs/cand"].iter().enumerate() {
+        let candidate_origin = root.join(format!("candidate-origin-{index}"));
+        std::fs::create_dir_all(&candidate_origin).unwrap();
+        git(&candidate_origin, &["init", "-b", branch]);
+        git(&candidate_origin, &["config", "user.email", "t@t"]);
+        git(&candidate_origin, &["config", "user.name", "t"]);
+        let candidate_sha = commit_file(&candidate_origin, "c.txt", "candidate", "candidate");
+        let candidate_mirror = root.join(format!("candidate-mirror-{index}"));
+        git(
+            &root,
+            &[
+                "clone",
+                "--no-hardlinks",
+                candidate_origin.to_str().unwrap(),
+                candidate_mirror.to_str().unwrap(),
+            ],
+        );
+        git(
+            &candidate_mirror,
+            &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"],
+        );
+        git(&candidate_mirror, &["checkout", "--detach", "HEAD"]);
+        let candidate_resolved =
+            workloop_exec::workspace::resolve_coding_base(&candidate_mirror, None)
+                .expect("a sole git-valid candidate branch resolves");
+        assert_eq!(
+            candidate_resolved, candidate_sha,
+            "candidate resolution honors the {branch} branch name"
+        );
+    }
+
+    let head_before_refusal = git(&mirror, &["rev-parse", "HEAD"]);
+    let err = workloop_exec::workspace::resolve_coding_base(&mirror, Some("bad branch"))
+        .expect_err("an unusable hint refuses");
+    assert!(
+        err.to_string()
+            .contains("source target branch is not resolvable"),
+        "the refusal names the unresolvable target branch: {err}"
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "HEAD"]),
+        head_before_refusal,
+        "a refused hint does not advance HEAD or fall back to another branch"
+    );
 }
 
 #[test]

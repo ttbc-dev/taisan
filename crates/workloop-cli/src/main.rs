@@ -3073,6 +3073,7 @@ fn build_supervisor(
                 ));
             }
             let dispatch = workloop_exec::request_v2::V2Dispatch {
+                workspace_root: None,
                 bodies: workloop_exec::bodies::BodyStore::new(state_root.to_path_buf()),
                 sources: vec![workloop_exec::workspace::RepositorySource {
                     repository: config.host.repository.clone(),

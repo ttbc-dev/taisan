@@ -188,7 +188,7 @@ fn drain<R: Read>(mut reader: R, cap: usize, overflow: Arc<AtomicBool>, keep: bo
 /// after the leader's exit was proven — covers a straggler still
 /// holding a pipe. Past it, surviving descendants make the outcome
 /// uncertain rather than clean.
-const DRAIN_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Wait-slice granularity for the bound loop: overflow flags are
 /// polled between slices so an exceeding child is terminated without
