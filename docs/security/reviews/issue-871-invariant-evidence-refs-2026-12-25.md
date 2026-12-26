@@ -1,18 +1,20 @@
 # Per-change security review — issue #871 (invariant evidence-reference validation)
 
-- **Reviewed head**: `de419362f5e2bcf162772170c4198997738da159` — the branch
+- **Reviewed head**: `438037fc46f285fb9dacacb6293f09d7fe85b643` — the branch
   commit containing all reviewed code and regression tests for #871
-  (validation, decision-time re-adjudication, retained-body root
-  recording, bound-marker exclusions, mixed-claim settle, current-head
-  revalidation, relative-root resolution, current-head unsubstantiated
-  violation recheck, completion-gate re-adjudication, standing
-  suppression for unsubstantiated violates claims gated on a valid
-  stored judgment class, the `verification_result:` constructibility
-  clarification, replay idempotency across classification recomputation,
+  (validation, decision-time re-adjudication including the bound
+  approved invariant-set body, retained-body root recording,
+  bound-marker exclusions, mixed-claim settle, current-head revalidation,
+  relative-root resolution, current-head unsubstantiated violation
+  recheck, completion-gate re-adjudication, standing suppression for
+  unsubstantiated violates claims gated on a valid stored judgment
+  class, the `verification_result:` constructibility clarification,
+  replay idempotency across classification recomputation,
   non-destructive default root recording, the `origin/main` merge
   (`01466059`, main tip `5294e86a`), and the
-  completion-gate/legacy-root/invalid-classification regression tests).
-  This record lands in the follow-up record-only commit.
+  completion-gate/legacy-root/invalid-classification/missing-set-body
+  regression tests). This record lands in the follow-up record-only
+  commit.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the diff
   touches.
@@ -56,29 +58,29 @@ be trusted once evidence changes.
 
 - **Closed reference types, fail-closed resolution.** Both resolvers
   accept only the four closed type prefixes
-  (`crates/workloop-core/src/invariant_evidence.rs:164-179`,
+  (`crates/workloop-core/src/invariant_evidence.rs:185-200`,
   `crates/workloop-exec/src/invariant_evidence.rs:166-181`); unknown
   types, fabricated digests, wrong revisions/artifacts, missing bodies,
   catalog faults, and bound-marker rows return `Invalid` and adjudicate
   the member `Inconclusive`.
 - **Artifact refs check the request binding plus the owning handoff or
   adopted row**, never a manifest reinterpretation
-  (`crates/workloop-core/src/invariant_evidence.rs:181-211`,
+  (`crates/workloop-core/src/invariant_evidence.rs:202-232`,
   `crates/workloop-exec/src/invariant_evidence.rs:183-212`).
 - **`verification_result:` rows recompute canonical bytes**, reject
   bound-marker environment digests, and bind exact artifact/produced
-  (`crates/workloop-core/src/invariant_evidence.rs:213-231`,
+  (`crates/workloop-core/src/invariant_evidence.rs:234-252`,
   `crates/workloop-exec/src/invariant_evidence.rs:214-234`).
 - **`verification_evidence:` bodies must be backed by a non-marker
   current result row and match the retained body digest, work, artifact,
   evidence id, kind, and produced revision**
-  (`crates/workloop-core/src/invariant_evidence.rs:233-277`,
+  (`crates/workloop-core/src/invariant_evidence.rs:254-298`,
   `crates/workloop-exec/src/invariant_evidence.rs:236-291`). Request
   construction excludes bound-marker rows from staged check evidence and
   Fix repair evidence (`crates/workloop-exec/src/request_v2.rs:893-896`,
   `:1523-1529`).
 - **`invariant_set:` bodies recompute the set wire digest and bind
-  exact id/revision** (`crates/workloop-core/src/invariant_evidence.rs:279-300`,
+  exact id/revision** (`crates/workloop-core/src/invariant_evidence.rs:300-321`,
   `crates/workloop-exec/src/invariant_evidence.rs:293-316`).
 - **Retained-body reads are confined to the managed state root.** The
   transaction-level reader accepts only catalogue rows in `present`
@@ -101,7 +103,11 @@ be trusted once evidence changes.
   revalidate the retained report body/request/evidence inside the
   deciding transaction (`crates/workloop-core/src/work.rs:3042-3081`,
   `:3178-3201`, `:3247-3314`, `:11755-11946`, `:11947-12002`,
-  `:14512-14538`). An unavailable report body, malformed member set, or
+  `:14512-14538`). The request-bound approved invariant-set body itself
+  is also re-resolved and verified at decision time
+  (`crates/workloop-core/src/invariant_evidence.rs:48-108`, `:159-174`),
+  so an unavailable or corrupted set body is `unverifiable` even when
+  no member cites refs. An unavailable report body, malformed member set, or
   invalid `conforms` reference is `unverifiable` and takes the bounded
   recheck; there is no wait for a fact that may never arrive, and a
   stale accepted-head `Assessment` cannot resurrect an invalidated
@@ -254,6 +260,18 @@ be trusted once evidence changes.
   (`crates/workloop-exec/tests/request_v2_dispatch.rs:23099-23255`),
   and the parity wording now distinguishes collection-time report
   invalidation from bind-time empty-Assessment refusal.
+- **Shadow-review verdict `11646179ffd5`** — decision-time report
+  adjudication did not re-resolve the request's approved invariant-set
+  body, so a `conforms` report with empty/artifact-only refs could still
+  authorize publication or completion after the set body was reclaimed
+  or corrupted. **Resolved in-change** — `adjudicate_report_body` now
+  fails closed `unverifiable` unless the request-bound set body still
+  resolves and verifies (`crates/workloop-core/src/invariant_evidence.rs:48-108`,
+  `:159-174`), with regression tests
+  `a_missing_invariant_set_body_never_publishes_a_pending_revision`
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:23262-23364`) and
+  `a_missing_invariant_set_body_never_settles_completion`
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs:23371-23484`).
 - **Residual risk**: a same-UID writer that can rewrite the state root
   or `store_meta` is outside the v0.3 trust boundary (`AGENTS.md`
   Out of scope); retained-body checks detect accidental corruption and
