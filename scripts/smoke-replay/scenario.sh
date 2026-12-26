@@ -486,6 +486,7 @@ else
         --bind "base_head=gitref:$BARE:refs/heads/$TARGET_BRANCH" \
         --bind "work_branch=literal:$WORK_BRANCH" \
         --bind "work_branch_url=literal:$WORK_BRANCH_URL" \
+        --bind "work_id=literal:$SUBMIT_WORK" \
         --served "$OUT/served.json" -- \
         env SSH_AUTH_SOCK="$AGENT_SOCK" \
         GIT_SSL_CAINFO="$OUT/gitserve-ca.pem" \

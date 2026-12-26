@@ -37,6 +37,76 @@ A head read is not atomic with the subsequent write: every head-bound
 operation re-reads immediately before writing and re-observes afterward.
 The fixtures model exactly this guard point.
 
+## Change-request payload derivation (#702)
+
+The stage-2 `open_change_request` mint derives `title` and `body`
+deterministically from the approved spec payload; no worker-report field
+is consumed.
+
+**Body** is a Markdown template built from allowlisted spec fields only:
+
+```markdown
+## Intent
+
+<spec.payload.intent>
+
+## Sources
+
+- <repository> issue <#display_number (issue_id) | issue_id> @ <source_revision> (digest <content_digest>)
+
+## Verification
+
+- `<verification_argv joined with spaces>`
+
+## Required checks
+
+- <required_checks entry>
+
+work: <work_id>
+```
+
+- Each `sources` entry renders the repository, display number (or issue
+  id when no display number exists), recorded `source_revision`, and
+  `content_digest`; each field is bounded to 128 characters with `…`,
+  and each rendered list item (source, verification command, required
+  check) is bounded to 300 bytes with `…` when longer; a verification
+  command is truncated inside its code span so the closing backtick
+  fence is always preserved.
+- Each `verification_argv` command renders on its own line as a
+  CommonMark code span (the fence grows when the command contains
+  backticks).
+- Empty optional lists (`sources`, `verification_argv`, `required_checks`)
+  omit their section entirely; the intent and trailing `work:` line are
+  always present.
+- The whole body is bounded to 4000 bytes. Truncation is deterministic
+  and explicit: a long intent ends with `…` plus `_(intent truncated)_`,
+  and a list that cannot fit ends with a `- … (N more <noun> omitted;
+  list truncated)` line.
+- Fields rendered on a single line (body sections and the derived
+  title) flatten embedded control characters to spaces. Only the fields
+  above are rendered — no secrets, store paths, or other internal state
+  appear.
+
+**Title** is derived from the intent's first line that is non-empty
+after normalization:
+
+1. Flatten control characters to spaces, collapse whitespace runs to
+   single spaces, and trim trailing sentence punctuation. A line that
+   collapses to empty (control-only or punctuation-only) is skipped; if
+   no line remains, the title is empty.
+2. If the result is at most 70 characters, use it as-is.
+3. Otherwise cut at the last whitespace within the first 70 characters
+   whose prefix trims to non-empty, else hard-cut at 70, trim trailing
+   punctuation, and append `…`. When the first 70 characters are only
+   punctuation/whitespace, leading punctuation is skipped and the same
+   rule is applied to the remaining text (cut at the last whitespace
+   within 70 characters or hard-cut at 70, and append `…` when that
+   remaining text still exceeds 70 characters).
+
+The derivation is deterministic for an identical spec, so the action
+payload and its `payload_digest` stay stable across re-mints; dedup,
+idempotency, and reconciliation behavior are unchanged.
+
 ## Read paths
 
 | Read | GitHub surface | Binding requirement |
