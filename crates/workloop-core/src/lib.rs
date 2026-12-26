@@ -12,6 +12,7 @@ pub(crate) mod invariant_evidence;
 pub mod mergeability;
 pub mod observation;
 pub mod placement;
+pub mod policy_conflict;
 pub mod ports;
 pub mod projection;
 pub mod provenance;

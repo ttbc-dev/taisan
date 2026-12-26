@@ -12,6 +12,7 @@ pub mod bounded;
 pub mod containment;
 pub mod credentials;
 pub mod egress;
+pub mod guard;
 pub mod handoff;
 pub(crate) mod invariant_evidence;
 pub mod isolation;
@@ -34,3 +35,8 @@ pub mod supervisor;
 pub mod verify_cmd;
 pub mod verify_mounts;
 pub mod workspace;
+
+pub use guard::{
+    CommandPolicy, CommandRefusal, GuardPolicy, RefusalReason, evaluate_argv, evaluate_command,
+    is_allowed, is_denied,
+};
