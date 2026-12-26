@@ -18775,6 +18775,232 @@ fn a_commit_screen_refused_report_without_evidence_forwards_the_bare_marker() {
     );
 }
 
+/// #879: an `absent` successor left no report and consumed no verdict,
+/// so a standing `commit_screen_refused` still forwards — with its
+/// retained bounded evidence — to the next request.
+#[test]
+fn a_commit_screen_refusal_survives_an_absent_successor() {
+    let root = tmp_root("refusal-absent");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-refusal-absent", vec![], vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-refused", &rid, InvocationState::Done);
+
+    let report_json = serde_json::json!({
+        "claimed_checks": [],
+        "claimed_head": null,
+        "continuation": {"report_refs": [], "workspace_commit": null},
+        "findings": [],
+        "format_version": "taisan.worker.report/2",
+        "invariant_items": [],
+        "invocation_id": "inv-refused",
+        "reason": {
+            "code": "commit_screen_refused",
+            "refusal": {
+                "locations": [
+                    {"file": "src/config.ts", "line": 42, "pattern_class": "private_key_block"},
+                    {"pattern_class": "token_assignment"}
+                ],
+                "pattern_classes": ["private_key_block", "token_assignment"],
+                "sentinel_form": "sk-ant-sentinel-<label>"
+            }
+        },
+        "report_digest": "d".repeat(64),
+        "request_digest": "d".repeat(64),
+        "request_id": rid,
+        "role": "coding",
+        "status": "failed"
+    });
+    let report_bytes = serde_json::to_vec(&report_json).unwrap();
+    let bodies = BodyStore::new(state_root.to_path_buf());
+    let body_id = bodies
+        .retain(store.body_catalog(), CAS_CATEGORY, &report_bytes, NOW, None)
+        .unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-refused".into()),
+                request_id: rid.clone(),
+                classification: ReportClassification::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                reason_code: Some("commit_screen_refused".into()),
+                detail: None,
+                report: Some(WorkerReportEvidence {
+                    body_id,
+                    bytes: report_bytes.len() as u64,
+                    truncated: false,
+                }),
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    // The retried writer then ended without a report (`absent`): it
+    // left no verdict and must not consume the standing refusal.
+    insert_writer(
+        &store,
+        &e,
+        "inv-absent",
+        "req-absent",
+        InvocationState::Done,
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-absent".into()),
+                request_id: "req-absent".into(),
+                classification: ReportClassification::Absent,
+                reason_code: None,
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+
+    let request = store
+        .transact(|tx| tx.request(&rid))
+        .unwrap()
+        .expect("the admitted request row exists");
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &request,
+        "inv-next",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding { constraints, .. } = &wire.task else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    let entry = constraints
+        .iter()
+        .find(|c| c.starts_with(REFUSAL_CONSTRAINT_PREFIX))
+        .expect("the absent successor does not consume the refusal");
+    assert!(
+        entry.contains("sk-ant-sentinel-<label>")
+            && entry.contains("private_key_block@src/config.ts:42")
+            && entry.contains("token_assignment (unattributed)"),
+        "the retained refusal evidence still forwards: {entry}"
+    );
+}
+
+/// The absent lookback stays bounded: once the newest report-bearing
+/// producing Invocation falls outside the window, an old refusal cannot
+/// resurface (#879).
+#[test]
+fn a_commit_screen_refusal_does_not_resurface_past_the_lookback_bound() {
+    let root = tmp_root("refusal-bound");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let (src, _base, _newer) = git_source(&root);
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: false,
+    };
+    let (_w, e, rid) = admit_ex_cfg(&store, "v2-refusal-bound", vec![], vec![], vec![], &cfg);
+    insert_writer(&store, &e, "inv-refused", &rid, InvocationState::Done);
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("inv-refused".into()),
+                request_id: rid.clone(),
+                classification: ReportClassification::Failure {
+                    code: "commit_screen_refused".into(),
+                },
+                reason_code: Some("commit_screen_refused".into()),
+                detail: None,
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    // Eight `absent` successors fill the lookback window (the bound is
+    // REFUSAL_LOOKBACK_INVOCATIONS = 8), pushing the refusal out.
+    for index in 0..8 {
+        let invocation_id = format!("inv-absent-{index}");
+        let request_id = format!("req-absent-{index}");
+        insert_writer(
+            &store,
+            &e,
+            &invocation_id,
+            &request_id,
+            InvocationState::Done,
+        );
+        record_worker_report(
+            &store,
+            &e,
+            &InvocationId(invocation_id),
+            &request_id,
+            ReportClassification::Absent,
+        );
+    }
+
+    let request = store
+        .transact(|tx| tx.request(&rid))
+        .unwrap()
+        .expect("the admitted request row exists");
+    let body = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &src),
+        &request,
+        "inv-next",
+        NOW + 1,
+    )
+    .unwrap();
+    let wire = WorkerRequestV2::parse(&body.canonical_body).unwrap();
+    let TaskBody::Coding { constraints, .. } = &wire.task else {
+        panic!("expected coding task: {:?}", wire.task)
+    };
+    assert!(
+        constraints
+            .iter()
+            .all(|c| !c.starts_with(REFUSAL_CONSTRAINT_PREFIX)),
+        "an old refusal outside the lookback window does not resurface: {constraints:?}"
+    );
+}
+
 /// The refusal evidence binds the freshest producing outcome only: a
 /// successor whose accepted report is anything else forwards nothing —
 /// an older refusal is consumed context, never a permanent rider on
@@ -18818,9 +19044,9 @@ fn a_later_non_refusal_report_forwards_no_refusal_evidence() {
         NOW,
     )
     .unwrap();
-    // The retried writer then finished without a report — the newest
-    // producing outcome is `absent`, so the consumed refusal forwards
-    // nothing.
+    // The retried writer then finished with a non-refused report: the
+    // newest producing outcome is a verdict that consumed the refusal,
+    // so nothing forwards.
     insert_writer(
         &store,
         &e,
@@ -18840,7 +19066,7 @@ fn a_later_non_refusal_report_forwards_no_refusal_evidence() {
                 inconclusive_ids: vec![],
                 invocation_id: InvocationId("inv-retried".into()),
                 request_id: "req-retried".into(),
-                classification: ReportClassification::Absent,
+                classification: ReportClassification::Success,
                 reason_code: None,
                 detail: None,
                 report: None,

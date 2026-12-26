@@ -311,9 +311,12 @@ verdict is orchestrator-retryable rather than terminal: the
 empty-produce requeue re-drives the producing role under the ordinary
 admission seam, and the retried request carries the bounded evidence
 as a marked `commit-screen-refusal:` `constraints` entry ([v0.3
-contract](v0.3.md) §4, §6.2). A `commit_screen_refused` under any
-other status is a malformed report, and any other `failed` reason
-keeps the terminal `worker_report_failure` settle.
+contract](v0.3.md) §4, §6.2). An `absent` successor left no report
+and consumed no verdict, so the evidence falls back to the newest
+report-bearing producing Invocation within a bounded lookback (#879).
+A `commit_screen_refused` under any other status is a malformed
+report, and any other `failed` reason keeps the terminal
+`worker_report_failure` settle.
 
 ### Ownership
 
