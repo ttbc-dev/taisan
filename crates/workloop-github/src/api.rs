@@ -27,6 +27,18 @@ use workloop_core::observation::{CheckConclusion, IssueState};
 
 use crate::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
+/// The deadline anchor that cut a bounded transport call (#881).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadlineCut {
+    /// The shared read deadline installed on the transport ran out.
+    /// Remaining reads share the spent window.
+    SharedReadDeadline,
+    /// The per-call timeout ceiling ran out while no shared read
+    /// deadline was installed, or while the shared deadline still had
+    /// budget. Only this call was cut; remaining reads may continue.
+    PerCallTimeout,
+}
+
 /// One transport-level failure of a GitHub API call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -35,26 +47,61 @@ pub enum ApiError {
     Refused { reason: String },
     /// The response was lost after the request was issued: the effect
     /// may or may not have landed. Never a `failed` claim and never a
-    /// silent replay.
-    Unknown { reason: String },
+    /// silent replay. `deadline_cut` is `Some` only when the transport
+    /// itself stopped the call on a deadline anchor rather than the
+    /// host answering or the output capture hitting a cap.
+    Unknown {
+        reason: String,
+        deadline_cut: Option<DeadlineCut>,
+    },
 }
 
 impl ApiError {
-    /// Whether the call was cut by the transport's read deadline
-    /// rather than answered by the host: the deadline had elapsed
-    /// before the call could start, the bounded wait timed out, or
-    /// the output streams did not close inside the call deadline
-    /// (#881). Such a failure is not a host answer about the source —
-    /// a read caller defers it to the next pass instead of recording
-    /// the source unavailable.
+    /// Whether the call was cut by a transport deadline — the shared
+    /// read deadline or the per-call timeout ceiling — rather than
+    /// answered by the host. Such a failure is not a host answer
+    /// about the source — a read caller defers it to the next pass
+    /// instead of recording the source unavailable (#881). Host
+    /// errors whose detail text merely ends with a timeout-like
+    /// phrase, and output-capture overflow, are never deadline cuts.
     pub fn is_deadline_cut(&self) -> bool {
-        match self {
-            ApiError::Refused { .. } => false,
-            ApiError::Unknown { reason } => {
-                reason.ends_with(": read deadline elapsed")
-                    || reason.ends_with(" timed out")
-                    || reason.ends_with("inside the call deadline")
+        matches!(
+            self,
+            ApiError::Unknown {
+                deadline_cut: Some(_),
+                ..
             }
+        )
+    }
+
+    /// Whether the cut spent the shared read deadline, so the caller's
+    /// remaining reads share an exhausted window. A per-call timeout
+    /// that merely hit the transport's own ceiling leaves the shared
+    /// window open and does not exhaust it (#881).
+    pub fn exhausts_read_deadline(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Unknown {
+                deadline_cut: Some(DeadlineCut::SharedReadDeadline),
+                ..
+            }
+        )
+    }
+
+    /// Build an `Unknown` failure with no deadline-cut classification.
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        ApiError::Unknown {
+            reason: reason.into(),
+            deadline_cut: None,
+        }
+    }
+
+    /// Build an `Unknown` failure cut by one of the transport's
+    /// deadline anchors.
+    pub fn deadline_cut(reason: impl Into<String>, cut: DeadlineCut) -> Self {
+        ApiError::Unknown {
+            reason: reason.into(),
+            deadline_cut: Some(cut),
         }
     }
 }

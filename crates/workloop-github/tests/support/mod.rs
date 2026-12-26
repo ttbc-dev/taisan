@@ -10,9 +10,9 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{CheckConclusion, IssueState};
 use workloop_github::api::{
-    ApiError, GitHubApi, PermissionEvidence, PullState, ReadyAttribution, RemoteCheckRun,
-    RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview, RemoteReviewFinding,
-    RemoteReviewThread, RemoteThreadComment, RepositoryPermissions,
+    ApiError, DeadlineCut, GitHubApi, PermissionEvidence, PullState, ReadyAttribution,
+    RemoteCheckRun, RemoteComment, RemoteIssue, RemoteIssueComment, RemotePull, RemoteReview,
+    RemoteReviewFinding, RemoteReviewThread, RemoteThreadComment, RepositoryPermissions,
 };
 use workloop_github::credential::{AccessLevel, CredentialError, ResolvedCredential};
 
@@ -609,6 +609,7 @@ impl InMemoryGitHub {
             operation.to_string(),
             ApiError::Unknown {
                 reason: "response lost".into(),
+                deadline_cut: None,
             },
         );
     }
@@ -621,7 +622,23 @@ impl InMemoryGitHub {
             operation.to_string(),
             ApiError::Unknown {
                 reason: reason.to_string(),
+                deadline_cut: None,
             },
+        );
+    }
+
+    /// Test control: like `lose_response_with` but the lost call is
+    /// classified as a transport deadline cut under `cut` — the
+    /// structured cause the real transport reports (#881). One-shot.
+    pub fn lose_response_with_deadline_cut(
+        &mut self,
+        operation: &str,
+        reason: &str,
+        cut: DeadlineCut,
+    ) {
+        self.lost.insert(
+            operation.to_string(),
+            ApiError::deadline_cut(reason.to_string(), cut),
         );
     }
 
@@ -633,6 +650,7 @@ impl InMemoryGitHub {
             operation.to_string(),
             ApiError::Unknown {
                 reason: "request lost before the effect".into(),
+                deadline_cut: None,
             },
         );
     }

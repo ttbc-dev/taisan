@@ -2169,10 +2169,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             merge_checks: 0,
             check_epoch: new_id("merge-check"),
         };
-        // A read cut by the transport's deadline proves the shared
+        // A read cut by the shared read deadline proves the shared
         // read window is spent: the remaining issue reads defer for
         // the next pass instead of spending empty sub-second calls
-        // that would also be cut (#881).
+        // that would also be cut (#881). A per-call timeout that hit
+        // the transport ceiling does not exhaust the shared window,
+        // so only that read defers and the remaining reads continue.
         let mut read_deadline_exhausted = false;
         for task in ordered {
             match task.body {
@@ -2210,7 +2212,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 // the source keeps its cursor and leads
                                 // the retry.
                                 report.deadline_cut = true;
-                                read_deadline_exhausted = true;
+                                // Only a spent shared read deadline
+                                // defers the remaining reads: a cut on
+                                // the transport's per-call ceiling
+                                // defers this source alone and keeps
+                                // serving the rest (#881).
+                                if error.exhausts_read_deadline() {
+                                    read_deadline_exhausted = true;
+                                }
                                 report.deferred.push(key);
                                 continue;
                             }
@@ -4856,6 +4865,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 let status = match read_error {
                                     ApiError::Unknown {
                                         reason: read_reason,
+                                        ..
                                     } => HostActionStatus::Unknown {
                                         reason: format!(
                                             "{read_reason} (stale_head: fresh position unobserved)"
@@ -4890,7 +4900,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             }
                         }
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -4973,7 +4983,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5103,7 +5113,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5228,7 +5238,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5344,7 +5354,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         )?;
                         return Ok(AttemptOutcome::Attempted);
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5449,7 +5459,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5619,7 +5629,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5764,7 +5774,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -5994,7 +6004,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -6197,7 +6207,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Err(ApiError::Unknown { reason }) => {
+                    Err(ApiError::Unknown { reason, .. }) => {
                         self.ingest(
                             store,
                             config,
@@ -6378,7 +6388,7 @@ fn recorded_source_revision(
 /// Render a transport failure without exposing credential material.
 fn api_reason(error: &ApiError) -> &str {
     match error {
-        ApiError::Refused { reason } | ApiError::Unknown { reason } => reason,
+        ApiError::Refused { reason } | ApiError::Unknown { reason, .. } => reason,
     }
 }
 

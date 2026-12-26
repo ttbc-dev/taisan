@@ -1007,6 +1007,10 @@ exit 0
         second.is_deadline_cut(),
         "the bounded wait timeout is a deadline cut: {second:?}"
     );
+    assert!(
+        second.exhausts_read_deadline(),
+        "the shared read deadline was the tighter bound: {second:?}"
+    );
     let third = api.read_issue(&issue).unwrap_err();
     assert!(
         matches!(third, ApiError::Unknown { .. }),
@@ -1015,6 +1019,10 @@ exit 0
     assert!(
         third.is_deadline_cut(),
         "the elapsed deadline refusal is a deadline cut: {third:?}"
+    );
+    assert!(
+        third.exhausts_read_deadline(),
+        "the elapsed shared read deadline is exhausted: {third:?}"
     );
     assert_eq!(
         calls(&dir).lines().count(),
@@ -1054,10 +1062,45 @@ esac
         err.is_deadline_cut(),
         "the elapsed read deadline is a deadline cut: {err:?}"
     );
+    assert!(
+        err.exhausts_read_deadline(),
+        "the elapsed read deadline is exhausted: {err:?}"
+    );
     assert_eq!(
         calls(&dir).lines().count(),
         1,
         "the expired call never reached the stub"
+    );
+}
+
+/// #881 shadow finding: a per-call timeout cut while the shared read
+/// deadline still has budget is a deadline cut for that call, but it
+/// does not exhaust the shared read deadline.
+#[test]
+fn a_per_call_timeout_does_not_exhaust_the_shared_read_deadline() {
+    let dir = tempdir("read-deadline-per-call");
+    let gh = stub_gh(&dir, "gh", "sleep 30\nexit 0\n");
+    let mut api = GhCliApi::with_gh(gh).with_timeout(std::time::Duration::from_millis(200));
+    let issue = IssueRef {
+        repository: repository(),
+        issue: IssueId::trusted("7"),
+        display_number: Some(7),
+    };
+    api.set_read_deadline(Some(
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    ));
+    let err = api.read_issue(&issue).unwrap_err();
+    assert!(
+        matches!(err, ApiError::Unknown { .. }),
+        "the hung call times out as unknown: {err:?}"
+    );
+    assert!(
+        err.is_deadline_cut(),
+        "the per-call ceiling is a transport deadline cut: {err:?}"
+    );
+    assert!(
+        !err.exhausts_read_deadline(),
+        "the shared read deadline still has budget: {err:?}"
     );
 }
 
@@ -1314,6 +1357,8 @@ mode=$(cat "MODE_FILE" 2>/dev/null || echo 429)
 case "$mode" in
   429) echo 'gh: Too Many Requests (HTTP 429)' >&2; exit 1 ;;
   408) echo 'gh: Request Timeout (HTTP 408)' >&2; exit 1 ;;
+  504) echo 'gh: Gateway Timeout (HTTP 504)' >&2; exit 1 ;;
+  raw-timeout) echo 'gh: request timed out' >&2; exit 1 ;;
   403rl) echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1 ;;
   403) echo 'gh: Forbidden (HTTP 403)' >&2; exit 1 ;;
   422) echo 'gh: Validation Failed (HTTP 422)' >&2; exit 1 ;;
@@ -1328,6 +1373,12 @@ exit 0
     for (mode, expect_unknown, label) in [
         ("429", true, "a throttle is retryable"),
         ("408", true, "a request timeout is retryable"),
+        ("504", true, "a gateway timeout is host unavailability"),
+        (
+            "raw-timeout",
+            true,
+            "a host detail ending in timed out is not a deadline cut",
+        ),
         ("403rl", true, "a rate-limited 403 is retryable"),
         ("403", false, "a plain 403 is a definite refusal"),
         ("422", false, "a validation refusal stays definite"),
@@ -1337,8 +1388,13 @@ exit 0
         let err = api.read_branch(&repository(), "b").unwrap_err();
         if expect_unknown {
             assert!(matches!(err, ApiError::Unknown { .. }), "{label}: {err:?}");
+            assert!(
+                !err.is_deadline_cut(),
+                "{label}: host HTTP errors are not deadline cuts: {err:?}"
+            );
         } else {
             assert!(matches!(err, ApiError::Refused { .. }), "{label}: {err:?}");
+            assert!(!err.is_deadline_cut(), "{label}: {err:?}");
         }
     }
     // The write path classifies through the same surface: a throttled
