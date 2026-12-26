@@ -860,6 +860,195 @@ fn an_accepted_cancel_commits_the_resolution_obligation() {
     );
 }
 
+/// Shadow review of #806: a Work-scoped accepted `AcknowledgeMany`
+/// resolves the same Work surface as the single-item Acknowledge, so
+/// it owes the same head-bound `resolution:<kind>:<command_id>`
+/// obligation naming the acknowledged Attention class.
+#[test]
+fn a_work_scoped_bulk_acknowledge_commits_the_resolution_obligation() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-bulk-ack");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-bulk-ack".into(),
+                    work_id: work.clone(),
+                    execution_id: Some(execution.clone()),
+                    classification: "review_arm_dropped:arm_bound".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "review arm a-1 dropped: arm_bound".into(),
+                    usage_after: serde_json::to_value(WorkUsage::new(&work)).unwrap_or_default(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    let version = work_version(&store, &work);
+    let decision = handle_command(
+        &store,
+        &config(),
+        &command(
+            "bulk-ack-1",
+            CommandBody::AcknowledgeMany {
+                work_id: Some(work.clone()),
+                expected_work_version: Some(version),
+                reason: Some("review_arm_dropped".into()),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    let CommandDecision::Accepted {
+        command_id,
+        effect:
+            CommandEffect::BulkAttentionAcknowledged {
+                acknowledged: 1,
+                remaining: 0,
+            },
+        ..
+    } = decision
+    else {
+        panic!("the Work-scoped bulk acknowledge must be accepted: {decision:?}")
+    };
+
+    let rows = signals(&store, &work);
+    let row = signal_for(
+        &rows,
+        &format!("resolution:acknowledge_many:{}", command_id.0),
+    );
+    assert_eq!(row.head, rev("head-1"));
+    assert_eq!(row.run_id, work.0);
+    assert!(row.body.contains("decision: attention acknowledged"));
+    assert!(
+        row.body.contains(&format!(
+            "evidence: attention class review_arm_dropped under work {}",
+            work.0
+        )),
+        "{}",
+        row.body
+    );
+    assert!(row.body.contains(&format!("command: {}", command_id.0)));
+    assert!(row.marker.starts_with("wl-review-resolution-"));
+
+    // A rejected bulk acknowledgement (the class is already drained)
+    // mints nothing — rejection records no obligation.
+    let before = signals(&store, &work).len();
+    let rejected = handle_command(
+        &store,
+        &config(),
+        &command(
+            "bulk-ack-2",
+            CommandBody::AcknowledgeMany {
+                work_id: Some(work.clone()),
+                expected_work_version: Some(version),
+                reason: Some("review_arm_dropped".into()),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            rejected,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                ..
+            }
+        ),
+        "the drained class is ineligible: {rejected:?}"
+    );
+    assert_eq!(
+        signals(&store, &work).len(),
+        before,
+        "a rejected bulk acknowledge mints no signal"
+    );
+
+    // A work-less accepted bulk acknowledgement sweeps an unbound
+    // `att:arm:` drop under its own scope: there is no Work to bind a
+    // resolution obligation to, so no signal row is minted.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertReviewArm {
+                arm: ReviewArm {
+                    arm_id: "arm-unbound-bulk".into(),
+                    change: change(),
+                    event_head: rev("head-1"),
+                    resolved_head: None,
+                    source: ArmSource::Reconciler,
+                    author: None,
+                    delivery: None,
+                    emitted_at_unix_seconds: Some(NOW),
+                    source_branch: None,
+                    target_branch: None,
+                    base: None,
+                    target_revision: None,
+                    state: ArmState::Dropped,
+                    hold_reason: None,
+                    bound_work_id: None,
+                    bound_execution_id: None,
+                    deferred_since_unix_seconds: None,
+                    revisit_count: 0,
+                    next_revisit_unix_seconds: None,
+                    last_head_update_unix_seconds: NOW,
+                    recorded_seq: 0,
+                    armed_seq: None,
+                    armed_execution_id: None,
+                    armed_request_id: None,
+                    closed_reason: Some("producer_unknown".into()),
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let change_signals = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                tx.signals_for_change(&change().repository, change().change_request.as_str())
+            })
+            .unwrap()
+            .len()
+    };
+    let before = change_signals(&store);
+    let accepted = handle_command(
+        &store,
+        &config(),
+        &command(
+            "bulk-ack-unbound-1",
+            CommandBody::AcknowledgeMany {
+                work_id: None,
+                expected_work_version: None,
+                reason: Some("review_arm_dropped".into()),
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            accepted,
+            CommandDecision::Accepted {
+                effect: CommandEffect::BulkAttentionAcknowledged {
+                    acknowledged: 1,
+                    remaining: 0,
+                },
+                work_id: None,
+                ..
+            }
+        ),
+        "the unbound sweep is accepted: {accepted:?}"
+    );
+    assert_eq!(
+        change_signals(&store),
+        before,
+        "the work-less scope mints no resolution signal"
+    );
+}
+
 // --- obligation lifecycle ------------------------------------------------
 
 #[test]

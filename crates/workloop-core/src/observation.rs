@@ -197,23 +197,28 @@ pub enum ObservationFact {
         log: Option<WorkerReportEvidence>,
         /// The approved-set invariant ids this report's
         /// `invariant_items` claimed `violates` (#772): the durable,
-        /// enumerable identity of a judged violation — the scope an
+        /// enumerable identity of the claim — the scope an
         /// `invariant_override` decision discharges, item by item.
-        /// Claims only, parsed under the closed member grammar and
-        /// never resolving authority by themselves. Facts recorded
+        /// Claims only, parsed under the closed member grammar; a
+        /// violation substantiates only when its cited evidence refs
+        /// resolve (#871), so an unresolved claim also enumerates
+        /// under `inconclusive_ids` and invalid `conforms` refs
+        /// invalidate the report with both sets empty. Facts recorded
         /// before the member existed carry `[]` — an unenumerable
         /// violation is fail-closed: it can never be discharged.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         violated_ids: Vec<String>,
         /// The approved-set invariant ids this report settles as
         /// unproven evidence (#772, #793): every `inconclusive` claim,
-        /// plus every `violates` claim citing no `refs` — an
+        /// plus every `violates` claim citing no `refs` or whose
+        /// cited evidence refs do not resolve (#871) — an
         /// unsubstantiated violation is adjudicated inconclusive, so
         /// it enumerates under both sets and the substantiated
-        /// violation set is `violated_ids − inconclusive_ids`. A
-        /// discharged violation must consult them before releasing
-        /// the pending publish — an inconclusive item is settled
-        /// unproven evidence, never a pass.
+        /// violation set is `violated_ids − inconclusive_ids`. An
+        /// invalid `conforms` reference invalidates the whole report
+        /// instead. A discharged violation must consult them before
+        /// releasing the pending publish — an inconclusive item is
+        /// settled unproven evidence, never a pass.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inconclusive_ids: Vec<String>,
     },
@@ -346,6 +351,18 @@ pub enum ObservationFact {
     /// evidence of the service itself, never of source content: it
     /// does not drive the source gate.
     SourceRefresh { issue: IssueRef },
+    /// A change-pair poll slot ran for the `(Work, change)` pair — the
+    /// "last serviced" signal the source-refresh pass orders its
+    /// change-pair queue by, so a pair deferred by the pass deadline
+    /// is reached on a later pass instead of the same leading set
+    /// re-reading every pass (#852). A consumed slot stamps the record
+    /// even when the poll lands unchanged, closed or unavailable —
+    /// cases that append no `ChangeHead` fact — so a stable or failing
+    /// pair cannot pin the queue's head. The fact is a delivery
+    /// envelope for the service record, not history: ingest overwrites
+    /// the pair's durable cursor on the Work's usage row and never
+    /// appends an observation row.
+    ChangePoll { change: ChangeRequestRef },
     /// The host's mergeability verdict for one exact `(head, base)`
     /// pair. A `Conflicting` verdict carries the paths the host could
     /// report; a verdict the host could not establish is `Unknown` with
@@ -464,6 +481,7 @@ impl ObservationFact {
             Self::ChangeClosed { .. } => "change_closed",
             Self::MergeCheck { .. } => "merge_check",
             Self::SourceRefresh { .. } => "source_refresh",
+            Self::ChangePoll { .. } => "change_poll",
             Self::Mergeability { .. } => "mergeability",
             Self::Check { .. } => "check",
             Self::Review { .. } => "review",
@@ -476,8 +494,8 @@ impl ObservationFact {
 
     /// The change-request identity the fact carries at whichever
     /// recorded slot the serialized form exposes: `$.change`
-    /// (`change_head`, `check`, `merge_check`, `change_merged`,
-    /// `change_closed`), `$.target.change` (`mergeability`, `review`,
+    /// (`change_head`, `check`, `merge_check`, `change_poll`,
+    /// `change_merged`, `change_closed`), `$.target.change` (`mergeability`, `review`,
     /// `assessment`), or `$.subject.change` (a `host_read` of a
     /// change-scoped subject). Facts with no change slot return `None`.
     /// The store's change-scoped read keys on this identity's
@@ -490,6 +508,7 @@ impl ObservationFact {
             Self::ChangeHead { change, .. }
             | Self::Check { change, .. }
             | Self::MergeCheck { change, .. }
+            | Self::ChangePoll { change }
             | Self::ChangeMerged { change, .. }
             | Self::ChangeClosed { change } => Some(change),
             Self::Mergeability { target, .. }

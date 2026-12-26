@@ -473,7 +473,9 @@ accept the `conflicting_replay` pause and resume after archiving.
 each):
 
 - A remote `start` can be refused `input_invalid` or `limit_exceeded`
-  on first dispatch — the endpoint's describe-probe has a ~5 s bound
+  on first dispatch — the endpoint's describe-probe is bounded by the
+  shared describe budget (10 s inner sub-probe budget plus retry,
+  teardown, and spawn margin; `workloop-core::describe_budget`, #862)
   and the endpoint holds a single execution slot whose release can lag
   the collection acknowledgement. `resume` redispatches cleanly.
 - The coordinator's local git mirror must observe a produced head
@@ -481,9 +483,18 @@ each):
   review mint is cured by `git -C <mirror> fetch origin` + `resume`.
   Local writer workspace preparation refreshes a missing base,
   produced commit, or conflict target from the mirror's `origin`
-  automatically (one bounded refresh pass: 30 s fetch ceiling, 45 s
+  automatically (one bounded refresh pass: 30 s fetch ceiling, 160 s
   per-mirror lock wait, 5 s per local check, #848), so conflict-repair
-  Fix launches no longer need that manual fetch; the remote
+  Fix launches no longer need that manual fetch; a failed or skipped
+  refresh now surfaces its stage and a bounded credential-free detail
+  (a git error excerpt or timeout reason when a fetch fails, or the
+  bounded skip reason for lock contention/unconfigured origin) in the
+  launch refusal (#867).
+  A Work's first Coding
+  request resolves its immutable base from the refreshed target ref and
+  moves the mirror `HEAD` to that commit (#869), and later Coding
+  requests for that Work reuse the recorded base, so a stale detached
+  mirror no longer pins new works to an old commit; the remote
   export/review mint path still requires the mirror to already carry
   the produced head.
 - On Endpoint A (the Lima guest) the executor is a manual process —

@@ -543,6 +543,59 @@ fn a_stamped_store_missing_an_earlier_additive_table_is_refused() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Regression (shadow review): a v40 store by definition carries the
+/// v40 signal-ledger tables — one missing them is corrupt or foreign
+/// and refused, not silently re-created by SCHEMA. The same absent
+/// tables under a v39 stamp are the previous format's own shape and
+/// upgrade in place.
+#[test]
+fn a_v40_store_missing_its_signal_ledger_is_refused() {
+    let unique = format!(
+        "taisan-cleanup-refused-v40-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    {
+        let _store = SqliteStore::open(&db, 1).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE review_signal_decisions; DROP TABLE review_signals; \
+             PRAGMA user_version=40;",
+        )
+        .unwrap();
+    }
+    let refused = SqliteStore::open(&db, 1);
+    assert!(
+        refused.is_err(),
+        "a stamp-40 store missing its own v40 tables must be refused"
+    );
+    // Under a v39 stamp the same absent tables are the previous
+    // format's shape — the store upgrades in place and installs them.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA user_version=39;").unwrap();
+    }
+    {
+        let upgraded =
+            SqliteStore::open(&db, 1).expect("a v39 store lacking the v40 ledger upgrades");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 42, "the v39 upgrade lands on the current format");
+        drop(upgraded);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_previous_format_store_missing_reclaim_tables_is_upgraded_in_place() {
     let unique = format!(
@@ -578,7 +631,7 @@ fn a_previous_format_store_missing_reclaim_tables_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 40, "the upgrade lands on the current format");
+        assert_eq!(version, 42, "the upgrade lands on the current format");
     }
     drop(store);
     // A stamp-4 file (the worker-request-export format, reclaim tables
@@ -598,7 +651,7 @@ fn a_previous_format_store_missing_reclaim_tables_is_upgraded_in_place() {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, 40,
+            version, 42,
             "the stamp-4 upgrade lands on the current format"
         );
     }
@@ -672,7 +725,7 @@ fn a_v28_store_upgrades_to_v32_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 40, "the v28 upgrade lands on the current format");
+        assert_eq!(version, 42, "the v28 upgrade lands on the current format");
         for index in [
             "observations_work",
             "observations_fact_kind",

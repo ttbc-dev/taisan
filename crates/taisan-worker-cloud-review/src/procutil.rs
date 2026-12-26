@@ -12,11 +12,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use workloop_core::describe_budget::{DESCRIBE_SUBPROBE_DRAIN_GRACE, DESCRIBE_SUBPROBE_KILL_GRACE};
+
 const POLL: Duration = Duration::from_millis(50);
 /// Bound on the retained end-of-stream diagnostic window.
 const TAIL_CAP: usize = 16 * 1024;
-/// Grace between SIGTERM and SIGKILL on the child process group.
-const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Grace between SIGTERM and SIGKILL on the child process group —
+/// single-sourced with the describe outer-bound accounting (#862).
+const KILL_GRACE: Duration = DESCRIBE_SUBPROBE_KILL_GRACE;
 
 pub struct Outcome {
     pub success: bool,
@@ -236,7 +239,7 @@ fn run_inner(
     };
     // Drain whatever the readers already buffered (bounded post-exit
     // grace so bytes in flight are not lost).
-    let drain_until = Instant::now() + Duration::from_millis(500);
+    let drain_until = Instant::now() + DESCRIBE_SUBPROBE_DRAIN_GRACE;
     while Instant::now() < drain_until {
         match rx.try_recv() {
             Ok((0, b)) => {

@@ -123,6 +123,7 @@ pub fn command_kind(body: &CommandBody) -> &'static str {
         CommandBody::ExtendFixBudget { .. } => "extend_fix_budget",
         CommandBody::Cancel { .. } => "cancel",
         CommandBody::Acknowledge { .. } => "acknowledge",
+        CommandBody::AcknowledgeMany { .. } => "acknowledge_many",
         CommandBody::JudgeFindings { .. } => "judge_findings",
         CommandBody::ReleaseJudgment { .. } => "release_judgment",
     }

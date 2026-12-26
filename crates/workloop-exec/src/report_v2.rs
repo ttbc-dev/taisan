@@ -31,10 +31,7 @@ use workloop_core::observation::{
     ObservationFact, ReportCollectionGate, WorkerReportEvidence, report_collection_gate,
 };
 use workloop_core::store::{BodyCatalog, Store, StoreError};
-use workloop_core::worker_v2::{
-    ReportClassification, ReportItemVerdict, WorkerReportV2, WorkerRequestV2,
-    parse_invariant_members,
-};
+use workloop_core::worker_v2::{ReportClassification, WorkerRequestV2};
 use workloop_store::retention::CategoryLimits;
 
 use crate::bodies::{BodyStore, CAS_CATEGORY};
@@ -197,6 +194,22 @@ pub(crate) fn retain_evidence(
     })
 }
 
+/// Whether one re-collected report is the idempotent replay of the
+/// accepted fact: identical retained bytes always replay, even when a
+/// mutable evidence-dependent classification recomputes differently
+/// (#871); evidence-free collections replay only on the same class, so
+/// an `absent` first report followed by an unsafe-path read remains a
+/// conflict.
+pub(crate) fn report_replay_matches(
+    accepted: &Option<WorkerReportEvidence>,
+    observed: &Option<WorkerReportEvidence>,
+    accepted_classification: &ReportClassification,
+    observed_classification: &ReportClassification,
+) -> bool {
+    accepted == observed
+        && (accepted_classification == observed_classification || observed.is_some())
+}
+
 /// Collect the v2 report evidence for one finished Invocation and
 /// return the observation fact to deliver — `WorkerReport` for the
 /// first accepted collection, `WorkerReportConflict` when the bytes
@@ -320,13 +333,20 @@ pub fn collect(
                     // approved set only for judgment statuses — a set fault
                     // records `report.unverifiable`, never an abort that
                     // wedges the pass behind one invocation's CAS state.
-                    let classified = crate::assessment_v2::classify_collected_report(
+                    let mut classified = crate::assessment_v2::classify_collected_report(
                         store,
                         bodies,
                         &wire,
                         &invocation.id.0,
                         &bytes,
                     )?;
+                    let (violated_ids, inconclusive_ids) =
+                        crate::assessment_v2::adjudicate_collected_report(
+                            store,
+                            bodies,
+                            &wire,
+                            &mut classified,
+                        )?;
                     let evidence =
                         retain_evidence(bodies, catalog, &retained, truncated, now_unix_seconds)?;
                     // The envelope's own reason code rides the fact: the
@@ -341,14 +361,6 @@ pub fn collect(
                     // adopts them — a report judged
                     // `unavailable`/`failure`/`invalid` never
                     // contributed a durable claim set (#772 review).
-                    let (violated_ids, inconclusive_ids) =
-                        match (&classified.classification, &classified.report) {
-                            (
-                                ReportClassification::Negative | ReportClassification::Unproven,
-                                Some(report),
-                            ) => (violated_ids_of(report), inconclusive_ids_of(report)),
-                            _ => (vec![], vec![]),
-                        };
                     (
                         classified.classification,
                         Some(evidence),
@@ -415,12 +427,12 @@ pub fn collect(
         else {
             unreachable!("filtered to WorkerReport facts")
         };
-        if accepted == report_evidence && accepted_classification == classification {
-            // Same report identity and class already accepted —
-            // idempotent replay; a differing measured log is not a
-            // new report. Equal evidence under a different class —
-            // an `absent` first report followed by an unsafe-path
-            // read, both evidence-free — is a conflict, not a replay.
+        if report_replay_matches(
+            &accepted,
+            &report_evidence,
+            &accepted_classification,
+            &classification,
+        ) {
             return Ok(None);
         }
         return Ok(Some(ObservationFact::WorkerReportConflict {
@@ -444,52 +456,41 @@ pub fn collect(
     }))
 }
 
-/// The approved-set ids a parsed report claimed `violates` (#772) —
-/// parsed under the same closed member grammar the classifier applies,
-/// so the durable fact enumerates exactly the items a negative
-/// judgment claims. Malformed member sets enumerate nothing. The ids
-/// are claims, not adjudicated verdicts: a `violates` claim citing no
-/// `refs` also lands in `inconclusive_ids` (#793) — the intersection
-/// marks the unsubstantiated claims, and only
-/// `violated_ids − inconclusive_ids` is a violation the lane can
-/// pause or discharge on.
-pub(crate) fn violated_ids_of(report: &WorkerReportV2) -> Vec<String> {
-    parse_invariant_members(&report.invariant_items)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|i| i.verdict == ReportItemVerdict::Violates)
-                .map(|i| i.id.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The approved-set ids a parsed report settles as unproven evidence
-/// (#772, #793): every `inconclusive` member — the sibling "could not
-/// prove" items a discharged violation leaves standing — plus every
-/// `violates` member citing no `refs`, an unsubstantiated violation
-/// claim the lane adjudicates inconclusive rather than pausing on.
-/// The pending-publish gate settles these `unproven` rather than
-/// publishing on the discharge alone.
-pub(crate) fn inconclusive_ids_of(report: &WorkerReportV2) -> Vec<String> {
-    parse_invariant_members(&report.invariant_items)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|i| {
-                    i.verdict == ReportItemVerdict::Inconclusive
-                        || (i.verdict == ReportItemVerdict::Violates && i.refs.is_empty())
-                })
-                .map(|i| i.id.clone())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_replay_matches_identical_bytes_across_classification_changes() {
+        let evidence = Some(WorkerReportEvidence {
+            body_id: "body-1".into(),
+            bytes: 10,
+            truncated: false,
+        });
+        let other = Some(WorkerReportEvidence {
+            body_id: "body-2".into(),
+            bytes: 10,
+            truncated: false,
+        });
+        let success = ReportClassification::Success;
+        let invalid = ReportClassification::Invalid {
+            reasons: vec!["report.unverifiable".into()],
+        };
+        assert!(report_replay_matches(
+            &evidence, &evidence, &success, &invalid
+        ));
+        assert!(!report_replay_matches(
+            &evidence, &other, &success, &success
+        ));
+        assert!(report_replay_matches(&None, &None, &success, &success));
+        assert!(!report_replay_matches(
+            &None,
+            &None,
+            &ReportClassification::Absent,
+            &invalid
+        ));
+        assert!(!report_replay_matches(&None, &evidence, &success, &success));
+    }
 
     #[test]
     fn bounded_detail_text_bounds_bytes_not_chars() {

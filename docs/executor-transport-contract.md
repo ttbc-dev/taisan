@@ -574,7 +574,7 @@ the `verification.json` collection item, a
     {
       "argv_digest": "<64 lowercase hex>",
       "argv": ["cargo", "test"],
-      "outcome": "pass|fail|inconclusive|unavailable",
+      "outcome": "pass|fail|inconclusive|insufficient|infrastructure_error|unavailable",
       "detail": "<bounded detail>",
       "exit_code": 0,
       "signal": null,
@@ -608,10 +608,23 @@ selected it, the key's SHA-256, and the mounted subtree's measured
 `environment_digest` like every other reported member. Both members are
 absent-on-empty, mirroring the task's declaration rule.
 
-Per-command `outcome` is a closed set of four values. `pass` and `fail`
-are verdicts the command's own exit code earned. `inconclusive` is a run
+Per-command `outcome` is a closed set of six values. `pass` and `fail`
+are verdicts the command's own exit code earned. `insufficient` and
+`infrastructure_error` are the typed exit-code contract classes (#854:
+exit 2 and exit 3 of a command whose declared argv opted in via the
+exact reserved leading element `taisan-verify-exit-contract=v1`):
+non-verdicts — never a violation and never proof — which the
+collector records under the parsed resolved `environment_digest` (never
+the operational marker) and which hold no finality over their binding
+(a post-repair re-verification's verdict supersedes them). The opt-in element is stripped before any
+execution wrapping on the endpoint, while the declared argv (marker
+included) stays verbatim in the task, the argv and command-set digests,
+and the recorded evidence; a marker with no following command is a
+`verify_task.invalid` refusal, and an argv without the exact leading
+marker keeps the legacy mapping (exit 0 → `pass`, any nonzero → `fail`).
+`inconclusive` is a run
 that started but yielded no verdict — a timeout, a signal kill, a missing
-exit code. `unavailable` names an *operational* failure on the endpoint:
+exit code, or an exit outside the declared contract. `unavailable` names an *operational* failure on the endpoint:
 the machinery could not run the command at all — a spawn failure, a typed
 pre-launch refusal, or a relay-reported infrastructure fault — and its
 `detail` names the operational class (`spawn: …`, `relay: …`, the typed
@@ -622,11 +635,12 @@ digest) so the lifecycle classifies the slot `Unavailable` rather than
 `Unproven`. It is also asymmetric-safe: a forged `unavailable` can only
 downgrade a slot, never fabricate a proof. Mixed-version behaviour is
 fail-closed in both directions — an older collector parses the same
-format version with the narrower three-value set and refuses an
-`unavailable` body with a typed `verify_result.invalid` error (the run is
+format version with the narrower outcome set and refuses an `unavailable`
+body (or the #854 tokens) with a typed `verify_result.invalid` error (the run is
 refused, never silently accepted, and no sibling verdict is fabricated);
 a newer collector accepts every outcome an older endpoint emits. The
-`unavailable` vocabulary took effect in Stage C (#602); peers are
+`unavailable` vocabulary took effect in Stage C (#602) and the typed
+classes in #854; peers are
 expected to run matching versions, and the mismatch surface is the
 bounded, operator-visible typed refusal — the same failure class as any
 other wire-contract divergence.

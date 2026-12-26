@@ -131,6 +131,7 @@ fn proposal(issue_name: &str, intent: &str) -> Proposal {
         intent: intent.to_string(),
         constraints: vec!["constraint-a".to_string()],
         verification_argv: vec!["true".to_string()],
+        additional_verification_argv: vec![],
         verification_writable_paths: vec![],
     };
     let permissions = vec!["perm-a".to_string()];
@@ -216,6 +217,7 @@ fn params<'a>(f: &'a Fixture, binding: &'a SelectorBinding, timeout: Duration) -
         repositories: &f.repositories,
         task_constraints: &f.constraints,
         verification_argv: &f.argv,
+        additional_verification_argv: &[],
         verification_writable_paths: &[],
         required_permissions: &f.permissions,
         settings_revision: None,

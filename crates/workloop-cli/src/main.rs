@@ -289,8 +289,32 @@ enum Commands {
         work: Option<String>,
         #[arg(long, requires = "work")]
         expected_version: Option<u64>,
+        /// One Attention version to retire. Exactly one of
+        /// `--attention`/`--reason`/`--all` is required.
+        #[arg(
+            long,
+            conflicts_with_all = ["reason", "all"],
+            required_unless_present_any = ["reason", "all"]
+        )]
+        attention: Option<String>,
+        /// Retire every currently derivable, unacknowledged Attention
+        /// of this reason class under the scope — open and
+        /// superseded-but-unretired versions — in one bounded command
+        /// (#806). Re-issue to drain a remainder the per-command bound
+        /// left.
+        #[arg(
+            long,
+            conflicts_with_all = ["attention", "all"],
+            required_unless_present_any = ["attention", "all"]
+        )]
+        reason: Option<String>,
+        /// Retire every currently derivable, unacknowledged Attention
+        /// under the scope, whatever its class — open and
+        /// superseded-but-unretired versions — in one bounded command
+        /// (#806). Re-issue to drain a remainder the per-command bound
+        /// left.
         #[arg(long)]
-        attention: String,
+        all: bool,
     },
     JudgeFindings {
         #[command(flatten)]
@@ -775,6 +799,31 @@ fn open_store(
     }
 }
 
+/// The `acknowledge` CLI mapping onto the typed Command body: one
+/// `--attention` version is the single-item form; `--reason`/`--all`
+/// (with or without the Work scope) issue the bounded bulk form, with
+/// `--all` choosing the unfiltered sweep (`reason: None`).
+fn acknowledge_body(
+    work: Option<String>,
+    expected_version: Option<u64>,
+    attention: Option<String>,
+    reason: Option<String>,
+    all: bool,
+) -> CommandBody {
+    match attention {
+        Some(attention_id) => CommandBody::Acknowledge {
+            work_id: work.map(WorkId),
+            expected_work_version: expected_version,
+            attention_id,
+        },
+        None => CommandBody::AcknowledgeMany {
+            work_id: work.map(WorkId),
+            expected_work_version: expected_version,
+            reason: if all { None } else { reason },
+        },
+    }
+}
+
 fn run(cli: Cli) -> i32 {
     // The in-sandbox CONNECT relay is spawned by the containment
     // wrapper as the sandbox init: it must run before any
@@ -1089,11 +1138,15 @@ fn run(cli: Cli) -> i32 {
             work,
             expected_version,
             attention,
-        } => mutation(request(CommandBody::Acknowledge {
-            work_id: work.map(WorkId),
-            expected_work_version: expected_version,
-            attention_id: attention,
-        })),
+            reason,
+            all,
+        } => mutation(request(acknowledge_body(
+            work,
+            expected_version,
+            attention,
+            reason,
+            all,
+        ))),
         Commands::JudgeFindings {
             target,
             head,
@@ -1268,6 +1321,13 @@ fn run(cli: Cli) -> i32 {
                     db_abs.clone(),
                     installation.capacity,
                     state_root.clone(),
+                    // #855: the dispatch budget the profile binding's
+                    // verification commands must fit — held here
+                    // because the TOML profile cannot see the record.
+                    installation
+                        .worker_dispatch
+                        .as_ref()
+                        .map(|d| d.budget.max_verification_commands),
                 )
             });
             // The scheduling state the pass consults (#721) — deferral
@@ -1790,6 +1850,29 @@ fn run(cli: Cli) -> i32 {
                     "intake.selector binding is required for a manual intake",
                 ));
             };
+            // #855: the profile binding's verification commands must
+            // fit the installation record's dispatch budget — the
+            // same cross-check the intake driver's tick applies, so a
+            // manual intake under a binding the budget can never fit
+            // is a bounded config error, never admitted Work that
+            // fails every dispatch (`request.invalid`).
+            if let Some(budget) = installation
+                .worker_dispatch
+                .as_ref()
+                .map(|d| d.budget.max_verification_commands)
+                && let Err(e) = workloop_config::profile::check_verification_command_budget(
+                    "intake.selector",
+                    &selector.verification_argv,
+                    &selector.additional_verification_argv,
+                    budget,
+                )
+            {
+                return emit(envelope::error_envelope(
+                    Some(identity()),
+                    envelope::ErrorClass::Config,
+                    &e,
+                ));
+            }
             let revision = resolved.settings.revision();
             let params = workloop_intake::IntakeParams {
                 trigger: workloop_core::store::IntakeTrigger::Manual,
@@ -1799,6 +1882,7 @@ fn run(cli: Cli) -> i32 {
                 repositories: &resolved.repositories,
                 task_constraints: &selector.task_constraints,
                 verification_argv: &selector.verification_argv,
+                additional_verification_argv: &selector.additional_verification_argv,
                 verification_writable_paths: &selector.verification_writable_paths,
                 required_permissions: &selector.required_permissions,
                 settings_revision: Some(revision.as_str()),
@@ -2174,7 +2258,7 @@ fn run(cli: Cli) -> i32 {
             };
             let host = config.host.repository.host.clone();
             match store.transact_deferred(|tx| {
-                workloop_core::census::anomaly_census(tx, &bounds, &host).map(|census| {
+                workloop_core::census::anomaly_census(tx, &bounds, &host, now()).map(|census| {
                     let as_of = census.as_of;
                     workloop_core::projection::QueryResult::Found {
                         value: census,
@@ -2989,6 +3073,7 @@ fn build_supervisor(
                 ));
             }
             let dispatch = workloop_exec::request_v2::V2Dispatch {
+                workspace_root: None,
                 bodies: workloop_exec::bodies::BodyStore::new(state_root.to_path_buf()),
                 sources: vec![workloop_exec::workspace::RepositorySource {
                     repository: config.host.repository.clone(),
@@ -3336,6 +3421,7 @@ mod tests {
                 max_repositories_per_tick: 4,
                 max_pulls_per_repository: 16,
             }),
+            maintenance: Default::default(),
             protected_paths: Vec::new(),
         };
         // Phase 1 retains issue snapshot bodies under
@@ -3623,13 +3709,17 @@ mod tests {
             work,
             expected_version,
             attention,
+            reason,
+            all,
         } = cli.command
         else {
             panic!("acknowledge subcommand")
         };
         assert_eq!(work, None);
         assert_eq!(expected_version, None);
-        assert_eq!(attention, "att:arm:a:b:c");
+        assert_eq!(attention.as_deref(), Some("att:arm:a:b:c"));
+        assert_eq!(reason, None);
+        assert!(!all);
 
         for args in [
             ["taisan", "acknowledge", "--attention", "x", "--work", "w-1"],
@@ -3669,6 +3759,96 @@ mod tests {
         };
         assert_eq!(work.as_deref(), Some("w-1"));
         assert_eq!(expected_version, Some(3));
+    }
+
+    /// Shadow review of #806: the documented unfiltered bulk
+    /// acknowledgement (`AcknowledgeMany { reason: None }`) is
+    /// reachable from the CLI — `--all` selects it, parallel to
+    /// `--reason <class>` — and conflicts with the other selectors.
+    #[test]
+    fn acknowledge_all_issues_the_unfiltered_bulk_command() {
+        let cli = Cli::try_parse_from(["taisan", "acknowledge", "--all"])
+            .expect("the unfiltered bulk acknowledge parses");
+        let Commands::Acknowledge {
+            work,
+            expected_version,
+            attention,
+            reason,
+            all,
+        } = cli.command
+        else {
+            panic!("acknowledge subcommand")
+        };
+        assert_eq!(work, None);
+        assert_eq!(expected_version, None);
+        assert_eq!(attention, None);
+        assert_eq!(reason, None);
+        assert!(all);
+        let body = acknowledge_body(work, expected_version, attention, reason, all);
+        assert!(
+            matches!(
+                body,
+                CommandBody::AcknowledgeMany {
+                    work_id: None,
+                    expected_work_version: None,
+                    reason: None
+                }
+            ),
+            "`--all` reaches the documented unfiltered sweep: {body:?}"
+        );
+
+        let cli = Cli::try_parse_from([
+            "taisan",
+            "acknowledge",
+            "--work",
+            "w-1",
+            "--expected-version",
+            "3",
+            "--reason",
+            "review_arm_dropped",
+        ])
+        .expect("the class-filtered bulk acknowledge parses");
+        let Commands::Acknowledge {
+            work,
+            expected_version,
+            attention,
+            reason,
+            all,
+        } = cli.command
+        else {
+            panic!("acknowledge subcommand")
+        };
+        assert!(!all);
+        let body = acknowledge_body(work, expected_version, attention, reason, all);
+        assert!(
+            matches!(
+                body,
+                CommandBody::AcknowledgeMany {
+                    work_id: Some(ref w),
+                    expected_work_version: Some(3),
+                    reason: Some(ref r)
+                } if w.0 == "w-1" && r == "review_arm_dropped"
+            ),
+            "`--reason` keeps the class filter: {body:?}"
+        );
+
+        for args in [
+            vec!["taisan", "acknowledge"],
+            vec![
+                "taisan",
+                "acknowledge",
+                "--all",
+                "--reason",
+                "review_arm_dropped",
+            ],
+            vec!["taisan", "acknowledge", "--all", "--attention", "x"],
+            vec!["taisan", "acknowledge", "--attention", "x", "--reason", "r"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.iter().copied()).is_err(),
+                "acknowledge requires exactly one selector: {args:?}"
+            );
+        }
     }
 
     /// The `--observe` separator is ambiguous when both sides may carry

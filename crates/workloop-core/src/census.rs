@@ -16,12 +16,14 @@
 //! | detector | durable records |
 //! |---|---|
 //! | `judgment_waits` | `review_rounds` sealed without `round_judgments` coverage of `set_digest` whose occurrence set is non-empty or unreadable — a sealed empty set awaits no judgment and is excluded from the items, counted in section context as `excluded_empty_rounds`; `paused` Executions whose `paused_judgment` Attention has no `attention_acks` row for the current wait generation; undecodable store records |
+//! | `judgment_waits · review_lane_wedge` | `waiting` Executions whose approved `specs` enable `code_review`, whose review lane is unsatisfied for the current diff target derived from `observations`, and which have no unresolved writer `invocations` and no live review arm (`review_arms` / `armed_review_outstanding`) — the #860 target-move wedge; corrupt spec/observation/arm/invocation reads are reported as unreadable records |
 //! | `released_wait_blocked` | nonterminal `paused`/`waiting` Executions with a pause/waiting reason, Attention acknowledged for the current wait generation, and no accepted `resume`/`retry` Command committed inside it |
 //! | `orphaned_findings` | `finding_occurrences` on uncovered rounds with no unresolved writer Invocation; ownership `proven`/`foreign`/`uncertain` |
 //! | `parked_selector_starvation` | `deferrals` aged past the event-sequence threshold plus `capacity_slots`/`resource_reservations` context |
 //! | `stale_spec_halts` | `not_applicable_v0.1` — no spec-halt record exists in v0.1; reported explicitly, never dropped |
 //! | `source_gate_holds` | `works.source_gate` ∈ {changed, needs_check}; Executions `waiting` with `waiting_reason = human_judgment` |
 //! | `outbox_holds` | `outbox_holds` rows: pending intents the last drain pass recorded a `skipped`/`credential_blocked`/`deferred` verdict for (#516) |
+//! | `attention` | derivable Attention versions the current state supersedes with no `attention_acks` retirement row — the attention reconciler's outstanding set (#806); a persisting item names a reconciler that is not draining |
 //!
 //! Orphaned-finding ownership resolves the durable chain
 //! occurrence → `review_rounds` → `works` → `works.binding`. `proven`
@@ -36,11 +38,14 @@
 
 use serde::Serialize;
 
+use crate::command::FindingChoice;
 use crate::domain::{
     EventSequence, Execution, ExecutionId, ExecutionState, FindingOccurrence, ReviewRound,
     RoundJudgment, WaitingReason, Work, WorkId,
 };
-use crate::identity::{HostInstanceId, RepositoryRef, SourceGate};
+use crate::identity::{
+    ChangeRequestRef, CommitRevision, DiffTarget, HostInstanceId, RepositoryRef, SourceGate,
+};
 use crate::store::{CommandRecord, OutboxHoldKind, ReadView, StoreError};
 
 /// Census bounds. Every detector is individually capped; `truncated`
@@ -133,6 +138,11 @@ pub struct AnomalyCensus {
     /// Pending outbox intents the last drain pass did not attempt,
     /// each with the recorded hold verdict (#516).
     pub outbox_holds: DetectorSection<HeldOutboxIntent>,
+    /// Superseded Attention versions still awaiting the attention
+    /// reconciler's durable retirement (#806) — the reconciler's
+    /// outstanding set, covered by the run loop's bounded attention
+    /// pass rather than an operator action.
+    pub attention: DetectorSection<AttentionAnomaly>,
 }
 
 /// One `judgment_waits` finding.
@@ -159,6 +169,18 @@ pub enum JudgmentWaitItem {
         /// not awaiting a decision.
         superseded: bool,
     },
+    /// A `waiting` Execution whose enabled review lane is unsatisfied
+    /// for the current diff target while no live review arm can mint a
+    /// fresh round — the #860 target-move wedge. `sealed_round_id` names
+    /// the latest complete same-head round, when one exists (for a
+    /// target-branch-only move it binds an earlier target revision).
+    ReviewLaneWedge {
+        work_id: WorkId,
+        execution_id: ExecutionId,
+        head: CommitRevision,
+        target_revision: Option<CommitRevision>,
+        sealed_round_id: Option<String>,
+    },
     /// A `paused` Execution whose `paused_judgment` Attention has no
     /// recorded acknowledgement — the wait is open and unseen.
     UnackedPausedJudgment {
@@ -170,7 +192,8 @@ pub enum JudgmentWaitItem {
     /// A durable record the census could not decode; reported instead
     /// of guessing clean state. `record` names the table-level read
     /// (`executions`, `review_rounds`, `finding_occurrences`,
-    /// `round_judgments`, `attention_acks`, `invocations`).
+    /// `round_judgments`, `attention_acks`, `invocations`,
+    /// `attention_derivation`).
     UnreadableRecord {
         work_id: Option<WorkId>,
         record: String,
@@ -203,8 +226,8 @@ pub struct ReleasedWaitBlock {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused_since_unix_seconds: Option<i64>,
     pub enqueued_seq: EventSequence,
-    /// Attention ids recorded as acknowledged for this Execution's
-    /// wait (structural match — see [`ack_matches`]).
+    /// Wait-condition Attention ids recorded as acknowledged for this
+    /// Execution (structural match — see [`wait_ack_matches`]).
     pub acked_attention_ids: Vec<String>,
     /// Release-path Commands seen for this Work/Execution — accepted
     /// and rejected alike — so the operator sees what was tried.
@@ -286,6 +309,24 @@ pub struct HeldOutboxIntent {
     pub stale: bool,
 }
 
+/// One `attention` item (#806): a derivable Attention version the
+/// current state supersedes that no `attention_acks` row has retired
+/// yet. The item itself is the anomaly class — supersession proved
+/// the decision is no longer owed, so a version that persists across
+/// passes names a reconciler that is not draining.
+#[derive(Debug, Clone, Serialize)]
+pub struct AttentionAnomaly {
+    /// The scope the retirement records under — the Work for bound
+    /// items, the arm id for `att:arm:` items.
+    pub scope: WorkId,
+    pub attention_id: String,
+    /// The proved supersession (`work_terminal` / `arm_superseded` /
+    /// `binding_resolved` / `subject_terminal`).
+    pub superseded: String,
+    /// `true` for a Work-bound version, `false` for an `att:arm:` item.
+    pub bound: bool,
+}
+
 /// One `source_gate_holds` item.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -321,6 +362,16 @@ struct WorkScan {
     /// writer and whether any Invocation was ever recorded. `None`
     /// means not needed or unreadable.
     invocations: Option<InvocationScan>,
+    /// Per-Execution invocation read cached for the #860 wedge check:
+    /// `Some(true)` has an unresolved writer, `Some(false)` has none,
+    /// and `None` is an unreadable read already reported in
+    /// `unreadable`.
+    execution_invocations: std::collections::HashMap<ExecutionId, Option<bool>>,
+    /// The current diff target when the Work has a waiting Execution,
+    /// its approved spec enables `code_review`, and its scanned rounds
+    /// prove the review lane unsatisfied on that target — the #860
+    /// wedge candidates.
+    wedge_target: Option<DiffTarget>,
 }
 
 struct RoundScan {
@@ -368,10 +419,25 @@ fn ack_matches(ack: &str, work_id: &WorkId, reason: &str, execution: &Execution)
         && ack_names_current_wait(ack, execution)
 }
 
-/// Any recorded ack naming this Execution under any Attention reason —
-/// the "the wait was seen" signal for the released-wait detector.
-fn any_ack_matches(ack: &str, work_id: &WorkId, execution: &Execution) -> bool {
-    ack.starts_with(&format!("att:{}:", work_id.0)) && ack_names_current_wait(ack, execution)
+/// Whether `ack` acknowledges the Execution's own wait condition —
+/// the only acknowledgements that mean "the wait was seen" for the
+/// released-wait detector. Lifecycle acknowledgements such as the
+/// attention reconciler's automatic `review_arm_dropped` retirement
+/// name a different condition and never clear the wait.
+fn wait_ack_matches(ack: &str, work_id: &WorkId, execution: &Execution) -> bool {
+    let reasons: &[&str] = match execution.state {
+        ExecutionState::Paused => &[
+            "paused_judgment",
+            "conflict_unresolvable",
+            "requeue_pin_moved",
+            "remote_fence",
+        ],
+        ExecutionState::Waiting => &["no_progress", "progress_unknown", "remote_fence"],
+        _ => &[],
+    };
+    reasons
+        .iter()
+        .any(|reason| ack_matches(ack, work_id, reason, execution))
 }
 
 /// Judgment coverage: a `round_judgments` row exists for the round and
@@ -384,6 +450,37 @@ fn round_covered(scan: &RoundScan) -> bool {
             .judgment
             .as_ref()
             .is_some_and(|j| j.set_digest == scan.round.set_digest)
+}
+
+/// The review lane's completion rule over the census's already-scanned
+/// rounds: the newest round for `target` must be complete with an empty
+/// occurrence set, or carry a judgment whose every decision is
+/// accept/dismiss. `None` means the target round's occurrence or
+/// judgment read was unreadable — the initial scan already reported
+/// that corrupt record, so the wedge check skips the Work instead of
+/// re-reading the family.
+fn review_lane_satisfied_scanned(rounds: &[RoundScan], target: &DiffTarget) -> Option<bool> {
+    let Some(rs) = rounds.iter().rev().find(|rs| rs.round.target == *target) else {
+        return Some(false);
+    };
+    if rs.round.completeness != "complete" {
+        return Some(false);
+    }
+    let Some(occurrences) = &rs.occurrences else {
+        return None;
+    };
+    if occurrences.is_empty() {
+        return Some(true);
+    }
+    if rs.judgment_unreadable {
+        return None;
+    }
+    Some(rs.judgment.as_ref().is_some_and(|judgment| {
+        judgment
+            .decisions
+            .iter()
+            .all(|d| matches!(d.choice, FindingChoice::Accept | FindingChoice::Dismiss))
+    }))
 }
 
 /// The newest sealed round per (work, target): only it can still
@@ -440,13 +537,50 @@ fn classify_ownership(
     )
 }
 
+/// Whether any review arm for the Work or its bound change still holds
+/// a live dispatch vehicle: an open ledger row, or an `armed` row whose
+/// review is still outstanding. The `armed` question is delegated to
+/// `armed_review_outstanding` — the same predicate coverage uses — so
+/// the census never suppresses the #860 wedge on a looser notion of
+/// liveness than coverage's (terminal/missing vehicle, orphaned
+/// consumed request, or a resolved arm with no `next_role = Review`
+/// continuation).
+fn live_arm_present(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<bool, StoreError> {
+    let mut arms = tx.arms_for_work(work_id)?;
+    for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
+        if !arms.iter().any(|a| a.arm_id == arm.arm_id) {
+            arms.push(arm);
+        }
+    }
+    for arm in &arms {
+        if arm.state.is_open() {
+            return Ok(true);
+        }
+        if arm.state != crate::arm::ArmState::Armed {
+            continue;
+        }
+        let head = arm.resolved_head.as_ref().unwrap_or(&arm.event_head);
+        if crate::arm::armed_review_outstanding(tx, arm, head)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Run the bounded read-only census inside the caller's transaction.
 /// `installation_host` is this installation's host identity — the
 /// ownership boundary for `proven`/`foreign` classification.
+/// `now_unix_seconds` stamps the Attention derivation the `attention`
+/// detector reads.
 pub fn anomaly_census(
     tx: &dyn ReadView,
     bounds: &CensusBounds,
     installation_host: &HostInstanceId,
+    now_unix_seconds: i64,
 ) -> Result<AnomalyCensus, StoreError> {
     let limit = bounds.item_limit;
     let as_of = tx.last_seq()?;
@@ -535,6 +669,8 @@ pub fn anomaly_census(
             rounds,
             acks,
             invocations: None,
+            execution_invocations: std::collections::HashMap::new(),
+            wedge_target: None,
         });
     }
 
@@ -549,52 +685,132 @@ pub fn anomaly_census(
         }
     }
 
-    // --- Invocation scans (lazy, all-or-nothing per Work) --------------
-    // Only Works with an uncovered round carrying occurrences can
-    // produce orphans; a partially read invocation set cannot prove
-    // "no non-terminal invocation", so one bad read disqualifies the
-    // Work's orphan items and is reported as unreadable.
+    // --- #860 wedge target resolution ----------------------------------
+    // Resolve per-Work whether a waiting Execution's enabled review lane
+    // is unsatisfied on the current target, using the rounds,
+    // occurrences, and judgments already scanned. A read failure is
+    // collected into `unreadable` and disqualifies only that Work's
+    // wedge check; no record family is re-read, so a corrupt row is
+    // reported once.
+    for scan in &mut scans {
+        let Some(executions) = &scan.executions else {
+            continue;
+        };
+        if !executions
+            .iter()
+            .any(|e| !e.state.is_terminal() && e.state == ExecutionState::Waiting)
+        {
+            continue;
+        }
+        let Some(rounds) = &scan.rounds else {
+            continue; // rounds unreadable: already reported
+        };
+        let spec = match tx.spec(&scan.work.id, Some(scan.work.approved_spec)) {
+            Ok(spec) => spec,
+            Err(e) => {
+                unreadable.push(JudgmentWaitItem::UnreadableRecord {
+                    work_id: Some(scan.work.id.clone()),
+                    record: "specs".into(),
+                    detail: e.to_string(),
+                });
+                continue;
+            }
+        };
+        if !spec.is_some_and(|spec| spec.payload.lanes.code_review) {
+            continue;
+        }
+        let target = match crate::work::current_target(tx, &scan.work.id) {
+            Ok(target) => target,
+            Err(e) => {
+                unreadable.push(JudgmentWaitItem::UnreadableRecord {
+                    work_id: Some(scan.work.id.clone()),
+                    record: "observations".into(),
+                    detail: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        match review_lane_satisfied_scanned(rounds, &target) {
+            Some(true) => continue,
+            // `None` means the target round's occurrence/judgment read
+            // was unreadable; the initial scan already reported it.
+            None => continue,
+            Some(false) => {}
+        }
+        scan.wedge_target = Some(target);
+    }
+
+    // --- Invocation scans (cached per Execution) -----------------------
+    // Invocation state is read once per Execution and cached: orphan
+    // classification needs the Work-wide aggregate (all-or-nothing per
+    // Work), while the #860 wedge check needs each waiting Execution's
+    // unresolved-writer state. A corrupt read is reported once and marks
+    // that Execution unreadable.
     for scan in &mut scans {
         let work_id = scan.work.id.clone();
-        let needs = scan.rounds.as_ref().is_some_and(|rounds| {
+        let orphan_needs = scan.rounds.as_ref().is_some_and(|rounds| {
             rounds.iter().any(|rs| {
                 !round_covered(rs) && rs.occurrences.as_ref().is_some_and(|o| !o.is_empty())
             })
         });
-        if !needs {
+        let wedge_needs = scan.wedge_target.is_some();
+        if !orphan_needs && !wedge_needs {
             continue;
         }
-        let Some(executions) = &scan.executions else {
-            continue; // executions unreadable: orphanhood unverifiable
+        let execution_ids: Vec<ExecutionId> = match &scan.executions {
+            Some(executions) if orphan_needs => executions.iter().map(|e| e.id.clone()).collect(),
+            Some(executions) => executions
+                .iter()
+                .filter(|e| !e.state.is_terminal() && e.state == ExecutionState::Waiting)
+                .map(|e| e.id.clone())
+                .collect(),
+            None => continue,
         };
-        let mut invocations = Vec::new();
-        let mut ok = true;
-        for e in executions {
-            match tx.invocations_for_execution(&e.id) {
-                Ok(v) => invocations.extend(v),
+        let mut any_recorded = false;
+        let mut any_unresolved = false;
+        let mut all_readable = true;
+        for execution_id in execution_ids {
+            match tx.invocations_for_execution(&execution_id) {
+                Ok(invocations) => {
+                    if !invocations.is_empty() {
+                        any_recorded = true;
+                    }
+                    let unresolved = invocations.iter().any(|i| i.state.is_unresolved_writer());
+                    if unresolved {
+                        any_unresolved = true;
+                    }
+                    scan.execution_invocations
+                        .insert(execution_id, Some(unresolved));
+                }
                 Err(err) => {
+                    all_readable = false;
+                    scan.execution_invocations
+                        .insert(execution_id.clone(), None);
                     unreadable.push(JudgmentWaitItem::UnreadableRecord {
                         work_id: Some(work_id.clone()),
                         record: "invocations".into(),
-                        detail: format!("execution {}: {err}", e.id.0),
+                        detail: format!("execution {}: {err}", execution_id.0),
                     });
-                    ok = false;
-                    break;
                 }
             }
         }
-        if ok {
+        if orphan_needs && all_readable {
             scan.invocations = Some(InvocationScan {
-                any_recorded: !invocations.is_empty(),
-                any_unresolved: invocations.iter().any(|i| i.state.is_unresolved_writer()),
+                any_recorded,
+                any_unresolved,
             });
         }
     }
 
     // --- Detector 1: judgment waits ------------------------------------
     // Unreadable records lead the section: "we could not read this" is
-    // the strongest anomaly signal and must survive the item cap.
-    let mut judgment_items: Vec<JudgmentWaitItem> = unreadable;
+    // the strongest anomaly signal and must survive the item cap, so
+    // detector items are accumulated separately and appended after
+    // every unreadable record.
+    let mut detector_items: Vec<JudgmentWaitItem> = Vec::new();
     // Sealed rounds excluded from the wait items because their
     // occurrence set read empty — counted, never silently dropped.
     let mut excluded_empty_rounds: usize = 0;
@@ -617,7 +833,7 @@ pub fn anomaly_census(
                     excluded_empty_rounds += 1;
                     continue;
                 }
-                judgment_items.push(JudgmentWaitItem::UnjudgedRound {
+                detector_items.push(JudgmentWaitItem::UnjudgedRound {
                     work_id: work_id.clone(),
                     round_id: rs.round.id.clone(),
                     completeness: rs.round.completeness.clone(),
@@ -642,7 +858,7 @@ pub fn anomaly_census(
                     .iter()
                     .any(|a| ack_matches(a, work_id, "paused_judgment", e));
                 if !acked {
-                    judgment_items.push(JudgmentWaitItem::UnackedPausedJudgment {
+                    detector_items.push(JudgmentWaitItem::UnackedPausedJudgment {
                         work_id: work_id.clone(),
                         execution_id: e.id.clone(),
                         pause_reason: e.pause_reason.clone(),
@@ -651,7 +867,126 @@ pub fn anomaly_census(
                 }
             }
         }
+        // #860: a waiting Execution whose enabled review lane is
+        // unsatisfied on the current target and which has no live arm
+        // to mint a fresh round is the target-move wedge. Spec, target,
+        // and satisfaction were resolved from the scans above; the
+        // invocation cache decides which candidate Executions remain.
+        // Every read failure is reported as `UnreadableRecord` (leading
+        // the section) and skips only the affected wedge check — a
+        // corrupt row must never abort the whole census.
+        if let (Some(target), Some(executions)) = (&scan.wedge_target, &scan.executions) {
+            let eligible: Vec<&Execution> = executions
+                .iter()
+                .filter(|e| !e.state.is_terminal() && e.state == ExecutionState::Waiting)
+                .filter(|e| matches!(scan.execution_invocations.get(&e.id), Some(Some(false))))
+                .collect();
+            if !eligible.is_empty() {
+                let live_arm = match live_arm_present(tx, &scan.work.id, &target.change) {
+                    Ok(live) => live,
+                    Err(e) => {
+                        unreadable.push(JudgmentWaitItem::UnreadableRecord {
+                            work_id: Some(work_id.clone()),
+                            record: "review_arms".into(),
+                            detail: e.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                if live_arm {
+                    continue;
+                }
+                let sealed_round_id = scan.rounds.as_ref().and_then(|rounds| {
+                    rounds
+                        .iter()
+                        .rev()
+                        .find(|rs| {
+                            rs.round.target.change == target.change
+                                && rs.round.target.head == target.head
+                                && rs.round.completeness == "complete"
+                        })
+                        .map(|rs| rs.round.id.clone())
+                });
+                for e in eligible {
+                    detector_items.push(JudgmentWaitItem::ReviewLaneWedge {
+                        work_id: work_id.clone(),
+                        execution_id: e.id.clone(),
+                        head: target.head.clone(),
+                        target_revision: target.target_revision.clone(),
+                        sealed_round_id: sealed_round_id.clone(),
+                    });
+                }
+            }
+        }
     }
+    // --- Detector 8 scan: attention reconciler coverage (#806) ---------
+    // The run loop's attention pass owns the durable retirement of
+    // superseded Attention versions; the census lists its outstanding
+    // set so a reconciler that falls behind is visible instead of the
+    // debris looking like open operator work. The unbounded scan is
+    // deliberate here — the census is the inventory, and the per-pass
+    // bounds belong to the run loop's pass, not to the anomaly count.
+    // The attention derivation reads recovery decisions and the arm
+    // ledger as well as the per-Work families above, so a corrupt
+    // record there surfaces only through this scan. An unreadable
+    // store record must not fail the whole census: it is reported as
+    // an unreadable record leading `judgment_waits`, and the detector
+    // names the scan unavailable instead of presenting an applicable
+    // empty section as a clean bill.
+    let mut attention_note: Option<String> = None;
+    let (attention_items, attention_context) = match crate::projection::attention_bounded(
+        tx,
+        None,
+        now_unix_seconds,
+        usize::MAX,
+        0,
+        &mut || now_unix_seconds,
+        None,
+    ) {
+        Ok(crate::projection::QueryResult::Found { value, .. }) => {
+            let open = value.views.len();
+            let items: Vec<AttentionAnomaly> = value
+                .superseded
+                .iter()
+                .map(|s| AttentionAnomaly {
+                    scope: s.scope.clone(),
+                    attention_id: s.attention_id.clone(),
+                    superseded: s.superseded.as_str().into(),
+                    bound: s.bound,
+                })
+                .collect();
+            (
+                items,
+                serde_json::json!({
+                    "open": open,
+                    "superseded_unretired": value.superseded.len(),
+                }),
+            )
+        }
+        Ok(_) => {
+            let detail = "attention scan did not resolve".to_string();
+            attention_note = Some(format!("attention scan unavailable: {detail}"));
+            unreadable.push(JudgmentWaitItem::UnreadableRecord {
+                work_id: None,
+                record: "attention_derivation".into(),
+                detail,
+            });
+            (Vec::new(), serde_json::json!({ "scan": "unavailable" }))
+        }
+        Err(e) => {
+            let detail = e.to_string();
+            attention_note = Some(format!("attention scan unavailable: {detail}"));
+            unreadable.push(JudgmentWaitItem::UnreadableRecord {
+                work_id: None,
+                record: "attention_derivation".into(),
+                detail,
+            });
+            (Vec::new(), serde_json::json!({ "scan": "unavailable" }))
+        }
+    };
+
+    let mut judgment_items = unreadable;
+    judgment_items.append(&mut detector_items);
     let judgment_waits = section(
         true,
         None,
@@ -685,7 +1020,7 @@ pub fn anomaly_census(
         }) {
             let acked: Vec<String> = acks
                 .iter()
-                .filter(|a| any_ack_matches(a, work_id, e))
+                .filter(|a| wait_ack_matches(a, work_id, e))
                 .cloned()
                 .collect();
             if acked.is_empty() {
@@ -915,6 +1250,20 @@ pub fn anomaly_census(
     });
     let outbox_holds = section(true, None, hold_items, limit, Some(hold_context));
 
+    // --- Detector 8: attention reconciler coverage (#806) -------------
+    // An unavailable scan is not a clean bill: `applicable: false`
+    // with the unavailable note, matching the census contract's
+    // explicit-not-applicable convention, while the read failure
+    // itself leads `judgment_waits` as an unreadable record.
+    let attention_applicable = attention_note.is_none();
+    let attention = section(
+        attention_applicable,
+        attention_note,
+        attention_items,
+        limit,
+        Some(attention_context),
+    );
+
     Ok(AnomalyCensus {
         as_of,
         judgment_waits,
@@ -924,5 +1273,6 @@ pub fn anomaly_census(
         stale_spec_halts,
         source_gate_holds,
         outbox_holds,
+        attention,
     })
 }

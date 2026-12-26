@@ -1098,6 +1098,153 @@ fn an_adopt_rebinds_the_binding_row_to_the_live_work() {
         .unwrap();
 }
 
+/// An adopt that re-binds the change's row away from a superseded Work
+/// re-checks that Work's execution-less wait in the same commit: the
+/// binding row and the embedded adoption record that held it closed are
+/// stale linkage once the row names the new Work, so the marker anchors
+/// at the re-bind rather than leaking automatic time until an unrelated
+/// transition (#831).
+#[test]
+fn an_adopt_rebind_settles_the_superseded_works_wait() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-1", &head);
+    // An open arm on the bound head — the machinery continuation that,
+    // with the binding row and w-1's embedded adoption record, keeps
+    // its execution-less wait held closed.
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &head),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+    // w-1's Execution goes terminal: with those linkages live the wait
+    // stays machinery-owned — no marker anchors.
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the change's linkage keeps the soon-superseded Work's wait closed"
+    );
+    // adopt-2 re-binds the row to w-2; the same commit re-checks w-1's
+    // wait and the marker anchors at the re-bind.
+    let (w2, _e2, _seq2) = adopt(&store, "adopt-2", &head);
+    assert_eq!(bound_row(&store).work_id, w2);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the re-bind opens the superseded Work's wait marker"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w2))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the admitted Work's own Execution keeps its wait closed"
+    );
+}
+
+/// #831: an arm opening on a re-bound change must not close a
+/// stale-linked Work's wait. w-1's embedded adoption record still
+/// names the change after the re-bind to w-2 — it is superseded
+/// linkage, so the arm-open `close_wait` may only fold the wait of the
+/// Work the machinery actually continues.
+#[test]
+fn an_arm_open_does_not_close_a_stale_linked_works_wait() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-1", &head);
+    set_execution_state(
+        &store,
+        &e1,
+        ExecutionState::Queued,
+        ExecutionState::Cancelled,
+    );
+    let (w2, _e2, _seq2) = adopt(&store, "adopt-2", &head);
+    assert_eq!(bound_row(&store).work_id, w2);
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the re-bind opens the superseded Work's wait marker"
+    );
+    // The bound Work's own wait opens too once its Execution goes
+    // terminal — the fresh arm is its machinery continuation.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "w2-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: w2.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "w-2's cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w2))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "w-2's execution-less wait opens with no open arm"
+    );
+
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &head),
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(outcome, ArmOutcome::Recorded { .. }));
+
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w1))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(NOW),
+        "the stale-linked superseded Work's marker stays open"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&w2))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the arm is w-2's continuation — its marker closes"
+    );
+}
+
 /// The row check carries the same `ineligible` shape when the bound
 /// Work is a live lane Work the `change_binding` column never carried
 /// (#599): adoption stays refused, naming the owner.
@@ -1521,6 +1668,45 @@ fn a_mid_scan_deadline_stops_the_arm_sweep() {
         arm_for(&store, "cr-2").unwrap().state,
         ArmState::Pending,
         "the unvisited tail must wait for the next pass"
+    );
+}
+
+/// #329 review: a window that expires while only arms the pass would
+/// skip remain has stopped no serviceable work — an arm still inside
+/// its quiet window must not arm the sweep deadline, so the report
+/// carries no cut (the same filter-before-arm rule the refresh and
+/// retention loops apply).
+#[test]
+fn a_non_due_arm_never_arms_the_sweep_window() {
+    let store = store();
+    // One open arm still inside its quiet window — nothing is due.
+    arm_review(&store, &config(), &request(Some("work/w-a"), "aaa"), NOW).unwrap();
+    // The deadline already passed before the pass ran: the non-due arm
+    // must not stamp a cut.
+    let report = service_review_arms(
+        &store,
+        &config(),
+        NOW,
+        &mut || NOW + 100,
+        Some(NOW + 50),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.scanned, 0, "{report:?}");
+    assert!(
+        !report.deferred_scan,
+        "an unserviceable arm arms no window cut: {report:?}"
+    );
+    // And a due arm still arms it — the ordering swap did not mute the
+    // real cut.
+    let base = NOW + DEBOUNCE as i64;
+    let mut ticks = [base + 100].into_iter();
+    let mut clock = move || ticks.next().unwrap_or(base + 100);
+    let report =
+        service_review_arms(&store, &config(), base, &mut clock, Some(base + 50), None).unwrap();
+    assert!(
+        report.deferred_scan,
+        "a due arm still arms the expired window: {report:?}"
     );
 }
 
@@ -2421,7 +2607,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 40, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 42, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()
@@ -2510,7 +2696,7 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
                 .unwrap()
         };
         assert_eq!(
-            version, 40,
+            version, 42,
             "the v{stamp} upgrade lands on the current format"
         );
         let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
@@ -2588,7 +2774,7 @@ fn a_v32_store_widens_the_binding_provenance_check() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 40, "the v32 upgrade lands on the current format");
+    assert_eq!(version, 42, "the v32 upgrade lands on the current format");
     let migrated = store
         .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
         .unwrap()

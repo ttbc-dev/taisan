@@ -267,13 +267,44 @@ needs local state — `--state-root` defaults under `/tmp`.
 
 ## describe
 
-`describe` probes `cwctl --version` under a 10 s bound (fail-closed —
-no fabricated declaration), then, when `--delegate` is configured,
-unions the delegate's declared `roles`/`capabilities`/
-`protocol_versions` into its own so the endpoint keeps serving
-non-review roles. A failed delegate probe degrades to a review-only
-declaration; launches for other roles then fail closed at the binding
-check.
+`describe` separates **capability** (what the adapter can do) from
+**readiness** (whether it can be executed right now):
+
+- capability: `describe` probes `cwctl --version` (fail-closed — no
+  fabricated declaration), then, when `--delegate` is configured, unions
+  the delegate's declared `roles`/`capabilities`/`protocol_versions`
+  into its own so the endpoint keeps serving non-review roles. With no
+  `--delegate` configured, review-only is the genuine capability.
+- readiness: a configured delegate that does not answer (timeout,
+  non-zero exit, spawn failure, unparseable/role-less declaration) is
+  `adapter.declaration_unavailable` (non-zero exit, stderr note) — never
+  a review-only success. A transient degraded probe therefore cannot
+  become a stored binding that later mismatches the healthy declaration
+  (#870).
+
+Both sub-probes draw from one shared inner describe budget
+(`workloop-core` `describe_budget`), and the endpoint's outer bound is
+sized to cover that budget plus the retry budget (#862), so a slow
+cold-start delegate probe is reported by the shim instead of killing
+the whole `describe`. Inside that shared deadline, a fast transient
+delegate failure is retried with bounded exponential backoff (three
+attempts, 200 ms then 400 ms) and must still fit the remaining inner
+budget; a timed-out probe has consumed the deadline and is reported as
+`adapter.declaration_unavailable` without a retry.
+
+Admission↔launch mismatch has no degraded-probe path into a stored
+binding: every `describe` is a fresh probe (no caching), a configured
+delegate that cannot answer at either point refuses explicitly as
+`adapter.declaration_unavailable` (never a stored reduced binding), and
+repeated fast probe failures are retried with bounded backoff at the
+shim and at the endpoint (`workloop-exec`'s bounded describe attempts,
+#580/#862). An unanswered admission probe abandons that request before
+any binding is recorded, so the repaired configuration binds a fresh
+request; a launch re-probe of a stored binding treats an unanswered
+probe as unavailable, not as a capability shrink. A successful
+declaration that genuinely changed capability under the same argv is
+still a per-field binding mismatch and fails closed as a configuration
+repair — role/capability validation is never bypassed.
 
 ## Local development / testing
 

@@ -479,10 +479,8 @@ pub fn drive(
     // under the same binding may rewrite it (#602 Stage C, M11).
     let settled_row = |r: &&VerificationResult, argv: &[String]| {
         r.argv == argv
-            && (matches!(
-                r.result,
-                VerificationOutcome::Pass | VerificationOutcome::Fail
-            ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
+            && (r.result.is_terminal()
+                || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
     };
     let unsettled: Vec<usize> = (0..argv_set.len())
         .filter(|i| {
@@ -1349,10 +1347,8 @@ pub fn record_deferral(
         if recorded.get(&requirement).is_some_and(|r| {
             r.argv == *argv
                 && r.produced == produced
-                && (matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
+                && (r.result.is_terminal()
+                    || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
                     || (r.environment_digest == marker
                         && r.result == VerificationOutcome::Inconclusive
                         && r.output == output))
@@ -2921,6 +2917,16 @@ fn record_evidence(
                 parsed.environment_digest.clone(),
                 evidence.output_tail.clone(),
             ),
+            "insufficient" => (
+                VerificationOutcome::Insufficient,
+                parsed.environment_digest.clone(),
+                evidence.output_tail.clone(),
+            ),
+            "infrastructure_error" => (
+                VerificationOutcome::InfrastructureError,
+                parsed.environment_digest.clone(),
+                evidence.output_tail.clone(),
+            ),
             "unavailable" => (
                 VerificationOutcome::Inconclusive,
                 workloop_core::domain::operational_bound_marker(),
@@ -2948,10 +2954,7 @@ fn record_evidence(
         // against terminal is preserved — but a *contradicting*
         // terminal must reach the guarded write: that is the
         // contest path, never a dedup case (#602 Stage C, M11).
-        let incoming_terminal = matches!(
-            outcome,
-            VerificationOutcome::Pass | VerificationOutcome::Fail
-        );
+        let incoming_terminal = outcome.is_terminal();
         if let Some(r) = recorded.get(&requirement)
             && r.argv == argv_set[i]
             && r.produced == produced
@@ -2966,10 +2969,7 @@ fn record_evidence(
             if (r.environment_digest == environment_digest
                 && r.result == outcome
                 && r.output == output)
-                || (matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) && !(incoming_terminal && r.result != outcome))
+                || (r.result.is_terminal() && !(incoming_terminal && r.result != outcome))
             {
                 continue;
             }
@@ -3060,10 +3060,8 @@ fn record_terminal_inconclusive(
         if recorded.get(&requirement).is_some_and(|r| {
             r.argv == *argv
                 && r.produced == produced
-                && (matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
+                && (r.result.is_terminal()
+                    || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
                     || (r.environment_digest == marker
                         && r.result == VerificationOutcome::Inconclusive
                         && r.output == output))

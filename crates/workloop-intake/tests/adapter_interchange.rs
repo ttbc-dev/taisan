@@ -134,6 +134,7 @@ struct Fixture {
     actor: Actor,
     constraints: Vec<String>,
     argv: Vec<String>,
+    additional_argv: Vec<Vec<String>>,
     permissions: Vec<String>,
     repositories: Vec<RepositoryRef>,
     cwd: PathBuf,
@@ -147,6 +148,7 @@ impl Fixture {
             actor: actor(),
             constraints: vec!["constraint-a".to_string()],
             argv: vec!["true".to_string()],
+            additional_argv: vec![],
             permissions: vec!["perm-a".to_string()],
             repositories: vec![repo()],
             cwd: dir,
@@ -162,6 +164,7 @@ impl Fixture {
             repositories: &self.repositories,
             task_constraints: &self.constraints,
             verification_argv: &self.argv,
+            additional_verification_argv: &self.additional_argv,
             verification_writable_paths: &[],
             required_permissions: &self.permissions,
             settings_revision: None,
@@ -420,6 +423,7 @@ fn a_grouped_submit_rejects_atomically_on_member_conflict() {
         intent: "group old + group new".into(),
         constraints: vec!["constraint-a".to_string()],
         verification_argv: vec!["true".to_string()],
+        additional_verification_argv: vec![],
         verification_writable_paths: vec![],
     };
     let permissions = vec!["perm-a".to_string()];
@@ -456,4 +460,45 @@ fn a_grouped_submit_rejects_atomically_on_member_conflict() {
     let works = store.transact_deferred(|tx| tx.works()).unwrap();
     assert_eq!(works.len(), 1, "no partial Work may be created");
     let _ = dir;
+}
+
+/// #855: a selector binding declaring additional verification command
+/// vectors admits a spec whose ordered slots are primary then the
+/// additional commands — for both independent adapters.
+#[test]
+fn additional_verification_commands_flow_from_binding_into_spec_slots() {
+    let dir = tmp_root("additional-slots");
+    let sources = write_sources(&dir, vec![fact_json("i-1", 1, 100, "shadow-safe", None)]);
+    let expected = vec![
+        vec!["npm".to_string(), "run".to_string(), "lint".to_string()],
+        vec!["npm".to_string(), "test".to_string()],
+        vec![
+            "npm".to_string(),
+            "run".to_string(),
+            "verify:shadow-read-only".to_string(),
+        ],
+    ];
+    for (adapter, exe_name) in [
+        ("public-issue-selector", "public-issue-selector"),
+        ("workloop-fixture-selector", "workloop-fixture-selector"),
+    ] {
+        let mut f = Fixture::new(dir.clone());
+        f.argv = vec!["npm".into(), "run".into(), "lint".into()];
+        f.additional_argv = vec![
+            vec!["npm".into(), "test".into()],
+            vec!["npm".into(), "run".into(), "verify:shadow-read-only".into()],
+        ];
+        let report = f.run(&binding(adapter, exe_name, &sources));
+        assert_eq!(report.state, IntakeRunState::Completed, "{adapter}");
+        assert_eq!(report.candidates.len(), 1, "{adapter}");
+        let candidate = &report.candidates[0];
+        assert_eq!(
+            candidate.status,
+            IntakeCandidateStatus::Accepted,
+            "{adapter}: {candidate:?}"
+        );
+        let work_id = candidate.work_id.clone().expect("accepted work");
+        let spec = spec_of(&f.store, &work_id);
+        assert_eq!(spec.verification_argv, expected, "{adapter}");
+    }
 }

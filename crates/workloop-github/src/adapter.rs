@@ -43,11 +43,11 @@ use std::time::{Duration, Instant};
 
 use workloop_core::coverage::{CoverageReport, ScanBounds};
 use workloop_core::domain::{
-    ExecutionId, ExecutionState, WorkId, canonical_json, new_id, sha256_hex,
+    ExecutionId, ExecutionState, PollTarget, WorkId, canonical_json, new_id, sha256_hex,
 };
 use workloop_core::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget,
-    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef,
+    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef, SourceSnapshot,
     canonical_host_instance,
 };
 use workloop_core::mergeability::{
@@ -85,12 +85,69 @@ enum ProbeCredential {
     /// The bound slot cannot resolve — the probe reads nothing.
     Unresolvable,
 }
+
+/// One Work bound to a change: its own service cursor and its own merge
+/// evidence slot — a shared change still records per-work state, it
+/// just costs the pass one remote read.
+struct MergeMember {
+    work_id: WorkId,
+    /// The member's recorded merge evidence `(head, base, target)` —
+    /// durable proof that needs no pull re-read.
+    recorded: Option<(CommitRevision, CommitRevision, String)>,
+}
+
+/// #744: the worklist is derived per change, not per (Work, change)
+/// pair — several Works bound to the same pull produce one candidate,
+/// so the deferred remainder names each change once and one remote read
+/// services every bound Work.
+struct MergeCandidate {
+    /// The least-recently-serviced member's record position, shared
+    /// across recorded merges and unmerged pairs.
+    key: (i64, i64),
+    change: ChangeRequestRef,
+    members: Vec<MergeMember>,
+}
+
+/// Pass-wide merge-recheck budgets and the already-scanned target map,
+/// carried across individual merge candidates by the fair scheduler.
+struct MergeRecheckState {
+    scanned_targets: HashMap<String, CommitRevision>,
+    merge_scans: usize,
+    rechecked: usize,
+    merge_checks: usize,
+    check_epoch: String,
+}
+
+/// One queue item the source-refresh pass schedules by its durable
+/// least-recently-serviced key across every polled kind (#852).
+struct PollTask {
+    position: (i64, i64),
+    live: bool,
+    kind: u8,
+    body: PollTaskBody,
+}
+
+enum PollTaskBody {
+    Issue {
+        work_id: WorkId,
+        execution_id: ExecutionId,
+        source: SourceSnapshot,
+    },
+    ChangePair {
+        work_id: WorkId,
+        execution_id: ExecutionId,
+        change: ChangeRequestRef,
+    },
+    Merge {
+        candidate: MergeCandidate,
+    },
+}
 use crate::fixture::{
     AttemptOutcome, CredentialBlock, OutboxReport, ReconcileReport, SkippedIntent,
-    SourceRefreshReport, change_currently_closed, clear_outbox_hold, declared_sources,
-    hold_deferred_outbox, latest_recorded_head, latest_recorded_issue, latest_recorded_merge,
-    latest_recorded_merge_check, latest_recorded_mergeability, record_outbox_hold,
-    recorded_change_pairs,
+    SourceRefreshReport, change_currently_closed, clear_outbox_hold,
+    declared_sources_with_position, hold_deferred_outbox, latest_recorded_head,
+    latest_recorded_issue, latest_recorded_merge, latest_recorded_merge_check,
+    latest_recorded_mergeability, record_outbox_hold, recorded_change_pairs, register_poll_targets,
 };
 
 /// One delivered GitHub webhook: the transport GUID GitHub assigned,
@@ -499,6 +556,19 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // pass forever nor blocks later independent intents.
         let mut report = OutboxReport::default();
         let in_scope = |intent: &HostActionIntent| scope.is_none_or(|w| &intent.work_id == w);
+        let now = clock();
+        // The drain leg's own window bounds every remote call it
+        // makes — the same read-deadline mechanism the refresh and
+        // coverage passes install. The install is unconditional on
+        // the sticky client — before even the `host_write` early
+        // return: an unbounded or denied call clears the slot, so a
+        // leftover deadline from an earlier phase can never bound (or
+        // immediately refuse) the drain's reads and writes (#329
+        // review).
+        self.client.set_read_deadline(deadline.map(|d| {
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         // The installation-level `host_write` grant denies the whole
         // drain — the pass still classifies every pending in-scope
         // intent `host_write_denied` instead of returning an empty
@@ -526,11 +596,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             })?;
             return Ok(report);
         }
-        let now = clock();
         let mut attempted = HashSet::new();
         loop {
             // Both bounds stop the drain before the next item starts:
-            // the per-tick item budget and the tick deadline. Whichever
+            // the per-tick item budget and the leg deadline. Whichever
             // trips, the untouched remainder is reported, never dropped.
             if report.attempted >= max_items || deadline.is_some_and(|d| clock() >= d) {
                 let reason = if report.attempted >= max_items {
@@ -539,6 +608,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     "deadline"
                 };
                 report.deferred = hold_deferred_outbox(store, &attempted, scope, reason)?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was attempted leaves an empty remainder
+                // and stamps no cut.
+                if reason == "deadline" {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
@@ -638,6 +714,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     ) -> Result<ReconcileReport, StoreError> {
         let mut report = ReconcileReport::default();
         let now = clock();
+        // The reconcile leg's own slice bounds every remote read it
+        // makes: a read can never overrun the slice into the write
+        // drain's share of the class window. The install is
+        // unconditional on the sticky client — an unbounded call
+        // clears the slot — so a leftover deadline from an earlier
+        // phase can never bound this leg's reads.
+        self.client.set_read_deadline(deadline.map(|d| {
+            let remaining = d.saturating_sub(now).max(0) as u64;
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         let in_scope = |intent: &HostActionIntent| scope.is_none_or(|w| &intent.work_id == w);
         let outstanding = |i: &HostActionIntent| {
             matches!(
@@ -648,6 +734,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let mut examined = HashSet::new();
         loop {
             if report.examined >= max_items || deadline.is_some_and(|d| clock() >= d) {
+                let by_deadline = report.examined < max_items;
                 report.deferred = store.transact(|tx| {
                     Ok(tx
                         .action_intents()?
@@ -658,6 +745,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         .map(|i| i.action_id)
                         .collect())
                 })?;
+                // The window only "cut" when it actually stopped work:
+                // a deadline that trips at the loop head after the
+                // last intent was examined leaves an empty remainder
+                // and stamps no cut.
+                if by_deadline {
+                    report.deadline_cut = !report.deferred.is_empty();
+                }
                 break;
             }
             let next = store.transact(|tx| {
@@ -889,7 +983,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         };
         // Evidence ranks by the time GitHub stamped on the event,
         // clamped to the delivery time — a delayed delivery cannot
-        // post-date a read taken before it arrived.
+        // post-date a read taken before it arrived. State transitions
+        // and human-wait accounting still anchor at the processing
+        // (delivery) time, never the event's older timestamp.
         let observed_at = delivery.emitted_at.min(now_unix_seconds);
         let receipt = self.ingest(
             store,
@@ -907,7 +1003,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 fact,
                 observed_unix_seconds: observed_at,
             },
-            observed_at,
+            now_unix_seconds,
         )?;
         if matches!(&receipt, IngestReceipt::Rejected(_)) {
             return Ok(receipt);
@@ -1784,26 +1880,37 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// the enumeration is the only remote read and nothing writes to
     /// a pull. A repository the transport cannot enumerate is held
     /// for a later pass with the recorded reason.
+    ///
+    /// `deadline` bounds servicing — repositories visited, pulls
+    /// classified — while `read_deadline` bounds the enumeration's
+    /// remote call itself. The two are deliberately separate
+    /// (`docs/execution-loop.md`): the bounds cap servicing, never
+    /// the listing, so a maintenance servicing window can never hold
+    /// a slow-but-finite listing back pass after pass.
+    #[allow(clippy::too_many_arguments)]
     pub fn reconcile_review_coverage(
         &mut self,
         store: &impl Store,
         config: &WorkloopConfig,
         clock: &mut dyn FnMut() -> i64,
         deadline: Option<i64>,
+        read_deadline: Option<i64>,
         repositories: &[RepositoryRef],
         bounds: &ScanBounds,
     ) -> Result<CoverageReport, StoreError> {
         // Host-level reads are ambient work — the same rule
         // `refresh_sources` applies: no intent's bound credential
-        // leaks into the enumeration, and the pass's tick deadline
+        // leaks into the enumeration, and the pass's read deadline
         // bounds the one remote call the scan makes.
         self.client.set_credential(None);
-        if let Some(d) = deadline {
-            let now = clock();
+        // The install is unconditional on the sticky client: an
+        // unbounded enumeration clears the slot instead of inheriting
+        // a previous leg's deadline.
+        let now = clock();
+        self.client.set_read_deadline(read_deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         crate::coverage::reconcile_review_coverage(
             store,
             config,
@@ -1811,6 +1918,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             bounds,
             clock,
             deadline,
+            read_deadline,
             &mut |repository| {
                 let pulls = self
                     .client
@@ -1834,6 +1942,38 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         deadline: Option<i64>,
         scope: Option<&WorkId>,
     ) -> Result<SourceRefreshReport, StoreError> {
+        let mut snapshots = Vec::new();
+        let mut report = self.refresh_sources_retaining(
+            store,
+            config,
+            clock,
+            deadline,
+            scope,
+            &mut |read, _now| {
+                snapshots.push(read);
+                Ok(())
+            },
+        )?;
+        report.snapshots = snapshots;
+        Ok(report)
+    }
+
+    /// Refresh with the retention callback invoked for each completed
+    /// authoritative issue read before its observation is ingested
+    /// (#329 review): snapshot persistence is charged to the same item
+    /// loop as the read, so a class-window cut lands between complete
+    /// items and never leaves an ingested observation without its
+    /// retained snapshot. The timestamp is the pass's own
+    /// refresh-start clock reading.
+    pub fn refresh_sources_retaining(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        clock: &mut dyn FnMut() -> i64,
+        deadline: Option<i64>,
+        scope: Option<&WorkId>,
+        retain: &mut dyn FnMut(crate::api::IssueSnapshotRead, i64) -> Result<(), StoreError>,
+    ) -> Result<SourceRefreshReport, StoreError> {
         // Host-level reads are ambient work: the transport's bound
         // credential is per intent and an earlier attempt's binding
         // must not leak into capability probing or source reads —
@@ -1844,11 +1984,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             now_unix_seconds: now,
             ..SourceRefreshReport::default()
         };
-        if let Some(d) = deadline {
+        // The install is unconditional on the sticky client: an
+        // unbounded refresh clears the slot instead of inheriting a
+        // previous leg's deadline.
+        self.client.set_read_deadline(deadline.map(|d| {
             let remaining = d.saturating_sub(now).max(0) as u64;
-            self.client
-                .set_read_deadline(Some(Instant::now() + Duration::from_secs(remaining)));
-        }
+            Instant::now() + Duration::from_secs(remaining)
+        }));
         // Every pass issues the capability report it can honestly
         // emit. The unscoped pass owns the host's complete
         // declaration; a scoped (`run --work`) pass issues a bounded
@@ -1857,111 +1999,44 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // Work's lane and a scoped-only installation recovers a
         // poisoned ledger without an unscoped pass (#454).
         self.report_capabilities(store, config, now, scope)?;
+        // The declared sources and attributed change pairs form ONE
+        // worklist ordered least-recently-serviced — the durable
+        // per-candidate cursor on each Work's usage row is the same
+        // machinery the merge legs already rotate by (#329 review,
+        // docs/execution-loop.md §29): the shared class window is
+        // consumed in service order across both item kinds, every
+        // completed service stamps its position in place, and the
+        // deferred tail leads the next pass instead of the leading
+        // set re-reading every pass. The eligibility filters run
+        // while the list is built — a window that crosses over only
+        // candidates the pass would skip anyway stops no serviceable
+        // work, so it stamps no cut and names no deferred remainder.
         let mut deduped = BTreeSet::new();
-        for (work_id, execution_id, source) in declared_sources(store, scope)? {
+        // One fair queue across every polled kind (#852): issue
+        // sources, change-head pairs and merge checks/scans are ordered
+        // together by each target's durable least-recently-serviced
+        // key `(observed, serviced_seq)`. A bounded pass that runs out
+        // of its deadline defers the tail in that service order, so
+        // the deferred tail rotates instead of the same leading set
+        // winning every pass while trail kinds starve.
+        let mut tasks: Vec<PollTask> = Vec::new();
+        for (_position, work_id, execution_id, source) in
+            declared_sources_with_position(store, scope)?
+        {
             if !work_bound_to_config(store, config, self.bound_host.as_ref(), &work_id)? {
                 continue;
             }
-            let key = source.issue.to_string();
-            if let Some(d) = deadline
-                && clock() >= d
-            {
-                report.deferred.push(key);
-                continue;
-            }
-            // The transport serves exactly one host instance: a
-            // declared source on any other host can never be read
-            // through it, so it records `unavailable` — the source
-            // gate holds — rather than reading a same-slug issue on
-            // the served host and binding the foreign identity to the
-            // wrong remote's state.
-            let served = canonical_host_instance(source.issue.repository.host.as_str())
-                == canonical_host_instance(config.host.repository.host.as_str());
-            let remote = if !served {
-                None
-            } else {
-                self.client.read_issue(&source.issue).ok()
-            };
-            let (revision, digest, state) = match &remote {
-                Some(remote) => (
-                    remote.source_revision.clone(),
-                    remote.content_digest.clone(),
-                    remote.state.clone(),
-                ),
-                None => (String::new(), String::new(), IssueState::Unavailable),
-            };
-            // Every completed authoritative read is carried out for
-            // retention — even when the recorded observation is
-            // unchanged — so the composition root can (re)retain the
-            // immutable snapshot body a bound request resolves.
-            if let Some(remote) = &remote {
-                report.snapshots.push(crate::api::IssueSnapshotRead {
-                    issue: source.issue.clone(),
-                    source_revision: remote.source_revision.clone(),
-                    content_digest: remote.content_digest.clone(),
-                    title: remote.title.clone(),
-                    body: remote.body.clone(),
-                });
-            }
-            // The consumed slot stamps the source's durable service
-            // cursor — including a deduped or unavailable read, which
-            // appends no `Issue` fact — so the deferred tail rotates
-            // least-recently-serviced instead of the same leading set
-            // winning every pass (#809). The fact is a service
-            // envelope only: ingest stamps the cursor and appends no
-            // observation row.
-            self.ingest(
-                store,
-                config,
-                Observation {
-                    delivery: None,
-                    subject_work_id: Some(work_id.clone()),
-                    // The service record is a position, not history —
-                    // it carries no execution subject, same as the
-                    // `MergeCheck` envelope.
-                    subject_execution_id: None,
-                    fact: ObservationFact::SourceRefresh {
-                        issue: source.issue.clone(),
-                    },
-                    observed_unix_seconds: now,
+            tasks.push(PollTask {
+                position: (i64::MIN, 0),
+                live: true,
+                kind: 0,
+                body: PollTaskBody::Issue {
+                    work_id,
+                    execution_id,
+                    source,
                 },
-                now,
-            )?;
-            let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
-            if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
-                // The read itself still happened: the recorded gate
-                // re-derives on it after the pass (below). No new fact
-                // is ingested — the reread stays a no-op for the log.
-                deduped.insert(work_id);
-                report.unchanged += 1;
-                continue;
-            }
-            self.ingest(
-                store,
-                config,
-                Observation {
-                    delivery: None,
-                    subject_work_id: Some(work_id),
-                    subject_execution_id: Some(execution_id),
-                    fact: ObservationFact::Issue {
-                        issue: source.issue,
-                        source_revision: revision,
-                        content_digest: digest,
-                        state,
-                    },
-                    observed_unix_seconds: now,
-                },
-                now,
-            )?;
-            report.ingested += 1;
+            });
         }
-        // A deduped read still re-evaluates the recorded gate: a gate
-        // recorded under an older basis re-derives on it rather than
-        // holding a stale classification until the remote moves again
-        // (#703) — one transaction for the whole pass. An ingest error
-        // above aborts the pass before this runs; the stale gate fails
-        // closed (held, never released) and the next pass re-derives it.
-        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         // Liveness is read once per pass: only an active Execution
         // owes its change a poll — the same scope `declared_sources`
         // applies to issue reads — so a finished Work's pair is
@@ -1981,42 +2056,296 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             let Some(execution_id) = live_executions.get(&work_id).cloned() else {
                 continue;
             };
-            let key = format!("{}:{change}", work_id.0);
-            if let Some(d) = deadline
-                && clock() >= d
-            {
-                report.deferred.push(key);
-                continue;
-            }
             if change.repository != config.host.repository
                 || !work_bound_to_config(store, config, self.bound_host.as_ref(), &work_id)?
             {
                 continue;
             }
-            let before = self.poll_records;
-            self.refresh_change_for_work(
-                store,
-                config,
-                &change,
-                &work_id,
-                &Some(execution_id),
-                now,
-            )?;
-            if self.poll_records != before {
-                report.ingested += 1;
-            } else {
-                report.unchanged += 1;
+            tasks.push(PollTask {
+                position: (i64::MIN, 0),
+                live: true,
+                kind: 1,
+                body: PollTaskBody::ChangePair {
+                    work_id,
+                    execution_id,
+                    change,
+                },
+            });
+        }
+        for (live, candidate) in
+            self.recorded_merge_candidates(store, config, scope, &live_executions)?
+        {
+            tasks.push(PollTask {
+                position: (i64::MIN, 0),
+                live,
+                kind: 2,
+                body: PollTaskBody::Merge { candidate },
+            });
+        }
+        // Register never-serviced targets in live-before-dead order so
+        // an equally fresh live target keeps its documented priority
+        // (#794), then use each target's durable position as the
+        // shared least-recently-serviced key (#852).
+        // A pass whose deadline already elapsed consumes no slot, so
+        // it registers no arrival positions and reports the remainder
+        // in the queue's declaration/service order.
+        if !deadline.is_some_and(|d| now >= d) {
+            let mut ranges: Vec<(usize, usize)> = vec![(0, 0); tasks.len()];
+            let mut registration: Vec<(WorkId, PollTarget)> = Vec::new();
+            let order: Vec<usize> = tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| task.live)
+                .chain(tasks.iter().enumerate().filter(|(_, task)| !task.live))
+                .map(|(index, _)| index)
+                .collect();
+            for index in order {
+                let start = registration.len();
+                match &tasks[index].body {
+                    PollTaskBody::Issue {
+                        work_id, source, ..
+                    } => registration
+                        .push((work_id.clone(), PollTarget::Issue(source.issue.clone()))),
+                    PollTaskBody::ChangePair {
+                        work_id, change, ..
+                    } => {
+                        registration.push((work_id.clone(), PollTarget::ChangePoll(change.clone())))
+                    }
+                    PollTaskBody::Merge { candidate } => {
+                        for member in &candidate.members {
+                            registration.push((
+                                member.work_id.clone(),
+                                PollTarget::MergeCheck(candidate.change.clone()),
+                            ));
+                        }
+                    }
+                }
+                ranges[index] = (start, registration.len());
+            }
+            let positions = register_poll_targets(store, now, &registration)?;
+            for (index, (start, end)) in ranges.into_iter().enumerate() {
+                if start == end {
+                    continue;
+                }
+                let position = positions[start..end]
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or((i64::MIN, 0));
+                tasks[index].position = position;
+                if let PollTaskBody::Merge { candidate } = &mut tasks[index].body {
+                    candidate.key = position;
+                }
             }
         }
-        self.recheck_after_recorded_merges(
-            store,
-            config,
-            scope,
-            clock,
-            deadline,
-            now,
-            &mut report,
-        )?;
+        // Within each liveness class, order every polled kind by the
+        // same durable least-recently-serviced key (#852); the live
+        // lane leads and the two lanes interleave so a terminal-Work
+        // backlog can never push a live target past the pass bound,
+        // while dead maintenance still advances instead of starving
+        // (#794).
+        let (mut live_tasks, mut dead_tasks): (Vec<PollTask>, Vec<PollTask>) =
+            tasks.into_iter().partition(|task| task.live);
+        live_tasks.sort_by_key(|task| (task.position, task.kind));
+        dead_tasks.sort_by_key(|task| (task.position, task.kind));
+        let mut live_iter = live_tasks.into_iter();
+        let mut dead_iter = dead_tasks.into_iter();
+        let mut ordered: Vec<PollTask> = Vec::new();
+        loop {
+            match (live_iter.next(), dead_iter.next()) {
+                (Some(live), Some(dead)) => {
+                    ordered.push(live);
+                    ordered.push(dead);
+                }
+                (Some(live), None) => ordered.push(live),
+                (None, Some(dead)) => ordered.push(dead),
+                (None, None) => break,
+            }
+        }
+        let mut merge_state = MergeRecheckState {
+            scanned_targets: HashMap::new(),
+            merge_scans: 0,
+            rechecked: 0,
+            merge_checks: 0,
+            check_epoch: new_id("merge-check"),
+        };
+        for task in ordered {
+            match task.body {
+                PollTaskBody::Issue {
+                    work_id,
+                    execution_id,
+                    source,
+                } => {
+                    let key = source.issue.to_string();
+                    if let Some(d) = deadline
+                        && clock() >= d
+                    {
+                        report.deadline_cut = true;
+                        report.deferred.push(key);
+                        continue;
+                    }
+                    // The transport serves exactly one host instance: a
+                    // declared source on any other host can never be read
+                    // through it, so it records `unavailable` — the source
+                    // gate holds — rather than reading a same-slug issue on
+                    // the served host and binding the foreign identity to the
+                    // wrong remote's state.
+                    let served = canonical_host_instance(source.issue.repository.host.as_str())
+                        == canonical_host_instance(config.host.repository.host.as_str());
+                    let remote = if !served {
+                        None
+                    } else {
+                        self.client.read_issue(&source.issue).ok()
+                    };
+                    let (revision, digest, state) = match &remote {
+                        Some(remote) => (
+                            remote.source_revision.clone(),
+                            remote.content_digest.clone(),
+                            remote.state.clone(),
+                        ),
+                        None => (String::new(), String::new(), IssueState::Unavailable),
+                    };
+                    // Every completed authoritative read is carried out for
+                    // retention — even when the recorded observation is
+                    // unchanged — so the composition root can (re)retain the
+                    // immutable snapshot body a bound request resolves.
+                    // Retention runs here, before the observation is
+                    // ingested: a retention fault or a deadline cut lands
+                    // between complete items instead of leaving an ingested
+                    // observation without its snapshot.
+                    if let Some(remote) = &remote {
+                        retain(
+                            crate::api::IssueSnapshotRead {
+                                issue: source.issue.clone(),
+                                source_revision: remote.source_revision.clone(),
+                                content_digest: remote.content_digest.clone(),
+                                title: remote.title.clone(),
+                                body: remote.body.clone(),
+                            },
+                            now,
+                        )?;
+                    }
+                    // The consumed slot stamps the source's durable service
+                    // cursor — including a deduped or unavailable read, which
+                    // appends no `Issue` fact — so the deferred tail rotates
+                    // least-recently-serviced instead of the same leading set
+                    // winning every pass (#809). The fact is a service
+                    // envelope only: ingest stamps the cursor and appends no
+                    // observation row.
+                    self.ingest(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id.clone()),
+                            // The service record is a position, not history —
+                            // it carries no execution subject, same as the
+                            // `MergeCheck` envelope.
+                            subject_execution_id: None,
+                            fact: ObservationFact::SourceRefresh {
+                                issue: source.issue.clone(),
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    let latest = latest_recorded_issue(store, &work_id, &source.issue)?;
+                    if latest.as_ref() == Some(&(revision.clone(), digest.clone(), state.clone())) {
+                        // The read itself still happened: the recorded gate
+                        // re-derives on it after the pass (below). No new fact
+                        // is ingested — the reread stays a no-op for the log.
+                        deduped.insert(work_id);
+                        report.unchanged += 1;
+                        continue;
+                    }
+                    self.ingest(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id),
+                            subject_execution_id: Some(execution_id),
+                            fact: ObservationFact::Issue {
+                                issue: source.issue,
+                                source_revision: revision,
+                                content_digest: digest,
+                                state,
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    report.ingested += 1;
+                }
+                PollTaskBody::ChangePair {
+                    work_id,
+                    execution_id,
+                    change,
+                } => {
+                    let key = format!("{}:{change}", work_id.0);
+                    if let Some(d) = deadline
+                        && clock() >= d
+                    {
+                        report.deadline_cut = true;
+                        report.deferred.push(key);
+                        continue;
+                    }
+                    // The consumed poll slot stamps the pair's durable
+                    // service cursor even when the poll lands unchanged
+                    // or unavailable and appends no observation row —
+                    // so a stable or failing pair cannot pin the head
+                    // of the queue and starve the deferred tail (#852).
+                    self.ingest(
+                        store,
+                        config,
+                        Observation {
+                            delivery: None,
+                            subject_work_id: Some(work_id.clone()),
+                            subject_execution_id: None,
+                            fact: ObservationFact::ChangePoll {
+                                change: change.clone(),
+                            },
+                            observed_unix_seconds: now,
+                        },
+                        now,
+                    )?;
+                    let before = self.poll_records;
+                    self.refresh_change_for_work(
+                        store,
+                        config,
+                        &change,
+                        &work_id,
+                        &Some(execution_id),
+                        now,
+                    )?;
+                    if self.poll_records != before {
+                        report.ingested += 1;
+                    } else {
+                        report.unchanged += 1;
+                    }
+                }
+                PollTaskBody::Merge { candidate } => {
+                    self.service_merge_candidate(
+                        store,
+                        config,
+                        scope,
+                        deadline,
+                        clock,
+                        now,
+                        &mut report,
+                        &mut merge_state,
+                        candidate,
+                    )?;
+                }
+            }
+        }
+        // A deduped read still re-evaluates the recorded gate: a gate
+        // recorded under an older basis re-derives on it rather than
+        // holding a stale classification until the remote moves again
+        // (#703) — one transaction for the whole pass. An ingest error
+        // above aborts the pass before this runs; the stale gate fails
+        // closed (held, never released) and the next pass re-derives it.
+        workloop_core::work::reassess_source_gates(store, &deduped, now)?;
         Ok(report)
     }
 
@@ -2073,95 +2402,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         )
     }
 
-    /// A recorded managed merge triggers bounded mergeability re-checks
-    /// for the remaining open managed changes on the same target. Every
-    /// historical merge on one branch re-reads the same fresh base and
-    /// the same open siblings, so the scan is collapsed to one per
-    /// target per pass; it is bounded by the pass deadline, by
-    /// [`MAX_MERGE_RECHECKS_PER_PASS`] over the whole pass, and by
-    /// [`MAX_CONFLICT_RECHECKS_PER_PASS`] shared across every merge.
-    /// Detecting the merge itself is bounded the same way: a recorded
-    /// change with no recorded merge pays at most
-    /// [`MAX_MERGE_CHECKS_PER_PASS`] pull reads per pass. The worklist
-    /// is keyed per change (#744): several Works bound to the same pull
-    /// share one candidate — one read stamps every bound Work's
-    /// service cursor and records each lane's merge evidence, so
-    /// fan-out can neither duplicate a `merge-check:` deferred key nor
-    /// multiply the reads a pass issues. Detection reads and merge
-    /// scans share one least-recently-serviced ordering — a consumed
-    /// detection read and a consumed scan slot both stamp the same
-    /// durable service cursor — so a deferred change is reached on a
-    /// later pass and a terminal Work's change cannot re-read
-    /// unboundedly or starve behind a constant leading set.
-    /// The bound orders the candidates, not just their count: siblings
-    /// with no recorded verdict for the current `(head, base)` pair and
-    /// siblings whose recorded verdict is still provisional are checked
-    /// first, so the remainder waits for — and is reached by — the next
-    /// pass. Every observation carries the exact `(head, new base)`
-    /// pair, and its stable delivery identity makes a steady conflicted
-    /// pair one trigger.
-    #[allow(clippy::too_many_arguments)]
-    fn recheck_after_recorded_merges(
-        &mut self,
+    /// Every merge-check/merge-scan candidate for the pass, derived per
+    /// change (#744), paired with whether any bound Work is live so the
+    /// shared fair scheduler can interleave the live and dead lanes
+    /// (#794, #852).
+    fn recorded_merge_candidates(
+        &self,
         store: &impl Store,
         config: &WorkloopConfig,
         scope: Option<&WorkId>,
-        clock: &mut dyn FnMut() -> i64,
-        deadline: Option<i64>,
-        now: i64,
-        report: &mut SourceRefreshReport,
-    ) -> Result<(), StoreError> {
-        let mut scanned_targets: HashMap<String, CommitRevision> = HashMap::new();
-        let mut merge_scans = 0usize;
-        // The sibling budget is pass-wide, not per merge: accumulated
-        // merge history cannot multiply the remote verdict reads.
-        let mut rechecked = 0usize;
-        // The merge-detection reads are bounded on their own pass-wide
-        // budget: sustained merge activity cannot starve detection and
-        // a backlog of recorded changes that never merged — terminal
-        // Works included, whose change can still merge — cannot make
-        // remote reads unbounded.
-        let mut merge_checks = 0usize;
-        /// One Work bound to a change: its own service cursor and its
-        /// own merge evidence slot — a shared change still records
-        /// per-work state, it just costs the pass one remote read.
-        struct MergeMember {
-            work_id: WorkId,
-            /// The member's recorded merge evidence `(head, base,
-            /// target)` — durable proof that needs no pull re-read.
-            recorded: Option<(CommitRevision, CommitRevision, String)>,
-        }
-        /// #744: the worklist is derived per change, not per
-        /// (Work, change) pair — several Works bound to the same pull
-        /// produce one candidate, so the deferred remainder names each
-        /// change once and one remote read services every bound Work.
-        struct MergeCandidate {
-            /// Sort key: the least-recently-serviced member's record
-            /// position, shared across recorded merges and unmerged
-            /// pairs — a consumed detection read and a consumed merge
-            /// scan both stamp the same durable service record, so
-            /// a deferred change is reached on a later pass (`i64::MIN`
-            /// when never serviced). The service sequence breaks the
-            /// same-second tie, so once every change is serviced the
-            /// rotation keeps moving instead of freezing on a constant
-            /// leading set.
-            key: (i64, i64),
-            change: ChangeRequestRef,
-            members: Vec<MergeMember>,
-        }
-        // Liveness is read once per pass: a candidate whose every
-        // bound Work is terminal is dead-Work maintenance — kept in
-        // the worklist (its change can still merge, and the recorded
-        // merge feeds live sibling rechecks) but sharing the per-pass
-        // bound with live-bound candidates only through the interleave
-        // below, where the live lane leads (#794).
-        let live: HashSet<WorkId> = store.transact(|tx| {
-            Ok(tx
-                .nonterminal_executions()?
-                .into_iter()
-                .map(|execution| execution.work_id)
-                .collect())
-        })?;
+        live_executions: &HashMap<WorkId, ExecutionId>,
+    ) -> Result<Vec<(bool, MergeCandidate)>, StoreError> {
         let mut candidates: Vec<MergeCandidate> = Vec::new();
         let mut positions: HashMap<ChangeRequestRef, usize> = HashMap::new();
         for (work_id, change) in recorded_change_pairs(store, scope)? {
@@ -2175,9 +2426,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // one, so the deferred tail is reached within ceil(N/bound)
             // passes; a recorded merge's scan stamps the same ordering
             // record a detection read does, so no constant leading set
-            // can consume the scan bound on every pass. The key's
-            // second element is the observation's durable append order,
-            // so pairs serviced within the same second still rotate.
+            // can consume the scan bound on every pass.
             let key =
                 latest_recorded_merge_check(store, &work_id, &change)?.unwrap_or((i64::MIN, 0));
             let member = MergeMember { work_id, recorded };
@@ -2185,7 +2434,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 Entry::Occupied(slot) => {
                     // One stale bound Work keeps the whole change at
                     // the head of the queue; equal keys keep
-                    // first-seen order so the sort below is fully
+                    // first-seen order so the sort is fully
                     // deterministic.
                     let candidate = &mut candidates[*slot.get()];
                     candidate.key = candidate.key.min(key);
@@ -2201,37 +2450,47 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 }
             }
         }
-        // Neither liveness class may starve (#794): each class is
-        // ordered least-recently-serviced and the two queues are
-        // interleaved, live leading, so terminal works accumulating
-        // as never-serviced `i64::MIN` keys can never push a live
-        // merge check past the per-pass bound, and a live flood can
-        // never starve the dead-Work detections that feed sibling
-        // rechecks. Both classes advance every pass; once a class
-        // drains the other takes the whole bound.
-        candidates.sort_by_key(|c| c.key);
-        let (live_candidates, dead_candidates): (Vec<MergeCandidate>, Vec<MergeCandidate>) =
-            candidates
-                .into_iter()
-                .partition(|c| c.members.iter().any(|m| live.contains(&m.work_id)));
-        let mut live_iter = live_candidates.into_iter();
-        let mut dead_iter = dead_candidates.into_iter();
-        let mut candidates: Vec<MergeCandidate> = Vec::new();
-        loop {
-            match (live_iter.next(), dead_iter.next()) {
-                (Some(live), Some(dead)) => {
-                    candidates.push(live);
-                    candidates.push(dead);
-                }
-                (Some(live), None) => candidates.push(live),
-                (None, Some(dead)) => candidates.push(dead),
-                (None, None) => break,
-            }
-        }
-        let check_epoch = new_id("merge-check");
+        Ok(candidates
+            .into_iter()
+            .map(|candidate| {
+                let live = candidate
+                    .members
+                    .iter()
+                    .any(|member| live_executions.contains_key(&member.work_id));
+                (live, candidate)
+            })
+            .collect())
+    }
+
+    /// Service one merge candidate: detection read for an unobserved
+    /// merge, or a bounded base/sibling scan for a recorded merge. The
+    /// pass-wide budgets and scanned-target set ride `state`, so the
+    /// fair scheduler can interleave this candidate with other polled
+    /// kinds (#852).
+    #[allow(clippy::too_many_arguments)]
+    fn service_merge_candidate(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        scope: Option<&WorkId>,
+        deadline: Option<i64>,
+        clock: &mut dyn FnMut() -> i64,
+        now: i64,
+        report: &mut SourceRefreshReport,
+        state: &mut MergeRecheckState,
+        candidate: MergeCandidate,
+    ) -> Result<(), StoreError> {
+        let MergeRecheckState {
+            scanned_targets,
+            merge_scans,
+            rechecked,
+            merge_checks,
+            check_epoch,
+        } = state;
+        let check_epoch = check_epoch.as_str();
         for MergeCandidate {
             change, members, ..
-        } in candidates
+        } in std::iter::once(candidate)
         {
             // A merge already recorded on any bound Work needs no pull
             // re-read: its head, base and target branch are durable
@@ -2242,17 +2501,23 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             let (head, target_branch, base_hint, newly_detected) = match recorded {
                 Some((head, base, target_branch)) => (head, target_branch, Some(base), false),
                 None => {
-                    if deadline.is_some_and(|d| clock() >= d) {
+                    // The item bound takes attribution precedence:
+                    // once it has bound the pass, the remaining
+                    // candidates count as a bound remainder — a clock
+                    // crossing while deferring them is never a window
+                    // cut (#329 review).
+                    if *merge_checks >= MAX_MERGE_CHECKS_PER_PASS {
                         report.deferred.push(format!("merge-check:{change}"));
                         continue;
                     }
-                    if merge_checks >= MAX_MERGE_CHECKS_PER_PASS {
+                    if deadline.is_some_and(|d| clock() >= d) {
+                        report.deadline_cut = true;
                         report.deferred.push(format!("merge-check:{change}"));
                         continue;
                     }
                     // Every issued detection read consumes the bound —
                     // a refused or failed call was still a remote read.
-                    merge_checks += 1;
+                    *merge_checks += 1;
                     report.merge_detections += 1;
                     let pull = match self
                         .client
@@ -2272,7 +2537,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                     &member.work_id,
                                     &change,
                                     None,
-                                    &check_epoch,
+                                    check_epoch,
                                     now,
                                 )?;
                             }
@@ -2322,7 +2587,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 &member.work_id,
                                 &change,
                                 Some(&pull.head_sha),
-                                &check_epoch,
+                                check_epoch,
                                 now,
                             )?;
                         }
@@ -2341,7 +2606,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 &member.work_id,
                                 &change,
                                 Some(&pull.head_sha),
-                                &check_epoch,
+                                check_epoch,
                                 now,
                             )?;
                         }
@@ -2408,17 +2673,53 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         &member.work_id,
                         &change,
                         Some(&head.object),
-                        &check_epoch,
+                        check_epoch,
                         now,
                     )?;
                 }
                 continue;
             }
-            if deadline.is_some_and(|d| clock() >= d) {
+            // The item bound takes attribution precedence: once it
+            // has bound the pass, the remaining candidates count as a
+            // bound remainder — a clock crossing while deferring them
+            // is never a window cut (#329 review).
+            if *merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
+                if newly_detected {
+                    // A detection read consumed this pass and discovered
+                    // the merge, but the scan window closed before the
+                    // scan started: stamp the service cursor so the
+                    // candidate rotates behind the unserviced tail
+                    // instead of leading the queue again forever (#852).
+                    for member in &members {
+                        self.record_merge_check(
+                            store,
+                            config,
+                            &member.work_id,
+                            &change,
+                            Some(&head.object),
+                            check_epoch,
+                            now,
+                        )?;
+                    }
+                }
                 report.deferred.push(format!("merge:{change}"));
                 continue;
             }
-            if merge_scans >= MAX_MERGE_RECHECKS_PER_PASS {
+            if deadline.is_some_and(|d| clock() >= d) {
+                report.deadline_cut = true;
+                if newly_detected {
+                    for member in &members {
+                        self.record_merge_check(
+                            store,
+                            config,
+                            &member.work_id,
+                            &change,
+                            Some(&head.object),
+                            check_epoch,
+                            now,
+                        )?;
+                    }
+                }
                 report.deferred.push(format!("merge:{change}"));
                 continue;
             }
@@ -2446,7 +2747,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             &member.work_id,
                             &change,
                             Some(&head.object),
-                            &check_epoch,
+                            check_epoch,
                             now,
                         )?;
                     }
@@ -2462,7 +2763,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             &member.work_id,
                             &change,
                             Some(&head.object),
-                            &check_epoch,
+                            check_epoch,
                             now,
                         )?;
                     }
@@ -2514,7 +2815,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 )?;
             }
             report.merge_rechecks += 1;
-            merge_scans += 1;
+            *merge_scans += 1;
             scanned_targets.insert(target_branch.clone(), base.clone());
             // A consumed scan slot stamps the same durable service
             // cursor a detection read does — on every bound Work: the
@@ -2528,7 +2829,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     &member.work_id,
                     &change,
                     Some(&head.object),
-                    &check_epoch,
+                    check_epoch,
                     now,
                 )?;
             }
@@ -2600,11 +2901,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             }
             candidates.sort_by_key(|candidate| candidate.0);
             for (_, sibling, sibling_work, sibling_change) in candidates {
-                if rechecked >= MAX_CONFLICT_RECHECKS_PER_PASS {
+                if *rechecked >= MAX_CONFLICT_RECHECKS_PER_PASS {
                     report.deferred.push(format!("merge-siblings:{change}"));
                     break;
                 }
                 if deadline.is_some_and(|d| clock() >= d) {
+                    report.deadline_cut = true;
                     report.deferred.push(format!("merge-siblings:{change}"));
                     break;
                 }
@@ -2626,7 +2928,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 // Every remote verdict read consumes the pass-wide
                 // sibling bound — re-reading a provisional `Unknown`
                 // pair is still a re-check.
-                rechecked += 1;
+                *rechecked += 1;
                 let head_object = if verdict.head_sha.is_empty() {
                     sibling.head_sha.clone()
                 } else {
@@ -6314,7 +6616,7 @@ fn same_capability_set(a: &[CapabilityEntry], b: &[CapabilityEntry]) -> bool {
         })
 }
 
-fn work_bound_to_config(
+pub(crate) fn work_bound_to_config(
     store: &impl Store,
     config: &WorkloopConfig,
     bound_host: Option<&HostInstanceId>,

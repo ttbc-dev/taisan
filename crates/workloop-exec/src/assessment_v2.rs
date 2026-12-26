@@ -47,6 +47,7 @@ use workloop_core::worker_v2::{
 };
 
 use crate::bodies::{BodyError, BodyStore, CAS_CATEGORY};
+use crate::invariant_evidence::{InvariantEvidenceResolver, RefsStanding, adjudicated_verdict};
 use crate::supervisor::ExecError;
 
 /// Everything the binding decision reads, gathered once per
@@ -407,7 +408,18 @@ fn bind_invariant_check(
             verification_evidence,
         )
     })?;
-    let (covered, items) = assess_items(&gathered.report.invariant_items, set.as_ref(), &proven);
+    let mut resolver =
+        InvariantEvidenceResolver::new(store, bodies, &gathered.wire).ok_or_else(|| {
+            ExecError::Store(StoreError::Internal {
+                detail: "invariant_check context carries a different task".into(),
+            })
+        })?;
+    let (covered, items) = assess_items(
+        &gathered.report.invariant_items,
+        set.as_ref(),
+        &proven,
+        &mut |refs| resolver.standing(refs),
+    );
     // A Negative report is the check's own failure claim — never a
     // completed assessment, whatever its member coverage says. An
     // Unproven report whose members contradict the status — a
@@ -600,6 +612,106 @@ pub(crate) fn classify_collected_report(
     }
 }
 
+/// Validate the retained `invariant_items[].refs` of one classified
+/// InvariantCheck report and derive the durable violated/inconclusive
+/// id sets (#871). Every reference must resolve to its typed evidence
+/// record, recompute the declared digest, and bind to the exact
+/// reviewed revision; any invalid/missing/stale reference makes the
+/// member inconclusive/unsubstantiated. A `conforms` member whose
+/// refs do not resolve can never certify success nor count as honest
+/// unproven evidence: on every judgment class (including `Negative`)
+/// the report is downgraded to `report.unverifiable` so the lane
+/// takes the bounded recheck instead of publishing, pausing
+/// `invariant_violation`, or settling `invariant_unproven`.
+pub(crate) fn adjudicate_collected_report(
+    store: &impl Store,
+    bodies: &BodyStore,
+    wire: &WorkerRequestV2,
+    classified: &mut ClassifiedReport,
+) -> Result<(Vec<String>, Vec<String>), ExecError> {
+    if wire.role != InvocationRole::InvariantCheck {
+        return Ok((vec![], vec![]));
+    }
+    if !matches!(
+        classified.classification,
+        ReportClassification::Negative
+            | ReportClassification::Unproven
+            | ReportClassification::Success
+    ) {
+        return Ok((vec![], vec![]));
+    }
+    let Some(report) = classified.report.clone() else {
+        return Ok((vec![], vec![]));
+    };
+    let Some(mut resolver) = InvariantEvidenceResolver::new(store, bodies, wire) else {
+        return Ok((vec![], vec![]));
+    };
+    let Some(items) = workloop_core::worker_v2::parse_invariant_members(&report.invariant_items)
+    else {
+        return Ok((vec![], vec![]));
+    };
+    let claims = adjudicate_members(&items, &mut resolver);
+    if claims.unverifiable {
+        classified.classification = ReportClassification::Invalid {
+            reasons: vec![
+                "report.unverifiable: invariant item evidence refs do not resolve".into(),
+            ],
+        };
+        classified.report = None;
+        return Ok((vec![], vec![]));
+    }
+    Ok((claims.violated_ids, claims.inconclusive_ids))
+}
+
+/// The re-adjudicated claim sets one parsed invariant-member list yields
+/// against durable evidence — the single rule both collection-time
+/// report classification and the pre-publication gate share (#871).
+struct AdjudicatedClaims {
+    unverifiable: bool,
+    violated_ids: Vec<String>,
+    inconclusive_ids: Vec<String>,
+}
+
+impl AdjudicatedClaims {
+    fn unverifiable() -> Self {
+        Self {
+            unverifiable: true,
+            violated_ids: vec![],
+            inconclusive_ids: vec![],
+        }
+    }
+}
+
+fn adjudicate_members<S: Store + ?Sized>(
+    items: &[ReportInvariantItem],
+    resolver: &mut InvariantEvidenceResolver<'_, S>,
+) -> AdjudicatedClaims {
+    let mut violated_ids = Vec::new();
+    let mut inconclusive_ids = Vec::new();
+    let mut invalid_conforms = false;
+    for item in items {
+        let standing = resolver.standing(&item.refs);
+        let verdict = adjudicated_verdict(item.verdict, standing);
+        if item.verdict == ReportItemVerdict::Violates {
+            violated_ids.push(item.id.clone());
+        }
+        if verdict == AssessmentVerdict::Inconclusive {
+            inconclusive_ids.push(item.id.clone());
+        }
+        if item.verdict == ReportItemVerdict::Conforms && standing == RefsStanding::Invalid {
+            invalid_conforms = true;
+        }
+    }
+    if invalid_conforms {
+        return AdjudicatedClaims::unverifiable();
+    }
+    AdjudicatedClaims {
+        unverifiable: false,
+        violated_ids,
+        inconclusive_ids,
+    }
+}
+
 /// The invariant set the approved spec authorizes a bound check to
 /// judge (#602 Stage C, M03): a stamped spec admits only its stamp —
 /// a request ref naming any other set resolves nothing. An unstamped
@@ -734,12 +846,15 @@ fn coverage_exact(
 /// for a bound item: a model verdict on a proof-declared item has no
 /// authority whether or not the machine evidence landed — the claim
 /// is rejected coverage, never a second verdict on it. Anything less
-/// records `complete: false` with whatever valid claims parsed; the
-/// gate can never read it as a pass.
+/// records `complete: false` with whatever valid claims parsed, except
+/// an invalid `conforms` reference which makes the whole report
+/// unverifiable and records `complete: false` with no items at all;
+/// the gate can never read it as a pass.
 fn assess_items(
     members: &[serde_json::Value],
     set: Option<&InvariantSetBody>,
     proven: &BTreeMap<String, Vec<EvidenceRef>>,
+    standing: &mut dyn FnMut(&[EvidenceRef]) -> RefsStanding,
 ) -> (bool, Vec<AssessmentItem>) {
     let mut malformed = members.len() > MAX_REPORT_MEMBERS;
     let mut parsed: Vec<ReportInvariantItem> = Vec::new();
@@ -757,18 +872,20 @@ fn assess_items(
     // bind (#660/#602 unified contract).
     let coverage_exact = !malformed && set.is_some_and(|set| coverage_exact(&parsed, set, proven));
     let complete = !malformed && coverage_exact;
-    let assessment_item = |item: &ReportInvariantItem| AssessmentItem {
-        id: item.id.clone(),
-        verdict: match item.verdict {
-            ReportItemVerdict::Conforms => AssessmentVerdict::Positive,
-            // A `violates` claim citing no `refs` is unfalsifiable —
-            // the lane adjudicates it inconclusive (re-drivable),
-            // never a violation an operator must discharge (#793).
-            ReportItemVerdict::Violates if item.refs.is_empty() => AssessmentVerdict::Inconclusive,
-            ReportItemVerdict::Violates => AssessmentVerdict::Negative,
-            ReportItemVerdict::Inconclusive => AssessmentVerdict::Inconclusive,
-        },
-        refs: item.refs.clone(),
+    let mut invalid_conforms = false;
+    let mut assessment_item = |item: &ReportInvariantItem| {
+        let refs_standing = standing(&item.refs);
+        if item.verdict == ReportItemVerdict::Conforms && refs_standing == RefsStanding::Invalid {
+            invalid_conforms = true;
+        }
+        AssessmentItem {
+            id: item.id.clone(),
+            // Missing, fabricated, or wrong-revision evidence never
+            // conforms and never substantiates a violation (#871); it
+            // adjudicates inconclusive like a refs-empty claim (#793).
+            verdict: adjudicated_verdict(item.verdict, refs_standing),
+            refs: item.refs.clone(),
+        }
     };
     // Emitted items follow the approved set's declared order: a
     // proven item records the machine verdict and the bound evidence
@@ -805,6 +922,15 @@ fn assess_items(
             continue;
         }
         items.push(assessment_item(claim));
+    }
+    if invalid_conforms {
+        // An invalid `conforms` claim makes the judgment report
+        // unverifiable as a whole, mirroring collection-time
+        // `adjudicate_collected_report` (#871): bind the incomplete
+        // empty shape so no id leaks as honest unproven evidence and
+        // no verdict from the unverifiable report can pause a
+        // violation.
+        return (false, Vec::new());
     }
     (complete, items)
 }

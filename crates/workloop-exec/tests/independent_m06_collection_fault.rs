@@ -227,6 +227,7 @@ fn admit_ex_cfg(
 
 fn dispatch_profile(state_root: &Path, src: &Path) -> V2Dispatch {
     V2Dispatch {
+        workspace_root: None,
         bodies: BodyStore::new(state_root.to_path_buf()),
         sources: vec![RepositorySource {
             repository: repo(),

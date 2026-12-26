@@ -1144,6 +1144,19 @@ pub trait ReadView {
     }
 
     fn works(&self) -> Result<Vec<Work>, StoreError>;
+    /// Works whose own adoption record (`works.change_binding`) names
+    /// the change — the `change_binding`-JSON direction of the
+    /// arm↔Work linkage the execution-less wait re-checks on every arm
+    /// open/death transition (#831). A `works()` scan would deserialize
+    /// every Work row on that hot path; the predicate runs store-side
+    /// on the host-insensitive repository id (a stored record may
+    /// carry a pre-unification host spelling), so callers needing exact
+    /// linkage confirm the deserialized change equality themselves.
+    fn works_bound_to_change(
+        &self,
+        repository: &crate::identity::RepositoryRef,
+        change_request: &str,
+    ) -> Result<Vec<Work>, StoreError>;
     fn nonterminal_executions(&self) -> Result<Vec<Execution>, StoreError>;
 
     fn stop_intent(&self, invocation_id: &InvocationId) -> Result<Option<StopIntent>, StoreError>;
@@ -1364,6 +1377,36 @@ pub trait ReadView {
     /// intent was not attempted in the pass that last recorded it.
     fn outbox_holds(&self) -> Result<Vec<OutboxHold>, StoreError>;
 
+    /// The `limit` newest audit-log payloads for one kind, newest
+    /// first — the bounded tail a derivation reads to re-derive
+    /// per-pass state (e.g. `tick_report` stall markers, #329)
+    /// without scanning the whole log. Stores with no event log
+    /// return none.
+    fn recent_events(&self, _kind: &str, _limit: usize) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The `limit` newest audit-log payloads for one kind whose
+    /// payload carries no `scope`, newest first. Scoped diagnostic
+    /// passes interleave with the driver's passes in the same log, so
+    /// a derivation that must read the newest *unscoped* record (the
+    /// `tick_report` stall marker, #329) cannot let those records
+    /// consume the bound — however many sit between two unscoped
+    /// reports, the newest unscoped one is always in view.
+    /// `evaluated_phase`, when given, narrows further to reports whose
+    /// `phases` carry that phase evaluated (any status but `skipped`):
+    /// a pass that never reached the phase's gate writes a `skipped`
+    /// entry and is not evidence, so those reports cannot consume the
+    /// bound either. Stores with no event log return none.
+    fn recent_unscoped_events(
+        &self,
+        _kind: &str,
+        _evaluated_phase: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Attention IDs already acknowledged for a Work.
     fn attention_acks(&self, work_id: &WorkId) -> Result<Vec<String>, StoreError>;
 
@@ -1427,7 +1470,10 @@ pub trait ReadView {
     fn action_intents(&self) -> Result<Vec<HostActionIntent>, StoreError>;
 
     /// The durable change→Work binding for `(repository, change_request)`,
-    /// if one is recorded (review-arming.md §4).
+    /// if one is recorded (review-arming.md §4). A stored row whose
+    /// repository JSON carries a pre-unification raw host spelling still
+    /// matches on the host-insensitive repository id and canonicalized
+    /// ref.
     fn change_binding(
         &self,
         repository: &crate::identity::RepositoryRef,
@@ -1438,16 +1484,28 @@ pub trait ReadView {
         &self,
         work_id: &WorkId,
     ) -> Result<Option<crate::arm::ChangeBinding>, StoreError>;
+    /// Every change binding recorded against this Work, oldest first —
+    /// a Work may be bound to more than one change over its life, and
+    /// the execution-less wait predicate consults every one (#831).
+    fn change_bindings_for_work(
+        &self,
+        work_id: &WorkId,
+    ) -> Result<Vec<crate::arm::ChangeBinding>, StoreError>;
 
     /// The single open (`pending`/`deferred`) arm for the pair, if any —
-    /// enforced by the `one_open_arm_per_change` index.
+    /// enforced by the `one_open_arm_per_change` index. A stored row
+    /// whose repository JSON carries a pre-unification raw host spelling
+    /// still matches on the host-insensitive repository id and
+    /// canonicalized ref.
     fn open_arm(
         &self,
         repository: &crate::identity::RepositoryRef,
         change_request: &str,
     ) -> Result<Option<crate::arm::ReviewArm>, StoreError>;
     /// Every arm row for the pair, oldest first — bound-hit counting and
-    /// supersede history.
+    /// supersede history. A stored row whose repository JSON carries a
+    /// pre-unification raw host spelling still matches on the
+    /// host-insensitive repository id and canonicalized ref.
     fn arms_for_change(
         &self,
         repository: &crate::identity::RepositoryRef,
@@ -1655,6 +1713,44 @@ pub trait ReadView {
     fn commands(&self) -> Result<Vec<CommandRecord>, StoreError>;
 
     fn last_seq(&self) -> Result<EventSequence, StoreError>;
+
+    /// The retained-body catalogue row for `body_id`, when the store
+    /// exposes the catalogue through this view. The default resolves
+    /// nothing — a store without retained-body support fails closed.
+    fn retained_body_entry(&self, _body_id: &str) -> Result<Option<BodyCatalogEntry>, StoreError> {
+        Ok(None)
+    }
+
+    /// The retained-body catalogue row for one `(category, path)` pair.
+    fn retained_body_entry_at(
+        &self,
+        _category: &str,
+        _path: &str,
+    ) -> Result<Option<BodyCatalogEntry>, StoreError> {
+        Ok(None)
+    }
+
+    /// Resolve one retained body's verified bytes from the managed CAS
+    /// root. Absent, non-`present`, unsafe, size-mismatched, or
+    /// identity-mismatched bodies resolve as `None` (fail-closed).
+    fn read_retained_body(
+        &self,
+        _category: &str,
+        _path: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+
+    /// Resolve one retained body by its content-addressed `body_id`.
+    fn read_retained_body_by_id(&self, body_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let Some(entry) = self.retained_body_entry(body_id)? else {
+            return Ok(None);
+        };
+        if entry.state != "present" {
+            return Ok(None);
+        }
+        self.read_retained_body(&entry.category, &entry.path)
+    }
 }
 
 /// Write side of a transaction.
@@ -1683,6 +1779,25 @@ pub trait TxView: ReadView {
         &mut self,
         work_id: &WorkId,
         services: &[SourceRefreshService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the change-poll service cursors on the Work's
+    /// usage row — an in-place position update, deliberately not an
+    /// audited [`Effect`], for the same reason as
+    /// [`Self::write_merge_check_services`]: one bounded cell per
+    /// Work instead of one event row per change per pass (#852).
+    fn write_change_poll_services(
+        &mut self,
+        work_id: &WorkId,
+        services: &[ChangePollService],
+    ) -> Result<(), StoreError>;
+    /// Overwrites only the poll-enqueue arrival positions on the Work's
+    /// usage row — the same in-place position update as the service
+    /// cursors, kept separate so a deferred target never fabricates a
+    /// consumed service slot (#852).
+    fn write_poll_enqueues(
+        &mut self,
+        work_id: &WorkId,
+        enqueues: &[PollEnqueue],
     ) -> Result<(), StoreError>;
     /// Overwrites one per-head coverage-evidence row in place — the
     /// same deliberately-not-an-audited-[`Effect`] choice as
@@ -1867,4 +1982,17 @@ pub trait BodyCatalog {
     /// creation on a body that already left `present` is refused.
     fn set_body_pin(&self, body_id: &str, dependency: &str, pinned: bool)
     -> Result<(), StoreError>;
+    /// Record the managed bodies root that catalogue paths resolve
+    /// under so transaction-level readers (`ReadView`) can resolve the
+    /// same retained bytes the dispatch path resolves. Default no-op
+    /// for stores without a retained bodies root.
+    fn record_body_root(&self, _root: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// The CAS content identity of one retained body: `content_id` is
+/// `sha256_hex("retained-body-cas-v1", bytes)`.
+pub fn retained_body_content_id(bytes: &[u8]) -> String {
+    crate::domain::sha256_hex("retained-body-cas-v1", bytes)
 }

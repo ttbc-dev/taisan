@@ -204,7 +204,7 @@ detail; the contract is the record's semantics:
 | Field | Rule |
 | --- | --- |
 | `arm_id` | install-scoped opaque id |
-| `(repository, change_request)` | the arm's identity; at most one **open** row per pair |
+| `(repository, change_request)` | the arm's identity, compared under the canonical `RepositoryRef` identity; at most one **open** row per pair — an open write supersedes any canonically-equal open row stored under a pre-unification raw-host spelling before converging its own row to canonical text |
 | `event_head` | the head the producer's observation asserted — recorded as claim-stamped `ChangeHead` evidence (§4); never itself the dispatch target |
 | `resolved_head` | the verified live head at arm time (`None` until arming resolves it) |
 | `source` | `webhook` \| `lane_emit` \| `reconciler` — the producer identity, never rewritten by later transitions; propagated to the minted request so per-source latency is measurable (event `emitted_at` vs request `created_seq`) |
@@ -218,6 +218,19 @@ detail; the contract is the record's semantics:
 Coverage evidence the reconciler needs beyond this ledger already
 exists: sealed rounds per target (`rounds_for_work`), the minted
 request's arm provenance, and the `change_binding` mapping (§4).
+
+The ledger also feeds the execution-less wait accounting (#831): an
+open (`pending`/`deferred`) arm is a durable machinery continuation,
+so it keeps a linked Work's human-wait marker closed — the Work is
+waiting on the machinery, not the operator. The linkage runs three
+ways: `bound_work_id`, the `change_bindings` row for the pair, and the
+Work's own `works.change_binding` adoption record. Every arm open or
+death transition re-evaluates the wait across all three directions —
+a recorded `pending` arm closes the marker on linked dead Works, and
+`skipped`/`dropped` (or a skipped-before-binding arm, whose
+`bound_work_id` never resolved) re-checks and re-opens it. An `armed`
+arm stays machinery-owned until its mint lands, where the mint seam
+itself folds and closes the span.
 
 ## 4. Arming authority and composition
 
@@ -367,11 +380,16 @@ retry/defer policy.
   bounded re-arm), `declined` (the newest arm for the head dropped
   `automatic_time_exhausted` and the bound Work's automatic-time
   ceiling is still spent — or dropped `arm_bound` and the change's
-  armed count still meets the D7 bound; the re-arm outcome is already
-  decided, so the scan records the decline instead of emitting — #694,
-  #815). The exhausted condition is re-evaluated each scan, so a
-  raised budget or bound un-declines the head. The class + decision is
-  recorded as per-head coverage evidence each scan.
+  armed count still meets the D7 bound, or dropped
+  `binding_unresolvable` while no binding resolves to a live Work and
+  bound Execution (unresolved binding on a lane-plausible change, a
+  bound Work that no longer exists, or a bound Work with no Execution);
+  the re-arm outcome is already decided, so the scan records the
+  decline instead of emitting — #694, #815, #872). The exhausted
+  condition is re-evaluated each scan, so a raised budget or bound, or
+  a later binding/Work/Execution write, un-declines the head. The
+  class + decision is recorded as per-head coverage evidence each
+  scan.
 - **Dedup across scans**: exactly one arm per uncovered `(change,
   head)` — the ledger's per-head rule makes the second scan a no-op.
 - **Read-only toward the host**: writes nothing to the PR or the
@@ -503,7 +521,13 @@ drop); `producer_live` still unknown past the bound means the
 liveness evidence itself is missing — surfacing it as Attention is
 the honest outcome. Arm-anyway was rejected (violates invariant 1 on
 unknown-but-unproven-dead producers); hold-forever was rejected (the
-observed wedge, #311).
+observed wedge, #311). The drop records are append-only, so the
+Attention surface aggregates them per (bound Execution, drop reason)
+and retires them under the attention lifecycle (#806 —
+docs/lifecycle.md): arm drops recorded before a decided Work's
+terminal transition, a re-armed change, a landed binding, or a dead
+bound subject supersedes the standing record; a fresh drop recorded
+after a terminal outcome surfaces as a new obligation.
 
 **D5 — Reconciler placement and scope → ninth bounded phase
 `review_coverage` of `run_pass` (after `source_refresh`), repository

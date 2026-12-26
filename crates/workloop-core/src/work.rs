@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandId, CommandRequest,
-    FindingChoice, MAX_EXTEND_BUDGET_RATIONALE_BYTES, MAX_RESUME_NOTE_BYTES, RejectionCode,
-    WorkVersion, canonical_payload, payload_digest,
+    FindingChoice, MAX_ACKNOWLEDGE_REASON_BYTES, MAX_EXTEND_BUDGET_RATIONALE_BYTES,
+    MAX_RESUME_NOTE_BYTES, RejectionCode, WorkVersion, canonical_payload, payload_digest,
 };
 use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
@@ -361,7 +361,22 @@ fn decide_attempts(
             },
             Err(e) => {
                 tx.revert_attempt()?;
-                return Err(e);
+                // A conflict raised inside decide (a decide_* helper
+                // applying its own writes, e.g. adopt's binding
+                // re-bind) converges the same way an apply-phase
+                // conflict does — retry, then judge once.
+                match conflict_rejection(tx, req, &e)? {
+                    Some(rejection) => return Ok(rejection),
+                    None if attempts < 3 => continue,
+                    None => {
+                        return Ok(rejected_now(
+                            tx,
+                            RejectionCode::Ineligible,
+                            req.body.work_id().cloned(),
+                            vec![e.to_string()],
+                        ));
+                    }
+                }
             }
         }
     }
@@ -463,6 +478,24 @@ fn emit_resolution_signal(
             "acknowledge",
             "attention acknowledged",
             &format!("attention {attention_id}"),
+        )?,
+        // Work-scoped bulk acknowledgement resolves the same Work
+        // surface as the single-item form and owes the same head-bound
+        // resolution signal; the work-less scope has no Work to bind
+        // an obligation to, matching the single-item path.
+        CommandBody::AcknowledgeMany {
+            work_id: Some(work_id),
+            reason,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "acknowledge_many",
+            "attention acknowledged",
+            &match reason {
+                Some(reason) => format!("attention class {reason} under work {}", work_id.0),
+                None => format!("attention under work {}", work_id.0),
+            },
         )?,
         _ => None,
     };
@@ -1158,6 +1191,25 @@ pub fn latest_round_for_target(
         .rfind(|r| &r.target == target))
 }
 
+/// The latest complete sealed round for the same change and head under a
+/// different target revision — the target-branch-only move case (#860).
+/// A target move invalidates the prior review by design; the stalled
+/// round is still the same-head evidence whose undispositioned findings
+/// must reach the disposition gate and whose clean reseal owes a fresh
+/// review bound to the current target.
+pub(crate) fn latest_complete_round_for_moved_target(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    target: &DiffTarget,
+) -> Result<Option<ReviewRound>, StoreError> {
+    Ok(tx.rounds_for_work(work_id)?.into_iter().rev().find(|r| {
+        r.target.change == target.change
+            && r.target.head == target.head
+            && r.target != *target
+            && r.completeness == "complete"
+    }))
+}
+
 type Verdict = Result<(CommandDecision, Vec<Effect>), StoreError>;
 
 fn decide(
@@ -1202,6 +1254,7 @@ fn decide(
             verification_writable_paths,
             invariant_set.as_deref(),
             binding,
+            now_unix_seconds,
         ),
         CommandBody::ClaimResources {
             resources,
@@ -1269,7 +1322,13 @@ fn decide(
             work_id,
             expected_work_version,
             execution_id,
-        } => decide_cancel(tx, work_id, *expected_work_version, execution_id.as_ref()),
+        } => decide_cancel(
+            tx,
+            work_id,
+            *expected_work_version,
+            execution_id.as_ref(),
+            now_unix_seconds,
+        ),
         CommandBody::Acknowledge {
             work_id,
             expected_work_version,
@@ -1280,6 +1339,18 @@ fn decide(
             work_id.as_ref(),
             *expected_work_version,
             attention_id,
+            now_unix_seconds,
+        ),
+        CommandBody::AcknowledgeMany {
+            work_id,
+            expected_work_version,
+            reason,
+        } => decide_acknowledge_many(
+            tx,
+            req,
+            work_id.as_ref(),
+            *expected_work_version,
+            reason.as_deref(),
             now_unix_seconds,
         ),
         CommandBody::JudgeFindings {
@@ -1511,6 +1582,7 @@ fn decide_adopt(
     verification_writable_paths: &[String],
     invariant_set: Option<&str>,
     adopt: &AdoptBinding,
+    now_unix_seconds: i64,
 ) -> Verdict {
     let AdoptBinding {
         change,
@@ -1934,7 +2006,15 @@ fn decide_adopt(
             .iter()
             .rev()
             .find_map(|arm| arm.target_revision.clone());
-        effects.push(Effect::UpsertChangeBinding {
+        // The binding write and the superseded Work's wait re-check
+        // must observe the admitted Work's row, so they apply inside
+        // the attempt rather than returning with the pending effects —
+        // the row's `work_id` is a foreign key into the `works` row
+        // the admission effects land.
+        apply_all(tx, &effects)?;
+        effects.clear();
+        let superseded = bound_row.as_ref().map(|b| b.work_id.clone());
+        tx.apply(&Effect::UpsertChangeBinding {
             binding: crate::arm::ChangeBinding {
                 repository: change.repository.clone(),
                 change_request: change.change_request.as_str().to_string(),
@@ -1945,8 +2025,16 @@ fn decide_adopt(
                 provenance: crate::arm::BindingProvenance::CliAdopted,
                 recorded_seq: *seq,
             },
-            expected_seq: bound_row.map(|b| b.recorded_seq).unwrap_or(0),
-        });
+            expected_seq: bound_row.as_ref().map(|b| b.recorded_seq).unwrap_or(0),
+        })?;
+        // The re-bound row no longer names the superseded Work, and
+        // every embedded adoption record naming the change but a
+        // different Work is stale linkage from this commit: with no
+        // linkage left their execution-less waits are human-decision
+        // waiting — re-check them now so the markers anchor here
+        // instead of leaking automatic time until an unrelated
+        // transition (#831).
+        settle_stale_change_links(tx, change, work_id, superseded, now_unix_seconds)?;
     }
     Ok((decision, effects))
 }
@@ -2381,9 +2469,10 @@ fn decide_retry(
     // than the dispatch seam's `>`: at `used == limit` zero automatic
     // seconds remain and the successor could never dispatch. The
     // source Execution is terminal, so no open pause needs charging
-    // into human-decision waiting here — the recorded usage row is
-    // exact. The repair is a widened bound (extend-budget) or new
-    // Work; the refusal names both.
+    // into human-decision waiting here; the execution-less wait the
+    // settle opened is already part of the derived figure (#831). The
+    // repair is a widened bound (extend-budget) or new Work; the
+    // refusal names both.
     let usage = tx
         .work_usage(work_id)?
         .unwrap_or_else(|| WorkUsage::new(work_id));
@@ -2490,6 +2579,10 @@ fn decide_retry(
         },
     ];
     effects.extend(retire_pending_intent_effects(tx, work_id)?);
+    // The minted successor closes the execution-less wait the settle
+    // opened — the recorded span joins `human_wait_seconds_total` in
+    // the same commit (#831).
+    effects.extend(close_wait_effects(tx, work_id, None, now_unix_seconds)?);
     Ok((
         CommandDecision::Accepted {
             command_id,
@@ -2946,6 +3039,47 @@ fn check_report_violated_ids(
     Ok(vec![])
 }
 
+/// Re-adjudicate one check Invocation's retained report evidence
+/// references against the current durable store state (#871). `None`
+/// marks a legacy/synthetic report fact with no retained body and no
+/// enumerated claim ids — the stored-classification path those facts
+/// predate the evidence-reference contract with. Every real retained
+/// report revalidates at decision time; an unavailable body or
+/// unparseable report/member set is fail-closed `unverifiable`.
+fn check_report_ref_adjudication(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    check: &Invocation,
+) -> Result<Option<crate::invariant_evidence::ReportRefAdjudication>, StoreError> {
+    for observation in tx.observations_for_execution(execution_id)? {
+        if let ObservationFact::WorkerReport {
+            invocation_id,
+            report,
+            violated_ids,
+            inconclusive_ids,
+            ..
+        } = &observation.fact
+            && invocation_id == &check.id
+        {
+            return match report {
+                Some(evidence) => crate::invariant_evidence::adjudicate_report_body(
+                    tx,
+                    &check.request_id,
+                    evidence,
+                )
+                .map(Some),
+                None if violated_ids.is_empty() && inconclusive_ids.is_empty() => Ok(None),
+                None => Ok(Some(crate::invariant_evidence::ReportRefAdjudication {
+                    unverifiable: true,
+                    violated_ids: Vec::new(),
+                    inconclusive_ids: Vec::new(),
+                })),
+            };
+        }
+    }
+    Ok(None)
+}
+
 /// The `Inconclusive` item ids one check Invocation's judgment still
 /// carries (#772): the accepted report's enumerable
 /// `inconclusive_ids` — which also enumerates refs-empty `violates`
@@ -3039,16 +3173,32 @@ fn standing_violations(
         // no `refs` adjudicates inconclusive (#793) — it enumerates
         // under both id sets on the fact, so the standing set is the
         // claims minus the unproven side, never an overrideable or
-        // fix-binding violation.
-        let inconclusive: BTreeSet<String> =
-            check_inconclusive_ids(tx, &work.id, &execution.id, check)?
-                .into_iter()
-                .collect();
-        standing.entry(produced).or_default().extend(
-            check_report_violated_ids(tx, &execution.id, check)?
-                .into_iter()
-                .filter(|id| !inconclusive.contains(id)),
-        );
+        // fix-binding violation. Re-adjudicate the retained refs at
+        // decision time (#871); an unverifiable report stands nothing.
+        match check_report_ref_adjudication(tx, &execution.id, check)? {
+            Some(adjudication) if adjudication.unverifiable => {}
+            Some(adjudication) => {
+                let inconclusive: BTreeSet<String> =
+                    adjudication.inconclusive_ids.into_iter().collect();
+                standing.entry(produced).or_default().extend(
+                    adjudication
+                        .violated_ids
+                        .into_iter()
+                        .filter(|id| !inconclusive.contains(id)),
+                );
+            }
+            None => {
+                let inconclusive: BTreeSet<String> =
+                    check_inconclusive_ids(tx, &work.id, &execution.id, check)?
+                        .into_iter()
+                        .collect();
+                standing.entry(produced).or_default().extend(
+                    check_report_violated_ids(tx, &execution.id, check)?
+                        .into_iter()
+                        .filter(|id| !inconclusive.contains(id)),
+                );
+            }
+        }
     }
     // Machine-derived negatives stand the same way the lane's next
     // settle pass would pause on them: the live mechanical resolution
@@ -3094,7 +3244,55 @@ fn standing_violations(
             Some(c) if tx.worker_request_body(&c.request_id)?.is_some() => Some(c.id.clone()),
             _ => None,
         };
+        // Only a check whose stored report classification is a valid
+        // judgment class may invalidate the bound accepted-head
+        // Assessment: an `invalid`/failed report body is never a
+        // judgment even when its retained bytes parse (#871).
+        let stored_judgment = match &check {
+            Some(c) => matches!(
+                check_report_classification(tx, &execution.id, c)?,
+                Some(
+                    ReportClassification::Success
+                        | ReportClassification::Negative
+                        | ReportClassification::Unproven
+                )
+            ),
+            None => false,
+        };
+        let report_suppressed = if !stored_judgment {
+            false
+        } else if let Some(c) = &check {
+            match check_report_ref_adjudication(tx, &execution.id, c)? {
+                Some(adjudication) if adjudication.unverifiable => true,
+                Some(adjudication) => {
+                    let inconclusive: BTreeSet<&str> = adjudication
+                        .inconclusive_ids
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let unsubstantiated = adjudication
+                        .violated_ids
+                        .iter()
+                        .any(|id| inconclusive.contains(id.as_str()));
+                    unsubstantiated
+                        && matches!(
+                            check_subject(
+                                tx,
+                                work,
+                                &execution.id,
+                                producing_pos.map(|p| &invocations[p]),
+                                c,
+                            )?,
+                            CheckSubject::CurrentHead
+                        )
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
         if head_is_live
+            && !report_suppressed
             && let Some(ObservationFact::Assessment { items, .. }) = lane_assessment(
                 &tx.observations_for_work(&work.id)?,
                 &target,
@@ -3426,7 +3624,12 @@ fn decide_resume_override(
         next.pause_reason = None;
         next.repair_prerequisites = vec![];
         next.close_pause_span(now_unix_seconds);
-        effects.extend(close_pause_effects(tx, work, execution, now_unix_seconds)?);
+        effects.extend(close_wait_effects(
+            tx,
+            &work.id,
+            execution.paused_since_unix_seconds,
+            now_unix_seconds,
+        )?);
         effects.push(Effect::UpdateExecution {
             execution: next,
             expected_state: ExecutionState::Paused,
@@ -3517,7 +3720,17 @@ fn paused_limit_effects(
     // The pause is over: the terminal row records the complete span
     // rather than leaving an open `paused_since` on a dead Execution.
     next.close_pause_span(now_unix_seconds);
-    let mut effects = close_pause_effects(tx, work, execution, now_unix_seconds)?;
+    // This settle also asks whether the Work's execution-less wait
+    // opens — the span from the last nonterminal Execution's terminal
+    // commit to the operator's next Command is human-decision waiting
+    // (#831), charged the same way the closing pause span is.
+    let mut effects = settle_wait_effects(
+        tx,
+        &work.id,
+        Some(&execution.id),
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     let mut next_work = work.clone();
     next_work.version += 1;
     let next_version = next_work.version;
@@ -3749,7 +3962,12 @@ fn paused_requeue_effects(
     let mut next_work = work.clone();
     next_work.version += 1;
     let next_version = next_work.version;
-    let mut effects = close_pause_effects(tx, work, execution, now_unix_seconds)?;
+    let mut effects = close_wait_effects(
+        tx,
+        &work.id,
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     effects.push(Effect::UpdateWork {
         work: next_work,
         expected: work.version,
@@ -3770,22 +3988,299 @@ fn paused_requeue_effects(
     Ok((effects, seq, next_version))
 }
 
-/// Usage-accounting effects for leaving `paused`: the elapsed pause
-/// counts as human-decision waiting, not automatic usage.
-fn close_pause_effects(
+/// Usage-accounting effects for a commit that closes human-decision
+/// waiting without settling the Work: `paused_since` is the open pause
+/// span of an Execution leaving `paused`, and the Work's open
+/// execution-less wait marker — if somehow set — folds and clears. At
+/// most one `UpdateWorkUsage`.
+fn close_wait_effects(
     tx: &dyn ReadView,
-    work: &Work,
-    execution: &Execution,
+    work_id: &WorkId,
+    paused_since: Option<i64>,
     now_unix_seconds: i64,
 ) -> Result<Vec<Effect>, StoreError> {
-    if let Some(paused_since) = execution.paused_since_unix_seconds {
-        let mut usage = tx
-            .work_usage(&work.id)?
-            .unwrap_or_else(|| WorkUsage::new(&work.id));
-        usage.human_wait_seconds_total += (now_unix_seconds - paused_since).max(0) as u64;
+    wait_ledger_effects(tx, work_id, paused_since, None, now_unix_seconds)
+}
+
+/// Usage-accounting effects for a commit that settles `settling`
+/// terminal: every closing wait folds, and when the Work then holds no
+/// other nonterminal Execution and no open arm that could still mint a
+/// successor, the execution-less wait marker opens — from there the
+/// Work advances only on a human Command or a fresh external event, so
+/// the wait is human-decision waiting, not automatic usage (#831).
+/// `settling` names the Execution going terminal in this commit; on
+/// effect-building paths it still reads nonterminal, so the liveness
+/// check excludes it. `None` re-checks the marker with nothing
+/// settling — the seam the last open arm's death owes.
+fn settle_wait_effects(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    settling: Option<&ExecutionId>,
+    paused_since: Option<i64>,
+    now_unix_seconds: i64,
+) -> Result<Vec<Effect>, StoreError> {
+    wait_ledger_effects(tx, work_id, paused_since, Some(settling), now_unix_seconds)
+}
+
+/// The wait-ledger writes for one commit, at most one
+/// `UpdateWorkUsage`: the closing pause span folds into
+/// `human_wait_seconds_total`, the open execution-less wait marker
+/// folds and clears, and — when `settling` is given — the marker
+/// re-opens if the Work now holds no nonterminal Execution and no open
+/// arm could still mint one. `dead_wait` is `None` on mint and
+/// pause-exit paths where the marker must not (re)open: a successor is
+/// arriving or a live Execution holds its own accounting.
+fn wait_ledger_effects(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    paused_since: Option<i64>,
+    dead_wait: Option<Option<&ExecutionId>>,
+    now_unix_seconds: i64,
+) -> Result<Vec<Effect>, StoreError> {
+    let mut usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    let mut touched = false;
+    // The closing pause span — human-decision waiting recorded while
+    // the Execution sat `paused` — joins the ledger (#710).
+    if let Some(since) = paused_since {
+        usage.human_wait_seconds_total = usage
+            .human_wait_seconds_total
+            .saturating_add((now_unix_seconds - since).max(0) as u64);
+        touched = true;
+    }
+    // The open execution-less wait folds into the same total and
+    // clears (#831): a successor is being minted, a pause exit
+    // re-entered a live Execution, or the re-check ran under a Work
+    // that already holds one.
+    let previous_open = usage.human_wait_open_since_unix_seconds.take();
+    if let Some(since) = previous_open {
+        usage.human_wait_seconds_total = usage
+            .human_wait_seconds_total
+            .saturating_add((now_unix_seconds - since).max(0) as u64);
+        touched = true;
+    }
+    if let Some(settling) = dead_wait
+        && usage.human_wait_open_since_unix_seconds.is_none()
+        && execution_less_wait_opens(tx, work_id, settling)?
+    {
+        // A re-check carrying an older caller timestamp must never
+        // move an existing anchor backwards; keep the prior anchor.
+        usage.human_wait_open_since_unix_seconds =
+            Some(previous_open.map_or(now_unix_seconds, |since| since.max(now_unix_seconds)));
+        touched = true;
+    }
+    if touched {
         return Ok(vec![Effect::UpdateWorkUsage { usage }]);
     }
     Ok(vec![])
+}
+
+/// Whether the Work's execution-less wait marker opens with this
+/// commit: no nonterminal Execution remains besides `settling` (the
+/// one going terminal now — still nonterminal in pre-commit reads), and
+/// no open (`pending`/`deferred`) arm is bound or bindable to the Work.
+/// An open arm's deferral is the machinery's wait, not the operator's;
+/// a live or `paused` Execution keeps its own accounting honest. Every
+/// `change_bindings` row for the Work is consulted — a Work linked to
+/// several changes must not lose an older binding's open arm to the
+/// newest row's shadow (#831). `pub` so the store's upgrade backfill
+/// can anchor markers by the identical predicate instead of a SQL
+/// mirror that drifts each time a staleness rule lands (#831).
+pub fn execution_less_wait_opens(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    settling: Option<&ExecutionId>,
+) -> Result<bool, StoreError> {
+    if tx
+        .executions_for_work(work_id)?
+        .iter()
+        .any(|e| !e.state.is_terminal() && Some(&e.id) != settling)
+    {
+        return Ok(false);
+    }
+    for arm in tx.arms_for_work(work_id)? {
+        if !arm.state.is_open() {
+            continue;
+        }
+        // A `bound_work_id` naming this Work is stale linkage when the
+        // arm's change has re-bound to a different Work — the gate
+        // re-resolves the column on the arm's next eval, but until
+        // then the row still reads as bound here (#831).
+        if tx
+            .change_binding(&arm.change.repository, arm.change.change_request.as_str())?
+            .is_some_and(|live| live.work_id != *work_id)
+        {
+            continue;
+        }
+        return Ok(false);
+    }
+    if let Some(work) = tx.work(work_id)?
+        && let Some(binding) = &work.change_binding
+    {
+        // The embedded adoption record is stale when the change's live
+        // binding row names a different Work — the arm continues that
+        // Work, not this one.
+        let live = tx.change_binding(
+            &binding.change.repository,
+            binding.change.change_request.as_str(),
+        )?;
+        if !live.is_some_and(|b| b.work_id != *work_id)
+            && tx
+                .open_arm(
+                    &binding.change.repository,
+                    binding.change.change_request.as_str(),
+                )?
+                .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    for binding in tx.change_bindings_for_work(work_id)? {
+        // A row shadowed by the change's live binding (a superseding
+        // write landed under a different repository spelling) is stale
+        // history — it can no longer hold this Work's wait closed.
+        if tx
+            .change_binding(&binding.repository, &binding.change_request)?
+            .is_some_and(|live| {
+                live.recorded_seq != binding.recorded_seq || live.work_id != binding.work_id
+            })
+        {
+            continue;
+        }
+        if tx
+            .open_arm(&binding.repository, &binding.change_request)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Works whose embedded `works.change_binding` adoption record still
+/// names `change` — the host-insensitive store-side narrowing plus the
+/// canonical change confirmation shared by `wait_linked_works`
+/// (collects the non-stale set an arm transition settles) and
+/// `settle_stale_change_links` (collects the complementary stale set a
+/// binding write settles). Single-sourced so a future staleness or
+/// narrowing rule cannot drift the two sets; the complement holds
+/// because every caller settles right after its binding write —
+/// `settle_stale_change_links` compares against the `live_work_id`
+/// the write just stored, which is the row `wait_linked_works` reads
+/// back as the live binding (#831).
+pub(crate) fn adoption_record_works(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Vec<WorkId>, StoreError> {
+    Ok(tx
+        .works_bound_to_change(&change.repository, change.change_request.as_str())?
+        .into_iter()
+        .filter(|w| {
+            w.change_binding
+                .as_ref()
+                .is_some_and(|b| b.change == *change)
+        })
+        .map(|w| w.id)
+        .collect())
+}
+
+/// A binding write that re-points the change's live row at
+/// `live_work_id` stales every other linkage the change still carries:
+/// the superseded row's `prior_work_id`, any Work whose embedded
+/// `works.change_binding` adoption record still names the change, and
+/// any open arm whose `bound_work_id` no longer matches the live row.
+/// `wait_linked_works` excludes stale-linked Works from an arm
+/// transition's settle set by the same currency rule, so every
+/// binding-write seam re-checks their waits — a Work whose linkage a
+/// write just made stale never keeps a closed marker (#831). A fresh
+/// bind (`expected_seq: 0`, `prior_work_id: None`) normally cannot
+/// stale an embedded record — the record is written with its row —
+/// but a record surviving a store-format backfill could exist without
+/// one, so the call is unconditional at every seam.
+///
+/// Sibling `change_bindings` rows — non-canonical spellings the
+/// upsert's `delete_shadow_binding_rows` sweep deletes — are
+/// deliberately not walked here: their Works are healed by three
+/// other mechanisms. The v42 upgrade backfill re-anchors every
+/// unsettled marker through the same predicate (a closed marker is a
+/// NULL anchor and a backfill target), `wait_linked_works` never
+/// collects shadow-linked Works (sibling rows surface in none of its
+/// three directions), and INV-004's convergence keeps new pairs from
+/// forming.
+pub(crate) fn settle_stale_change_links(
+    tx: &mut dyn TxView,
+    change: &ChangeRequestRef,
+    live_work_id: &WorkId,
+    prior_work_id: Option<WorkId>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let mut stale: Vec<WorkId> = Vec::new();
+    if let Some(id) = prior_work_id.filter(|id| id != live_work_id) {
+        stale.push(id);
+    }
+    // The adoption-record direction shares `wait_linked_works`'s
+    // narrowing via `adoption_record_works` — on this direction the
+    // stale set here is the exact complement of the live set arm
+    // transitions collect.
+    for work_id in adoption_record_works(tx, change)? {
+        if work_id != *live_work_id && !stale.contains(&work_id) {
+            stale.push(work_id);
+        }
+    }
+    // The arm-bound direction: an open arm's `bound_work_id` is the
+    // gate's copy of the live row's work_id at bind time, and a rebind
+    // stales it by the same currency rule `wait_linked_works` applies
+    // (its first leg collects the bound Work only while the live row
+    // still names it). A Work linked only through a stale bound arm —
+    // linkage left by a store written before the settle coverage
+    // existed — is rechecked here in the same commit (#831).
+    for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
+        if !arm.state.is_open() {
+            continue;
+        }
+        if let Some(work_id) = arm.bound_work_id
+            && work_id != *live_work_id
+            && !stale.contains(&work_id)
+        {
+            stale.push(work_id);
+        }
+    }
+    for work_id in stale {
+        settle_wait(tx, &work_id, None, None, now_unix_seconds)?;
+    }
+    Ok(())
+}
+
+/// The `settle_wait_effects` writes applied in the same transaction —
+/// the twin for seams that settle directly instead of building an
+/// effect vec.
+pub(crate) fn settle_wait(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    settling: Option<&ExecutionId>,
+    paused_since: Option<i64>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    for effect in settle_wait_effects(tx, work_id, settling, paused_since, now_unix_seconds)? {
+        tx.apply(&effect)?;
+    }
+    Ok(())
+}
+
+/// The `close_wait_effects` writes applied in the same transaction —
+/// the twin for mint seams that fold the open execution-less wait a
+/// fresh nonterminal Execution closes.
+pub(crate) fn close_wait(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    paused_since: Option<i64>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    for effect in close_wait_effects(tx, work_id, paused_since, now_unix_seconds)? {
+        tx.apply(&effect)?;
+    }
+    Ok(())
 }
 
 /// The retirements a terminal decision owes the Work's `pending` host
@@ -3940,6 +4435,7 @@ fn decide_cancel(
     work_id: &WorkId,
     expected_version: WorkVersion,
     execution_id: Option<&ExecutionId>,
+    now_unix_seconds: i64,
 ) -> Verdict {
     let work = match check_work(tx, work_id, expected_version)? {
         Ok(w) => w,
@@ -4045,6 +4541,15 @@ fn decide_cancel(
                 },
             ];
             effects.extend(retire);
+            // The settle may leave the Work with nothing able to act —
+            // the execution-less wait opens in the same commit (#831).
+            effects.extend(settle_wait_effects(
+                tx,
+                work_id,
+                Some(&execution.id),
+                None,
+                now_unix_seconds,
+            )?);
             Ok(accept(effects, next_work.version))
         }
         ExecutionState::Paused => {
@@ -4085,6 +4590,16 @@ fn decide_cancel(
                 },
             ];
             effects.extend(retire);
+            // The open pause span folds here — the span was human-
+            // decision waiting, and `cancelled` closes it — and the
+            // execution-less wait opens if nothing else can act (#831).
+            effects.extend(settle_wait_effects(
+                tx,
+                work_id,
+                Some(&execution.id),
+                execution.paused_since_unix_seconds,
+                now_unix_seconds,
+            )?);
             Ok(accept(effects, next_work.version))
         }
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
@@ -4253,7 +4768,7 @@ fn decide_extend_budget(
     // the documented outcome needs the new limit strictly above it. The
     // refusal names the consumed figure so the operator can size the
     // next delta. The consumed figure charges the Work's still-open
-    // pause as human-decision waiting — what `close_pause_effects` will
+    // pause as human-decision waiting — what `close_wait_effects` will
     // persist when it closes — so a paused Work's extension is sized
     // against the figure the gates will actually read. `usage` itself
     // stays the recorded row for the ledger's `usage_after`.
@@ -4553,9 +5068,136 @@ fn decide_acknowledge(
     ))
 }
 
-/// The work-less half of `acknowledge`: an unbound Attention — today the
-/// `att:arm:` review-arm drop — records its ack against the arm's own
-/// scope, the same row shape the Work path writes.
+/// Bulk acknowledgement by scope and class (#806): retires every
+/// currently derivable, unacknowledged Attention matching `reason`
+/// under the scope in one accepted command — open versions plus
+/// superseded-but-unretired versions, which are candidates too — bounded
+/// by `MAX_BULK_ATTENTION_ACKS`. The derivable-only rule is the
+/// single-item acknowledge's, applied per written row; each retirement
+/// is an ordinary `attention_acks` row, so a re-issue after the bound
+/// drains the remainder. A `reason` class string longer than
+/// `MAX_ACKNOWLEDGE_REASON_BYTES` refuses `invalid_request` naming only
+/// its length — the operator text is never echoed into durable
+/// evidence or a resolution-signal body.
+fn decide_acknowledge_many(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work_id: Option<&WorkId>,
+    expected_version: Option<WorkVersion>,
+    reason: Option<&str>,
+    now_unix_seconds: i64,
+) -> Verdict {
+    if let Some(reason) = reason
+        && reason.len() > MAX_ACKNOWLEDGE_REASON_BYTES
+    {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                work_id.cloned(),
+                vec![format!(
+                    "acknowledgement reason exceeds {MAX_ACKNOWLEDGE_REASON_BYTES} UTF-8 bytes (got {})",
+                    reason.len()
+                )],
+            ),
+            vec![],
+        ));
+    }
+    let (work, work_id, candidates) = match (work_id, expected_version) {
+        (Some(w), Some(v)) => {
+            let work = match check_work(tx, w, v)? {
+                Ok(work) => work,
+                Err(mut d) => {
+                    fix_command_id(tx, &mut d);
+                    return Ok((d, vec![]));
+                }
+            };
+            let acked = tx.attention_acks(w)?;
+            let candidates =
+                crate::projection::derivable_attention_entries(tx, w, now_unix_seconds)?
+                    .into_iter()
+                    .filter(|entry| {
+                        reason.is_none_or(|r| entry.view.reason == r)
+                            && !entry.is_acknowledged(&acked)
+                    })
+                    .map(|entry| (w.clone(), entry.view.attention_id))
+                    .collect();
+            (Some(work.version), Some(w.clone()), candidates)
+        }
+        (None, None) => {
+            let mut candidates = Vec::new();
+            for (scope, view) in crate::projection::derivable_unbound_attention_views(tx)? {
+                if reason.is_none_or(|r| view.reason == r)
+                    && !tx.attention_acks(&scope)?.contains(&view.attention_id)
+                {
+                    candidates.push((scope, view.attention_id));
+                }
+            }
+            (None, None, candidates)
+        }
+        _ => {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::InvalidRequest,
+                    work_id.cloned(),
+                    vec!["work_id and expected_work_version must be given together".into()],
+                ),
+                vec![],
+            ));
+        }
+    };
+    if candidates.is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                work_id.clone(),
+                vec![match reason {
+                    Some(_) => {
+                        "no open derivable Attention versions of the requested class under the scope"
+                            .into()
+                    }
+                    None => "no open derivable Attention versions under the scope".into(),
+                }],
+            ),
+            vec![],
+        ));
+    }
+    let acknowledged = candidates
+        .len()
+        .min(crate::command::MAX_BULK_ATTENTION_ACKS) as u32;
+    let remaining = candidates.len() as u32 - acknowledged;
+    let seq = tx.alloc_seq()?;
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    let effects = candidates
+        .into_iter()
+        .take(acknowledged as usize)
+        .map(|(scope, attention_id)| Effect::InsertAttentionAck {
+            work_id: scope,
+            attention_id,
+            actor_id: req.actor.external_id.clone(),
+        })
+        .collect();
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id,
+            work_version: work,
+            effect: CommandEffect::BulkAttentionAcknowledged {
+                acknowledged,
+                remaining,
+            },
+            committed_at: seq,
+        },
+        effects,
+    ))
+}
+
+/// The work-less half of `acknowledge`: an unbound Attention — the
+/// `att:arm:` review-arm drop or the `dispatch_starved` stall — records
+/// its ack against that item's own scope, the same row shape the Work
+/// path writes.
 fn decide_acknowledge_unbound(
     tx: &mut dyn TxView,
     req: &CommandRequest,
@@ -4972,7 +5614,12 @@ fn decide_release_judgment(
     }
     let mut next_work = work.clone();
     next_work.version += 1;
-    let mut effects = close_pause_effects(tx, &work, &execution, now_unix_seconds)?;
+    let mut effects = close_wait_effects(
+        tx,
+        &work.id,
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     effects.push(Effect::UpdateWork {
         work: next_work.clone(),
         expected: work.version,
@@ -5264,7 +5911,13 @@ pub fn admit_queued_role(
             {
                 return Ok(None);
             }
-            fail_terminal(tx, &execution, limit.terminal_code(), &limit.detail())?;
+            fail_terminal(
+                tx,
+                &execution,
+                limit.terminal_code(),
+                &limit.detail(),
+                now_unix_seconds,
+            )?;
             tx.apply(&Effect::ClearDeferral {
                 execution_id: execution.id.clone(),
             })?;
@@ -5284,7 +5937,13 @@ pub fn admit_queued_role(
         if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
             return Ok(None);
         }
-        fail_terminal(tx, &execution, limit.terminal_code(), &limit.detail())?;
+        fail_terminal(
+            tx,
+            &execution,
+            limit.terminal_code(),
+            &limit.detail(),
+            now_unix_seconds,
+        )?;
         tx.apply(&Effect::ClearDeferral {
             execution_id: execution.id.clone(),
         })?;
@@ -5317,6 +5976,7 @@ pub fn admit_queued_role(
                 &execution,
                 "automatic_time_exhausted",
                 "Work-wide automatic time limit reached",
+                now_unix_seconds,
             )?;
             return Ok(None);
         }
@@ -5678,6 +6338,18 @@ pub fn admit_queued_role(
         .unwrap_or_else(|| WorkUsage::new(&work.id));
     if usage.first_dispatch_unix_seconds.is_none() {
         usage.first_dispatch_unix_seconds = Some(now_unix_seconds);
+        // The automatic window starts at this dispatch — waiting
+        // recorded before it (an execution-less wait folded on the
+        // mint that led here, #831) must not be subtracted from it,
+        // so the baseline is the recorded total plus any still-open
+        // span.
+        usage.human_wait_seconds_at_first_dispatch = Some(
+            usage.human_wait_seconds_total.saturating_add(
+                usage
+                    .human_wait_open_since_unix_seconds
+                    .map_or(0, |since| (now_unix_seconds - since).max(0) as u64),
+            ),
+        );
     }
     usage.last_dispatch_unix_seconds = Some(now_unix_seconds);
     if role == InvocationRole::Fix {
@@ -6116,6 +6788,12 @@ fn pause_for_repair(
     )
 }
 
+/// The human-wait anchor for a pause transition: never move an
+/// existing anchor backwards when a caller supplies an older time.
+fn pause_anchor(previous: Option<i64>, now_unix_seconds: i64) -> Option<i64> {
+    Some(previous.map_or(now_unix_seconds, |since| since.max(now_unix_seconds)))
+}
+
 /// The continuation a `pause_for_repair` authorizes beyond the hold
 /// itself: `role` records the role the pause's authorized requeue
 /// admits — the same `next_role` an arm or a judgment records on the
@@ -6146,7 +6824,8 @@ fn pause_for_repair_continuation(
             next.state = ExecutionState::Paused;
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
-            next.paused_since_unix_seconds = Some(now_unix_seconds);
+            next.paused_since_unix_seconds =
+                pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
             if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
@@ -6304,6 +6983,10 @@ pub enum IngestReceipt {
 /// the required stage effects applied (ref published, change request
 /// opened), and check + review + lane evidence covering the same current
 /// target produce `succeeded`.
+/// `now_unix_seconds` is the authoritative processing time for state
+/// transitions and human-wait accounting; `obs.observed_unix_seconds`
+/// ranks evidence and must not be substituted for it — a delayed event
+/// processed now cannot backdate a wait or pause anchor.
 pub fn handle_observation(
     store: &impl Store,
     config: &WorkloopConfig,
@@ -6338,9 +7021,11 @@ pub fn handle_observation(
                     change,
                     head,
                     obs.observed_unix_seconds,
-                    tx.next_counter("merge-check")?,
+                    tx.next_counter("poll-service")?,
                 );
+                usage.clear_poll_enqueue(&PollTarget::MergeCheck(change.clone()));
                 tx.write_merge_check_services(work_id, &usage.merge_check_services)?;
+                tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
             }
             Ok(IngestReceipt::Recorded)
         });
@@ -6364,9 +7049,38 @@ pub fn handle_observation(
                 usage.record_source_refresh_service(
                     issue,
                     obs.observed_unix_seconds,
-                    tx.next_counter("source-refresh")?,
+                    tx.next_counter("poll-service")?,
                 );
+                usage.clear_poll_enqueue(&PollTarget::Issue(issue.clone()));
                 tx.write_source_refresh_services(work_id, &usage.source_refresh_services)?;
+                tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
+            }
+            Ok(IngestReceipt::Recorded)
+        });
+    }
+    // The change-poll service record is the same kind of position: each
+    // consumed poll slot overwrites the `(Work, change)` pair's durable
+    // least-recently-serviced key on the Work's usage row so the fair
+    // scheduler rotates the deferred tail instead of re-reading the
+    // same leading pairs every pass (#852). The fact is a delivery
+    // envelope only: ingest writes the cursor and never enters the
+    // observation log or the event log.
+    if let ObservationFact::ChangePoll { change } = &obs.fact {
+        let Some(work_id) = &obs.subject_work_id else {
+            return Ok(IngestReceipt::Rejected(
+                "change-poll service record carries no work subject".into(),
+            ));
+        };
+        return store.transact(|tx| {
+            if let Some(mut usage) = tx.work_usage(work_id)? {
+                usage.record_change_poll_service(
+                    change,
+                    obs.observed_unix_seconds,
+                    tx.next_counter("poll-service")?,
+                );
+                usage.clear_poll_enqueue(&PollTarget::ChangePoll(change.clone()));
+                tx.write_change_poll_services(work_id, &usage.change_poll_services)?;
+                tx.write_poll_enqueues(work_id, &usage.poll_enqueues)?;
             }
             Ok(IngestReceipt::Recorded)
         });
@@ -6642,7 +7356,8 @@ fn assess(
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some("repair: launch refused before spawn".into());
                 next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-                next.paused_since_unix_seconds = Some(now_unix_seconds);
+                next.paused_since_unix_seconds =
+                    pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
                 tx.apply(&Effect::UpdateExecution {
                     execution: next,
                     expected_state: ExecutionState::Ready,
@@ -6790,7 +7505,8 @@ fn assess(
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
                 next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-                next.paused_since_unix_seconds = Some(now_unix_seconds);
+                next.paused_since_unix_seconds =
+                    pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
                 tx.apply(&Effect::UpdateExecution {
                     execution: next,
                     expected_state: ExecutionState::Ready,
@@ -7451,6 +8167,10 @@ fn trigger_conflict_repair(
     tx.apply(&Effect::InsertExecution {
         execution: successor.clone(),
     })?;
+    // The minted successor closes the execution-less wait — the span
+    // since the last Execution settled joins `human_wait_seconds_total`
+    // (#831).
+    close_wait(tx, work_id, None, now_unix_seconds)?;
     if !issue_refs.is_empty() {
         tx.apply(&Effect::InsertIssueClaims {
             work_id: work_id.clone(),
@@ -7560,13 +8280,18 @@ fn escalate_conflict(
     paused.state = ExecutionState::Paused;
     paused.pause_reason = Some(reason.clone());
     paused.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-    paused.paused_since_unix_seconds = Some(now_unix_seconds);
+    paused.paused_since_unix_seconds =
+        pause_anchor(paused.paused_since_unix_seconds, now_unix_seconds);
     // A successor inherits nothing from the dead lineage: a `pending`
     // intent that outlived its owning Execution is tombstoned with this
     // commit, never fired under the new Execution's identity (#576).
     retire_pending_intents(tx, work_id)?;
     let paused_id = paused.id.clone();
     tx.apply(&Effect::InsertExecution { execution: paused })?;
+    // The paused successor still closes the execution-less wait — its
+    // own `paused_since` takes over as the open human-decision span
+    // (#831).
+    close_wait(tx, work_id, None, now_unix_seconds)?;
     // The blocked obligation lands on the decision ledger like every
     // other escalation path — its `signature` is what `resume`
     // re-evaluates — while `detail == pause_reason` keeps the row off
@@ -7683,7 +8408,7 @@ fn reconcile_intent(
     authenticated_actor: Option<HostActorRef>,
     status: HostActionStatus,
     effects: Vec<NormalizedEffectFact>,
-    _now: i64,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let Some(intent) = tx
         .action_intents()?
@@ -7792,6 +8517,7 @@ fn reconcile_intent(
     // change binding exists (review-arming.md §4 `change_binding`):
     // deferred arms gated on binding proof re-resolve on this write.
     if applied && matches!(intent.action, HostAction::OpenChangeRequest { .. }) {
+        let mut wrote_binding = false;
         for e in &effects {
             if let NormalizedEffectFact::ChangeOpened {
                 change,
@@ -7802,7 +8528,8 @@ fn reconcile_intent(
             {
                 let existing =
                     tx.change_binding(&change.repository, change.change_request.as_str())?;
-                let expected = existing.map(|b| b.recorded_seq).unwrap_or(0);
+                let superseded = existing.as_ref().map(|b| b.work_id.clone());
+                let expected = existing.as_ref().map(|b| b.recorded_seq).unwrap_or(0);
                 let seq = tx.alloc_seq()?;
                 tx.apply(&Effect::UpsertChangeBinding {
                     binding: crate::arm::ChangeBinding {
@@ -7817,7 +8544,29 @@ fn reconcile_intent(
                     },
                     expected_seq: expected,
                 })?;
+                // The re-bound row no longer names the superseded
+                // Work, and every embedded adoption record naming the
+                // change but a different Work is stale linkage from
+                // this commit: re-check their execution-less waits now
+                // so the markers anchor at this receipt rather than
+                // leaking automatic time until an unrelated transition
+                // (#831).
+                settle_stale_change_links(
+                    tx,
+                    change,
+                    &intent.work_id,
+                    superseded,
+                    now_unix_seconds,
+                )?;
+                wrote_binding = true;
             }
+        }
+        if wrote_binding {
+            // The fresh binding can link an already-open review arm to
+            // the Work: re-evaluate the execution-less wait so a marker
+            // opened at terminal settle closes (and folds) now that the
+            // arm is a durable machinery continuation (#831).
+            settle_wait(tx, &intent.work_id, None, None, now_unix_seconds)?;
         }
     }
     Ok(())
@@ -8434,7 +9183,14 @@ fn seal_round(
     };
     let finding_count = occurrences.len() as u32;
     let round_id = round.id.clone();
-    tx.apply(&Effect::InsertReviewRound { round, occurrences })?;
+    // Insert the round first, preserving the pre-#845 effect/sequence
+    // order (round + occurrences allocate before the publication
+    // obligation). The clone keeps the occurrence list available for
+    // the artifact's bounded findings block.
+    tx.apply(&Effect::InsertReviewRound {
+        round,
+        occurrences: occurrences.clone(),
+    })?;
     if let Some(work) = tx.work(work_id)? {
         crate::publication::commit_publication(
             tx,
@@ -8442,6 +9198,7 @@ fn seal_round(
             target,
             publication_verdict,
             finding_count,
+            &occurrences,
             obs.subject_execution_id
                 .as_ref()
                 .map(|id| id.0.clone())
@@ -8598,7 +9355,10 @@ fn mark_invocation(
 /// `None` on its row), so the restore is a no-op there.
 /// `invocations_used` deliberately stays charged: every request-creation
 /// attempt counts against `max_invocations`, and the counter mints
-/// request ids that must never repeat.
+/// request ids that must never repeat. A workspace-preparation refusal
+/// is a pre-spawn `LaunchRefused` like any other: the role-scoped
+/// accounts below refund exactly once, but `invocations_used` stays
+/// charged so the resumed attempt mints a fresh request id (#867).
 fn refund_refused_attempt(
     tx: &mut dyn TxView,
     next: &mut Execution,
@@ -8858,7 +9618,8 @@ fn settle_after_writer_gone(
             next.state = ExecutionState::Paused;
             next.pause_reason = Some("recoverable_stop".into());
             next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
-            next.paused_since_unix_seconds = Some(now_unix_seconds);
+            next.paused_since_unix_seconds =
+                pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
             false
         }
         DesiredAction::Pause => {
@@ -8872,7 +9633,8 @@ fn settle_after_writer_gone(
             if next.repair_prerequisites.is_empty() {
                 next.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
             }
-            next.paused_since_unix_seconds = Some(now_unix_seconds);
+            next.paused_since_unix_seconds =
+                pause_anchor(next.paused_since_unix_seconds, now_unix_seconds);
             false
         }
     };
@@ -8896,6 +9658,12 @@ fn settle_after_writer_gone(
         execution_id: execution.id.clone(),
     })?;
     if release_reservations {
+        // A terminal Execution is never a deferred one: any stale stall
+        // explanation recorded against it would otherwise keep
+        // surfacing on the `capacity` Query after settlement.
+        tx.apply(&Effect::ClearDeferral {
+            execution_id: execution.id.clone(),
+        })?;
         tx.apply(&Effect::DeleteReservations {
             resource_keys: resources_keys_of(tx, execution)?,
             holder: ReservationHolder::Execution {
@@ -8905,9 +9673,63 @@ fn settle_after_writer_gone(
         tx.apply(&Effect::ReleaseIssueClaims {
             work_id: execution.work_id.clone(),
         })?;
+        // A terminal settle here may leave the Work with nothing able
+        // to act — the execution-less wait opens (#831).
+        settle_wait(
+            tx,
+            &execution.work_id,
+            Some(&execution.id),
+            execution.paused_since_unix_seconds,
+            now_unix_seconds,
+        )?;
     }
     let _ = config;
     Ok(())
+}
+
+/// Level-triggered settle for a `stopping` Execution whose stop proof is
+/// the empty writer set (#864): no request row and no Invocation row was
+/// ever recorded, so there is no writer to signal or inspect. Both the
+/// supervisor stop drive and the sweep reach this path; the guards are
+/// re-read inside the transaction, and `settle_after_writer_gone` still
+/// owns the desired-action outcome and the outbox/signal deferral.
+///
+/// Returns `true` when the Execution carried the writerless stopping
+/// shape and the settle was attempted (it may still be deferred).
+pub fn settle_writerless_stop(
+    store: &impl Store,
+    config: &WorkloopConfig,
+    execution_id: &ExecutionId,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    store.transact(|tx| {
+        let Some(execution) = tx.execution(execution_id)? else {
+            return Ok(false);
+        };
+        settle_writerless_stop_in_tx(tx, config, &execution, now_unix_seconds)
+    })
+}
+
+/// The in-transaction half of `settle_writerless_stop`: the state check
+/// and both empty-row guards read the same snapshot as the settle, so a
+/// request or Invocation committed concurrently can never be settled
+/// over by a stale read.
+fn settle_writerless_stop_in_tx(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<bool, StoreError> {
+    if execution.state != ExecutionState::Stopping {
+        return Ok(false);
+    }
+    if !tx.invocations_for_execution(&execution.id)?.is_empty()
+        || !tx.requests_for_execution(&execution.id)?.is_empty()
+    {
+        return Ok(false);
+    }
+    settle_after_writer_gone(tx, config, execution, now_unix_seconds)?;
+    Ok(true)
 }
 
 fn assess_artifact(
@@ -9522,6 +10344,13 @@ pub enum VerificationRecordOutcome {
 /// unconstrained — those are different slots. Returns the row that
 /// stands in the slot afterwards (the inserted row, or the recorded
 /// row the write preserved/deduplicated against).
+///
+/// Terminal means a verdict (`Pass`/`Fail`) — the only outcomes that
+/// assert something about the artifact (#854: the typed exit classes
+/// `Insufficient`/`InfrastructureError` are non-verdicts, so they are
+/// non-terminal here; after the operator repairs the verifier's
+/// input or infrastructure, the re-run's verdict legitimately
+/// supersedes the typed row under the same binding).
 pub fn record_verification_result(
     store: &impl Store,
     mut result: crate::domain::VerificationResult,
@@ -9556,14 +10385,17 @@ pub fn record_verification_result(
             // verdict under the same binding (#602 Stage D final, L1;
             // the remote `unavailable` path's `Inconclusive` marker
             // rows already read non-terminal here).
-            let recorded_terminal =
-                matches!(
-                    recorded.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) && !crate::domain::is_bound_marker(&recorded.environment_digest);
+            let recorded_terminal = recorded.result.is_terminal()
+                && !crate::domain::is_bound_marker(&recorded.environment_digest);
             if recorded_terminal && same_binding {
                 match result.result {
-                    VerificationOutcome::Inconclusive => {
+                    // A non-verdict delivery never dislodges a recorded
+                    // verdict: `Inconclusive` and the typed exit-contract
+                    // non-verdicts assert nothing about the artifact, so
+                    // the standing `Pass`/`Fail` is preserved.
+                    VerificationOutcome::Inconclusive
+                    | VerificationOutcome::Insufficient
+                    | VerificationOutcome::InfrastructureError => {
                         return Ok((VerificationRecordOutcome::Preserved, recorded));
                     }
                     outcome if outcome == recorded.result => {
@@ -9862,6 +10694,13 @@ enum RequirementLifecycle {
     /// Environment or custody repair is owed before verification can
     /// run — the `invariant_verification_unavailable` repair class.
     Unavailable,
+    /// The verifier reported its own input/target was insufficient
+    /// (typed exit contract exit 2) — a repair-owed class distinct
+    /// from a violation and from unproven exhaustion.
+    Insufficient,
+    /// The verifier reported its verification infrastructure failed
+    /// (typed exit contract exit 3) — repair-owed, never a violation.
+    InfrastructureError,
     /// Two terminal verdicts under one binding contradict — the
     /// `invariant_verification_conflict` repair class (#602 Stage C,
     /// M11): contested evidence is never proof in either direction.
@@ -9881,9 +10720,11 @@ fn repair_rank(class: RequirementLifecycle) -> u8 {
     match class {
         RequirementLifecycle::Contested => 0,
         RequirementLifecycle::Unavailable => 1,
-        RequirementLifecycle::Unsupported => 2,
-        RequirementLifecycle::Unproven => 3,
-        RequirementLifecycle::Pending => 4,
+        RequirementLifecycle::InfrastructureError => 2,
+        RequirementLifecycle::Insufficient => 3,
+        RequirementLifecycle::Unsupported => 4,
+        RequirementLifecycle::Unproven => 5,
+        RequirementLifecycle::Pending => 6,
     }
 }
 
@@ -9918,6 +10759,18 @@ fn mechanical_requirement_lifecycle(
             && crate::domain::is_conflict_bound_marker(&r.environment_digest)
         {
             return RequirementLifecycle::Contested;
+        }
+        // A recorded typed exit-contract non-verdict under this
+        // binding is repair-owed now — never pending until attempt
+        // exhaustion (#854). The row itself is not final: the drives
+        // re-run the slot, so once the operator repairs, a fresh
+        // verdict under the same binding supersedes it (a recorded
+        // verdict still stands over an incoming non-verdict).
+        if let Some(r) = newest_result_for(results, requirement, argv, &artifact.produced)
+            && r.result.is_typed_non_verdict()
+            && !is_bound_marker(&r.environment_digest)
+        {
+            return requirement_row_lifecycle(r, argv, artifact);
         }
         let mut attempts: Vec<&VerificationRunRecord> = runs.iter().collect();
         attempts.sort_by_key(|r| r.updated_seq);
@@ -10006,6 +10859,17 @@ fn requirement_row_lifecycle(
         // failure) — no environment ever resolved: repair owed.
         return RequirementLifecycle::Unavailable;
     }
+    // Typed exit-contract non-verdicts (#854): the command ran under
+    // a resolved environment and explicitly reported its own input or
+    // infrastructure failure — repair owed, distinct from a violation
+    // and from the honest unproven of an exhausted conclusive run.
+    match r.result {
+        VerificationOutcome::Insufficient => return RequirementLifecycle::Insufficient,
+        VerificationOutcome::InfrastructureError => {
+            return RequirementLifecycle::InfrastructureError;
+        }
+        _ => {}
+    }
     // A concluded row under a resolved environment: the command ran
     // and could not prove — honest unproven.
     RequirementLifecycle::Unproven
@@ -10047,16 +10911,16 @@ fn verification_evidence_pending(tx: &dyn ReadView, work: &Work) -> Result<bool,
         let requirement = format!("verification_argv[{index}]");
         // A verdict under a resolved environment — or a contested
         // slot — is evidence the run owes nothing further (#602
-        // Stage C, M11). A bound-marker row carries no proof
+        // Stage C, M11). A typed non-verdict row is repair-owed (its
+        // lifecycle class is not `Pending`), so it holds no unproven
+        // terminal either. A bound-marker row carries no proof
         // authority even when its outcome field reads a verdict
         // (D-7): it falls through to the lifecycle, which reads the
         // live run behind it.
         if newest_result_for(&results, &requirement, argv, &artifact.produced).is_some_and(|r| {
             crate::domain::is_conflict_bound_marker(&r.environment_digest)
-                || (matches!(
-                    r.result,
-                    VerificationOutcome::Pass | VerificationOutcome::Fail
-                ) && !is_bound_marker(&r.environment_digest))
+                || ((r.result.is_terminal() || r.result.is_typed_non_verdict())
+                    && !is_bound_marker(&r.environment_digest))
         }) {
             continue;
         }
@@ -10607,6 +11471,7 @@ fn mechanical_lane_settle(
                         "mechanical proof exhausted; bound item {item_id} \
                          could not be proven within its verification bounds"
                     ),
+                    now_unix_seconds,
                 )?;
             }
             // The verification path exists but the environment or
@@ -10619,6 +11484,38 @@ fn mechanical_lane_settle(
                     &format!(
                         "bound item {item_id}'s verification is unavailable: \
                          environment or custody repair required"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+            }
+            // The verifier reported insufficient verification input or
+            // target (typed exit contract exit 2) — repair-owed, never
+            // an invariant violation or an unproven exhaustion.
+            RequirementLifecycle::Insufficient => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "invariant_verification_insufficient",
+                    &format!(
+                        "bound item {item_id}'s verifier reported insufficient \
+                         verification input or target"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    now_unix_seconds,
+                )?;
+            }
+            // The verifier reported its own infrastructure failure
+            // (typed exit contract exit 3) — repair-owed, never a
+            // certified negative for a check that could not judge.
+            RequirementLifecycle::InfrastructureError => {
+                pause_for_repair(
+                    tx,
+                    execution,
+                    "invariant_verification_infrastructure_error",
+                    &format!(
+                        "bound item {item_id}'s verification infrastructure \
+                         reported a failure (no invariant verdict)"
                     ),
                     vec![RepairPrerequisite::OperatorDecision],
                     now_unix_seconds,
@@ -10788,6 +11685,7 @@ fn invariant_lane_gate(
                     "collection_limit_exceeded",
                     "invariant check report exceeded the deliverable bound; \
                      a bound change plus retry mints new limits",
+                    now_unix_seconds,
                 )?;
                 return Ok(false);
             }
@@ -10858,6 +11756,20 @@ fn invariant_lane_gate(
                         if hold {
                             return Ok(false);
                         }
+                        let adjudication = check_report_ref_adjudication(tx, &execution.id, check)?;
+                        if adjudication.as_ref().is_some_and(|a| a.unverifiable) {
+                            return recheck_invariant_lane(
+                                tx,
+                                config,
+                                work,
+                                execution,
+                                producing,
+                                trailing,
+                                "invariant_check_unsatisfied",
+                                "invariant check report unverifiable: invariant item evidence refs do not resolve",
+                                now_unix_seconds,
+                            );
+                        }
                         if unjudged {
                             return recheck_invariant_lane(
                                 tx,
@@ -10895,6 +11807,7 @@ fn invariant_lane_gate(
                                 execution,
                                 "invariant_unproven",
                                 "invariant check completed but unproven on the pending revision",
+                                now_unix_seconds,
                             )?;
                             return Ok(false);
                         }
@@ -10913,9 +11826,16 @@ fn invariant_lane_gate(
                         // the unproven side leaves.
                         {
                             let produced = check_bound_produced(tx, check)?;
-                            let violated = check_report_violated_ids(tx, &execution.id, check)?;
-                            let inconclusive =
-                                check_inconclusive_ids(tx, &work.id, &execution.id, check)?;
+                            let (violated, inconclusive) = match &adjudication {
+                                Some(adjudication) => (
+                                    adjudication.violated_ids.clone(),
+                                    adjudication.inconclusive_ids.clone(),
+                                ),
+                                None => (
+                                    check_report_violated_ids(tx, &execution.id, check)?,
+                                    check_inconclusive_ids(tx, &work.id, &execution.id, check)?,
+                                ),
+                            };
                             let inconclusive_set: BTreeSet<&str> =
                                 inconclusive.iter().map(String::as_str).collect();
                             let violated_set: BTreeSet<&str> =
@@ -10938,20 +11858,44 @@ fn invariant_lane_gate(
                                 // Every substantiated violated item is
                                 // discharged — or there is none. What
                                 // remains inconclusive splits two ways
-                                // (#772 vs #793): an honest
-                                // `inconclusive` member is settled
-                                // "could not prove" evidence on this
-                                // revision — the lane settles the
-                                // `invariant_unproven` terminal a
-                                // completed-unproven report takes
-                                // rather than publishing a revision the
-                                // set never proved. A `violates` claim
-                                // citing no `refs` is unfalsifiable
-                                // (#793): it re-drives the bounded
-                                // recheck like any unsettled judgment,
-                                // and bound exhaustion names the
-                                // assessment disposition, never
-                                // `invariant_violation`.
+                                // (#772 vs #793): a `violates` claim
+                                // whose cited evidence refs did not
+                                // resolve (#871) — or cites none
+                                // (#793) — is unfalsifiable and always
+                                // re-drives the bounded recheck, even
+                                // when an honest `inconclusive` sibling
+                                // also remains; bound exhaustion names
+                                // the assessment disposition, never
+                                // `invariant_violation` or
+                                // `invariant_unproven`. Only when no
+                                // unsubstantiated violation remains
+                                // does an honest `inconclusive` member
+                                // settle "could not prove" evidence on
+                                // the pending revision.
+                                let unsubstantiated_claims: Vec<String> = violated
+                                    .iter()
+                                    .filter(|id| inconclusive_set.contains(id.as_str()))
+                                    .cloned()
+                                    .collect();
+                                if !unsubstantiated_claims.is_empty() {
+                                    if evidence_pending {
+                                        return Ok(false);
+                                    }
+                                    return recheck_invariant_lane(
+                                        tx,
+                                        config,
+                                        work,
+                                        execution,
+                                        producing,
+                                        trailing,
+                                        "invariant_assessment_incomplete",
+                                        &format!(
+                                            "invariant check report classified negative with unsubstantiated claims; unsubstantiated items: {}",
+                                            unsubstantiated_claims.join(", ")
+                                        ),
+                                        now_unix_seconds,
+                                    );
+                                }
                                 let unproven_members: Vec<String> = inconclusive
                                     .iter()
                                     .filter(|id| !violated_set.contains(id.as_str()))
@@ -10969,27 +11913,9 @@ fn invariant_lane_gate(
                                             "invariant check completed but unproven on the pending revision; inconclusive items: {}",
                                             unproven_members.join(", ")
                                         ),
+                                        now_unix_seconds,
                                     )?;
                                     return Ok(false);
-                                }
-                                if !inconclusive.is_empty() {
-                                    if evidence_pending {
-                                        return Ok(false);
-                                    }
-                                    return recheck_invariant_lane(
-                                        tx,
-                                        config,
-                                        work,
-                                        execution,
-                                        producing,
-                                        trailing,
-                                        "invariant_assessment_incomplete",
-                                        &format!(
-                                            "invariant check report classified negative without evidence refs; unsubstantiated items: {}",
-                                            inconclusive.join(", ")
-                                        ),
-                                        now_unix_seconds,
-                                    );
                                 }
                                 return Ok(true);
                             }
@@ -11018,7 +11944,62 @@ fn invariant_lane_gate(
                         }
                         return Ok(false);
                     }
-                    CheckSubject::CurrentHead => {}
+                    CheckSubject::CurrentHead => {
+                        let adjudication = check_report_ref_adjudication(tx, &execution.id, check)?;
+                        let unverifiable = adjudication.as_ref().is_some_and(|a| a.unverifiable);
+                        let unsubstantiated = match &adjudication {
+                            Some(a) if !a.unverifiable => {
+                                let inconclusive: BTreeSet<&str> =
+                                    a.inconclusive_ids.iter().map(String::as_str).collect();
+                                let substantiated: Vec<&String> = a
+                                    .violated_ids
+                                    .iter()
+                                    .filter(|id| !inconclusive.contains(id.as_str()))
+                                    .collect();
+                                let produced = check_bound_produced(tx, check)?;
+                                let discharged = match &produced {
+                                    Some(p) => invariant_overrides_for(tx, work, p)?,
+                                    None => BTreeSet::new(),
+                                };
+                                let uncovered_any = substantiated
+                                    .iter()
+                                    .any(|id| !discharged.contains((*id).as_str()));
+                                let unsubstantiated_claims = a
+                                    .violated_ids
+                                    .iter()
+                                    .any(|id| inconclusive.contains(id.as_str()));
+                                !uncovered_any && unsubstantiated_claims
+                            }
+                            _ => false,
+                        };
+                        if unverifiable || unsubstantiated {
+                            if hold {
+                                return Ok(false);
+                            }
+                            let (classification, detail) = if unverifiable {
+                                (
+                                    "invariant_check_unsatisfied",
+                                    "invariant check report unverifiable: invariant item evidence refs do not resolve",
+                                )
+                            } else {
+                                (
+                                    "invariant_assessment_incomplete",
+                                    "invariant check report classified negative with unsubstantiated claims",
+                                )
+                            };
+                            return recheck_invariant_lane(
+                                tx,
+                                config,
+                                work,
+                                execution,
+                                producing,
+                                trailing,
+                                classification,
+                                detail,
+                                now_unix_seconds,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -11107,6 +12088,7 @@ fn invariant_lane_gate(
                 "invariant assessment complete but unproven; inconclusive items: {}",
                 unproven.join(", ")
             ),
+            now_unix_seconds,
         )?;
         return Ok(false);
     }
@@ -12637,6 +13619,7 @@ fn park_review_failure(
         target,
         crate::publication::PublicationVerdict::Inconclusive,
         0,
+        &[],
         &execution.id.0,
         None,
         Some(execution),
@@ -12808,7 +13791,7 @@ fn settle_terminal_report(
             if defer_terminal_while_outstanding(tx, &execution.work_id, &execution.id, code)? {
                 return Ok(true);
             }
-            fail_terminal(tx, execution, code, &detail)?;
+            fail_terminal(tx, execution, code, &detail, now_unix_seconds)?;
             Ok(true)
         }
         Some(TerminalReport::RepairPause {
@@ -12909,15 +13892,14 @@ fn unjudged_conclusive_evidence(
     let results = tx.verification_results(&artifact.artifact_id)?;
     let bound_newest = results
         .iter()
-        .filter(|r| bound.contains(r.id.as_str()))
+        .filter(|r| bound.contains(r.id.as_str()) && !is_bound_marker(&r.environment_digest))
         .map(|r| r.recorded_seq)
         .max()
         .unwrap_or(0);
     Ok(results.iter().any(|r| {
-        matches!(
-            r.result,
-            VerificationOutcome::Pass | VerificationOutcome::Fail
-        ) && !bound.contains(r.id.as_str())
+        r.result.is_terminal()
+            && !is_bound_marker(&r.environment_digest)
+            && !bound.contains(r.id.as_str())
             && r.recorded_seq > bound_newest
     }))
 }
@@ -13170,9 +14152,42 @@ fn pause_for_undispositioned_findings(
     execution: &Execution,
     now_unix_seconds: i64,
 ) -> Result<bool, StoreError> {
-    if let Some(target) = current_target(tx, &execution.work_id)?
-        && let Some(round) = latest_round_for_target(tx, &execution.work_id, &target)?
-        && round.completeness == "complete"
+    let Some(target) = current_target(tx, &execution.work_id)? else {
+        return Ok(false);
+    };
+    let (round, moved_target) = match latest_round_for_target(tx, &execution.work_id, &target)? {
+        Some(round) => (round, false),
+        None => match latest_complete_round_for_moved_target(tx, &execution.work_id, &target)? {
+            Some(round) => (round, true),
+            None => return Ok(false),
+        },
+    };
+    // A fresh review attempt bound to the current target owns the lane
+    // from the first pause onward: the stale round's findings can never
+    // receive a current-target judgment, so re-asserting the old-target
+    // gate on every waiting pass would preempt the fresh review's own
+    // failure/limit settlement and auto-requeue loops (#860 review).
+    if moved_target {
+        let attached = tx
+            .pending_requests()?
+            .iter()
+            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
+        let mut bound = false;
+        if !attached {
+            for invocation in tx.invocations_for_execution(&execution.id)? {
+                if invocation.role == InvocationRole::Review
+                    && review_binds_target(tx, &invocation, &target)?
+                {
+                    bound = true;
+                    break;
+                }
+            }
+        }
+        if attached || bound {
+            return Ok(false);
+        }
+    }
+    if round.completeness == "complete"
         && !tx.occurrences(&round.id)?.is_empty()
         && tx.judgment_for_round(&round.id)?.is_none()
     {
@@ -13216,7 +14231,60 @@ fn pause_for_undispositioned_findings(
         // the consuming transaction — the window where a `judge`
         // submission can still merge or override the recorded rows.
         // Any occurrence left undecided keeps the human gate.
-        if occurrences.iter().all(|o| decided.contains(&o.id)) {
+        let all_decided = occurrences.iter().all(|o| decided.contains(&o.id));
+        if moved_target {
+            // #860: the old round is stale for the current target, so
+            // its finding decisions cannot materialize a judgment the
+            // moved target consumes. The pause still records the
+            // dispositions (or surfaces the undecided set) and sends
+            // the continuation into a fresh Review for the current
+            // target, never into a Fix over stale review evidence.
+            let old_revision = round
+                .target
+                .target_revision
+                .as_ref()
+                .map(|r| r.object.as_str())
+                .unwrap_or("unrecorded");
+            let current_revision = target
+                .target_revision
+                .as_ref()
+                .map(|r| r.object.as_str())
+                .unwrap_or("unrecorded");
+            let (detail, prerequisite) = if all_decided {
+                (
+                    format!(
+                        "review_target_moved: sealed round {} on target revision {} was stale \
+                         after the target moved to {}; every occurrence carries the producer's \
+                         decidability mark and was auto-dispositioned — a fresh review for the \
+                         current target follows",
+                        round.id, old_revision, current_revision
+                    ),
+                    RepairPrerequisite::AutomaticRequeue,
+                )
+            } else {
+                (
+                    format!(
+                        "review_target_moved: sealed round {} on target revision {} is stale \
+                         after the target moved to {} and still carries undispositioned findings; \
+                         findings require human disposition before a fresh review",
+                        round.id, old_revision, current_revision
+                    ),
+                    RepairPrerequisite::OperatorDecision,
+                )
+            };
+            pause_for_repair_continuation(
+                tx,
+                execution,
+                "review_target_moved",
+                &detail,
+                vec![prerequisite],
+                Some(RepairContinuation {
+                    role: Some(InvocationRole::Review),
+                    decision_signature: None,
+                }),
+                now_unix_seconds,
+            )?;
+        } else if all_decided {
             pause_for_repair(
                 tx,
                 execution,
@@ -13328,7 +14396,13 @@ fn assess_completion(
             )? {
                 return Ok(());
             }
-            return fail_terminal(tx, execution, "artifact_unfulfillable", &reason);
+            return fail_terminal(
+                tx,
+                execution,
+                "artifact_unfulfillable",
+                &reason,
+                now_unix_seconds,
+            );
         }
     }
     if pause_for_undispositioned_findings(tx, config, execution, now_unix_seconds)? {
@@ -13339,6 +14413,69 @@ fn assess_completion(
         .ok_or_else(|| StoreError::Internal {
             detail: "execution without work".into(),
         })?;
+    // #860: a target-branch-only move leaves the same head covered only
+    // by a sealed round bound to the old target revision. When the
+    // enabled review lane has no current-target round and no
+    // undispositioned findings held the gate above, re-enter the review
+    // lane for the current target through the ordinary admission seam
+    // instead of holding the waiting Execution forever. A Review already
+    // bound to the current target (or a pending Review request) owns the
+    // obligation — never mint a duplicate.
+    if let Some(target) = current_target(tx, &work.id)?
+        && tx
+            .spec(&work.id, Some(work.approved_spec))?
+            .is_some_and(|spec| spec.payload.lanes.code_review)
+        && latest_round_for_target(tx, &work.id, &target)?.is_none()
+        && let Some(moved_round) = latest_complete_round_for_moved_target(tx, &work.id, &target)?
+    {
+        let pending_review = tx
+            .pending_requests()?
+            .iter()
+            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
+        let mut bound_current = false;
+        if !pending_review {
+            for i in &invocations {
+                if i.role == InvocationRole::Review && review_binds_target(tx, i, &target)? {
+                    bound_current = true;
+                    break;
+                }
+            }
+        }
+        // A resolved transient failure bound to the current target is
+        // retry-eligible under the Work-wide retry account — the normal
+        // path relies on coverage re-arming, which a stale same-head
+        // complete round would misclassify as covered (#860 review).
+        // Mint the retry here; exhaustion falls through to the failure
+        // taxonomy's named park.
+        let transient_retry_owed = bound_current
+            && matches!(
+                newest_review_report(tx, &execution.id, &invocations, &target)?,
+                Some((ref classification, ref reason_code, _))
+                    if classify_review_failure(classification, reason_code.as_deref())
+                        == Some(ReviewFailureClass::Transient)
+            )
+            && review_transient_results(tx, &work.id)? <= work.policy.unavailable_retries;
+        let already_bound = pending_review || bound_current;
+        // The caller above already ran the moved-target disposition gate;
+        // if any undispositioned occurrence is still owed (for example a
+        // future reordering of this pass), never mint past it — the
+        // disposition gate (or census) owns the state instead. Once a
+        // fresh review attempt exists, the stale round's occurrences no
+        // longer hold the current-target obligation.
+        let disposition_owed = !already_bound
+            && !tx.occurrences(&moved_round.id)?.is_empty()
+            && tx.judgment_for_round(&moved_round.id)?.is_none();
+        if !disposition_owed && (!already_bound || transient_retry_owed) {
+            admit_queued_role(
+                tx,
+                config,
+                &execution.id,
+                InvocationRole::Review,
+                now_unix_seconds,
+            )?;
+            return Ok(());
+        }
+    }
     // An adopted Work has no producing writer of its own: one the
     // `adopt` Command admitted converges externally produced heads —
     // the convergence evidence below, not a producing Invocation,
@@ -13429,6 +14566,7 @@ fn assess_completion(
             &target,
             crate::publication::PublicationVerdict::Inconclusive,
             0,
+            &[],
             &execution.id.0,
             None,
             Some(execution),
@@ -13447,6 +14585,7 @@ fn assess_completion(
             "collection_limit_exceeded",
             "review collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
+            now_unix_seconds,
         );
     }
     // The #320 reviewer/judge failure taxonomy: the newest `Done`
@@ -13725,6 +14864,20 @@ fn assess_completion(
             if !report_ready {
                 return Ok(());
             }
+            if let Some(adjudication) = check_report_ref_adjudication(tx, &execution.id, check)? {
+                let inconclusive: BTreeSet<&str> = adjudication
+                    .inconclusive_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let unsubstantiated = adjudication
+                    .violated_ids
+                    .iter()
+                    .any(|id| inconclusive.contains(id.as_str()));
+                if adjudication.unverifiable || unsubstantiated {
+                    return Ok(());
+                }
+            }
             match lane_assessment(&observations, &target, Some(&check.id)) {
                 Some(ObservationFact::Assessment {
                     complete, items, ..
@@ -13791,6 +14944,15 @@ fn assess_completion(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     })?;
+    // A succeeded last Execution may leave the Work with nothing able
+    // to act — the execution-less wait opens (#831).
+    settle_wait(
+        tx,
+        &work.id,
+        Some(&execution.id),
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     Ok(())
 }
 
@@ -13860,6 +15022,7 @@ fn assess_review_arm_discharge(
             &target,
             crate::publication::PublicationVerdict::Inconclusive,
             0,
+            &[],
             &execution.id.0,
             None,
             Some(execution),
@@ -13878,6 +15041,7 @@ fn assess_review_arm_discharge(
             "collection_limit_exceeded",
             "review arm collection exceeded the deliverable bound; \
              a bound change plus retry mints new limits",
+            now_unix_seconds,
         );
     }
     // The #320 taxonomy the producing lane's settle applies, under
@@ -14014,6 +15178,15 @@ fn assess_review_arm_discharge(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     })?;
+    // The discharged review vehicle may be the Work's last nonterminal
+    // Execution — the execution-less wait opens (#831).
+    settle_wait(
+        tx,
+        &work.id,
+        Some(&execution.id),
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     Ok(())
 }
 
@@ -14102,6 +15275,7 @@ fn completion_evidence(
                     if let Some(row) =
                         newest_result_for(&results, requirement, argv, &target.head.object)
                         && row.result == VerificationOutcome::Pass
+                        && !is_bound_marker(&row.environment_digest)
                     {
                         used.insert(row.id.as_str(), row);
                     }
@@ -14239,27 +15413,50 @@ fn is_item_conflict(e: &StoreError) -> bool {
 }
 
 /// Cumulative automatic seconds charged against the Work-wide ceiling:
-/// elapsed since first dispatch minus recorded human-decision waiting.
-/// `None` when the Work never dispatched.
+/// elapsed since first dispatch minus human-decision waiting — the
+/// recorded total plus the still-open execution-less wait
+/// (`human_wait_open_since_unix_seconds`, #831): a Work whose last
+/// Execution settled with nothing left to act waits on a human
+/// Command, and that wait is not automatic usage either. `None` when
+/// the Work never dispatched.
 pub(crate) fn automatic_seconds_used(usage: &WorkUsage, now_unix_seconds: i64) -> Option<u64> {
     let first = usage.first_dispatch_unix_seconds?;
     let elapsed = (now_unix_seconds - first).max(0) as u64;
-    Some(elapsed - usage.human_wait_seconds_total.min(elapsed))
+    let open_wait = usage
+        .human_wait_open_since_unix_seconds
+        .map_or(0, |since| (now_unix_seconds - since).max(0) as u64);
+    // Only waiting recorded inside the window counts: the baseline is
+    // the total at first dispatch, so pre-dispatch waiting (a queued
+    // Work's execution-less wait folded on the mint) never charges
+    // against it (#831). A legacy row without a baseline reads 0 and
+    // keeps the pre-#831 derivation (no retroactive correction).
+    let waits = usage
+        .human_wait_seconds_total
+        .saturating_sub(usage.human_wait_seconds_at_first_dispatch.unwrap_or(0))
+        .saturating_add(open_wait);
+    Some(elapsed - waits.min(elapsed))
 }
 
 /// `usage` as every ceiling gate reads it once `execution`'s still-open
 /// pause closes: the unclosed span is human-decision waiting — exactly
-/// what `close_pause_effects` will persist on the transition — never
+/// what `close_wait_effects` will persist on the transition — never
 /// automatic usage. Saturating like the persisted fold; a `paused_since`
 /// ahead of the clock contributes nothing. Read-side only: the recorded
-/// row stays untouched.
-fn usage_charging_open_pause(
+/// row stays untouched. The charge applies only while the Execution is
+/// `paused` — a `cancelled` row deliberately retains `paused_since` for
+/// audit (#710) with the span already folded into the recorded total,
+/// so reading it again would double-charge the same waiting.
+/// `projection::supervision`'s runtime-leg truncation follows the same
+/// rule — keep the two in step if this ever changes.
+pub(crate) fn usage_charging_open_pause(
     usage: &WorkUsage,
     execution: &Execution,
     now_unix_seconds: i64,
 ) -> WorkUsage {
     let mut usage = usage.clone();
-    if let Some(paused_since) = execution.paused_since_unix_seconds {
+    if execution.state == ExecutionState::Paused
+        && let Some(paused_since) = execution.paused_since_unix_seconds
+    {
         usage.human_wait_seconds_total = usage
             .human_wait_seconds_total
             .saturating_add((now_unix_seconds - paused_since).max(0) as u64);
@@ -14501,6 +15698,7 @@ fn sweep_one(
                         &execution,
                         "artifact_recovery_exhausted",
                         "bounded artifact recovery exhausted; WIP preserved",
+                        now_unix_seconds,
                     )?;
                     return Ok(SweepOutcome::TerminalFailure);
                 }
@@ -14516,6 +15714,22 @@ fn sweep_one(
                 })?;
                 clear_deferral(tx, execution_id)?;
                 return Ok(SweepOutcome::StopRecorded);
+            }
+        }
+        ExecutionState::Stopping => {
+            // #864: a stopping Execution with no request and no
+            // Invocation never had a writer — the empty writer set is
+            // the stop proof. The supervisor drives the same settle,
+            // but this level-triggered arm keeps a missed observation
+            // (or a tick that stopped at the deadline) from stranding
+            // the state and its capacity slot forever.
+            if settle_writerless_stop_in_tx(tx, config, &execution, now_unix_seconds)? {
+                let settled = tx.execution(&execution.id)?.map(|e| e.state);
+                clear_sweep_conflict(tx, execution_id)?;
+                return Ok(match settled {
+                    Some(ExecutionState::Failed) => SweepOutcome::TerminalFailure,
+                    _ => SweepOutcome::Unchanged,
+                });
             }
         }
         ExecutionState::Queued => {
@@ -14596,6 +15810,7 @@ fn sweep_one(
                         &execution,
                         "automatic_time_exhausted",
                         "Work-wide automatic time limit reached",
+                        now_unix_seconds,
                     )?;
                     return Ok(SweepOutcome::TerminalFailure);
                 }
@@ -14663,6 +15878,7 @@ fn fail_terminal(
     execution: &Execution,
     code: &str,
     detail: &str,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
@@ -14702,6 +15918,17 @@ fn fail_terminal(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     })?;
+    // The Work's last nonterminal Execution going terminal opens the
+    // execution-less wait (#831): from here a human Command — not the
+    // machinery — owes the next move, so the span is human-decision
+    // waiting recorded on the usage row.
+    settle_wait(
+        tx,
+        &execution.work_id,
+        Some(&execution.id),
+        execution.paused_since_unix_seconds,
+        now_unix_seconds,
+    )?;
     let usage = tx
         .work_usage(&execution.work_id)?
         .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
@@ -14742,6 +15969,9 @@ pub struct RecoveryScan {
     /// Due intents the tick deadline stopped before evaluation; they
     /// fire on a later pass, never silently dropped.
     pub deferred: Vec<String>,
+    /// The deadline itself stopped at least one intent — the phase
+    /// report names its window's cut from this flag (#329).
+    pub deadline_cut: bool,
 }
 
 /// One bounded recovery-scheduling pass (loop phase 6): consume due
@@ -14791,17 +16021,21 @@ pub fn consume_due_recovery_intents(
         if listed.due_at_unix_seconds > now {
             continue;
         }
-        if let Some(d) = deadline {
-            let tick_now = clock();
-            if tick_now >= d {
-                scan.deferred.push(listed.intent_id.clone());
-                continue;
-            }
-        }
         if evaluated >= limit {
             scan.held
                 .push((listed.intent_id.clone(), "recovery_limit".into()));
             continue;
+        }
+        // The item bound takes attribution precedence: once it has
+        // bound the pass, a later clock crossing names the remainder
+        // `recovery_limit`, never a window cut (#329 review).
+        if let Some(d) = deadline {
+            let tick_now = clock();
+            if tick_now >= d {
+                scan.deadline_cut = true;
+                scan.deferred.push(listed.intent_id.clone());
+                continue;
+            }
         }
         evaluated += 1;
         if !matches!(listed.kind.as_str(), "requeue" | "retry") {
@@ -15110,7 +16344,7 @@ fn fire_requeue_intent(
     // Work-wide automatic-time ceiling: an exhausted budget can only
     // hand off, never requeue (same rule as sweep and resume). The
     // current pause has not been closed yet, so charge it as
-    // human-decision waiting here — exactly what `close_pause_effects`
+    // human-decision waiting here — exactly what `close_wait_effects`
     // will persist on the transition. Otherwise a long human/repair
     // pause would count as automatic time and terminally fail the
     // Execution the design says must be excluded.
@@ -15134,6 +16368,7 @@ fn fire_requeue_intent(
             execution,
             "automatic_time_exhausted",
             "Work-wide automatic time limit reached",
+            now,
         )?;
         return Ok(FireOutcome::Consumed {
             requeued: false,
@@ -15502,6 +16737,15 @@ mod lifecycle_tests {
             output: format!("deferred ({class})"),
             recorded_seq: 1,
         }
+    }
+
+    /// #831: the pause anchor helper keeps an existing anchor when a
+    /// caller supplies an older timestamp and anchors at now otherwise.
+    #[test]
+    fn pause_anchor_keeps_existing_anchor_when_now_is_older() {
+        assert_eq!(pause_anchor(None, 100), Some(100));
+        assert_eq!(pause_anchor(Some(200), 100), Some(200));
+        assert_eq!(pause_anchor(Some(100), 200), Some(200));
     }
 
     /// A terminal-but-retryable run refines its owed retry through the

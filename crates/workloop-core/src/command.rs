@@ -22,6 +22,23 @@ pub const MAX_RESUME_NOTE_BYTES: usize = 2048;
 /// The text is stored and digest-bound verbatim — no normalization.
 pub const MAX_EXTEND_BUDGET_RATIONALE_BYTES: usize = 2048;
 
+/// The per-command bound on bulk acknowledgement (#806): one accepted
+/// `acknowledge` class/scope command writes at most this many
+/// `attention_acks` rows, so a remediation sweep's ledger growth is
+/// one record per bound, never one per retired item. Re-issuing the
+/// command drains a remainder — each accepted command only names
+/// currently derivable, unacknowledged versions (open plus
+/// superseded-but-unretired), and a replay returns the recorded
+/// decision.
+pub const MAX_BULK_ATTENTION_ACKS: usize = 256;
+
+/// The UTF-8 byte bound on a bulk acknowledgement's `reason` class
+/// (#806) — the same bound class as `resume --note` and the budget
+/// extension rationale, so an operator-supplied class string echoed
+/// into rejection evidence or the resolution-signal body is never
+/// unbounded.
+pub const MAX_ACKNOWLEDGE_REASON_BYTES: usize = 2048;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub actor: Actor,
@@ -170,6 +187,26 @@ pub enum CommandBody {
         expected_work_version: Option<WorkVersion>,
         attention_id: String,
     },
+    /// Bulk acknowledgement by scope and class (#806): one command
+    /// retires every currently derivable, unacknowledged Attention
+    /// matching `reason` under the scope — open versions plus
+    /// superseded-but-unretired versions the reconciler has not yet
+    /// retired — bounded by [`MAX_BULK_ATTENTION_ACKS`]. Each
+    /// retirement is an ordinary `attention_acks` row and the recorded
+    /// decision names how many it wrote and how many remain, so
+    /// re-issuing the same body drains a remainder without one command
+    /// record per item. `work_id: None` sweeps every unbound Attention
+    /// item — the `att:arm:` dropped-arm records and the
+    /// `dispatch_starved` stall alarm.
+    AcknowledgeMany {
+        work_id: Option<WorkId>,
+        expected_work_version: Option<WorkVersion>,
+        /// The Attention reason class to retire (at most
+        /// [`MAX_ACKNOWLEDGE_REASON_BYTES`] UTF-8 bytes); `None`
+        /// retires every currently derivable, unacknowledged item under
+        /// the scope (open and superseded-but-unretired versions alike).
+        reason: Option<String>,
+    },
     JudgeFindings {
         work_id: WorkId,
         expected_work_version: WorkVersion,
@@ -198,7 +235,9 @@ impl CommandBody {
             | Self::Cancel { work_id, .. }
             | Self::JudgeFindings { work_id, .. }
             | Self::ReleaseJudgment { work_id, .. } => Some(work_id),
-            Self::Acknowledge { work_id, .. } => work_id.as_ref(),
+            Self::Acknowledge { work_id, .. } | Self::AcknowledgeMany { work_id, .. } => {
+                work_id.as_ref()
+            }
         }
     }
 
@@ -238,6 +277,10 @@ impl CommandBody {
                 ..
             } => Some(*expected_work_version),
             Self::Acknowledge {
+                expected_work_version,
+                ..
+            }
+            | Self::AcknowledgeMany {
                 expected_work_version,
                 ..
             } => *expected_work_version,
@@ -349,6 +392,16 @@ pub enum CommandEffect {
     InvariantOverridden {
         invariant_id: String,
         uncovered_remaining: Vec<String>,
+    },
+    /// A bulk acknowledge retired a bounded set of Attention versions
+    /// in one command record (#806): `acknowledged` names how many
+    /// `attention_acks` rows it wrote (including any
+    /// superseded-but-unretired versions) and `remaining` how many
+    /// currently derivable, unacknowledged versions under the same
+    /// scope and class the per-command bound left for a re-issue.
+    BulkAttentionAcknowledged {
+        acknowledged: u32,
+        remaining: u32,
     },
 }
 

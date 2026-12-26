@@ -738,7 +738,8 @@ pub struct FailedEvidenceBody {
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`fail`, `inconclusive`, ...).
+    /// The recorded outcome token (`fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`, ...).
     pub result: String,
     /// The bounded captured output tail, verbatim.
     pub output: String,
@@ -797,7 +798,8 @@ pub struct VerificationEvidenceBody {
     pub argv: Vec<String>,
     /// The exact commit the run materialized.
     pub produced: String,
-    /// The recorded outcome token (`pass`, `fail`, `inconclusive`).
+    /// The recorded outcome token (`pass`, `fail`, `inconclusive`,
+    /// `insufficient`, `infrastructure_error`; #854).
     pub result: String,
     /// A bounded tail of the recorded output — the captured tail is
     /// itself bounded, and the end is where a run's verdict summary
@@ -2198,9 +2200,12 @@ pub enum ReportItemVerdict {
 }
 
 /// One `invariant_items[]` member — the Work's verdict claim for
-/// exactly one approved invariant id. `refs` optionally cites evidence
-/// (artifact or log digests); it is retained verbatim as claim
-/// evidence and never resolves authority by itself.
+/// exactly one approved invariant id. `refs` optionally cites retained
+/// evidence (`artifact:`, `verification_result:`, `verification_evidence:`,
+/// or `invariant_set:`). Non-empty refs are validated per evidence type
+/// and bound to the reviewed revision (#871): unresolvable refs
+/// adjudicate the member `inconclusive`, and an invalid `conforms` ref
+/// invalidates the whole report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReportInvariantItem {
