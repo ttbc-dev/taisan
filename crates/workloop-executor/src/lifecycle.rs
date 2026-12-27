@@ -510,26 +510,38 @@ pub fn note_deadline_enforced(
     if lifecycle.is_terminal() {
         return;
     }
-    let already = matches!(
-        &lifecycle.interruption,
-        InterruptionEvidence::DeadlineEnforced {
-            local_deadline_unix_ms: Some(prior),
-            ..
-        } if *prior == local_deadline_unix_ms
-    ) && matches!(
+    let timeout_already = matches!(
         &lifecycle.termination.timeout,
         TimeoutStatusEvidence::TimedOut {
             local_deadline_unix_ms: Some(prior),
             ..
         } if *prior == local_deadline_unix_ms
     );
-    if already {
+    let interruption_already = matches!(
+        &lifecycle.interruption,
+        InterruptionEvidence::DeadlineEnforced {
+            local_deadline_unix_ms: Some(prior),
+            ..
+        } if *prior == local_deadline_unix_ms
+    ) || matches!(
+        &lifecycle.interruption,
+        InterruptionEvidence::ExecutorRestart { .. }
+    );
+    if timeout_already && interruption_already {
         return;
     }
-    lifecycle.interruption = InterruptionEvidence::DeadlineEnforced {
-        at_unix_seconds: now_unix_seconds,
-        local_deadline_unix_ms: Some(local_deadline_unix_ms),
-    };
+    // An executor restart stays the durable interruption class even
+    // when the surviving writer later expires under the deadline:
+    // the timeout evidence records the deadline cause beside it.
+    if !matches!(
+        lifecycle.interruption,
+        InterruptionEvidence::ExecutorRestart { .. }
+    ) {
+        lifecycle.interruption = InterruptionEvidence::DeadlineEnforced {
+            at_unix_seconds: now_unix_seconds,
+            local_deadline_unix_ms: Some(local_deadline_unix_ms),
+        };
+    }
     lifecycle.termination.timeout = TimeoutStatusEvidence::TimedOut {
         at_unix_seconds: now_unix_seconds,
         local_deadline_unix_ms: Some(local_deadline_unix_ms),
@@ -1335,6 +1347,67 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn deadline_enforcement_preserves_executor_restart_interruption() {
+        let dir =
+            std::env::temp_dir().join(format!("lifecycle-deadline-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lc = lifecycle_for_collection();
+        note_executor_restart(&mut lc, "inc-1", "inc-2", None, 101);
+        assert!(matches!(
+            lc.interruption,
+            InterruptionEvidence::ExecutorRestart { .. }
+        ));
+        note_deadline_enforced(&mut lc, 102, 5000);
+        assert!(
+            matches!(
+                lc.interruption,
+                InterruptionEvidence::ExecutorRestart {
+                    previous_incarnation_id: ref previous,
+                    observer_incarnation_id: ref observer,
+                    ..
+                } if previous == "inc-1" && observer == "inc-2"
+            ),
+            "deadline enforcement must not overwrite durable ExecutorRestart class"
+        );
+        assert!(matches!(
+            lc.termination.timeout,
+            TimeoutStatusEvidence::TimedOut {
+                local_deadline_unix_ms: Some(5000),
+                ..
+            }
+        ));
+        assert_eq!(lc.phase, LifecyclePhase::Stopping);
+        assert!(
+            lc.milestones
+                .iter()
+                .any(|m| m.kind == LifecycleMilestoneKind::DeadlineEnforced)
+        );
+        let settled = lc.clone();
+        note_deadline_enforced(&mut lc, 202, 5000);
+        assert_eq!(
+            lc, settled,
+            "repeated deadline enforcement with preserved restart class is idempotent"
+        );
+        note_stopped(&mut lc, &dir, "signaled", Some(0), 203);
+        assert_eq!(lc.phase, LifecyclePhase::Stopped);
+        assert!(
+            matches!(
+                lc.interruption,
+                InterruptionEvidence::ExecutorRestart { .. }
+            ),
+            "stop settlement keeps the restart class durable"
+        );
+        assert!(matches!(
+            lc.termination.timeout,
+            TimeoutStatusEvidence::TimedOut {
+                local_deadline_unix_ms: Some(5000),
+                ..
+            }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -882,6 +882,16 @@ impl RemoteDispatch for ProtocolDriver {
             // `unknown` is an unproven answer the leg may retry under
             // a fresh op id, while a wire answer — `unknown` or not —
             // is this pass's one attempt.
+            let record_prepare_lifecycle = |receipt: &ExecutorReceiptV1| {
+                let remote: &dyn RemoteStore = store;
+                crate::remote_reconcile::record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    receipt,
+                    launch.now_unix_seconds,
+                );
+            };
             let mut issue = |op: ExecutorOperation| -> Result<LegReply, RemoteDispatchError> {
                 // Only this leg's own record — the full-ledger
                 // read would re-fetch every leg's ~1 MiB body per
@@ -896,15 +906,25 @@ impl RemoteDispatch for ProtocolDriver {
                         match issue_or_replay(store, &mut *transport, &recorded)
                             .map_err(|e| fault(e.to_string()))?
                         {
-                            Answer::Receipt(r) if replayed => Ok(LegReply::Replayed(*r)),
-                            Answer::Receipt(r) => Ok(LegReply::Issued(Some(*r))),
+                            Answer::Receipt(r) if replayed => {
+                                record_prepare_lifecycle(&r);
+                                Ok(LegReply::Replayed(*r))
+                            }
+                            Answer::Receipt(r) => {
+                                record_prepare_lifecycle(&r);
+                                Ok(LegReply::Issued(Some(*r)))
+                            }
                             Answer::Fault => Ok(LegReply::Issued(None)),
                         }
                     }
-                    None => Ok(LegReply::Issued(
-                        record_and_issue(store, &mut *transport, op)
-                            .map_err(|e| fault(e.to_string()))?,
-                    )),
+                    None => {
+                        let receipt = record_and_issue(store, &mut *transport, op)
+                            .map_err(|e| fault(e.to_string()))?;
+                        if let Some(receipt) = &receipt {
+                            record_prepare_lifecycle(receipt);
+                        }
+                        Ok(LegReply::Issued(receipt))
+                    }
                 }
             };
 
@@ -1015,6 +1035,16 @@ impl RemoteDispatch for ProtocolDriver {
                     .ok_or_else(|| fault("start answer could not be delivered".into()))?
             }
         };
+        {
+            let remote: &dyn RemoteStore = store;
+            crate::remote_reconcile::record_receipt_lifecycle(
+                remote,
+                request,
+                &fields.invocation_id,
+                &receipt,
+                launch.now_unix_seconds,
+            );
+        }
         let status = receipt
             .result
             .get("status")

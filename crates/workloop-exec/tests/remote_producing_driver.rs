@@ -33,6 +33,7 @@ use workloop_core::executor::{
     VerificationRunRecord, collection_digest, item_content_digest,
 };
 use workloop_core::identity::*;
+use workloop_core::lifecycle_evidence::{InvocationLifecycle, LifecycleObserver, LifecyclePhase};
 use workloop_core::observation::{
     ArtifactFact, BranchState, HostActionStatus, NormalizedEffectFact, Observation,
     ObservationFact, ProcessStateFact,
@@ -342,6 +343,9 @@ struct Shared {
     /// Sessions opened while false drop `chunked_collect` from their
     /// advertised set — a mid-pull capability loss.
     collect_capable: bool,
+    /// When set, transport answers on `prepare` receipts carry a
+    /// prepared lifecycle snapshot bound to these request identities.
+    prepare_lifecycle: Option<(String, String, InvocationRole)>,
 }
 
 /// The retained collection a `chunked_collect` fixture endpoint
@@ -405,6 +409,7 @@ impl ScriptedFactory {
                 collect_declare_answer: None,
                 collect_chunk_answer: None,
                 collect_capable: true,
+                prepare_lifecycle: None,
             })),
         };
         let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
@@ -499,6 +504,18 @@ impl ScriptedFactory {
     /// `chunked_collect` — a mid-pull capability loss.
     fn drop_collect_capability(&self) {
         self.shared.lock().unwrap().collect_capable = false;
+    }
+
+    /// Attach a valid Prepared lifecycle snapshot to every prepare
+    /// receipt the scripted endpoint answers.
+    fn attach_prepare_lifecycle(
+        &self,
+        execution_id: &ExecutionId,
+        work_id: &WorkId,
+        role: InvocationRole,
+    ) {
+        self.shared.lock().unwrap().prepare_lifecycle =
+            Some((execution_id.0.clone(), work_id.0.clone(), role));
     }
 }
 
@@ -740,6 +757,31 @@ impl RemoteTransport for ScriptedTransport {
                 _ => shared.script.pop_front(),
             }
         };
+        let answer = answer.map(|mut result| {
+            if command.operation_kind == OperationKind::Prepare
+                && let Some((execution_id, work_id, role)) = shared.prepare_lifecycle.as_ref()
+                && let Some(map) = result.as_object_mut()
+                && !map.contains_key("lifecycle")
+            {
+                let lifecycle = InvocationLifecycle::prepared(
+                    LifecycleObserver::Executor {
+                        endpoint_id: command.endpoint_id.clone(),
+                        incarnation_id: self.incarnation.clone(),
+                    },
+                    command.request_id.clone(),
+                    command.invocation_id.clone(),
+                    Some(execution_id.clone()),
+                    Some(work_id.clone()),
+                    Some(role.clone()),
+                    "worker",
+                    Some(command.bound_incarnation_id.clone()),
+                    true,
+                    NOW,
+                );
+                map.insert("lifecycle".into(), serde_json::to_value(lifecycle).unwrap());
+            }
+            result
+        });
         match answer {
             Some(result) => ExecutorReceiptV1::new(
                 command_identity(command),
@@ -1772,6 +1814,78 @@ fn remote_coding_dispatch_prepares_the_writable_git_workspace() {
     let wire = wire_request(&rig.store, &seeded.request_id);
     assert_eq!(wire.base.object, rig.head);
     assert!(!wire.workspace.read_only, "a writer needs a writable mount");
+}
+
+/// #888 shadow: dispatch must persist the lifecycle snapshot carried
+/// by inline and chunked prepare receipts before start, so a crash
+/// between prepare and start retains durable coordinator Prepared
+/// evidence.
+#[test]
+fn dispatch_persists_inline_and_chunked_prepare_receipt_lifecycle_snapshots() {
+    let lifecycles = |rig: &Rig, execution_id: &ExecutionId| -> Vec<InvocationLifecycle> {
+        rig.store
+            .transact(|tx| tx.observations_for_execution(execution_id))
+            .unwrap()
+            .into_iter()
+            .filter_map(|o| match o.fact {
+                ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Inline prepare receipt carrying a Prepared lifecycle snapshot;
+    // the start receipt carries none, so the observation comes from
+    // the prepare path itself.
+    let inline_rig = rig("prepare-lifecycle-inline");
+    let seeded = seed_remote_coding(&inline_rig, "prepare-lifecycle-inline");
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    factory.attach_prepare_lifecycle(
+        &seeded.execution_id,
+        &seeded.work_id,
+        InvocationRole::Coding,
+    );
+    let sup = remote_supervisor(&inline_rig, driver.clone());
+    sup.consume_requests(&inline_rig.store, NOW).unwrap();
+    let observed = lifecycles(&inline_rig, &seeded.execution_id);
+    assert_eq!(
+        observed.len(),
+        1,
+        "the inline prepare receipt's lifecycle snapshot persists"
+    );
+    assert_eq!(observed[0].phase, LifecyclePhase::Prepared);
+    assert_eq!(observed[0].request_id, seeded.request_id);
+
+    // Chunked prepare legs all carry the same Prepared snapshot — the
+    // digest dedupes them to one durable observation before start.
+    let mut chunked_rig = rig("prepare-lifecycle-chunked");
+    commit_oversized_source(&mut chunked_rig);
+    let chunked_seeded = seed_remote_coding(&chunked_rig, "prepare-lifecycle-chunked");
+    let (driver, factory) = ScriptedFactory::up_chunked(vec![started()]);
+    factory.attach_prepare_lifecycle(
+        &chunked_seeded.execution_id,
+        &chunked_seeded.work_id,
+        InvocationRole::Coding,
+    );
+    let sup = remote_supervisor(&chunked_rig, driver.clone());
+    sup.consume_requests(&chunked_rig.store, NOW).unwrap();
+    let sent = factory.sent();
+    let prepare_legs = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Prepare)
+        .count();
+    assert!(
+        prepare_legs >= 3,
+        "chunked prepare issued declare/chunk/finalize prepare legs: {sent:?}"
+    );
+    let observed = lifecycles(&chunked_rig, &chunked_seeded.execution_id);
+    assert_eq!(
+        observed.len(),
+        1,
+        "chunked prepare receipt lifecycle snapshots dedupe to one durable observation"
+    );
+    assert_eq!(observed[0].phase, LifecyclePhase::Prepared);
+    assert_eq!(observed[0].request_id, chunked_seeded.request_id);
 }
 
 /// Capacity admission stays coordinator-side (`docs/remote-executor.md`
