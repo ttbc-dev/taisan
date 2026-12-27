@@ -565,7 +565,6 @@ pub(crate) fn lifecycle_observation(
     invocation: &Invocation,
     receipt: &ExecutorReceiptV1,
     now_unix_seconds: i64,
-    source: &str,
 ) -> Option<Observation> {
     let raw = receipt.result.get("lifecycle")?.clone();
     let evidence: InvocationLifecycle = serde_json::from_value(raw).ok()?;
@@ -606,7 +605,12 @@ pub(crate) fn lifecycle_observation(
     Some(Observation {
         delivery: Some(DeliveryId {
             scope: DeliveryScope::Local,
-            source: source.to_string(),
+            // One namespace for every receipt-derived lifecycle
+            // snapshot, whether dispatch or reconcile observes it
+            // first: the digest-derived event id then dedupes the
+            // identical snapshot across both paths, as the contract
+            // requires.
+            source: "remote_lifecycle".into(),
             event_id,
         }),
         subject_work_id: Some(request.work_id.clone()),
@@ -647,13 +651,8 @@ pub(crate) fn record_receipt_lifecycle(
     receipt: &ExecutorReceiptV1,
     now_unix_seconds: i64,
 ) -> Result<(), ExecError> {
-    if let Some(observation) = lifecycle_observation(
-        request,
-        invocation,
-        receipt,
-        now_unix_seconds,
-        "remote_reconcile",
-    ) {
+    if let Some(observation) = lifecycle_observation(request, invocation, receipt, now_unix_seconds)
+    {
         record_lifecycle_observation(store, &observation)?;
     }
     Ok(())

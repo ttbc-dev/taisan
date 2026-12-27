@@ -3954,3 +3954,137 @@ fn local_lifecycle_artifact_custody_requires_the_full_required_set() {
     );
     let _ = port.reap(identity.pid);
 }
+
+/// #888 shadow: a local supervisor stop proof upgrades the recorded
+/// interruption from StopRequested (or None) to StopProven, matching
+/// the remote endpoint's note_stopped transition.
+#[test]
+fn local_stop_proof_transitions_stop_requested_to_stop_proven() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-stop-proven");
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-stop-proven");
+    let sup = supervisor("hang", root);
+    sup.run_once(&store, NOW).unwrap();
+    wait_for(
+        || execution(&store, &eid).state == ExecutionState::Running,
+        "running",
+    );
+    let e = execution(&store, &eid);
+    cancel(&store, &e.work_id, "k-lifecycle-stop-proven-cancel");
+    for _ in 0..80 {
+        sup.run_once(&store, NOW).unwrap();
+        if execution(&store, &eid).state == ExecutionState::Cancelled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Cancelled);
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap();
+    let latest = observations
+        .into_iter()
+        .rev()
+        .find_map(|o| match o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+            _ => None,
+        })
+        .expect("lifecycle observation recorded");
+    assert_eq!(
+        latest.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+    assert!(
+        matches!(
+            latest.interruption,
+            workloop_core::lifecycle_evidence::InterruptionEvidence::StopProven { .. }
+        ),
+        "settled stop proof is StopProven, never still StopRequested: {:?}",
+        latest.interruption
+    );
+    assert!(latest.milestones.iter().any(|m| {
+        m.kind == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted
+    }));
+}
+
+/// #888 shadow: the local supervisor's lifecycle member inspection
+/// must reject a worker-planted symlink at the out directory rather
+/// than reporting host file metadata through the ancestor-following
+/// leaf stat.
+#[test]
+fn local_lifecycle_ignores_symlinked_out_directory() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-out-symlink");
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-out-symlink");
+    let sup = supervisor("clean-exit", root);
+    sup.consume_requests(&store, NOW).unwrap();
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("invocation spawned");
+    let out_dir = workloop_exec::request_v2::invocation_io_root(&sup.workspace_root)
+        .join(workloop_exec::isolation::sanitize_key(&invocation.id.0))
+        .join("out");
+    let host = sup.workspace_root.join("host-out");
+    std::fs::create_dir_all(&host).unwrap();
+    for name in [
+        "report.json",
+        "runtime.log",
+        "handoff.json",
+        "artifact.json",
+    ] {
+        std::fs::write(host.join(name), b"host-bytes").unwrap();
+    }
+    std::fs::create_dir_all(out_dir.parent().unwrap()).unwrap();
+    match std::fs::symlink_metadata(&out_dir) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&out_dir).unwrap(),
+        Ok(_) => std::fs::remove_file(&out_dir).unwrap(),
+        Err(_) => {}
+    }
+    std::os::unix::fs::symlink(&host, &out_dir).unwrap();
+
+    let mut settled = false;
+    for _ in 0..200 {
+        sup.poll_invocations(&store, NOW).unwrap();
+        if store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .iter()
+            .all(|i| !i.state.is_unresolved_writer())
+        {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(settled, "the fixture worker settled");
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap();
+    let latest = observations
+        .into_iter()
+        .rev()
+        .find_map(|o| match o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+            _ => None,
+        })
+        .expect("lifecycle observation recorded");
+    assert!(
+        matches!(
+            latest.report,
+            workloop_core::lifecycle_evidence::OutputEvidence::Unsafe { .. }
+        ),
+        "symlinked out must never report host report.json metadata: {:?}",
+        latest.report
+    );
+    assert!(matches!(
+        latest.log,
+        workloop_core::lifecycle_evidence::OutputEvidence::Unsafe { .. }
+    ));
+    assert!(matches!(
+        latest.artifact.handoff,
+        workloop_core::lifecycle_evidence::OutputEvidence::Unsafe { .. }
+    ));
+}

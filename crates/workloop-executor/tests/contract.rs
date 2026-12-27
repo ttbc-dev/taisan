@@ -1186,6 +1186,289 @@ fn collection_carried_objects_bundle_is_observed_from_request_dir() {
     );
 }
 
+/// #888 shadow: a corrupt/unwritable lifecycle record is diagnostic
+/// evidence only — it must never turn a start into `unknown` after the
+/// live_unknown intent committed, wedging the single execution slot.
+#[test]
+fn corrupt_lifecycle_evidence_after_prepare_never_blocks_start() {
+    let fx = fixture("lifecycle-corrupt-start");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    assert_eq!(prepared.result["status"], "prepared");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::write(
+        request_dir.join("lifecycle.json"),
+        b"not a sealed lifecycle record",
+    )
+    .unwrap();
+
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(
+        started.result["status"], "started",
+        "a corrupt lifecycle record must not abort the start or wedge live_unknown"
+    );
+    assert_eq!(
+        fx.state.request(REQUEST_ID).unwrap().unwrap().state,
+        "started"
+    );
+    assert!(fx.state.process(REQUEST_ID).unwrap().is_some());
+}
+
+/// The prepare-side sibling: an unwritable lifecycle target is
+/// diagnostic too; the operational binding and prepared receipt must
+/// still commit and start must still launch.
+#[test]
+fn unwritable_lifecycle_evidence_never_blocks_prepare_or_start() {
+    let fx = fixture("lifecycle-unwritable");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("lifecycle.json")).unwrap();
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    assert_eq!(
+        prepared.result["status"], "prepared",
+        "a lifecycle write failure must not change the prepare verdict"
+    );
+    assert!(fx.state.request(REQUEST_ID).unwrap().is_some());
+
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    assert!(fx.state.process(REQUEST_ID).unwrap().is_some());
+}
+
+/// #888 shadow: a worker-planted symlink at `out` must not re-root
+/// lifecycle member inspection onto host paths and report host file
+/// metadata as output evidence.
+#[test]
+fn symlinked_out_directory_never_reports_host_output_evidence() {
+    let fx = fixture("lifecycle-out-symlink");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let host = fx._dir.join("host-out");
+    std::fs::create_dir_all(&host).unwrap();
+    for name in [
+        "report.json",
+        "runtime.log",
+        "handoff.json",
+        "artifact.json",
+    ] {
+        std::fs::write(host.join(name), b"host-bytes").unwrap();
+    }
+    let out_dir = request_dir.join("out");
+    match std::fs::symlink_metadata(&out_dir) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&out_dir).unwrap(),
+        Ok(_) => std::fs::remove_file(&out_dir).unwrap(),
+        Err(_) => std::fs::create_dir_all(&request_dir).unwrap(),
+    }
+    std::os::unix::fs::symlink(&host, &out_dir).unwrap();
+    fx.port.exit_all(0);
+
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["report"]["state"], "unsafe");
+    assert_eq!(lc["log"]["state"], "unsafe");
+    assert_eq!(lc["artifact"]["handoff"]["state"], "unsafe");
+    assert_eq!(lc["artifact"]["artifact_member"]["state"], "unsafe");
+    assert_eq!(lc["artifact"]["state"]["state"], "missing");
+}
+
+/// #888 shadow: a late collect after acknowledgement/body reclamation
+/// must never regress the durable acknowledged collection evidence.
+#[test]
+fn late_collect_after_acknowledge_never_regresses_lifecycle_evidence() {
+    let fx = fixture("lifecycle-collect-after-ack");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue_v2(
+        &fx.service,
+        &body,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["status"], "acknowledged");
+    let before = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before.collection,
+        workloop_core::lifecycle_evidence::CollectionEvidence::Acknowledged {
+            collection_id,
+            collection_digest: digest,
+        }
+    );
+
+    let late = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect-late",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("late collect");
+    assert_eq!(
+        late.result["status"], "unknown",
+        "reclaimed bodies answer the late collect unknown"
+    );
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after, before,
+        "a late collect failure/unknown never overwrites acknowledged evidence"
+    );
+}
+
+/// #888 shadow: retention reclamation writes lifecycle evidence once,
+/// and late collect attempts after reclamation/acknowledgement cannot
+/// regress the settled collection outcome.
+#[test]
+fn reclaimed_collection_is_idempotent_and_not_regressed_by_late_collect() {
+    let fx = fixture("lifecycle-reclaim-idempotent");
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    let (collected, proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(collected.result["status"], "collected");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut collection = fx.state.collection(REQUEST_ID).unwrap().unwrap();
+    collection.collected_at_unix_seconds = now_seconds() - 90_000;
+    fx.state.put_collection(REQUEST_ID, &collection).unwrap();
+    let _ = issue(
+        &fx.service,
+        "op-observe-retention-1",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert!(!request_dir.join("out").exists());
+    let first = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        first.collection,
+        workloop_core::lifecycle_evidence::CollectionEvidence::Reclaimed {
+            collection_id: Some(collection_id.clone()),
+            reason: "retention_expired".into(),
+        }
+    );
+    assert_eq!(
+        first.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Collected
+    );
+
+    // A later ticker sweep over the same already-reclaimed state must
+    // not rewrite lifecycle.json or advance the revision.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let _ = issue(
+        &fx.service,
+        "op-observe-retention-2",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    let second = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        second, first,
+        "repeated retention sweeps must be idempotent, not rewrite forever"
+    );
+
+    // Late collect after reclamation must not overwrite Reclaimed.
+    let late = issue(
+        &fx.service,
+        "op-collect-after-reclaim",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("late collect");
+    assert_eq!(late.result["status"], "unknown");
+    let after_late = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(after_late, first);
+
+    let ack = issue(
+        &fx.service,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["status"], "acknowledged");
+    let acked = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        acked.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Acknowledged
+    );
+    assert_eq!(acked.collection, first.collection);
+
+    // A late collect after acknowledgement cannot regress the phase or
+    // collection either.
+    let late_after_ack = issue(
+        &fx.service,
+        "op-collect-after-ack",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": proof}),
+    )
+    .expect("late collect after ack");
+    assert_eq!(late_after_ack.result["status"], "unknown");
+    let unchanged = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(unchanged, acked);
+}
+
 // ---------------------------------------------------------------------
 // Replay and fencing
 // ---------------------------------------------------------------------

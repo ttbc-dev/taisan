@@ -746,6 +746,90 @@ fn receipt_lifecycle_identity_mismatch_and_overflow_are_rejected() {
 }
 
 #[test]
+fn dispatch_source_lifecycle_observation_dedupes_against_reconcile() {
+    let store = rig("lifecycle-dispatch-dedupe");
+    let seeded = seed(&store, "lifecycle-dispatch-dedupe", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: INCARNATION.into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Running);
+    lifecycle.record_milestone(LifecycleMilestoneKind::ProcessSpawned, NOW, None);
+    lifecycle.process = Some(workloop_core::lifecycle_evidence::LifecycleProcess {
+        evidence_ref: Some("ev-1".into()),
+        leader_pid: Some(41),
+        leader_started_at: Some("start-41".into()),
+        leader_pgid: Some(41),
+        identity_digest: Some("f".repeat(64)),
+        descendant_count: 0,
+    });
+    let lifecycle_value = serde_json::to_value(&lifecycle).unwrap();
+    let running_with_lifecycle = json!({
+        "status": "running",
+        "sequence": 1,
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": lifecycle_value,
+    });
+
+    // Pre-land the lifecycle observation exactly as remote dispatch
+    // persists it: one unified remote lifecycle source namespace and a
+    // digest-derived event id. Reconcile must dedupe the identical
+    // snapshot under that same namespace, never store it twice because
+    // the caller supplied a different source label.
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: Some(DeliveryId {
+                        scope: DeliveryScope::Local,
+                        source: "remote_lifecycle".into(),
+                        event_id: format!(
+                            "rec:{}:lifecycle:{}",
+                            seeded.request_id,
+                            lifecycle.digest()
+                        ),
+                    }),
+                    subject_work_id: Some(seeded.work_id.clone()),
+                    subject_execution_id: Some(seeded.execution_id.clone()),
+                    fact: ObservationFact::InvocationLifecycle {
+                        evidence: Box::new(lifecycle.clone()),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(running_with_lifecycle)]);
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    let lifecycles = store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+    assert_eq!(
+        lifecycles, 1,
+        "dispatch and reconcile share one lifecycle delivery source; an identical snapshot dedupes"
+    );
+}
+
+#[test]
 fn lost_start_answer_replays_verbatim_and_adopts() {
     let store = rig("lost-start");
     let seeded = seed(&store, "lost-start", INCARNATION);

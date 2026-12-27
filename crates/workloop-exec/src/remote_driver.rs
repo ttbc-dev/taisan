@@ -1031,7 +1031,6 @@ impl RemoteDispatch for ProtocolDriver {
             &invocation,
             &receipt,
             launch.now_unix_seconds,
-            "remote_dispatch",
         );
         rs_write(store, |tx| {
             tx.apply(&Effect::InsertInvocation {

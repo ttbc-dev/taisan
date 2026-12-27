@@ -6667,7 +6667,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 TimeoutStatusEvidence::NotTimedOut
             };
             lc.termination.observed_at_unix_seconds = Some(at);
-            if stop_intent_present && matches!(lc.interruption, InterruptionEvidence::None) {
+            if stop_intent_present
+                && matches!(
+                    lc.interruption,
+                    InterruptionEvidence::None | InterruptionEvidence::StopRequested { .. }
+                )
+            {
                 lc.interruption = InterruptionEvidence::StopProven {
                     at_unix_seconds: at,
                     manner: "supervisor_inspected".into(),
@@ -7785,11 +7790,27 @@ fn local_observe_out(
     now: i64,
     final_exit: bool,
 ) {
+    // The out directory itself must be a real directory: a symlinked
+    // or non-directory out re-roots every member read onto host paths.
+    // Same trust gate as report_v2's out_dir_safe.
+    let out_evidence = match std::fs::symlink_metadata(out_dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => None,
+        Ok(_) => Some(OutputEvidence::Unsafe {
+            reason: "out_dir_unsafe".into(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(OutputEvidence::Unreadable {
+            reason: "out_dir_unreadable".into(),
+        }),
+    };
     let member = |lifecycle: &mut InvocationLifecycle,
                   path: PathBuf,
                   field: u8,
                   kind: LifecycleMilestoneKind| {
-        let observed = local_member_evidence(&path);
+        let observed = match &out_evidence {
+            Some(unsafe_evidence) => unsafe_evidence.clone(),
+            None => local_member_evidence(&path),
+        };
         if !final_exit && matches!(observed, OutputEvidence::Absent) {
             return;
         }

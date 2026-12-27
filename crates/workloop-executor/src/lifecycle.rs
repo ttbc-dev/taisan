@@ -153,6 +153,27 @@ pub fn inspect_member(path: &Path) -> OutputEvidence {
     }
 }
 
+/// Inspect a worker-owned output member only after proving `out_dir`
+/// itself is a real directory (not a symlink): a worker-planted
+/// symlink at `out` must never re-root member metadata onto host paths.
+fn inspect_out_member(out_dir: &Path, name: &str) -> OutputEvidence {
+    match std::fs::symlink_metadata(out_dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            inspect_member(&out_dir.join(name))
+        }
+        Ok(meta) if meta.file_type().is_symlink() => OutputEvidence::Unsafe {
+            reason: "out_dir_symlink".into(),
+        },
+        Ok(_) => OutputEvidence::Unsafe {
+            reason: "out_dir_not_directory".into(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OutputEvidence::Absent,
+        Err(_) => OutputEvidence::Unreadable {
+            reason: "out_dir_unreadable".into(),
+        },
+    }
+}
+
 fn note_output(
     lifecycle: &mut InvocationLifecycle,
     now: i64,
@@ -238,28 +259,28 @@ pub fn observe_out_inventory(
         now_unix_seconds,
         final_exit,
         OutputField::Report,
-        inspect_member(&out_dir.join("report.json")),
+        inspect_out_member(out_dir, "report.json"),
     );
     note_output(
         lifecycle,
         now_unix_seconds,
         final_exit,
         OutputField::Log,
-        inspect_member(&out_dir.join("runtime.log")),
+        inspect_out_member(out_dir, "runtime.log"),
     );
     note_output(
         lifecycle,
         now_unix_seconds,
         final_exit,
         OutputField::Handoff,
-        inspect_member(&out_dir.join("handoff.json")),
+        inspect_out_member(out_dir, "handoff.json"),
     );
     note_output(
         lifecycle,
         now_unix_seconds,
         final_exit,
         OutputField::ArtifactMember,
-        inspect_member(&out_dir.join("artifact.json")),
+        inspect_out_member(out_dir, "artifact.json"),
     );
     let required = !matches!(lifecycle.artifact.state, ArtifactCustodyState::NotRequired);
     if !required {
@@ -359,10 +380,10 @@ pub fn note_stopped(
         return;
     }
     let already = lifecycle.phase == LifecyclePhase::Stopped
-        && lifecycle
+        || lifecycle
             .milestones
-            .last()
-            .is_some_and(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted);
+            .iter()
+            .any(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted);
     match &lifecycle.interruption {
         InterruptionEvidence::StopRequested { .. } => {
             lifecycle.interruption = InterruptionEvidence::StopProven {
@@ -441,6 +462,22 @@ pub fn note_deadline_enforced(
     if lifecycle.is_terminal() {
         return;
     }
+    let already = matches!(
+        &lifecycle.interruption,
+        InterruptionEvidence::DeadlineEnforced {
+            local_deadline_unix_ms: Some(prior),
+            ..
+        } if *prior == local_deadline_unix_ms
+    ) && matches!(
+        &lifecycle.termination.timeout,
+        TimeoutStatusEvidence::TimedOut {
+            local_deadline_unix_ms: Some(prior),
+            ..
+        } if *prior == local_deadline_unix_ms
+    );
+    if already {
+        return;
+    }
     lifecycle.interruption = InterruptionEvidence::DeadlineEnforced {
         at_unix_seconds: now_unix_seconds,
         local_deadline_unix_ms: Some(local_deadline_unix_ms),
@@ -515,6 +552,9 @@ pub fn note_executor_restart(
             ..
         } if previous == previous_incarnation_id && observer == observer_incarnation_id
     );
+    if !changed {
+        return;
+    }
     if let LifecycleObserver::Executor { incarnation_id, .. } = &mut lifecycle.observer {
         *incarnation_id = observer_incarnation_id.to_string();
     }
@@ -691,6 +731,9 @@ pub fn note_collection_collected(
     item_names: &[String],
     now_unix_seconds: i64,
 ) {
+    if collection_evidence_settled(lifecycle) {
+        return;
+    }
     let same = matches!(
         &lifecycle.collection,
         CollectionEvidence::Collected {
@@ -727,7 +770,7 @@ pub fn note_collection_collected(
         if !carries(names) {
             return None;
         }
-        let observed = inspect_member(&out_dir.join(file));
+        let observed = inspect_out_member(&out_dir, file);
         matches!(observed, OutputEvidence::Present { .. }).then_some(observed)
     };
     if let Some(observed) = out_member(&["report.json", "report"], "report.json") {
@@ -777,6 +820,16 @@ pub fn note_collection_collected(
     }
 }
 
+fn collection_evidence_settled(lifecycle: &InvocationLifecycle) -> bool {
+    matches!(
+        lifecycle.phase,
+        LifecyclePhase::Collected | LifecyclePhase::Acknowledged
+    ) || matches!(
+        lifecycle.collection,
+        CollectionEvidence::Acknowledged { .. } | CollectionEvidence::Reclaimed { .. }
+    )
+}
+
 pub fn note_collection_failure(
     lifecycle: &mut InvocationLifecycle,
     out_dir: &Path,
@@ -784,6 +837,9 @@ pub fn note_collection_failure(
     reason: &str,
     now_unix_seconds: i64,
 ) {
+    if collection_evidence_settled(lifecycle) {
+        return;
+    }
     let reason = bounded_detail(reason);
     observe_out_inventory(lifecycle, out_dir, now_unix_seconds, true);
     let next = if incomplete {
@@ -826,6 +882,9 @@ pub fn note_collection_unknown(
     reason: &str,
     now_unix_seconds: i64,
 ) {
+    if collection_evidence_settled(lifecycle) {
+        return;
+    }
     let next = CollectionEvidence::Unknown {
         reason: bounded_detail(reason),
     };
@@ -870,13 +929,15 @@ pub fn note_reclaimed(
     lifecycle: &mut InvocationLifecycle,
     collection_id: Option<String>,
     reason: &str,
-    now_unix_seconds: i64,
+    _now_unix_seconds: i64,
 ) {
+    // The caller advances updated_at/revision only when this assignment
+    // changes the durable record; a repeated retention sweep over the
+    // same reclaimed state must not rewrite lifecycle.json forever.
     lifecycle.collection = CollectionEvidence::Reclaimed {
         collection_id,
         reason: bounded_detail(reason),
     };
-    lifecycle.updated_at_unix_seconds = lifecycle.updated_at_unix_seconds.max(now_unix_seconds);
 }
 
 /// Empty artifact custody for non-producing roles/records.
@@ -976,5 +1037,239 @@ mod tests {
         note_executor_restart(&mut lc, "inc-1", "inc-2", 113);
         assert_eq!(lc, acked, "acknowledged evidence is monotonic");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lifecycle_for_collection() -> InvocationLifecycle {
+        InvocationLifecycle::prepared(
+            LifecycleObserver::Executor {
+                endpoint_id: "ep".into(),
+                incarnation_id: "inc-1".into(),
+            },
+            "e-1:inv:0",
+            "inv-1",
+            Some("e-1".into()),
+            Some("w-1".into()),
+            Some(InvocationRole::Coding),
+            "worker",
+            Some("inc-1".into()),
+            true,
+            100,
+        )
+    }
+
+    #[test]
+    fn late_collection_outcomes_never_regress_settled_collection_evidence() {
+        let dir = std::env::temp_dir().join(format!(
+            "lifecycle-collection-terminal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_dir = dir.join("out");
+
+        let mut lc = lifecycle_for_collection();
+        note_collection_collected(&mut lc, "col-1", &"d".repeat(64), 0, &dir, &[], 101);
+        assert_eq!(lc.phase, LifecyclePhase::Collected);
+        let collected = lc.clone();
+        note_collection_failure(&mut lc, &out_dir, true, "late", 102);
+        note_collection_unknown(&mut lc, "late", 103);
+        note_collection_collected(&mut lc, "col-2", &"e".repeat(64), 9, &dir, &[], 104);
+        assert_eq!(
+            lc, collected,
+            "settled collected evidence is not regressed by late collection outcomes"
+        );
+
+        note_acknowledged(&mut lc, 105);
+        assert_eq!(lc.phase, LifecyclePhase::Acknowledged);
+        let acked = lc.clone();
+        note_collection_failure(&mut lc, &out_dir, false, "late", 106);
+        note_collection_unknown(&mut lc, "late", 107);
+        note_collection_collected(&mut lc, "col-3", &"f".repeat(64), 1, &dir, &[], 108);
+        assert_eq!(
+            lc, acked,
+            "acknowledged evidence is not regressed by late collection outcomes"
+        );
+
+        // Retention reclamation is settled evidence too, and repeated
+        // reclaim sweeps over the same state are idempotent.
+        let mut reclaimed = lifecycle_for_collection();
+        note_collection_collected(&mut reclaimed, "col-1", &"d".repeat(64), 0, &dir, &[], 200);
+        note_reclaimed(
+            &mut reclaimed,
+            Some("col-1".into()),
+            "retention_expired",
+            201,
+        );
+        let settled = reclaimed.clone();
+        note_reclaimed(
+            &mut reclaimed,
+            Some("col-1".into()),
+            "retention_expired",
+            301,
+        );
+        assert_eq!(
+            reclaimed, settled,
+            "repeated retention sweeps do not advance the durable record"
+        );
+        note_collection_unknown(&mut reclaimed, "late", 302);
+        note_collection_failure(&mut reclaimed, &out_dir, true, "late", 303);
+        note_collection_collected(&mut reclaimed, "col-2", &"e".repeat(64), 1, &dir, &[], 304);
+        assert_eq!(
+            reclaimed, settled,
+            "reclaimed evidence is not regressed by late collection outcomes"
+        );
+        note_acknowledged(&mut reclaimed, 305);
+        assert_eq!(reclaimed.phase, LifecyclePhase::Acknowledged);
+        assert!(matches!(
+            reclaimed.collection,
+            CollectionEvidence::Reclaimed { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsafe_out_directory_never_reports_host_member_metadata() {
+        let base =
+            std::env::temp_dir().join(format!("lifecycle-out-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("host");
+        let request_dir = base.join("request");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&request_dir).unwrap();
+        for name in [
+            "report.json",
+            "runtime.log",
+            "handoff.json",
+            "artifact.json",
+        ] {
+            std::fs::write(outside.join(name), b"host-bytes").unwrap();
+        }
+        let out_dir = request_dir.join("out");
+        std::os::unix::fs::symlink(&outside, &out_dir).unwrap();
+
+        let mut lc = lifecycle_for_collection();
+        observe_out_inventory(&mut lc, &out_dir, 101, true);
+        assert!(matches!(
+            lc.report,
+            OutputEvidence::Unsafe { ref reason } if reason == "out_dir_symlink"
+        ));
+        assert!(matches!(lc.log, OutputEvidence::Unsafe { .. }));
+        assert!(matches!(lc.artifact.handoff, OutputEvidence::Unsafe { .. }));
+        assert!(matches!(
+            lc.artifact.artifact_member,
+            OutputEvidence::Unsafe { .. }
+        ));
+        assert!(!matches!(lc.report, OutputEvidence::Present { .. }));
+
+        let mut collected = lifecycle_for_collection();
+        let items = vec![
+            "report.json".to_string(),
+            "handoff.json".to_string(),
+            "artifact.json".to_string(),
+        ];
+        note_collection_collected(
+            &mut collected,
+            "col-1",
+            &"d".repeat(64),
+            items.len() as u64,
+            &request_dir,
+            &items,
+            102,
+        );
+        assert!(matches!(collected.report, OutputEvidence::NotObserved));
+        assert!(!matches!(
+            collected.artifact.state,
+            ArtifactCustodyState::Collected
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn endpoint_note_stopped_is_idempotent_after_absence_milestone() {
+        use workloop_core::domain::ProcessIdentity;
+        let process = ProcessRecord {
+            evidence_ref: "ev".into(),
+            identity_digest: "d".repeat(64),
+            leader: ProcessIdentity {
+                pid: 41,
+                started_at: "start".into(),
+                pgid: Some(41),
+            },
+            descendants: vec![],
+            snapshot_digest: "s".repeat(64),
+            leader_exit_code: Some(Some(0)),
+            local_deadline_unix_ms: 1,
+        };
+        let dir =
+            std::env::temp_dir().join(format!("lifecycle-stop-idempotent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lc = lifecycle_for_collection();
+        note_spawned(&mut lc, &process, 101);
+        note_stopped(&mut lc, &dir, "exit", Some(0), 102);
+        assert_eq!(lc.phase, LifecyclePhase::Stopped);
+        assert_ne!(
+            lc.milestones.last().map(|m| m.kind),
+            Some(LifecycleMilestoneKind::StopProofCommitted),
+            "exit inventory absence milestone follows StopProofCommitted"
+        );
+        let settled = lc.clone();
+        note_stopped(&mut lc, &dir, "exit", Some(0), 103);
+        assert_eq!(
+            lc, settled,
+            "a repeated stop proof after exit inventory milestones is idempotent"
+        );
+        assert_eq!(
+            lc.milestones
+                .iter()
+                .filter(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted)
+                .count(),
+            1,
+            "StopProofCommitted is never appended twice"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_deadline_and_restart_lifecycle_updates_are_idempotent() {
+        let mut lc = lifecycle_for_collection();
+        note_deadline_enforced(&mut lc, 201, 5000);
+        assert_eq!(lc.phase, LifecyclePhase::Stopping);
+        assert!(matches!(
+            lc.termination.timeout,
+            TimeoutStatusEvidence::TimedOut {
+                local_deadline_unix_ms: Some(5000),
+                ..
+            }
+        ));
+        let settled = lc.clone();
+        note_deadline_enforced(&mut lc, 301, 5000);
+        assert_eq!(
+            lc, settled,
+            "repeated deadline enforcement for the same deadline is idempotent"
+        );
+        assert_eq!(
+            lc.milestones
+                .iter()
+                .filter(|m| m.kind == LifecycleMilestoneKind::DeadlineEnforced)
+                .count(),
+            1
+        );
+
+        let mut restarted = lifecycle_for_collection();
+        note_executor_restart(&mut restarted, "inc-1", "inc-2", 401);
+        assert_eq!(restarted.phase, LifecyclePhase::Interrupted);
+        let settled = restarted.clone();
+        note_executor_restart(&mut restarted, "inc-1", "inc-2", 501);
+        assert_eq!(
+            restarted, settled,
+            "repeated restart observation for the same incarnation pair is idempotent"
+        );
+        assert_eq!(
+            restarted
+                .milestones
+                .iter()
+                .filter(|m| m.kind == LifecycleMilestoneKind::ExecutorRestartObserved)
+                .count(),
+            1
+        );
     }
 }

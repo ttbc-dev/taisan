@@ -1142,24 +1142,20 @@ impl ExecutorService {
         record.input_manifest_digest = manifest_digest;
         // Durable incremental lifecycle evidence: the Prepared snapshot
         // commits with the request's own binding before any process can
-        // exist (#888).
+        // exist (#888). Evidence is diagnostic-only: a lifecycle write
+        // failure never changes the prepare verdict or blocks the
+        // operational binding.
         let request_body = items
             .iter()
             .find(|i| i.dest == "request")
             .map(|i| i.bytes.as_slice());
-        if let Err(e) = lifecycle_evidence::initial(
+        let _ = lifecycle_evidence::initial(
             &self.state,
             &record,
             request_body,
             &self.incarnation,
             Self::now_seconds(),
-        ) {
-            return json!({
-                "status": "unknown",
-                "reason": "unavailable",
-                "diagnostic": format!("lifecycle record could not be committed: {e}"),
-            });
-        }
+        );
         // Identity before answer: the binding commits before the
         // `prepared` receipt exists.
         if let Err(e) = self.state.put_request(&record) {
@@ -1740,15 +1736,14 @@ impl ExecutorService {
             });
         }
         let now = Self::now_seconds();
-        if let Err(e) = lifecycle_evidence::update(&self.state, &record, now, |lc| {
+        // Lifecycle evidence is diagnostic-only: a corrupt or
+        // unwritable lifecycle record must never abort the start after
+        // the live_unknown intent committed, which would leave the
+        // single execution slot held without a process or a closure
+        // path.
+        let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
             lifecycle_evidence::note_start_intent(lc, now);
-        }) {
-            return json!({
-                "status": "unknown",
-                "reason": "unavailable",
-                "diagnostic": format!("lifecycle start intent could not be committed: {e}"),
-            });
-        }
+        });
         match self.runner.launch(&record) {
             LaunchOutcome::Started {
                 evidence_ref,
