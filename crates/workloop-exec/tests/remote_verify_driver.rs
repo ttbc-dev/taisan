@@ -44,6 +44,7 @@ use workloop_exec::remote_dispatch::{RemoteDispatch, RemoteDispatchError};
 use workloop_exec::remote_driver::{ProtocolDriver, RemoteSessionFactory};
 use workloop_exec::remote_reconcile::{CredentialDeliveryOutcome, RemoteTransport, TransportError};
 use workloop_exec::remote_verify::{self, RemoteVerifyDrive};
+use workloop_exec::supervisor::{PosixProcessControl, Supervisor};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -4235,6 +4236,21 @@ fn multi_fixture(tag: &str, work_counts: &[usize], argv: Vec<Vec<String>>) -> Mu
             };
             let handoff = store
                 .transact(|tx| {
+                    if tx.request(&request_id)?.is_none() {
+                        tx.apply(&Effect::InsertRequest {
+                            request: InvocationRequest {
+                                request_id: request_id.clone(),
+                                work_id: work_id.clone(),
+                                execution_id: eid.clone(),
+                                role: InvocationRole::Coding,
+                                spec_revision: 1,
+                                payload: json!({}),
+                                adapter_binding: None,
+                                placement: None,
+                                resume_note: None,
+                            },
+                        })?;
+                    }
                     tx.apply(&Effect::InsertInvocation {
                         invocation: invocation.clone(),
                     })?;
@@ -5178,4 +5194,1062 @@ fn reused_result_must_match_revision_argv_environment_and_proof_contract() {
             >= 2
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// =====================================================================
+// #891 shadow verdict 593dae52 regressions.
+// =====================================================================
+
+/// FIND-001 / INV-001: a prepared waiter that spent a start and
+/// received `refused:limit_exceeded` is a real FIFO waiter even though
+/// its start ordinal is non-zero; the capacity projection must give it
+/// its queue position and not offset later waiters.
+#[test]
+fn capacity_queue_positions_include_limit_exceeded_waiters_and_match_fifo_order() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("queue-pos-refused", &[3], argv);
+    for (index, req) in fx.requests.iter().enumerate() {
+        let aid = req.artifact_id.clone();
+        let queue_seq = req.handoff.recorded_seq;
+        fx.store
+            .transact(|tx| {
+                let mut row = run_row(
+                    &aid,
+                    EXECUTOR,
+                    INCARNATION,
+                    if index == 0 { "started" } else { "prepared" },
+                );
+                row.detail = Some(
+                    json!({
+                        "limits": limits(),
+                        "queue_seq": queue_seq,
+                        "queued_unix_seconds": NOW,
+                        "ready_unix_seconds": NOW,
+                        "slot_acquired_unix_seconds": if index == 0 { Some(NOW) } else { None::<i64> },
+                        "op_counts": {"prepare": 1, "start": if index < 2 { 1 } else { 0 }},
+                        "start_admission_refused": index == 1,
+                    })
+                    .to_string(),
+                );
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+    }
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let entry = |artifact_id: &str| {
+        view.verification_queue
+            .iter()
+            .find(|e| e.artifact_id == artifact_id)
+            .unwrap()
+    };
+    let holder = entry(&fx.requests[0].artifact_id);
+    assert!(holder.slot_holder);
+    assert_eq!(holder.wait_class, "in_service");
+    let refused_start_waiter = entry(&fx.requests[1].artifact_id);
+    assert!(!refused_start_waiter.slot_holder);
+    assert_eq!(refused_start_waiter.wait_class, "normal_slot_wait");
+    assert_eq!(
+        refused_start_waiter.queue_position,
+        Some(1),
+        "a limit_exceeded prepared waiter holds FIFO position 1: {refused_start_waiter:?}"
+    );
+    let later_waiter = entry(&fx.requests[2].artifact_id);
+    assert_eq!(later_waiter.wait_class, "normal_slot_wait");
+    assert_eq!(
+        later_waiter.queue_position,
+        Some(2),
+        "the later waiter shifts by one rather than collapsing to position 1: {later_waiter:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// FIND-002 / INV-002: the capacity wedge classification mirrors the
+/// supervisor handoff driveability gates (execution, Work, request and
+/// the request's bound spec), not merely invocation existence.
+#[test]
+fn capacity_wedge_classification_mirrors_handoff_driveability() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("queue-driveability", &[1], argv);
+    let base = fx.requests[0].handoff.clone();
+    let missing_aid = "orphan/missing-spec".to_string();
+    let missing_invocation_aid = "orphan/missing-invocation".to_string();
+    fx.store
+        .transact(|tx| {
+            // A handoff whose invocation, execution, Work and request
+            // exist, but whose request names a spec revision that is
+            // absent — handoff_seed returns None, so the sweep recovers
+            // the live run as an orphan.
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: "req-missing-spec".into(),
+                    work_id: base.work_id.clone(),
+                    execution_id: base.execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 99,
+                    payload: json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-missing-spec".into()),
+                    request_id: "req-missing-spec".into(),
+                    execution_id: base.execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            let seq = tx.alloc_seq()?;
+            let mut missing_spec_handoff = base.clone();
+            missing_spec_handoff.artifact_id = missing_aid.clone();
+            missing_spec_handoff.request_id = "req-missing-spec".into();
+            missing_spec_handoff.invocation_id = InvocationId("inv-missing-spec".into());
+            missing_spec_handoff.recorded_seq = seq;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: missing_spec_handoff,
+                expected_seq: 0,
+            })?;
+            let mut run = run_row(&missing_aid, EXECUTOR, INCARNATION, "prepared");
+            run.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1},
+                })
+                .to_string(),
+            );
+            run.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run,
+                expected_seq: 0,
+            })?;
+
+            let seq = tx.alloc_seq()?;
+            let mut missing_invocation_handoff = base.clone();
+            missing_invocation_handoff.artifact_id = missing_invocation_aid.clone();
+            missing_invocation_handoff.request_id = "req-missing-invocation".into();
+            missing_invocation_handoff.recorded_seq = seq;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: missing_invocation_handoff,
+                expected_seq: 0,
+            })?;
+            let mut run = run_row(&missing_invocation_aid, EXECUTOR, INCARNATION, "prepared");
+            run.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1},
+                })
+                .to_string(),
+            );
+            run.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let missing_spec = view
+        .verification_queue
+        .iter()
+        .find(|e| e.artifact_id == missing_aid)
+        .unwrap();
+    assert_eq!(missing_spec.wait_class, "wedge_orphaned_subject");
+    assert_eq!(
+        missing_spec.failure_reason.as_deref(),
+        Some("missing_spec_subject")
+    );
+    let missing_invocation = view
+        .verification_queue
+        .iter()
+        .find(|e| e.artifact_id == missing_invocation_aid)
+        .unwrap();
+    assert_eq!(missing_invocation.wait_class, "wedge_orphaned_subject");
+    assert_eq!(
+        missing_invocation.failure_reason.as_deref(),
+        Some("missing_invocation_subject")
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// FIND-003 / INV-003: a start receipt answered `unknown` moves to
+/// observation reconciliation, but an endpoint that keeps answering
+/// `unknown` (torn live_unknown, no process record) must not drive
+/// Observe forever past the sealed deadline — the run settles terminal
+/// at the deadline with bounded marker evidence.
+#[test]
+fn unknown_start_without_stop_proof_settles_terminally_at_the_deadline() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("unknown-start-deadline", argv_set.clone(), vec![]);
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        json!({"status": "unknown", "reason": "process_identity_unavailable"}),
+        json!({"status": "unknown", "reason": "unknown", "diagnostic": "no process record exists"}),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "started", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["start_outcome_unproven"], json!(true), "{detail}");
+    let sent_before = factory.sent().len();
+    assert_eq!(sent_before, 3, "prepare, start(unknown), one observe");
+
+    // Past the sealed deadline the unknown-start run settles terminal
+    // refused; no further Observe operation mints.
+    let deadline = run.deadline_unix_seconds;
+    drive_at(&fixture, &remote, deadline);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let detail = run.detail.as_deref().unwrap();
+    assert!(
+        detail.contains("verification deadline elapsed"),
+        "the deadline refusal names its bound: {detail}"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        sent_before,
+        "no Observe operation mints past the deadline settlement"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(result.result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        result.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR)
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// INV-004: a normally started run whose stop proof never lands past
+/// the deadline + reconcile bound stops minting stop/observe operations,
+/// keeps the slot held fail-closed (no fabricated stopped proof), and
+/// surfaces a fenced failure reason in the capacity projection.
+#[test]
+fn unproven_stop_is_fenced_past_the_bound_without_releasing_the_slot() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stop-fence", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    fixture
+        .store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "started");
+            row.deadline_unix_seconds = NOW;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": fixture.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 10,
+                    "ready_unix_seconds": NOW - 10,
+                    "slot_acquired_unix_seconds": NOW - 10,
+                    "op_counts": {"prepare": 1, "start": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(vec![
+        json!({"status": "running"}),
+        json!({"status": "unknown", "reason": "unknown", "diagnostic": "no process record to stop"}),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    // At the deadline the run requests stop (endpoint answers running —
+    // no proof); the next pass observes (endpoint answers unknown).
+    drive_at(&fixture, &remote, NOW);
+    drive_at(&fixture, &remote, NOW + 1);
+    let sent = factory.sent().len();
+    assert_eq!(sent, 2, "one request_stop and one observe minted");
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "stopping", "{run:?}");
+
+    // Past deadline + reconcile bound: fenced, no further op mints and
+    // the slot-holding probe still reports the run holding its slot.
+    let fence_at = NOW + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS;
+    drive_at(&fixture, &remote, fence_at);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["stop_fenced"], json!(true), "{detail}");
+    assert_eq!(
+        factory.sent().len(),
+        sent,
+        "no stop/observe mint past the fence"
+    );
+    let QueryResult::Found { value: view, .. } = fixture
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let entry = view
+        .verification_queue
+        .iter()
+        .find(|e| e.artifact_id == aid)
+        .unwrap();
+    assert!(entry.slot_holder, "fail-closed slot still held: {entry:?}");
+    assert_eq!(entry.wait_class, "fenced_stop_unproven");
+    assert!(
+        entry
+            .failure_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("stop proof")),
+        "{entry:?}"
+    );
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the fenced run keeps the slot reservation"
+    );
+    // A later pass mints nothing more either.
+    drive_at(
+        &fixture,
+        &remote,
+        fence_at + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS,
+    );
+    assert_eq!(
+        factory.sent().len(),
+        sent,
+        "permanently fenced without operator"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// FIND-004 / INV-005: orphan recovery of a collected run shares the
+/// driven acknowledge bound and settles lost past it instead of minting
+/// an Acknowledge every sweep forever.
+#[test]
+fn orphaned_collected_run_settles_lost_at_the_acknowledge_bound() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("orphan-ack-bound", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    fixture
+        .store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "collected");
+            row.deadline_unix_seconds = NOW + 3600;
+            row.collection_digest = Some("digest".into());
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": fixture.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "slot_acquired_unix_seconds": NOW,
+                    "slot_released_unix_seconds": NOW + 10,
+                    "op_counts": {"prepare": 1, "start": 1, "collect": 1},
+                    "stop_receipt": "d".repeat(64),
+                    "collection_id": "col-1",
+                    "subject_produced": fixture.produced,
+                    "subject_argv_digests": [workloop_core::executor::verify_argv_digest(&argv_set[0]).unwrap()],
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv_set[0].clone(),
+                    produced: fixture.produced.clone(),
+                    environment_digest: workloop_core::domain::deferred_bound_marker(
+                        "slot_busy",
+                        EXECUTOR,
+                    ),
+                    result: VerificationOutcome::Inconclusive,
+                    output: "pending before orphan recovery".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(vec![json!({
+        "status": "conflict",
+        "reason": "acknowledgement_conflict",
+    })]);
+    let remote = drive_with(&fixture, driver);
+    let run = runs(&fixture).pop().unwrap();
+    let deadline = run.deadline_unix_seconds;
+    // Inside the bound the ack attempt reaches the endpoint and stays
+    // collected on conflict.
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run.clone(), deadline - 10).unwrap();
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "collected");
+    let acks = || {
+        factory
+            .sent()
+            .iter()
+            .filter(|c| c.operation_kind == OperationKind::Acknowledge)
+            .count()
+    };
+    assert_eq!(acks(), 1);
+
+    // At deadline + VERIFY_ACKNOWLEDGE_BOUND_SECONDS the orphan settles
+    // lost without minting another Acknowledge operation.
+    let bound = deadline + remote_verify::VERIFY_ACKNOWLEDGE_BOUND_SECONDS;
+    let run = runs(&fixture).pop().unwrap();
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run, bound).unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "lost", "{run:?}");
+    assert!(
+        run.detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("collection acknowledge could not be delivered within the bound"),
+        "{run:?}"
+    );
+    assert_eq!(acks(), 1, "no extra Acknowledge mint past the bound");
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(result.result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        result.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR)
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// FIND-005 / INV-006: orphan recovery replaces only pending bound
+/// marker rows that match the orphan run's own recorded produced and
+/// argv binding; resolved typed non-verdicts and newer-revision rows
+/// are preserved, and a legacy run without recorded binding writes
+/// nothing.
+#[test]
+fn orphan_recovery_preserves_typed_non_verdicts_and_newer_revision_rows() {
+    let argv = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+        vec!["cargo".to_string(), "fmt".to_string()],
+    ];
+    let fx = multi_fixture("queue-orphan-binding", &[2], argv.clone());
+    let req = &fx.requests[0];
+    let aid = req.artifact_id.clone();
+    let old_produced = "0".repeat(40);
+    let new_produced = req.produced.clone();
+    let digests: Vec<String> = argv
+        .iter()
+        .map(|a| workloop_core::executor::verify_argv_digest(a).unwrap())
+        .collect();
+    let resolved_digest = workloop_core::domain::hygiene_verification_env_digest(
+        &argv[0],
+        &new_produced,
+        &artifact_ref(&aid),
+    );
+    fx.store
+        .transact(|tx| {
+            // Run detail binds the old revision and all three argv
+            // digests.
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": req.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1},
+                    "subject_produced": old_produced.clone(),
+                    "subject_argv_digests": digests,
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })?;
+            // 0: newer revision typed non-verdict (resolved environment)
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv[0].clone(),
+                    produced: new_produced.clone(),
+                    environment_digest: resolved_digest.clone(),
+                    result: VerificationOutcome::Insufficient,
+                    output: "typed non-verdict newer".into(),
+                    recorded_seq: seq,
+                },
+            })?;
+            // 1: matching old binding pending deferral — overwritten
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[1]".into(),
+                    argv: argv[1].clone(),
+                    produced: old_produced.clone(),
+                    environment_digest: workloop_core::domain::deferred_bound_marker(
+                        "slot_busy",
+                        EXECUTOR,
+                    ),
+                    result: VerificationOutcome::Inconclusive,
+                    output: "deferred old".into(),
+                    recorded_seq: seq,
+                },
+            })?;
+            // 2: newer revision pending deferral — preserved
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[2]".into(),
+                    argv: argv[2].clone(),
+                    produced: new_produced.clone(),
+                    environment_digest: workloop_core::domain::deferred_bound_marker(
+                        "slot_busy",
+                        EXECUTOR,
+                    ),
+                    result: VerificationOutcome::Inconclusive,
+                    output: "deferred newer".into(),
+                    recorded_seq: seq,
+                },
+            })?;
+
+            // Legacy orphan without recorded subject binding: no
+            // overwrite of its pending deferral row.
+            let legacy_req = &fx.requests[1];
+            let legacy_aid = legacy_req.artifact_id.clone();
+            let mut row = run_row(&legacy_aid, EXECUTOR, INCARNATION, "prepared");
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": legacy_req.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: legacy_aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv[0].clone(),
+                    produced: legacy_req.produced.clone(),
+                    environment_digest: workloop_core::domain::deferred_bound_marker(
+                        "slot_busy",
+                        EXECUTOR,
+                    ),
+                    result: VerificationOutcome::Inconclusive,
+                    output: "legacy pending".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::down();
+    let remote = queue_remote(driver);
+    let run = runs_for(&fx.store, &aid).pop().unwrap();
+    remote_verify::recover_orphan_run(&fx.store, &remote, run, NOW + 5).unwrap();
+    let rows: HashMap<String, VerificationResult> = fx
+        .store
+        .transact(|tx| tx.verification_results(&aid))
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.requirement.clone(), r))
+        .collect();
+    let typed = rows.get("verification_argv[0]").unwrap();
+    assert_eq!(typed.result, VerificationOutcome::Insufficient);
+    assert_eq!(typed.output, "typed non-verdict newer");
+    assert_eq!(typed.environment_digest, resolved_digest);
+    let newer_deferred = rows.get("verification_argv[2]").unwrap();
+    assert_eq!(newer_deferred.output, "deferred newer");
+    assert_eq!(
+        newer_deferred.environment_digest,
+        workloop_core::domain::deferred_bound_marker("slot_busy", EXECUTOR)
+    );
+    let overwritten = rows.get("verification_argv[1]").unwrap();
+    assert_eq!(overwritten.result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        overwritten.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR)
+    );
+    assert!(
+        overwritten.output.contains("orphaned verification run"),
+        "{overwritten:?}"
+    );
+
+    let legacy_req = &fx.requests[1];
+    let legacy_run = runs_for(&fx.store, &legacy_req.artifact_id).pop().unwrap();
+    remote_verify::recover_orphan_run(&fx.store, &remote, legacy_run, NOW + 6).unwrap();
+    let legacy = result_for_multi(&fx.store, &legacy_req.artifact_id).unwrap();
+    assert_eq!(legacy.output, "legacy pending");
+    assert_eq!(
+        legacy.environment_digest,
+        workloop_core::domain::deferred_bound_marker("slot_busy", EXECUTOR)
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Pi review FIND-001: once an unknown-start run is observed proven
+/// live (`running`/`exited`), it must no longer take the no-process
+/// deadline short-circuit; it holds the slot through the stop-proof
+/// flow (or the fail-closed fence) and never releases without proof.
+#[test]
+fn unknown_start_proven_live_holds_slot_until_bound_stop_proof_or_fence() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("unknown-start-proven-live", argv_set.clone(), vec![]);
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        json!({"status": "unknown", "reason": "process_identity_unavailable"}),
+        running(),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "started", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["start_outcome_unproven"], json!(false), "{detail}");
+    assert!(detail["slot_acquired_unix_seconds"].is_i64(), "{detail}");
+
+    // At the deadline it does not take the unknown-start terminal
+    // refusal: it commits stop intent, requests stop, and holds the
+    // slot fail-closed while no bound stopped proof has landed.
+    factory.feed(vec![json!({
+        "status": "unknown",
+        "reason": "unknown",
+        "diagnostic": "no process record to stop",
+    })]);
+    let deadline = run.deadline_unix_seconds;
+    drive_at(&fixture, &remote, deadline);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    assert!(run.stop_intent, "stop intent persisted: {run:?}");
+    assert!(workloop_core::capacity::run_holds_execution_slot(&run));
+    let kinds: Vec<OperationKind> = factory.sent().iter().map(|c| c.operation_kind).collect();
+    assert!(
+        kinds.contains(&OperationKind::RequestStop),
+        "stop was requested instead of terminal refusal: {kinds:?}"
+    );
+    let sent_before_fence = factory.sent().len();
+    let fence_at = deadline + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS;
+    drive_at(&fixture, &remote, fence_at);
+    let run = runs(&fixture).pop().unwrap();
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["stop_fenced"], json!(true), "{detail}");
+    assert_eq!(factory.sent().len(), sent_before_fence);
+    assert!(workloop_core::capacity::run_holds_execution_slot(&run));
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Pi review FIND-003: a head prepared waiter behind a live holder
+/// persists queue_position 1, never the count of later waiters + 1.
+#[test]
+fn slot_busy_head_waiter_persists_queue_position_one() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("queue-head-position", &[3], argv);
+    for (index, req) in fx.requests.iter().enumerate() {
+        let aid = req.artifact_id.clone();
+        let queue_seq = req.handoff.recorded_seq;
+        fx.store
+            .transact(|tx| {
+                let mut row = run_row(
+                    &aid,
+                    EXECUTOR,
+                    INCARNATION,
+                    if index == 0 { "started" } else { "prepared" },
+                );
+                row.detail = Some(
+                    json!({
+                        "limits": limits(),
+                        "queue_seq": queue_seq,
+                        "queued_unix_seconds": NOW,
+                        "ready_unix_seconds": NOW,
+                        "slot_acquired_unix_seconds": if index == 0 { Some(NOW) } else { None::<i64> },
+                        "op_counts": {"prepare": 1, "start": if index == 0 { 1 } else { 0 }},
+                    })
+                    .to_string(),
+                );
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+    }
+    let (driver, _endpoint) = QueueFactory::new();
+    let remote = queue_remote(driver);
+    drive_multi(&remote, &fx, 1, NOW);
+    let head = runs_for(&fx.store, &fx.requests[1].artifact_id)
+        .pop()
+        .unwrap();
+    let detail: Value = serde_json::from_str(head.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["queue_position"],
+        json!(1),
+        "the head waiter behind a holder persists position 1: {detail}"
+    );
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let position = |i: usize| {
+        view.verification_queue
+            .iter()
+            .find(|e| e.artifact_id == fx.requests[i].artifact_id)
+            .and_then(|e| e.queue_position)
+    };
+    assert_eq!(position(1), Some(1));
+    assert_eq!(position(2), Some(2));
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Pi review FIND-002: adopted live-run orphan/wedge classification
+/// mirrors the adopted drive gates and the handoff orphan path never
+/// recovers an adopted run.
+#[test]
+fn adopted_live_run_wedge_classification_and_no_handoff_recovery() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("adopted-wedge", &[1], argv);
+    let base = &fx.requests[0].handoff;
+    let work_id = base.work_id.clone();
+    let adopted_aid = format!("adopted/{}/{}", work_id.0, fx.requests[0].produced);
+    let mismatch_aid = format!("adopted/other/{}/{}", work_id.0, fx.requests[0].produced);
+    fx.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: AdoptedArtifact {
+                    artifact_id: adopted_aid.clone(),
+                    work_id: work_id.clone(),
+                    produced: fx.requests[0].produced.clone(),
+                    base: fx.requests[0].handoff.base.clone(),
+                    verification_placement: Some(VerificationPlacement {
+                        target: PlacementTarget::Remote,
+                        executor: EXECUTOR.into(),
+                    }),
+                    manifest_digest: "cd".repeat(32),
+                    recorded_seq: seq,
+                },
+            })?;
+            let mut row = run_row(&adopted_aid, EXECUTOR, INCARNATION, "started");
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "slot_acquired_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1, "start": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let entry = view
+        .verification_queue
+        .iter()
+        .find(|e| e.artifact_id == adopted_aid)
+        .unwrap();
+    assert_eq!(entry.wait_class, "wedge_orphaned_subject");
+    assert_eq!(
+        entry.failure_reason.as_deref(),
+        Some("non_adopted_work_subject")
+    );
+    assert!(entry.slot_holder);
+
+    // Supervisor handoff orphan path skips adopted runs: even a
+    // scripted stopped answer yields no RequestStop and the live run
+    // keeps its phase.
+    let (driver, factory) = ScriptedFactory::up(vec![stopped(INCARNATION)]);
+    let remote = queue_remote(driver.clone());
+    let layout = HandoffLayout {
+        repository: fx.layout.repository.clone(),
+        workspace_root: fx.layout.workspace_root.clone(),
+        out_root: fx.layout.out_root.clone(),
+        state_root: None,
+        verification: None,
+        verification_placement: PlacementTarget::Remote,
+        remote_verification_executor: Some(EXECUTOR.into()),
+        remote_verify: Some(remote),
+    };
+    let sup = Supervisor::new(
+        PosixProcessControl,
+        fx.layout.workspace_root.clone(),
+        vec!["unused".into()],
+        config(),
+    )
+    .with_handoff(layout);
+    sup.drive_handoffs_scoped(&fx.store, None, &mut || NOW, None)
+        .unwrap();
+    assert!(factory.sent().is_empty(), "no handoff orphan recovery op");
+    assert_eq!(
+        runs_for(&fx.store, &adopted_aid).pop().unwrap().phase,
+        "started",
+        "adopted live run is left to the adopted drive path"
+    );
+
+    // With a change-bound Work whose approved spec is absent, the
+    // adopted classification names the missing spec; a mismatched
+    // artifact prefix names the mismatch.
+    let work = fx.store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    let mut updated = work.clone();
+    updated.version += 1;
+    updated.approved_spec = 99;
+    updated.change_binding = Some(Box::new(ChangeBinding {
+        change: ChangeRequestRef {
+            repository: repo(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: None,
+        },
+        source_branch: "src".into(),
+        target_branch: "main".into(),
+        head: CommitRevision::new(repo(), "a".repeat(40)).unwrap(),
+        base: CommitRevision::new(repo(), "b".repeat(40)).unwrap(),
+        adopted_by: Actor {
+            kind: ActorKind::Human,
+            external_id: "op".into(),
+        },
+        adopted_seq: 1,
+    }));
+    fx.store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateWork {
+                work: updated,
+                expected: work.version,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: AdoptedArtifact {
+                    artifact_id: mismatch_aid.clone(),
+                    work_id: work_id.clone(),
+                    produced: fx.requests[0].produced.clone(),
+                    base: fx.requests[0].handoff.base.clone(),
+                    verification_placement: Some(VerificationPlacement {
+                        target: PlacementTarget::Remote,
+                        executor: EXECUTOR.into(),
+                    }),
+                    manifest_digest: "ef".repeat(32),
+                    recorded_seq: seq,
+                },
+            })?;
+            let mut row = run_row(&mismatch_aid, EXECUTOR, INCARNATION, "prepared");
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let missing_spec = view
+        .verification_queue
+        .iter()
+        .find(|e| e.artifact_id == adopted_aid)
+        .unwrap();
+    assert_eq!(
+        missing_spec.failure_reason.as_deref(),
+        Some("missing_adopted_spec"),
+        "{missing_spec:?}"
+    );
+    let mismatch = view
+        .verification_queue
+        .iter()
+        .find(|e| e.artifact_id == mismatch_aid)
+        .unwrap();
+    assert_eq!(
+        mismatch.failure_reason.as_deref(),
+        Some("adopted_work_mismatch"),
+        "{mismatch:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Pi review round 2 FIND-010: an orphaned prepared run whose detail
+/// is corrupt/missing fails closed on the slot predicate and holds the
+/// endpoint slot without fabricating a no-writer settlement.
+#[test]
+fn orphaned_prepared_run_with_corrupt_detail_holds_slot_without_stop_proof() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("orphan-corrupt-detail", &[1], argv);
+    let req = &fx.requests[0];
+    let aid = req.artifact_id.clone();
+    fx.store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+            row.detail = Some("not-json".into());
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(Vec::new());
+    let remote = queue_remote(driver);
+    let run = runs_for(&fx.store, &aid).pop().unwrap();
+    remote_verify::recover_orphan_run(&fx.store, &remote, run, NOW + 5).unwrap();
+    let run = runs_for(&fx.store, &aid).pop().unwrap();
+    assert_eq!(
+        run.phase, "stopping",
+        "corrupt detail takes the stop-proof path, never a no-writer settlement: {run:?}"
+    );
+    assert!(run.stop_intent, "durable stop intent persisted: {run:?}");
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "corrupt-detail prepared run keeps holding the slot"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        1,
+        "the fail-closed path requests stop for the possibly-live writer"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Pi review round 2 FIND-011: a prepared run with verified
+/// `refused:limit_exceeded` has no writer; orphan recovery settles it
+/// lost with a bounded marker and never promotes it into a stop-fenced
+/// slot wedge or mints a stop operation.
+#[test]
+fn orphaned_limit_exceeded_prepared_run_settles_without_slot_wedge() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("orphan-limit-exceeded", &[1], argv.clone());
+    let req = &fx.requests[0];
+    let aid = req.artifact_id.clone();
+    let digest = workloop_core::executor::verify_argv_digest(&argv[0]).unwrap();
+    fx.store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": req.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1, "start": 1},
+                    "start_admission_refused": true,
+                    "subject_produced": req.produced,
+                    "subject_argv_digests": [digest],
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv[0].clone(),
+                    produced: req.produced.clone(),
+                    environment_digest: workloop_core::domain::deferred_bound_marker(
+                        "slot_busy",
+                        EXECUTOR,
+                    ),
+                    result: VerificationOutcome::Inconclusive,
+                    output: "pending limit_exceeded orphan".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(Vec::new());
+    let remote = queue_remote(driver);
+    let run = runs_for(&fx.store, &aid).pop().unwrap();
+    remote_verify::recover_orphan_run(&fx.store, &remote, run, NOW + 5).unwrap();
+    let run = runs_for(&fx.store, &aid).pop().unwrap();
+    assert_eq!(run.phase, "lost", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_ne!(detail["stop_fenced"], json!(true), "{detail}");
+    assert!(
+        !workloop_core::capacity::run_holds_execution_slot(&run),
+        "a verified limit_exceeded preparation holds no slot"
+    );
+    assert!(factory.sent().is_empty(), "no stop operation minted");
+    let result = result_for_multi(&fx.store, &aid).unwrap();
+    assert_eq!(
+        result.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR),
+        "{result:?}"
+    );
+    assert!(result.output.contains("orphaned verification run"));
+    let _ = std::fs::remove_dir_all(&fx.root);
 }

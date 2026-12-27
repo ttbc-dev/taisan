@@ -1915,10 +1915,7 @@ fn verification_queue_view(
     let waiters: Vec<(String, QueueKey)> = live
         .iter()
         .filter(|run| run.phase == "prepared")
-        .filter(|run| {
-            let metrics = verification_run_metrics(run);
-            !run_holds_execution_slot(run) && metrics.start_ops == 0
-        })
+        .filter(|run| !run_holds_execution_slot(run))
         .map(|run| {
             let metrics = verification_run_metrics(run);
             (
@@ -1957,27 +1954,60 @@ fn verification_queue_view(
         // A live run without a driveable handoff/adopted subject (or
         // whose subject's invocation/Work is gone) can never be driven
         // — the endpoint slot it may hold is a wedge, not a wait.
+        // Mirror the supervisor's driveability gates: the handoff
+        // loop needs the handoff row plus invocation, execution, Work,
+        // request and the request's bound spec; the adopted path needs
+        // an adopted provenance row under an adopted/change-bound Work
+        // with its approved spec and a matching artifact prefix.
         let orphan_reason = match tx.artifact_handoff(&run.artifact_id)? {
-            Some(handoff) => {
-                if tx.invocation_for_request(&handoff.request_id)?.is_some() {
-                    None
-                } else {
-                    Some("missing_invocation_subject")
-                }
-            }
+            Some(handoff) => match tx.invocation_for_request(&handoff.request_id)? {
+                None => Some("missing_invocation_subject"),
+                Some(invocation) => match tx.execution(&invocation.execution_id)? {
+                    None => Some("missing_execution_subject"),
+                    Some(execution) => match tx.work(&execution.work_id)? {
+                        None => Some("missing_work_subject"),
+                        Some(work) => match tx.request(&invocation.request_id)? {
+                            None => Some("missing_request_subject"),
+                            Some(request) => {
+                                if tx.spec(&work.id, Some(request.spec_revision))?.is_some() {
+                                    None
+                                } else {
+                                    Some("missing_spec_subject")
+                                }
+                            }
+                        },
+                    },
+                },
+            },
             None => match tx.adopted_artifact(&run.artifact_id)? {
-                Some(adopted) => {
-                    if tx.work(&adopted.work_id)?.is_some() {
-                        None
-                    } else {
-                        Some("missing_adopted_work_subject")
+                Some(adopted) => match tx.work(&adopted.work_id)? {
+                    None => Some("missing_adopted_work_subject"),
+                    Some(work) => {
+                        if work.provenance != WorkProvenance::Adopted
+                            && work.change_binding.is_none()
+                        {
+                            Some("non_adopted_work_subject")
+                        } else if run
+                            .artifact_id
+                            .starts_with(&format!("{ADOPTED_ARTIFACT_PREFIX}{}/", work.id.0))
+                        {
+                            if tx.spec(&work.id, Some(work.approved_spec))?.is_some() {
+                                None
+                            } else {
+                                Some("missing_adopted_spec")
+                            }
+                        } else {
+                            Some("adopted_work_mismatch")
+                        }
                     }
-                }
+                },
                 None => Some("missing_artifact_subject"),
             },
         };
         let wait_class = if orphan_reason.is_some() {
             "wedge_orphaned_subject"
+        } else if metrics.stop_fenced {
+            "fenced_stop_unproven"
         } else if run.phase == "bound" {
             "staging"
         } else if run.phase == "prepared"

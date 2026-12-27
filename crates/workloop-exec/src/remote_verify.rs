@@ -59,7 +59,7 @@ use workloop_core::executor::{
     MAX_VERIFY_ATTEMPTS, MAX_VERIFY_COMMANDS, MAX_VERIFY_TASK_BYTES, OperationKind, TransferItemV1,
     VerificationRunRecord, VerifyBounds, VerifyResultV1, VerifyTaskEnvironment, VerifyTaskV1,
     collection_digest, executor_canonical_json, input_transfer_id, item_content_digest,
-    launch_config_digest, request_collection_id, verify_command_set_digest,
+    launch_config_digest, request_collection_id, verify_argv_digest, verify_command_set_digest,
 };
 use workloop_core::placement::{BoundEndpoint, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError};
@@ -99,6 +99,12 @@ const VERIFY_RUN_MARGIN_SECONDS: i64 = 120;
 /// independently). Well inside the endpoint's retention so the
 /// ordinary wedge resolves coordinator-side first.
 pub const VERIFY_ACKNOWLEDGE_BOUND_SECONDS: i64 = 3_600;
+/// The bound past the run's sealed deadline within which a stop proof /
+/// observe reconciliation must land before the coordinator stops
+/// minting further stop operations (#891). The slot stays held
+/// fail-closed; no stopped receipt is fabricated and no writer is
+/// released without the endpoint's bound proof.
+pub const VERIFY_STOP_RECONCILE_BOUND_SECONDS: i64 = 3_600;
 /// The staged `verification.json` collection item id.
 const VERIFICATION_JSON_ITEM: &str = "verification.json";
 /// A sanity bound on transfer legs one pass issues — far past any
@@ -418,6 +424,21 @@ struct RunDetail {
     /// leaves it false so a possibly-live start fails closed.
     #[serde(default)]
     start_admission_refused: bool,
+    /// The revision this attempt's sealed task verifies — recorded so
+    /// orphan recovery binds its marker writes to this run's own
+    /// subject, never a newer revision row stored under the artifact.
+    #[serde(default)]
+    subject_produced: Option<String>,
+    /// Tagged argv digests of the sealed declared command set, in
+    /// requirement index order — the argv half of the same binding.
+    #[serde(default)]
+    subject_argv_digests: Vec<String>,
+    /// The stop proof could not be obtained within
+    /// `deadline + VERIFY_STOP_RECONCILE_BOUND_SECONDS`: further
+    /// stop/observe mints are fenced while the endpoint slot stays
+    /// held fail-closed.
+    #[serde(default)]
+    stop_fenced: bool,
 }
 
 impl RunDetail {
@@ -1034,6 +1055,11 @@ fn mint_run(
         ExecutorHelloReplyV1::capabilities_digest_of(transport.capabilities())
             .map_err(|e| HandoffError::Transport(format!("capabilities digest: {e}")))?;
     let enqueued_seq = subject.enqueued_seq();
+    let argv_digests = argv_set
+        .iter()
+        .map(|argv| verify_argv_digest(argv))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| HandoffError::Transport(format!("argv digest: {e}")))?;
     let mut detail = RunDetail {
         timeout_ms: task.bounds.per_command_timeout_ms,
         output_cap: task.bounds.output_cap_bytes,
@@ -1054,6 +1080,8 @@ fn mint_run(
         // becomes the stable fallback identity.
         queue_seq: (enqueued_seq > 0).then_some(enqueued_seq),
         queued_unix_seconds: Some(now_unix_seconds),
+        subject_produced: subject.produced().map(str::to_string),
+        subject_argv_digests: argv_digests,
         ..RunDetail::default()
     };
     let mut run = VerificationRunRecord {
@@ -1151,7 +1179,15 @@ fn evidence_reuse_matches(
                     .allowed_protocols
                     .iter()
                     .any(|p| p == &run.protocol_version)
-                && RunDetail::decode(run.detail.as_deref()).sealed_limits() == remote.limits
+                && match run.detail.as_deref() {
+                    // A pre-limits legacy row resolves the documented
+                    // fixed default; an unparseable detail fails closed
+                    // instead of silently passing a default-limits match.
+                    None => ExecutorLimits::default() == remote.limits,
+                    Some(raw) => serde_json::from_str::<RunDetail>(raw)
+                        .ok()
+                        .is_some_and(|detail| detail.sealed_limits() == remote.limits),
+                }
         })
         .any(|run| {
             let Some(body) = run.collection_body.as_deref() else {
@@ -1675,6 +1711,7 @@ fn queue_ahead(
         if other.verification_id == run.verification_id
             || other.endpoint_id != run.endpoint_id
             || other.phase != "prepared"
+            || workloop_core::capacity::run_holds_execution_slot(&other)
         {
             continue;
         }
@@ -2061,23 +2098,15 @@ fn drive_run(
                         &run.endpoint_id,
                         &run.verification_id,
                     )? {
-                        let position = queue_ahead(store, run, &detail)?
-                            .map(|(_, position)| position)
-                            .or_else(|| {
-                                store
-                                    .transact(|tx| tx.live_verification_runs())
-                                    .ok()
-                                    .map(|runs| {
-                                        runs.into_iter()
-                                            .filter(|r| {
-                                                r.verification_id != run.verification_id
-                                                    && r.endpoint_id == run.endpoint_id
-                                                    && r.phase == "prepared"
-                                            })
-                                            .count() as u64
-                                            + 1
-                                    })
-                            });
+                        // `queue_ahead` returns the head id and position
+                        // when an earlier waiter exists; a head waiter
+                        // is position 1, never the count of later
+                        // waiters behind it.
+                        let position = Some(
+                            queue_ahead(store, run, &detail)?
+                                .map(|(_, position)| position)
+                                .unwrap_or(1),
+                        );
                         return record_slot_wait(
                             store,
                             subject,
@@ -2207,6 +2236,55 @@ fn drive_run(
             }
             "started" | "stopping" => {
                 if detail.stop_receipt.is_none() {
+                    // An `unknown` start receipt has no process record
+                    // to stop (e.g. a torn `live_unknown` record):
+                    // the sealed deadline is its terminal bound, the
+                    // same pre-start deadline refusal a spent start
+                    // keeps in `prepared` — never an unbounded
+                    // Observe loop past the deadline (#891).
+                    if detail.start_outcome_unproven
+                        && detail.slot_acquired_unix_seconds.is_none()
+                        && now_unix_seconds >= run.deadline_unix_seconds
+                    {
+                        return terminal_refused(
+                            store,
+                            remote,
+                            run,
+                            &mut detail,
+                            subject,
+                            &spec.verification_argv,
+                            recorded,
+                            "verification deadline elapsed",
+                            now_unix_seconds,
+                        );
+                    }
+                    // A possibly-live run whose bound stop proof still
+                    // does not land past the deadline + reconcile bound
+                    // stops minting stop/observe operations. The slot
+                    // stays held fail-closed (no stopped receipt is
+                    // fabricated); a dead incarnation still settles
+                    // through the driven foreign-incarnation path.
+                    if now_unix_seconds
+                        >= run
+                            .deadline_unix_seconds
+                            .saturating_add(VERIFY_STOP_RECONCILE_BOUND_SECONDS)
+                    {
+                        if !detail.stop_fenced {
+                            run.stop_intent = true;
+                            run.phase = "stopping".into();
+                            detail.stop_fenced = true;
+                            detail.wait_reason = Some("stop_unproven_fenced".into());
+                            detail.note = Some(
+                                "verification stop proof could not be obtained within the bound"
+                                    .into(),
+                            );
+                            persist_run(store, run, &detail)?;
+                        }
+                        return Ok(());
+                    }
+                    if detail.stop_fenced {
+                        return Ok(());
+                    }
                     // A spent deadline commits a durable stop intent —
                     // the endpoint's own sweep SIGKILLs on its clock
                     // either way; the intent makes the stop
@@ -2247,6 +2325,7 @@ fn drive_run(
                             // is now proven live/exited: open the service
                             // interval from the first proven observation.
                             detail.mark_acquired(now_unix_seconds);
+                            detail.start_outcome_unproven = false;
                             detail.wait_reason = None;
                             persist_run(store, run, &detail)?;
                         }
@@ -3590,14 +3669,39 @@ pub fn recover_orphan_run(
     }
     let mut detail = RunDetail::decode(run.detail.as_deref());
     let has_bound_proof = detail.stop_receipt.is_some();
-    let possibly_live = matches!(run.phase.as_str(), "started" | "stopping")
-        || (run.phase == "prepared" && detail.start_ordinal() > 0);
+    // Fail closed on the same durable predicate the endpoint slot probe
+    // uses: a corrupt/missing detail holds a `prepared` run as possibly
+    // live, while a verified `limit_exceeded` preparation admits no
+    // writer and settles without a stop wedge (#891).
+    let possibly_live = workloop_core::capacity::run_holds_execution_slot(&run);
     if !possibly_live || has_bound_proof {
         // `collected` still owes the acknowledge tombstone to release
         // the endpoint's staged collection set before settling; every
         // other no-writer phase (or an already-proven stop) settles
         // without another proof.
         if run.phase == "collected" {
+            // The acknowledge leg shares the driven collected path's
+            // bound (#667): a permanently undeliverable acknowledgement
+            // settles lost instead of minting one Acknowledge per
+            // sweep forever.
+            if now_unix_seconds
+                >= run
+                    .deadline_unix_seconds
+                    .saturating_add(VERIFY_ACKNOWLEDGE_BOUND_SECONDS)
+            {
+                let reason = "orphaned verification run lost: the collection acknowledge could not be delivered within the bound";
+                detail.note = Some(reason.into());
+                detail.mark_terminal(now_unix_seconds);
+                run.phase = "lost".into();
+                persist_run(store, &mut run, &detail)?;
+                return record_orphan_inconclusive(
+                    store,
+                    &run.endpoint_id,
+                    &run.artifact_id,
+                    &detail,
+                    reason,
+                );
+            }
             let mut transport = match remote
                 .port
                 .session(&remote.endpoint, now_unix_seconds.saturating_mul(1000))
@@ -3634,7 +3738,13 @@ pub fn recover_orphan_run(
         detail.mark_terminal(now_unix_seconds);
         run.phase = "lost".into();
         persist_run(store, &mut run, &detail)?;
-        return record_orphan_inconclusive(store, &run.endpoint_id, &run.artifact_id, reason);
+        return record_orphan_inconclusive(
+            store,
+            &run.endpoint_id,
+            &run.artifact_id,
+            &detail,
+            reason,
+        );
     }
     let mut transport = match remote
         .port
@@ -3652,7 +3762,38 @@ pub fn recover_orphan_run(
         detail.mark_terminal(now_unix_seconds);
         run.phase = "lost".into();
         persist_run(store, &mut run, &detail)?;
-        return record_orphan_inconclusive(store, &run.endpoint_id, &run.artifact_id, &reason);
+        return record_orphan_inconclusive(
+            store,
+            &run.endpoint_id,
+            &run.artifact_id,
+            &detail,
+            &reason,
+        );
+    }
+    if detail.stop_fenced {
+        return Ok(());
+    }
+    if now_unix_seconds
+        >= run
+            .deadline_unix_seconds
+            .saturating_add(VERIFY_STOP_RECONCILE_BOUND_SECONDS)
+    {
+        let reason = "orphaned verification run stop proof could not be obtained within the bound";
+        run.stop_intent = true;
+        if run.phase != "stopping" {
+            run.phase = "stopping".into();
+        }
+        detail.stop_fenced = true;
+        detail.wait_reason = Some("stop_unproven_fenced".into());
+        detail.note = Some(reason.into());
+        persist_run(store, &mut run, &detail)?;
+        return record_orphan_inconclusive(
+            store,
+            &run.endpoint_id,
+            &run.artifact_id,
+            &detail,
+            reason,
+        );
     }
     if matches!(run.phase.as_str(), "prepared" | "started") {
         run.stop_intent = true;
@@ -3686,7 +3827,13 @@ pub fn recover_orphan_run(
         detail.note = Some(reason.into());
         run.phase = "lost".into();
         persist_run(store, &mut run, &detail)?;
-        return record_orphan_inconclusive(store, &run.endpoint_id, &run.artifact_id, reason);
+        return record_orphan_inconclusive(
+            store,
+            &run.endpoint_id,
+            &run.artifact_id,
+            &detail,
+            reason,
+        );
     }
     Ok(())
 }
@@ -3698,8 +3845,23 @@ fn record_orphan_inconclusive(
     store: &impl Store,
     endpoint_id: &str,
     artifact_id: &str,
+    detail: &RunDetail,
     reason: &str,
 ) -> Result<(), HandoffError> {
+    // Bind the marker write to the orphan run's own sealed subject
+    // revision and declared argv set (#891). A legacy row with no
+    // recorded binding cannot prove which revision/argv it owns — it
+    // writes nothing rather than clobbering a newer row. A resolved
+    // (non-bound-marker) row is concrete verifier evidence (verdict or
+    // typed non-verdict) and is preserved in every case; only a
+    // pending/deferred or other bound-marker row for the same
+    // revision and argv is replaced by the terminal orphan marker.
+    let Some(produced) = detail.subject_produced.as_deref() else {
+        return Ok(());
+    };
+    if detail.subject_argv_digests.is_empty() {
+        return Ok(());
+    }
     let marker = placement_bound_marker(endpoint_id);
     let rows = store.transact(|tx| tx.verification_results(artifact_id))?;
     let output =
@@ -3707,10 +3869,24 @@ fn record_orphan_inconclusive(
     for mut row in rows {
         if row.result.is_terminal()
             || workloop_core::domain::is_conflict_bound_marker(&row.environment_digest)
+            || !workloop_core::domain::is_bound_marker(&row.environment_digest)
             || (row.environment_digest == marker
                 && row.result == VerificationOutcome::Inconclusive
                 && row.output == output)
         {
+            continue;
+        }
+        if row.produced != produced {
+            continue;
+        }
+        let Some(index) = workloop_core::domain::verification_requirement_index(&row.requirement)
+        else {
+            continue;
+        };
+        let Some(expected_digest) = detail.subject_argv_digests.get(index) else {
+            continue;
+        };
+        if verify_argv_digest(&row.argv).ok().as_deref() != Some(expected_digest.as_str()) {
             continue;
         }
         row.id = String::new();

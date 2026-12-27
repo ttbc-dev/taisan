@@ -2461,11 +2461,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
             }
             // A live verification run outlives its producing subject:
             // the request must never hold the endpoint slot as an
-            // undriven queue head (#891). Resolve the normal seed first;
-            // a run with no driveable handoff/invocation subject is
-            // recovered by the remote-verify drive (stop proof first
-            // when a writer may live; a terminal `lost` with bounded
-            // markers when no writer is possible).
+            // undriven queue head (#891). Adopted-head runs are driven
+            // by `drive_adopted_verifications`, never recovered through
+            // the handoff orphan path — skip them here.
+            if run.artifact_id.starts_with(ADOPTED_ARTIFACT_PREFIX) {
+                continue;
+            }
             let handoff_row = store.transact(|tx| tx.artifact_handoff(&run.artifact_id))?;
             let invocation = match &handoff_row {
                 Some(row) => store.transact(|tx| tx.invocation_for_request(&row.request_id))?,

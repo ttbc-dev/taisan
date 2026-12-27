@@ -229,6 +229,9 @@ struct RunSlotDetail {
     queue_position: Option<u64>,
     start_outcome_unproven: bool,
     start_admission_refused: bool,
+    subject_produced: Option<String>,
+    subject_argv_digests: Vec<String>,
+    stop_fenced: bool,
 }
 
 /// The verification queue / slot timing the run detail carries, read
@@ -250,6 +253,7 @@ pub struct VerificationRunMetrics {
     pub start_ops: u64,
     pub start_outcome_unproven: bool,
     pub start_admission_refused: bool,
+    pub stop_fenced: bool,
     pub failure_reason: Option<String>,
 }
 
@@ -280,6 +284,7 @@ pub fn verification_run_metrics(run: &VerificationRunRecord) -> VerificationRunM
                 .unwrap_or(0),
             start_outcome_unproven: detail.start_outcome_unproven,
             start_admission_refused: detail.start_admission_refused,
+            stop_fenced: detail.stop_fenced,
             failure_reason: detail.note.clone(),
         },
         None => VerificationRunMetrics::default(),

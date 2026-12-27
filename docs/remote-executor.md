@@ -129,13 +129,19 @@ fairness). A run that already spent a start ordinal is reconciled
 rather than deferred against its own unproven residue: the drive
 re-mints the start under a fresh ordinal and lets the endpoint's own
 admission answer, and an `unknown` start answer transitions to
-observation-driven reconciliation instead of a blind start loop. A
-verified `refused:limit_exceeded` answer is transient backpressure
-and does not hold the slot against peers while the run waits its
-next turn. A live verification run with no driveable subject is
-recovered: a possibly-live writer is stopped only under a bound stop
-proof, a no-writer phase settles `lost`, and every still-open
-requirement keeps a bounded executor-bound `Inconclusive` marker.
+observation-driven reconciliation instead of a blind start loop,
+bounded by the run's sealed deadline: an unproven start without a
+process record settles terminal refused at the deadline, and a stopped
+run whose bound stop proof still does not land past the deadline plus
+the reconcile bound fences further stop/observe mints while keeping
+the slot held fail-closed. A verified `refused:limit_exceeded` answer
+is transient backpressure and does not hold the slot against peers
+while the run waits its next turn. A live verification run with no
+driveable subject is recovered: a possibly-live writer is stopped only
+under a bound stop proof, a no-writer phase settles `lost`, and every
+still-open requirement keeps a bounded executor-bound `Inconclusive`
+marker. Orphan recovery of a `collected` run shares the driven
+acknowledge bound and settles `lost` past it.
 The capacity surface reports each live request's phase, FIFO queue
 position, queue wait, service time, failure reason and the ordinary
 `normal_slot_wait` / `wedge_orphaned_subject` distinction, with
