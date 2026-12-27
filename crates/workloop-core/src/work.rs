@@ -5874,6 +5874,32 @@ pub fn admit_queued_role(
     role: InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
+    admit_queued_role_with_review_credit(tx, config, execution_id, role, false, now_unix_seconds)
+}
+
+/// Admission for a fresh Review that replaces a review result invalidated
+/// by target movement (#893). The stale round's charge is refunded in the
+/// same admission transaction, so target movement alone cannot exhaust
+/// `max_review_rounds`; the attempt still counts against `max_invocations`
+/// and the caller bounds the number of automatic reassessments per change.
+pub(crate) fn admit_queued_reassessment(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution_id: &ExecutionId,
+    role: InvocationRole,
+    now_unix_seconds: i64,
+) -> Result<Option<Execution>, StoreError> {
+    admit_queued_role_with_review_credit(tx, config, execution_id, role, true, now_unix_seconds)
+}
+
+fn admit_queued_role_with_review_credit(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution_id: &ExecutionId,
+    role: InvocationRole,
+    review_credit_allowed: bool,
+    now_unix_seconds: i64,
+) -> Result<Option<Execution>, StoreError> {
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
@@ -5898,11 +5924,39 @@ pub fn admit_queued_role(
             detail: format!("execution {} has no work", execution.id.0),
         })?;
 
+    // Targeted-move reassessment replaces a stale review round instead of
+    // adding one: the effective ledger for the gate subtracts the refunded
+    // round, while the stored counter stays unchanged after admission
+    // (`review_credit`). A first review with no prior charge keeps its
+    // normal increment.
+    let review_credit =
+        review_credit_allowed && role == InvocationRole::Review && execution.review_rounds_used > 0;
+    let budget_limit = if review_credit {
+        if execution.invocations_used >= execution.budget.max_invocations {
+            Some(BudgetLimit::Invocations)
+        } else if execution.review_rounds_used.saturating_sub(1)
+            >= execution.budget.max_review_rounds
+        {
+            Some(BudgetLimit::ReviewRounds)
+        } else {
+            None
+        }
+    } else {
+        execution.budget_exhaustion(&role)
+    };
     // Budget gate first, before any reservation, deferral, or slot effect:
     // a spent bound is terminal for this Execution and must not be preceded
     // by partial mutation. No counter increments and no request is emitted.
-    if !execution.accepts_invocation(&role) {
-        if let Some(limit) = execution.budget_exhaustion(&role) {
+    if budget_limit.is_some()
+        || !matches!(
+            execution.state,
+            ExecutionState::Queued
+                | ExecutionState::Ready
+                | ExecutionState::Running
+                | ExecutionState::Waiting
+        )
+    {
+        if let Some(limit) = budget_limit {
             // An outstanding host write must reconcile before the terminal
             // outcome is recorded (lifecycle.md): intents are
             // delivery-bound and the outbox drain would still apply a
@@ -6306,7 +6360,7 @@ pub fn admit_queued_role(
         next.paused_seconds_total = 0;
     }
     next.invocations_used += 1;
-    if role == InvocationRole::Review {
+    if role == InvocationRole::Review && !review_credit {
         next.review_rounds_used += 1;
     }
     next.next_role = None;
@@ -13516,13 +13570,12 @@ fn newest_bound_review<'i>(
 /// reading the closed arm ledger still bounds. A recorded body that
 /// fails verification or carries a non-review task is corrupt
 /// durable state — an `Internal` error, never silently unbound.
-fn review_binds_target(
+fn review_wire_target(
     tx: &dyn ReadView,
     review: &Invocation,
-    target: &DiffTarget,
-) -> Result<bool, StoreError> {
+) -> Result<Option<crate::worker_v2::DiffTarget>, StoreError> {
     let Some(body) = tx.worker_request_body(&review.request_id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if !body.verifies() {
         return Err(StoreError::Internal {
@@ -13551,11 +13604,162 @@ fn review_binds_target(
             ),
         });
     };
+    Ok(Some(wire_target))
+}
+
+fn review_binds_target(
+    tx: &dyn ReadView,
+    review: &Invocation,
+    target: &DiffTarget,
+) -> Result<bool, StoreError> {
+    let Some(wire_target) = review_wire_target(tx, review)? else {
+        return Ok(false);
+    };
     Ok(target.change.change_request.as_str() == wire_target.change
         && target.head.object == wire_target.head
         && wire_target.target_revision.is_some()
         && target.target_revision.as_ref().map(|r| r.object.as_str())
             == wire_target.target_revision.as_deref())
+}
+
+/// The completed Review invocation's wire target is the same change and
+/// the same head under a different target-branch revision — the
+/// target-branch-only move case (#893). Returns the superseded dispatch
+/// revision when it applies.
+fn review_superseded_same_head_target(
+    tx: &dyn ReadView,
+    review: &Invocation,
+    target: &DiffTarget,
+) -> Result<Option<String>, StoreError> {
+    let Some(wire_target) = review_wire_target(tx, review)? else {
+        return Ok(None);
+    };
+    if target.change.change_request.as_str() != wire_target.change
+        || target.head.object != wire_target.head
+    {
+        return Ok(None);
+    }
+    let Some(old_revision) = wire_target.target_revision else {
+        return Ok(None);
+    };
+    if target.target_revision.as_ref().map(|r| r.object.as_str()) == Some(old_revision.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(old_revision))
+}
+
+/// The target-independent identity of a sealed round's finding set —
+/// semantic convergence evidence recorded separately from the
+/// target-bound round digest. Occurrence identity is the durable
+/// source key plus content digest; equal prose is never identity.
+fn review_finding_identity_digest(
+    tx: &dyn ReadView,
+    round: &ReviewRound,
+) -> Result<(String, usize), StoreError> {
+    let occurrences = tx.occurrences(&round.id)?;
+    let mut material: Vec<(String, String)> = occurrences
+        .iter()
+        .map(|o| {
+            (
+                o.source_key.clone(),
+                o.content_digest.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    material.sort();
+    material.dedup();
+    let digest = crate::domain::sha256_hex(
+        "finding-identity-v1",
+        &crate::domain::canonical_json(&serde_json::json!({
+            "occurrences": material,
+        })),
+    );
+    Ok((digest, occurrences.len()))
+}
+
+fn review_target_move_reassessment_count(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<u32, StoreError> {
+    Ok(tx
+        .recovery_decisions(work_id)?
+        .iter()
+        .filter(|d| d.classification == "review_target_moved_reassessment")
+        .count() as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_review_target_moved_reassessment(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    target: &DiffTarget,
+    stale_round: Option<&ReviewRound>,
+    stale_review_id: Option<&str>,
+    stale_target_revision: Option<&str>,
+) -> Result<(), StoreError> {
+    let new_revision = target
+        .target_revision
+        .as_ref()
+        .map(|r| r.object.as_str())
+        .unwrap_or("unrecorded");
+    let old_revision = stale_round
+        .and_then(|r| r.target.target_revision.as_ref())
+        .map(|r| r.object.as_str())
+        .or(stale_target_revision)
+        .unwrap_or("unrecorded");
+    let (stale_round_id, protocol_digest, finding_identity, finding_count) = match stale_round {
+        Some(round) => {
+            let (identity, count) = review_finding_identity_digest(tx, round)?;
+            (
+                Some(round.id.clone()),
+                Some(round.set_digest.clone()),
+                Some(identity),
+                count,
+            )
+        }
+        None => (None, None, None, 0usize),
+    };
+    let source = match (stale_round_id.as_deref(), stale_review_id) {
+        (Some(round), Some(invocation)) => {
+            format!(" (stale round {round}, stale review {invocation})")
+        }
+        (Some(round), None) => format!(" (stale round {round})"),
+        (None, Some(invocation)) => format!(" (unsealed stale review {invocation})"),
+        (None, None) => String::new(),
+    };
+    let protocol = protocol_digest
+        .map(|digest| format!("; protocol_set_digest={digest}"))
+        .unwrap_or_default();
+    let semantic = finding_identity
+        .map(|digest| format!("; finding_identity_digest={digest}"))
+        .unwrap_or_default();
+    let detail = format!(
+        "review target revision {old_revision} moved to {new_revision} on head {}{source}: \
+         the superseded review result remains history and is rejected as stale; a fresh sealed \
+         round is owed for the current target{protocol}{semantic}; semantic convergence tracks \
+         finding identity separately from the target-bound protocol round with {finding_count} \
+         occurrence(s)",
+        target.head.object
+    );
+    let usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work.id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: "review_target_moved_reassessment".into(),
+            signature: None,
+            prerequisites: vec![],
+            detail,
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
 }
 
 /// The Work-wide transient-review account (#320), counted like
@@ -14413,6 +14617,127 @@ fn assess_completion(
         .ok_or_else(|| StoreError::Internal {
             detail: "execution without work".into(),
         })?;
+    // #893: target movement during a running review discards the result
+    // (bind_review rejects the superseded target and seals nothing) and
+    // would otherwise leave the Execution in waiting|reconciliation with
+    // no automatic reassessment until a budget expires. The same seam
+    // covers a sealed same-head round superseded by a target-branch-only
+    // move (#860): when the enabled review lane has no current-target
+    // round, no pending or in-flight Review owns the obligation, and
+    // either a sealed complete moved-target round or a completed stale
+    // same-head Review result exists, request a fresh Review for the
+    // current target. The stale regression evidence stays history; a
+    // stale seal is never accepted. The reassessment replaces the stale
+    // round's charge instead of consuming an additional review round,
+    // and its automatic count is bounded per change, so external target
+    // movement alone cannot exhaust `max_review_rounds` or wedge the
+    // lane.
+    if let Some(target) = current_target(tx, &work.id)?
+        && tx
+            .spec(&work.id, Some(work.approved_spec))?
+            .is_some_and(|spec| spec.payload.lanes.code_review)
+        && latest_round_for_target(tx, &work.id, &target)?.is_none()
+    {
+        let pending_review = tx
+            .pending_requests()?
+            .iter()
+            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
+        let mut review_in_flight = false;
+        let mut bound_current = false;
+        if !pending_review {
+            for i in &invocations {
+                if i.role != InvocationRole::Review {
+                    continue;
+                }
+                if i.state.is_unresolved_writer() {
+                    review_in_flight = true;
+                } else if i.state == InvocationState::Done && review_binds_target(tx, i, &target)? {
+                    bound_current = true;
+                }
+            }
+        }
+        if !pending_review && !review_in_flight && !bound_current {
+            let moved_round = latest_complete_round_for_moved_target(tx, &work.id, &target)?;
+            let mut stale_review: Option<(Invocation, String)> = None;
+            for review in invocations.iter().rev() {
+                if review.role != InvocationRole::Review || review.state != InvocationState::Done {
+                    continue;
+                }
+                if let Some(old_revision) = review_superseded_same_head_target(tx, review, &target)?
+                {
+                    stale_review = Some((review.clone(), old_revision));
+                    break;
+                }
+            }
+            let disposition_owed = match &moved_round {
+                Some(round) => {
+                    let occurrences = tx.occurrences(&round.id)?;
+                    !occurrences.is_empty() && tx.judgment_for_round(&round.id)?.is_none()
+                }
+                None => false,
+            };
+            if !disposition_owed && (moved_round.is_some() || stale_review.is_some()) {
+                let reassessment_bound = work.policy.max_review_arms_per_change;
+                if review_target_move_reassessment_count(tx, &work.id)? >= reassessment_bound {
+                    let old_revision = moved_round
+                        .as_ref()
+                        .and_then(|r| r.target.target_revision.as_ref())
+                        .map(|r| r.object.as_str())
+                        .or_else(|| stale_review.as_ref().map(|(_, old)| old.as_str()))
+                        .unwrap_or("unrecorded");
+                    let new_revision = target
+                        .target_revision
+                        .as_ref()
+                        .map(|r| r.object.as_str())
+                        .unwrap_or("unrecorded");
+                    let detail = format!(
+                        "review target revision {old_revision} moved to {new_revision} on head {}, \
+                         and the per-change automatic reassessment bound ({reassessment_bound}) \
+                         is spent; an operator decision is required before another fresh review \
+                         round",
+                        target.head.object
+                    );
+                    pause_for_repair_continuation(
+                        tx,
+                        execution,
+                        "review_target_moved_reassessment",
+                        &detail,
+                        vec![RepairPrerequisite::OperatorDecision],
+                        Some(RepairContinuation {
+                            role: Some(InvocationRole::Review),
+                            decision_signature: None,
+                        }),
+                        now_unix_seconds,
+                    )?;
+                    if let Some(current) = tx.execution(&execution.id)?
+                        && current.state == ExecutionState::Stopping
+                    {
+                        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+                    }
+                    return Ok(());
+                }
+                if let Some(next) = admit_queued_reassessment(
+                    tx,
+                    config,
+                    &execution.id,
+                    InvocationRole::Review,
+                    now_unix_seconds,
+                )? {
+                    record_review_target_moved_reassessment(
+                        tx,
+                        &work,
+                        &next,
+                        &target,
+                        moved_round.as_ref(),
+                        stale_review.as_ref().map(|(i, _)| i.id.0.as_str()),
+                        stale_review.as_ref().map(|(_, old)| old.as_str()),
+                    )?;
+                    return Ok(());
+                }
+                return Ok(());
+            }
+        }
+    }
     // #860: a target-branch-only move leaves the same head covered only
     // by a sealed round bound to the old target revision. When the
     // enabled review lane has no current-target round and no
@@ -14420,7 +14745,9 @@ fn assess_completion(
     // lane for the current target through the ordinary admission seam
     // instead of holding the waiting Execution forever. A Review already
     // bound to the current target (or a pending Review request) owns the
-    // obligation — never mint a duplicate.
+    // obligation — never mint a duplicate. The #893 block above owns the
+    // unowned target-move reassessment; this branch keeps the transient
+    // current-target retry path.
     if let Some(target) = current_target(tx, &work.id)?
         && tx
             .spec(&work.id, Some(work.approved_spec))?

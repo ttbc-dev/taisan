@@ -1,0 +1,82 @@
+# Review target mobility and reassessment (#893)
+
+Status: implementation note for #893. Normative budget/evidence text lives in
+[lifecycle.md](lifecycle.md), [evidence-gates.md](evidence-gates.md), and
+[adapter-boundaries.md](adapter-boundaries.md).
+
+A review binds an exact `(change, head, target_revision)` diff target. Head,
+change, or target-branch movement supersedes that binding: a stale review
+result remains historical evidence for its own target and is never accepted as
+a seal for the current target. The lane must nevertheless make bounded
+progress to a fresh round for the current target.
+
+## Reconstruction
+
+### w-192: target movement during a running review
+
+1. The review ran on `(h1, r1)`. While it ran, the target branch moved to `r2`.
+2. `assessment_v2::bind_review` rejected the superseded target and emitted no
+   `Review` fact; no round sealed. The stale result is discarded correctly,
+   but the review admission had already completed and no reassessment intent
+   existed.
+3. The Execution stayed `waiting|reconciliation`. `assess_completion` only had
+   the sealed-round (#860) path, which requires a complete round on the old
+   target; an unsealed stale review has no round to find. The Execution waited
+   until its runtime budget expired (7h04m54s on w-192; the review itself took
+   10m20s).
+
+### w-202: gen3 pass through gen6 target movement
+
+| round | target identity | outcome | disposition |
+| --- | --- | --- | --- |
+| gen3 | `h1 / r1` | complete clean pass | sealed history |
+| base moves `r1 -> r2` | `h1 / r2` | gen4 finding `cli.ts:493` | legitimate re-review: the target revision changed, so the gen3 seal is stale and **not** reused |
+| fix produces `h2` | `h2 / r2` | gen5 finding `cli.ts:482` | normal head-driven review; charges a round |
+| fix abandoned (no new head), base moves `r2 -> r3` | `h2 / r3` | gen6 finding `docs/...` | legitimate target-move re-review of the current target |
+| base moves `r3 -> r4` | `h2 / r4` | ninth round owed | previously `review_budget_exhausted` at 8/8 even though the head never moved |
+
+`gen4` and `gen6` are legitimate reassessments, not duplicate regeneration:
+the exact target changed, so accepting the earlier seal would accept stale
+evidence. Unnecessary regeneration is a mint for an identical target that
+already has a covering complete round (#773), a pending or in-flight Review
+for that target, or a mechanically resolved stale seal (#784); #860/#893
+suppress those duplicates. Finding counts (`3 -> 3 -> 2 -> 0`) are not
+protocol convergence.
+
+### Finding identity: semantic and protocol convergence
+
+Protocol convergence is target-bound: the current diff target has a complete
+sealed round and its judgment/verdict settles the lane. Its identity is the
+immutable round target plus `set_digest`.
+
+Semantic convergence is target-independent: occurrence identity is the source
+key plus content digest (never prose similarity), and the reassessment record
+carries a `finding-identity-v1` digest over the sorted, deduplicated
+`(source_key, content_digest)` set. A finding set that recurs under different
+target revisions therefore keeps one semantic identity while the stale rounds
+keep distinct protocol identities. Counts alone never prove either.
+
+## Decision table
+
+| State | Action | Bound / refusal |
+| --- | --- | --- |
+| Current target has a complete round | Keep it; no reassessment mint | Identical-target duplicate suppressed (#773/#784) |
+| Pending or in-flight Review owns the obligation | Wait for that result | No duplicate Review minted |
+| Current-bound Review with transient failure | Existing bounded retry path | `recovery.unavailable_retries` |
+| No current-target round; a completed stale same-head Review result or a sealed complete same-head round on an old target revision exists | Record `review_target_moved_reassessment` with old/new revision, stale round/protocol digest, and finding identity digest; admit one fresh Review for the current target | Reassessment replaces the stale round's charge (`max_review_rounds` unchanged); automatic count per change bounded by `recovery.max_review_arms_per_change` |
+| Reassessment bound spent | Pause `review_target_moved_reassessment` with `operator_decision` and a Review continuation | No silent wedge and no budget-exhaustion failure caused solely by target movement |
+| Head/change superseded rather than target-only | Do not fabricate a review for an unaccepted head | Normal handoff/produce path owns the new head |
+
+## Verification
+
+- `review_target_move_during_review_reassesses_without_exhausting_round_budget`
+  (`crates/workloop-store/tests/contract_commands.rs`): w-192 sequence, stale
+  result rejects, one fresh Review mints, `max_review_rounds = 1` already spent
+  does not fail terminally.
+- `review_target_move_gen3_to_gen6_reassesses_credited_and_records_finding_identity`
+  (`crates/workloop-store/tests/contract_commands.rs`): w-202 gen3->gen6->next
+  sequence, stale seals retained as history and never cover the current
+  target, budget stays at the charged maximum, protocol digests differ across
+  targets while semantic finding identity stays equal for the same finding set.
+- Existing #860 moved-target tests remain green; `bind_review` still returns
+  no gate fact for a superseded target.
