@@ -4147,3 +4147,120 @@ fn local_lifecycle_observations_do_not_grow_with_worker_log_churn() {
     }
     assert_eq!(execution(&store, &eid).state, ExecutionState::Cancelled);
 }
+
+/// Inject a SQLite trigger that fails every durable lifecycle
+/// observation write, reproducing a lifecycle storage failure without
+/// corrupting the authoritative process/Invocation rows.
+fn fail_lifecycle_observation_writes(db_path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute(
+        "CREATE TRIGGER fail_lifecycle_insert BEFORE INSERT ON observations \
+         WHEN NEW.fact LIKE '%invocation_lifecycle%' \
+         BEGIN SELECT RAISE(ABORT, 'injected lifecycle observation failure'); END",
+        [],
+    )
+    .unwrap();
+}
+
+/// #888 shadow: local lifecycle emission is diagnostic-only. A
+/// lifecycle observation write failure after the consume commit must
+/// not abort the launch or later finish processing.
+#[test]
+fn lifecycle_observation_failure_never_aborts_launch_or_finish() {
+    let root = tmp_root("lifecycle-write-failure-launch");
+    let db_path = root.join("store.db");
+    let store = SqliteStore::open(&db_path, 1).unwrap();
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-write-failure");
+    fail_lifecycle_observation_writes(&db_path);
+    let sup = supervisor("clean-exit", root);
+    sup.consume_requests(&store, NOW)
+        .expect("lifecycle evidence failure must not abort consume/launch");
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("invocation committed");
+    wait_for(
+        || {
+            store
+                .transact(|tx| tx.invocations_for_execution(&eid))
+                .unwrap()
+                .into_iter()
+                .any(|i| i.process_identity.is_some())
+        },
+        "invocation spawned despite lifecycle write failure",
+    );
+    assert!(
+        invocation.request_id == format!("{}:inv:0", eid.0) || !invocation.request_id.is_empty(),
+        "invocation identity recorded"
+    );
+    let mut settled = false;
+    for _ in 0..200 {
+        sup.poll_invocations(&store, NOW).unwrap();
+        if store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .iter()
+            .all(|i| !i.state.is_unresolved_writer())
+        {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        settled,
+        "finish settles despite the lifecycle observation write failure"
+    );
+    let lifecycles = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+    assert_eq!(
+        lifecycles, 0,
+        "failed lifecycle writes degrade to missing diagnostic evidence"
+    );
+}
+
+/// #888 shadow: the same lifecycle write failure during stop intent/
+/// stop-proof emission must not abort stop processing.
+#[test]
+fn lifecycle_observation_failure_never_aborts_stop_processing() {
+    let root = tmp_root("lifecycle-write-failure-stop");
+    let db_path = root.join("store.db");
+    let store = SqliteStore::open(&db_path, 1).unwrap();
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-write-failure-stop");
+    fail_lifecycle_observation_writes(&db_path);
+    let sup = supervisor("hang", root);
+    sup.run_once(&store, NOW)
+        .expect("launch proceeds despite lifecycle write failure");
+    wait_for(
+        || {
+            execution(&store, &eid).state == ExecutionState::Running
+                && store
+                    .transact(|tx| tx.invocations_for_execution(&eid))
+                    .unwrap()
+                    .iter()
+                    .any(|i| i.process_identity.is_some())
+        },
+        "running",
+    );
+    let e = execution(&store, &eid);
+    cancel(&store, &e.work_id, "k-lifecycle-write-failure-stop-cancel");
+    let mut cancelled = false;
+    for _ in 0..80 {
+        sup.run_once(&store, NOW).unwrap();
+        if execution(&store, &eid).state == ExecutionState::Cancelled {
+            cancelled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        cancelled,
+        "stop processing settles despite lifecycle observation write failure"
+    );
+}

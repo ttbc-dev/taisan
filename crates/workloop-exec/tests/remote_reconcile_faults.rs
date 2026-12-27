@@ -643,6 +643,77 @@ fn receipt_lifecycle_evidence_is_persisted_and_duplicate_reconcile_dedupes() {
     );
 }
 
+/// #888 shadow: a different-incarnation observe probe receipt may
+/// carry the endpoint's ExecutorRestart lifecycle snapshot. Even
+/// when the receipt is not adoptable and the request fences, its
+/// lifecycle evidence must be persisted as a coordinator observation.
+#[test]
+fn incarnation_change_records_executor_restart_lifecycle_snapshot() {
+    let store = rig("lifecycle-incarnation");
+    let seeded = seed(&store, "lifecycle-incarnation", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: "boot-2".into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Interrupted);
+    lifecycle.interruption =
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart {
+            previous_incarnation_id: INCARNATION.into(),
+            observer_incarnation_id: "boot-2".into(),
+            at_unix_seconds: NOW,
+        };
+    lifecycle.record_milestone(LifecycleMilestoneKind::ExecutorRestartObserved, NOW, None);
+    let receipt = json!({
+        "status": "unknown",
+        "reason": "incarnation_mismatch",
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    let mut transport = FakeTransport::new("boot-2", vec![Step::Answer(receipt)]);
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        report.fenced,
+        vec![(
+            seeded.request_id.clone(),
+            RemoteFenceClass::IncarnationChanged
+        )],
+        "a non-adopted different-incarnation receipt still fences the possibly-live writer"
+    );
+    let lifecycles: Vec<_> = store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|o| match o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the different-incarnation probe lifecycle snapshot is persisted"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Interrupted);
+    assert!(matches!(
+        lifecycles[0].interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart { .. }
+    ));
+}
+
 #[test]
 fn receipt_lifecycle_identity_mismatch_and_overflow_are_rejected() {
     let store = rig("lifecycle-bounds");

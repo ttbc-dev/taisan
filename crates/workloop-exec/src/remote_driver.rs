@@ -1820,6 +1820,7 @@ fn drive_collection(
                     &ops,
                     collection.as_ref().expect("matched Some"),
                     &request,
+                    &invocation,
                     &policy,
                     max_faults,
                     now_unix_seconds,
@@ -3376,6 +3377,7 @@ fn collect_items(
             .transact(|tx| tx.executor_collection(request_id))?
             .ok_or_else(|| ExecError::Fault("collection row vanished".into()))?,
         request,
+        invocation,
         policy,
         max_faults,
         now_unix_seconds,
@@ -3397,7 +3399,8 @@ fn drive_acknowledge(
     fields: &ExecutorBindingFields,
     ops: &[ExecutorOperation],
     collection: &ExecutorCollection,
-    _request: &InvocationRequest,
+    request: &InvocationRequest,
+    invocation: &Invocation,
     policy: &workloop_core::domain::WorkPolicy,
     max_faults: u32,
     now_unix_seconds: i64,
@@ -3446,6 +3449,16 @@ fn drive_acknowledge(
         )?;
         return Ok(false);
     };
+    {
+        let remote: &dyn RemoteStore = store;
+        crate::remote_reconcile::record_receipt_lifecycle(
+            remote,
+            request,
+            invocation,
+            &receipt,
+            now_unix_seconds,
+        )?;
+    }
     let status = receipt
         .result
         .get("status")
@@ -4315,38 +4328,25 @@ mod tests {
     use serde_json::json;
     use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
     use workloop_core::domain::*;
+    use workloop_core::executor::{
+        EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields, ExecutorCommandV1,
+        ExecutorIdentity, ExecutorLimits, ExecutorReceiptV1, collection_digest,
+    };
     use workloop_core::identity::*;
+    use workloop_core::lifecycle_evidence::{
+        CollectionEvidence, InvocationLifecycle, LifecycleMilestoneKind, LifecycleObserver,
+        LifecyclePhase,
+    };
     use workloop_core::observation::{DeliveryId, DeliveryScope};
     use workloop_core::work::HostTemplate;
     use workloop_store::sqlite::SqliteStore;
 
-    #[test]
-    fn base64_round_trips() {
-        for case in [
-            &b""[..],
-            b"f",
-            b"fo",
-            b"foo",
-            b"the quick brown fox jumps over the lazy dog",
-        ] {
-            assert_eq!(base64_decode(&base64_encode(case)).unwrap(), case);
-        }
-        assert!(base64_decode("a").is_err());
-        assert!(base64_decode("a=a!").is_err());
-    }
-
-    /// #888 shadow: dispatch's consume commit must not fault when
-    /// reconcile already persisted the same digest-derived lifecycle
-    /// observation; the commit lands and the duplicate is ignored.
-    #[test]
-    fn dispatch_consume_commit_survives_prelanded_duplicate_lifecycle_observation() {
-        let now = 1_700_000_000;
-        let store = SqliteStore::in_memory(1).unwrap();
+    fn test_config() -> WorkloopConfig {
         let repository = RepositoryRef {
             host: HostInstanceId::trusted("fixture"),
             repository: RepositoryId::trusted("repo"),
         };
-        let config = WorkloopConfig {
+        WorkloopConfig {
             host: HostTemplate {
                 adapter: AdapterId::trusted("fixture"),
                 repository,
@@ -4384,17 +4384,25 @@ mod tests {
             },
             budget: ExecutionBudget::default(),
             policy: WorkPolicy::default(),
-        };
+        }
+    }
+
+    fn submit_execution(
+        store: &SqliteStore,
+        config: &WorkloopConfig,
+        key: &str,
+        now: i64,
+    ) -> (WorkId, ExecutionId) {
         let decision = workloop_core::work::handle_command(
-            &store,
-            &config,
+            store,
+            config,
             &CommandRequest {
                 actor: Actor {
                     kind: ActorKind::Human,
                     external_id: "op".into(),
                 },
-                origin: Origin("dispatch-dedupe".into()),
-                idempotency_key: "dispatch-dedupe".into(),
+                origin: Origin(key.into()),
+                idempotency_key: key.into(),
                 body: CommandBody::Submit {
                     intent: "remote work".into(),
                     sources: vec![],
@@ -4406,14 +4414,40 @@ mod tests {
             now,
         )
         .unwrap();
-        let (work_id, execution_id) = match decision {
+        match decision {
             CommandDecision::Accepted {
                 work_id: Some(work_id),
                 effect: CommandEffect::WorkCreated { execution_id },
                 ..
             } => (work_id, execution_id),
             other => panic!("expected accepted submit, got {other:?}"),
-        };
+        }
+    }
+
+    #[test]
+    fn base64_round_trips() {
+        for case in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"the quick brown fox jumps over the lazy dog",
+        ] {
+            assert_eq!(base64_decode(&base64_encode(case)).unwrap(), case);
+        }
+        assert!(base64_decode("a").is_err());
+        assert!(base64_decode("a=a!").is_err());
+    }
+
+    /// #888 shadow: dispatch's consume commit must not fault when
+    /// reconcile already persisted the same digest-derived lifecycle
+    /// observation; the commit lands and the duplicate is ignored.
+    #[test]
+    fn dispatch_consume_commit_survives_prelanded_duplicate_lifecycle_observation() {
+        let now = 1_700_000_000;
+        let store = SqliteStore::in_memory(1).unwrap();
+        let config = test_config();
+        let (work_id, execution_id) = submit_execution(&store, &config, "dispatch-dedupe", now);
         let request_id = format!("{}:inv:0", execution_id.0);
         let invocation_id = "inv-dispatch-dedupe".to_string();
         let lifecycle = workloop_core::lifecycle_evidence::InvocationLifecycle::prepared(
@@ -4503,5 +4537,207 @@ mod tests {
             lifecycles, 1,
             "the pre-landed identical lifecycle snapshot dedupes to one observation"
         );
+    }
+
+    struct AckTransport {
+        incarnation: String,
+        result: Value,
+    }
+
+    impl RemoteTransport for AckTransport {
+        fn session_incarnation(&self) -> &str {
+            &self.incarnation
+        }
+
+        fn protocol_version(&self) -> &str {
+            EXECUTOR_PROTOCOL_V1
+        }
+
+        fn capabilities(&self) -> &[String] {
+            &[]
+        }
+
+        fn issue_recorded(
+            &mut self,
+            command: &ExecutorCommandV1,
+        ) -> Result<ExecutorReceiptV1, TransportError> {
+            ExecutorReceiptV1::new(
+                ExecutorIdentity {
+                    installation_id: command.installation_id.clone(),
+                    endpoint_id: command.endpoint_id.clone(),
+                    endpoint_identity_digest: command.endpoint_identity_digest.clone(),
+                    bound_incarnation_id: command.bound_incarnation_id.clone(),
+                    request_id: command.request_id.clone(),
+                    invocation_id: command.invocation_id.clone(),
+                    request_digest: command.request_digest.clone(),
+                },
+                self.incarnation.clone(),
+                command.operation_id.clone(),
+                command.operation_kind,
+                command.payload_digest.clone(),
+                command.command_digest.clone(),
+                self.result.clone(),
+            )
+            .map_err(|e| TransportError {
+                detail: format!("ack receipt cannot seal: {e}"),
+            })
+        }
+
+        fn deliver_credential(
+            &mut self,
+            _request_id: &str,
+            _invocation_id: &str,
+            _launch_config_digest: &str,
+            _secret: &[u8],
+        ) -> Result<CredentialDeliveryOutcome, TransportError> {
+            Ok(CredentialDeliveryOutcome::Staged)
+        }
+    }
+
+    /// #888 shadow: the acknowledge receipt carries the endpoint's
+    /// final lifecycle snapshot; the drive must persist it as a
+    /// coordinator observation before the collection row settles.
+    #[test]
+    fn acknowledge_receipt_records_its_lifecycle_snapshot() {
+        let now = 1_700_000_000;
+        let store = SqliteStore::in_memory(1).unwrap();
+        let config = test_config();
+        let (work_id, execution_id) = submit_execution(&store, &config, "ack-lifecycle", now);
+        let request_id = format!("{}:inv:0", execution_id.0);
+        let invocation_id = "inv-ack-lifecycle".to_string();
+        let request_digest = "a".repeat(64);
+        let fields = ExecutorBindingFields {
+            installation_id: "install-a".into(),
+            endpoint_id: "executor-a".into(),
+            endpoint_identity_digest: "e".repeat(64),
+            bound_incarnation_id: "boot-1".into(),
+            protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+            capabilities_digest: "c".repeat(64),
+            launch_config_digest: "d".repeat(64),
+            request_id: request_id.clone(),
+            invocation_id: invocation_id.clone(),
+            request_digest,
+            deadline_unix_ms: (now + 3600) * 1000,
+            limits: ExecutorLimits::default(),
+        };
+        let binding = ExecutorBinding::new(fields.clone()).unwrap();
+        let request = InvocationRequest {
+            resume_note: None,
+            placement: None,
+            request_id: request_id.clone(),
+            work_id: work_id.clone(),
+            execution_id: execution_id.clone(),
+            role: InvocationRole::Coding,
+            spec_revision: 1,
+            payload: json!({}),
+            adapter_binding: None,
+        };
+        let invocation = Invocation {
+            id: InvocationId(invocation_id.clone()),
+            request_id: request_id.clone(),
+            execution_id: execution_id.clone(),
+            role: InvocationRole::Coding,
+            state: InvocationState::Prepared,
+            process_identity: None,
+            descendants: vec![],
+            required_artifacts: vec![],
+            evidence_refs: vec![],
+        };
+        let entries = vec![];
+        let digest = collection_digest(&entries).unwrap();
+        let record = ExecutorCollectionRecord {
+            request_id: request_id.clone(),
+            invocation_id: invocation_id.clone(),
+            collection_id: "col-1".into(),
+            collection_digest: digest.clone(),
+            stop_proof: "p".repeat(64),
+            entries,
+            artifact_ids: vec![],
+            report_truncated: false,
+            log_truncated: false,
+        };
+        let collection =
+            ExecutorCollection::new(record, ExecutorCollectionState::Collected, None, 0).unwrap();
+        let mut lifecycle = InvocationLifecycle::prepared(
+            LifecycleObserver::Executor {
+                endpoint_id: "executor-a".into(),
+                incarnation_id: "boot-1".into(),
+            },
+            request_id.clone(),
+            invocation_id.clone(),
+            Some(execution_id.0.clone()),
+            Some(work_id.0.clone()),
+            Some(InvocationRole::Coding),
+            "worker",
+            Some("boot-1".into()),
+            true,
+            now,
+        );
+        lifecycle.set_phase(LifecyclePhase::Acknowledged);
+        lifecycle.collection = CollectionEvidence::Acknowledged {
+            collection_id: "col-1".into(),
+            collection_digest: digest.clone(),
+        };
+        lifecycle.record_milestone(LifecycleMilestoneKind::CollectionAcknowledged, now, None);
+        workloop_core::store::Store::transact(&store, |tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: request.clone(),
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding { binding })?;
+            tx.apply(&Effect::UpsertExecutorCollection {
+                collection: collection.clone(),
+                expected_seq: 0,
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+        let mut transport = AckTransport {
+            incarnation: "boot-1".into(),
+            result: json!({
+                "status": "acknowledged",
+                "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+            }),
+        };
+        let mut report = ReconcileReport::default();
+        drive_acknowledge(
+            &store,
+            &config,
+            &mut transport,
+            &fields,
+            &[],
+            &collection,
+            &request,
+            &invocation,
+            &WorkPolicy::default(),
+            3,
+            now,
+            &mut report,
+            &request_id,
+        )
+        .unwrap();
+        let observations = workloop_core::store::Store::transact(&store, |tx| {
+            tx.observations_for_execution(&execution_id)
+        })
+        .unwrap();
+        let lifecycles: Vec<_> = observations
+            .into_iter()
+            .filter_map(|o| match o.fact {
+                ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lifecycles.len(),
+            1,
+            "the acknowledge receipt's lifecycle snapshot is persisted"
+        );
+        assert_eq!(lifecycles[0].phase, LifecyclePhase::Acknowledged);
+        assert!(matches!(
+            lifecycles[0].collection,
+            CollectionEvidence::Acknowledged { .. }
+        ));
     }
 }

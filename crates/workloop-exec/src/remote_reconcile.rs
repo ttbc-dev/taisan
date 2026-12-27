@@ -1371,10 +1371,14 @@ fn reconcile_driven(
         )?;
         let op = ExecutorOperation::new(&command)
             .map_err(|e| ExecError::Fault(format!("observe command cannot seal: {e}")))?;
-        return match record_and_issue(store, transport, op)? {
-            Some(receipt)
-                if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
-                    && proof_binds(&receipt, &fields.bound_incarnation_id) =>
+        let receipt = record_and_issue(store, transport, op)?;
+        if let Some(receipt) = &receipt {
+            if let (Some(request), Some(invocation)) = (&request, &invocation) {
+                let remote: &dyn RemoteStore = store;
+                record_receipt_lifecycle(remote, request, invocation, receipt, now_unix_seconds)?;
+            }
+            if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
+                && proof_binds(receipt, &fields.bound_incarnation_id)
             {
                 adopt_terminal(
                     store,
@@ -1382,72 +1386,70 @@ fn reconcile_driven(
                     &request,
                     &invocation,
                     fields,
-                    &receipt,
+                    receipt,
                     now_unix_seconds,
                     report,
                 )?;
-                reset_cursor(store, &request_id, &prior)
+                return reset_cursor(store, &request_id, &prior);
             }
-            Some(_) | None => {
-                let detail = format!(
-                    "responder incarnation {session_incarnation} differs from bound \
-                     {} with a possibly-live writer",
-                    fields.bound_incarnation_id
-                );
-                if invocation.is_none() {
-                    // A pending request's only possibly-live residue
-                    // is the start slot, and the endpoint settles that
-                    // question on its own bounded window: the
-                    // dead-incarnation sweep commits the durable stop
-                    // proof once the shared
-                    // `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` bounds
-                    // mature — the intent-age gate, then the
-                    // `sweep_observed` marker, two serial windows at
-                    // worst. Fencing on the first non-adoptable probe
-                    // would freeze every later mint (§14) and park
-                    // the request on a named Attention a
-                    // self-resolving answer could have spared — the
-                    // probe instead paces one window per attempt, and
-                    // only the window the endpoint's settle can need
-                    // in full elapsing claims the fence. The spent
-                    // count rides `next_attempt`'s sub-second residue
-                    // (`pending_probes_spent`), which only this arm
-                    // writes nonzero — fault history accrued through
-                    // any other cursor writer starts the window
-                    // fresh rather than spending it.
-                    if pending_probes_spent(prior.as_ref()) >= PENDING_PROBE_WINDOWS {
-                        emit_fence(
-                            store,
-                            config,
-                            &request_id,
-                            RemoteFenceClass::IncarnationChanged,
-                            &detail,
-                            now_unix_seconds,
-                            report,
-                        )
-                    } else {
-                        defer_pending_probe(
-                            store,
-                            &request_id,
-                            &prior,
-                            pending_probes_spent(prior.as_ref()) + 1,
-                            &detail,
-                            now_unix_seconds,
-                            report,
-                        )
-                    }
-                } else {
-                    emit_fence(
-                        store,
-                        config,
-                        &request_id,
-                        RemoteFenceClass::IncarnationChanged,
-                        &detail,
-                        now_unix_seconds,
-                        report,
-                    )
-                }
+        }
+        let detail = format!(
+            "responder incarnation {session_incarnation} differs from bound \
+             {} with a possibly-live writer",
+            fields.bound_incarnation_id
+        );
+        return if invocation.is_none() {
+            // A pending request's only possibly-live residue
+            // is the start slot, and the endpoint settles that
+            // question on its own bounded window: the
+            // dead-incarnation sweep commits the durable stop
+            // proof once the shared
+            // `UNIDENTIFIED_LAUNCH_ABSENT_SECONDS` bounds
+            // mature — the intent-age gate, then the
+            // `sweep_observed` marker, two serial windows at
+            // worst. Fencing on the first non-adoptable probe
+            // would freeze every later mint (§14) and park
+            // the request on a named Attention a
+            // self-resolving answer could have spared — the
+            // probe instead paces one window per attempt, and
+            // only the window the endpoint's settle can need
+            // in full elapsing claims the fence. The spent
+            // count rides `next_attempt`'s sub-second residue
+            // (`pending_probes_spent`), which only this arm
+            // writes nonzero — fault history accrued through
+            // any other cursor writer starts the window
+            // fresh rather than spending it.
+            if pending_probes_spent(prior.as_ref()) >= PENDING_PROBE_WINDOWS {
+                emit_fence(
+                    store,
+                    config,
+                    &request_id,
+                    RemoteFenceClass::IncarnationChanged,
+                    &detail,
+                    now_unix_seconds,
+                    report,
+                )
+            } else {
+                defer_pending_probe(
+                    store,
+                    &request_id,
+                    &prior,
+                    pending_probes_spent(prior.as_ref()) + 1,
+                    &detail,
+                    now_unix_seconds,
+                    report,
+                )
             }
+        } else {
+            emit_fence(
+                store,
+                config,
+                &request_id,
+                RemoteFenceClass::IncarnationChanged,
+                &detail,
+                now_unix_seconds,
+                report,
+            )
         };
     }
 

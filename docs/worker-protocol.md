@@ -379,12 +379,16 @@ receipts. The coordinator persists the snapshot as an observation when it
 reconciles receipts only after validating every bounded schema field and
 checking that the embedded request, invocation, execution, work, role, task
 kind, bound incarnation, and observer endpoint/incarnation identity match the
-receipt, request, and Invocation; identical snapshots dedupe by digest. A
+receipt, request, and Invocation; identical snapshots dedupe by digest.
+Lifecycle snapshots carried by acknowledge receipts and by non-adopted
+different-incarnation observe probes are persisted the same way. A
 worker-planted `out/objects.bundle` is never collected or reported as object
 bundle custody; only the executor-owned request-directory bundle named by the
 actual collection item set is observed. The local supervisor writes the same
 snapshot shape directly to the observation log and aggregates artifact
-custody across the complete required-artifact set. While a worker runs, each
+custody across the complete required-artifact set; a lifecycle read or write
+failure degrades to missing evidence and never aborts launch, stop, or finish
+processing. While a worker runs, each
 output member records only its first observed state (presence or unsafe
 class); final exit settles the full inventory, so worker-controlled byte
 growth or file-type churn cannot append lifecycle evidence on every poll. An

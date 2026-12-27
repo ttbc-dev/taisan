@@ -3689,7 +3689,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             })?;
             Ok(())
         })?;
-        self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |_, _| {})?;
+        self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |_, _| {});
 
         if let Some(reason) = repair_reason {
             // A declaration mismatch or an unanswered `describe` is a
@@ -3721,7 +3721,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 };
                 lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
                 lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
-            })?;
+            });
             return Ok(());
         }
 
@@ -3755,7 +3755,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 };
                 lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
                 lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
-            })?;
+            });
             return Ok(());
         }
 
@@ -3954,7 +3954,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     lc.termination.observed_at_unix_seconds = None;
                     local_observe_out(lc, &out_dir, at, false);
                     lc.record_milestone(LifecycleMilestoneKind::ProcessSpawned, at, None);
-                })?;
+                });
             }
             Err(SpawnError::Refused { reason }) => {
                 self.refuse_launch(store, request, &invocation, reason, now_unix_seconds)?;
@@ -4001,7 +4001,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     };
                     lc.termination.observed_at_unix_seconds = Some(at);
                     lc.record_milestone(LifecycleMilestoneKind::StartOutcomeUnknown, at, None);
-                })?;
+                });
             }
         }
         Ok(())
@@ -4641,7 +4641,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             })?;
             Ok(())
         })?;
-        self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |_, _| {})?;
+        self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |_, _| {});
 
         if let Some(reason) = repair_reason {
             // A declaration that cannot negotiate the request — or no
@@ -4674,7 +4674,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 };
                 lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
                 lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
-            })?;
+            });
             return Ok(());
         }
 
@@ -4704,7 +4704,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 };
                 lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
                 lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
-            })?;
+            });
             self.release_invocation_io(&invocation.id.0);
             return Ok(());
         }
@@ -5016,7 +5016,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     lc.termination.observed_at_unix_seconds = None;
                     local_observe_out(lc, &out_dir, at, false);
                     lc.record_milestone(LifecycleMilestoneKind::ProcessSpawned, at, None);
-                })?;
+                });
             }
             Err(SpawnError::Refused { reason }) => {
                 // No process exists; the workspace a writer role
@@ -5064,7 +5064,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     };
                     lc.termination.observed_at_unix_seconds = Some(at);
                     lc.record_milestone(LifecycleMilestoneKind::StartOutcomeUnknown, at, None);
-                })?;
+                });
             }
         }
         Ok(())
@@ -5255,7 +5255,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             };
             lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
             lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
-        })?;
+        });
         Ok(())
     }
 
@@ -5487,7 +5487,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         &invocation,
                         Some(&identity),
                         now_unix_seconds,
-                    )?;
+                    );
                 }
                 ProcessEvidence::Unknown { .. } => {
                     let request = store
@@ -6682,7 +6682,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             lc.artifact.state = artifact_state;
             lc.record_milestone(LifecycleMilestoneKind::ProcessExited, at, None);
             lc.record_milestone(LifecycleMilestoneKind::StopProofCommitted, at, None);
-        })?;
+        });
         let collected = crate::report_v2::collect(
             store,
             self.body_store
@@ -6955,7 +6955,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         StopReceipt::Unknown { .. } => continue,
                     },
                 };
-                self.note_local_stop_requested(store, &invocation, now_unix_seconds)?;
+                self.note_local_stop_requested(store, &invocation, now_unix_seconds);
                 let identities = intent
                     .as_ref()
                     .map(|i| i.identities.clone())
@@ -7045,7 +7045,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             persist_intent_row(store, intent).map(|_| ())
         })?;
         if !matches!(receipt, StopReceipt::Unknown { .. }) {
-            self.note_local_stop_requested(store, invocation, current_unix_seconds())?;
+            self.note_local_stop_requested(store, invocation, current_unix_seconds());
         }
         Ok(receipt)
     }
@@ -7067,7 +7067,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             Ok(())
         })?;
         if persisted.is_ok() {
-            self.note_local_stop_requested(store, invocation, current_unix_seconds())?;
+            self.note_local_stop_requested(store, invocation, current_unix_seconds());
         }
         Ok(match persisted {
             Ok(_) => StopRecord::Recorded(
@@ -7442,8 +7442,12 @@ impl<P: ProcessControlPort> Supervisor<P> {
         invocation: &Invocation,
         now_unix_seconds: i64,
         mutate: impl FnOnce(&mut InvocationLifecycle, i64),
-    ) -> Result<(), ExecError> {
-        let latest = store.transact(|tx| {
+    ) {
+        // Lifecycle evidence is diagnostic-only: a store read or
+        // observation write failure degrades to missing evidence and
+        // never aborts the launch, stop-proof, or finish transition
+        // this emission rides on.
+        let Ok(latest) = store.transact(|tx| {
             let observations = tx.observations_for_execution(&request.execution_id)?;
             Ok::<_, StoreError>(observations.into_iter().rev().find_map(|observation| {
                 match observation.fact {
@@ -7455,7 +7459,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     _ => None,
                 }
             }))
-        })?;
+        }) else {
+            return;
+        };
         let fresh = latest.is_none();
         let mut lifecycle = latest.unwrap_or_else(|| {
             let producing = matches!(
@@ -7487,16 +7493,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
             }
             lifecycle.updated_at_unix_seconds =
                 lifecycle.updated_at_unix_seconds.max(now_unix_seconds);
-            self.report(
+            let _ = self.report(
                 store,
                 request,
                 ObservationFact::InvocationLifecycle {
                     evidence: Box::new(lifecycle),
                 },
                 now_unix_seconds,
-            )?;
+            );
         }
-        Ok(())
     }
 
     fn out_dir_for(&self, invocation_id: &str) -> PathBuf {
@@ -7512,7 +7517,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
         invocation: &Invocation,
         identity: Option<&ProcessIdentity>,
         now_unix_seconds: i64,
-    ) -> Result<(), ExecError> {
+    ) {
         let out_dir = self.out_dir_for(&invocation.id.0);
         let process_identity =
             identity.map(|identity| local_process_identity(identity, invocation.descendants.len()));
@@ -7553,9 +7558,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
         store: &impl Store,
         invocation: &Invocation,
         now_unix_seconds: i64,
-    ) -> Result<(), ExecError> {
-        let Some(request) = store.transact(|tx| tx.request(&invocation.request_id))? else {
-            return Ok(());
+    ) {
+        let Ok(Some(request)) = store.transact(|tx| tx.request(&invocation.request_id)) else {
+            return;
         };
         self.emit_lifecycle(store, &request, invocation, now_unix_seconds, |lc, at| {
             if matches!(
@@ -7740,7 +7745,8 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     invocation,
                     invocation.process_identity.as_ref(),
                     now_unix_seconds,
-                )
+                );
+                Ok(())
             }
             ProcessEvidence::Unknown { .. } => {
                 let id = invocation
