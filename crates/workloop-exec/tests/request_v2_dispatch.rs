@@ -16168,14 +16168,43 @@ fn a_review_binds_only_to_the_dispatch_time_target_revision() {
     rig.sup.consume_requests(&rig.store, NOW).unwrap();
     observe_branch_state(&rig.store, &rig.work_id, &rev_b);
     drive_to_done(&rig.sup, &rig.store, &rid);
+    assert!(
+        review_facts(&rig.store, &rig.work_id).is_empty(),
+        "the retained report for the superseded target binds no review fact"
+    );
+    assert!(
+        sealed_rounds(&rig.store, &rig.work_id).is_empty(),
+        "the retained report for the superseded target seals no round"
+    );
+    // #893: the stale result leaves an unowned current-target obligation,
+    // so the drive may reassess with a fresh Review bound to r_b; the
+    // superseded r_a report still never seals a round.
     for _ in 0..3 {
         rig.sup.run_once(&rig.store, NOW).unwrap();
     }
+    let rounds = sealed_rounds(&rig.store, &rig.work_id);
     assert!(
-        review_facts(&rig.store, &rig.work_id).is_empty(),
-        "a target-branch-only move supersedes the review's target"
+        rounds.iter().all(|round| {
+            round
+                .target
+                .target_revision
+                .as_ref()
+                .map(|r| r.object.as_str())
+                != Some("a".repeat(40).as_str())
+        }),
+        "no round seals for the superseded r_a target: {rounds:?}"
     );
-    assert!(sealed_rounds(&rig.store, &rig.work_id).is_empty());
+    assert!(
+        rounds.iter().all(|round| {
+            round
+                .target
+                .target_revision
+                .as_ref()
+                .map(|r| r.object.as_str())
+                == Some("b".repeat(40).as_str())
+        }),
+        "any reassessed round binds the current r_b target: {rounds:?}"
+    );
 }
 
 /// Drive the real human-judgment path over the newest sealed round:

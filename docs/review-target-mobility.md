@@ -64,7 +64,7 @@ keep distinct protocol identities. Counts alone never prove either.
 | Pending or in-flight Review owns the obligation | Wait for that result | No duplicate Review minted |
 | Current-bound Review with transient failure | Existing bounded retry path | `recovery.unavailable_retries` |
 | No current-target round; a completed stale same-head Review result or a sealed complete same-head round on an old target revision exists | Record `review_target_moved_reassessment` with old/new revision, stale round/protocol digest, and finding identity digest; admit one fresh Review for the current target | Reassessment replaces the stale round's charge (`max_review_rounds` unchanged); automatic count per change bounded by `recovery.max_review_arms_per_change` |
-| Reassessment bound spent | Pause `review_target_moved_reassessment` with `operator_decision` and a Review continuation | No silent wedge and no budget-exhaustion failure caused solely by target movement |
+| Reassessment bound spent | Pause `review_target_moved_reassessment` with `operator_decision` and a Review continuation; resuming it admits one fresh Review replacing the stale charge, including at `max_review_rounds` | No silent wedge and no budget-exhaustion failure caused solely by target movement |
 | Head/change superseded rather than target-only | Do not fabricate a review for an unaccepted head | Normal handoff/produce path owns the new head |
 
 ## Verification
@@ -78,5 +78,11 @@ keep distinct protocol identities. Counts alone never prove either.
   sequence, stale seals retained as history and never cover the current
   target, budget stays at the charged maximum, protocol digests differ across
   targets while semantic finding identity stays equal for the same finding set.
+- `dispatch_refused_after_credited_reassessment_keeps_the_stale_round_charge`:
+  a pre-spawn refusal of a credited reassessment refunds no round it never
+  charged and the resumed Review still admits on the credited obligation.
+- `operator_resume_after_reassessment_bound_grants_credited_review_at_max_budget`:
+  resuming the bound-spent pause at `max_review_rounds` admits the fresh Review
+  for the current target without a `review_budget_exhausted` terminal failure.
 - Existing #860 moved-target tests remain green; `bind_review` still returns
   no gate fact for a superseded target.

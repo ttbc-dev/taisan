@@ -5928,21 +5928,37 @@ fn admit_queued_role_with_review_credit(
     // adding one: the effective ledger for the gate subtracts the refunded
     // round, while the stored counter stays unchanged after admission
     // (`review_credit`). A first review with no prior charge keeps its
-    // normal increment.
-    let review_credit =
-        review_credit_allowed && role == InvocationRole::Review && execution.review_rounds_used > 0;
-    let budget_limit = if review_credit {
-        if execution.invocations_used >= execution.budget.max_invocations {
-            Some(BudgetLimit::Invocations)
-        } else if execution.review_rounds_used.saturating_sub(1)
-            >= execution.budget.max_review_rounds
+    // normal increment. The same credit applies when a resumed or
+    // requeued Review is admitting against an unowned moved target (the
+    // operator-approved continuation after a reassessment-bound pause, or
+    // a re-issued dispatch after a pre-spawn refusal): the shared context
+    // is the exact obligation the assess-completion mint detects, so a
+    // transient retry or a current-target Review still charges normally.
+    let reassessment_context = if role == InvocationRole::Review && execution.review_rounds_used > 0
+    {
+        // An explicit resume/requeue that reaches this seam has already
+        // passed any disposition gate; only the automatic assessment
+        // mint requires undispositioned findings to stay clear.
+        review_target_move_reassessment_context(tx, &work, &execution, false)?
+    } else {
+        None
+    };
+    let review_credit = role == InvocationRole::Review
+        && execution.review_rounds_used > 0
+        && (review_credit_allowed || reassessment_context.is_some());
+    // The authoritative budget_exhaustion gate stays the base; a
+    // credited reassessment relaxes only the ReviewRounds bound when the
+    // effective ledger (the stale round replaced) fits. Invocations,
+    // runtime, and automatic-time gates all keep their ordinary handling.
+    let budget_limit = match execution.budget_exhaustion(&role) {
+        Some(BudgetLimit::ReviewRounds)
+            if review_credit
+                && execution.review_rounds_used.saturating_sub(1)
+                    < execution.budget.max_review_rounds =>
         {
-            Some(BudgetLimit::ReviewRounds)
-        } else {
             None
         }
-    } else {
-        execution.budget_exhaustion(&role)
+        other => other,
     };
     // Budget gate first, before any reservation, deferral, or slot effect:
     // a spent bound is terminal for this Execution and must not be preceded
@@ -6321,10 +6337,11 @@ fn admit_queued_role_with_review_credit(
     } else {
         None
     };
+    // One durable request per recorded attempt; the attempt counter
+    // makes re-admission ids unique.
+    let request_id = format!("{}:inv:{}", execution.id.0, execution.invocations_used);
     let request = InvocationRequest {
-        // One durable request per recorded attempt; the attempt counter
-        // makes re-admission ids unique.
-        request_id: format!("{}:inv:{}", execution.id.0, execution.invocations_used),
+        request_id: request_id.clone(),
         work_id: work.id.clone(),
         execution_id: execution.id.clone(),
         role: role.clone(),
@@ -6430,6 +6447,22 @@ fn admit_queued_role_with_review_credit(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution_id.clone(),
     })?;
+    if let Some(context) = reassessment_context.as_ref() {
+        record_review_target_moved_reassessment(
+            tx,
+            &work,
+            &next,
+            &context.target,
+            context.moved_round.as_ref(),
+            context
+                .stale_review
+                .as_ref()
+                .map(|(invocation, _)| invocation.id.0.as_str()),
+            context.stale_review.as_ref().map(|(_, old)| old.as_str()),
+            &request_id,
+            review_credit,
+        )?;
+    }
     Ok(Some(next))
 }
 
@@ -7405,7 +7438,13 @@ fn assess(
                     let consumed_note = tx
                         .request(&inv.request_id)?
                         .and_then(|request| request.resume_note);
-                    refund_refused_attempt(tx, &mut next, inv.role, consumed_note)?;
+                    refund_refused_attempt(
+                        tx,
+                        &mut next,
+                        inv.role,
+                        consumed_note,
+                        &inv.request_id,
+                    )?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some("repair: launch refused before spawn".into());
@@ -7554,7 +7593,13 @@ fn assess(
                         .request(request_id)?
                         .filter(|request| request.execution_id == execution.id)
                 {
-                    refund_refused_attempt(tx, &mut next, request.role, request.resume_note)?;
+                    refund_refused_attempt(
+                        tx,
+                        &mut next,
+                        request.role,
+                        request.resume_note,
+                        request_id,
+                    )?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
@@ -9418,6 +9463,7 @@ fn refund_refused_attempt(
     next: &mut Execution,
     role: InvocationRole,
     consumed_note: Option<String>,
+    request_id: &str,
 ) -> Result<(), StoreError> {
     next.next_role = Some(role.clone());
     if let Some(note) = consumed_note {
@@ -9432,7 +9478,34 @@ fn refund_refused_attempt(
             tx.apply(&Effect::UpdateWorkUsage { usage })?;
         }
         InvocationRole::Review => {
-            next.review_rounds_used = next.review_rounds_used.saturating_sub(1);
+            // A credited target-move reassessment charged no additional
+            // round (the stale round's charge stayed in the ledger), so
+            // refunding it here would erase a charge that attempt never
+            // made. The recorded reassessment decision carries the minted
+            // request id and whether credit was applied; only an
+            // uncredited Review attempt refunds.
+            let credited = tx
+                .recovery_decisions(&next.work_id)?
+                .iter()
+                .any(|decision| {
+                    decision.execution_id.as_ref() == Some(&next.id)
+                        && decision.classification == "review_target_moved_reassessment"
+                        && decision
+                            .signature
+                            .as_deref()
+                            .and_then(|signature| {
+                                serde_json::from_str::<serde_json::Value>(signature).ok()
+                            })
+                            .is_some_and(|value| {
+                                value.get("request_id").and_then(|id| id.as_str())
+                                    == Some(request_id)
+                                    && value.get("review_credit").and_then(|c| c.as_bool())
+                                        == Some(true)
+                            })
+                });
+            if !credited {
+                next.review_rounds_used = next.review_rounds_used.saturating_sub(1);
+            }
         }
         InvocationRole::Coding | InvocationRole::InvariantCheck => {}
     }
@@ -13648,6 +13721,118 @@ fn review_superseded_same_head_target(
     Ok(Some(old_revision))
 }
 
+/// The target-move reassessment opportunity this Execution currently
+/// owns: the enabled review lane has no current-target round, no pending
+/// or in-flight Review owns the obligation, and a stale same-head round
+/// or completed stale same-head Review exists with no undispositioned
+/// findings blocking the gate. Shared by the assess-completion mint and
+/// the admission seam so a resumed/requeued Review for a moved target
+/// gets the same replacement-credit treatment as an automatic one.
+struct ReviewTargetMoveReassessment {
+    target: DiffTarget,
+    moved_round: Option<ReviewRound>,
+    stale_review: Option<(Invocation, String)>,
+}
+
+fn review_request_refused(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    request_id: &str,
+) -> Result<bool, StoreError> {
+    let observed_refusal = tx.observations_for_execution(execution_id)?.iter().any(|o| {
+        matches!(
+            &o.fact,
+            ObservationFact::DispatchRefused { request_id: refused, .. } if refused == request_id
+        )
+    });
+    if observed_refusal {
+        return Ok(true);
+    }
+    Ok(tx
+        .invocations_for_execution(execution_id)?
+        .iter()
+        .any(|inv| inv.request_id == request_id && inv.state == InvocationState::Abandoned))
+}
+
+fn review_target_move_reassessment_context(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution: &Execution,
+    require_disposition_clear: bool,
+) -> Result<Option<ReviewTargetMoveReassessment>, StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(None);
+    };
+    let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))? else {
+        return Ok(None);
+    };
+    if !spec.payload.lanes.code_review {
+        return Ok(None);
+    }
+    if latest_round_for_target(tx, &work.id, &target)?.is_some() {
+        return Ok(None);
+    }
+    let mut pending_review = false;
+    for request in tx.pending_requests()? {
+        if request.execution_id == execution.id
+            && request.role == InvocationRole::Review
+            && !review_request_refused(tx, &execution.id, &request.request_id)?
+        {
+            pending_review = true;
+            break;
+        }
+    }
+    if pending_review {
+        return Ok(None);
+    }
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    let mut review_in_flight = false;
+    let mut bound_current = false;
+    for invocation in &invocations {
+        if invocation.role != InvocationRole::Review {
+            continue;
+        }
+        if invocation.state.is_unresolved_writer() {
+            review_in_flight = true;
+        } else if invocation.state == InvocationState::Done
+            && review_binds_target(tx, invocation, &target)?
+        {
+            bound_current = true;
+        }
+    }
+    if review_in_flight || bound_current {
+        return Ok(None);
+    }
+    let moved_round = latest_complete_round_for_moved_target(tx, &work.id, &target)?;
+    let mut stale_review: Option<(Invocation, String)> = None;
+    for review in invocations.iter().rev() {
+        if review.role != InvocationRole::Review || review.state != InvocationState::Done {
+            continue;
+        }
+        if let Some(old_revision) = review_superseded_same_head_target(tx, review, &target)? {
+            stale_review = Some((review.clone(), old_revision));
+            break;
+        }
+    }
+    let disposition_owed = match &moved_round {
+        Some(round) => {
+            let occurrences = tx.occurrences(&round.id)?;
+            !occurrences.is_empty() && tx.judgment_for_round(&round.id)?.is_none()
+        }
+        None => false,
+    };
+    if (require_disposition_clear && disposition_owed)
+        || (moved_round.is_none() && stale_review.is_none())
+    {
+        return Ok(None);
+    }
+    Ok(Some(ReviewTargetMoveReassessment {
+        target,
+        moved_round,
+        stale_review,
+    }))
+}
+
 /// The target-independent identity of a sealed round's finding set —
 /// semantic convergence evidence recorded separately from the
 /// target-bound round digest. Occurrence identity is the durable
@@ -13684,7 +13869,13 @@ fn review_target_move_reassessment_count(
     Ok(tx
         .recovery_decisions(work_id)?
         .iter()
-        .filter(|d| d.classification == "review_target_moved_reassessment")
+        .filter(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && !d
+                    .prerequisites
+                    .iter()
+                    .any(|p| matches!(p, RepairPrerequisite::OperatorDecision))
+        })
         .count() as u32)
 }
 
@@ -13697,16 +13888,20 @@ fn record_review_target_moved_reassessment(
     stale_round: Option<&ReviewRound>,
     stale_review_id: Option<&str>,
     stale_target_revision: Option<&str>,
+    request_id: &str,
+    review_credit: bool,
 ) -> Result<(), StoreError> {
     let new_revision = target
         .target_revision
         .as_ref()
         .map(|r| r.object.as_str())
         .unwrap_or("unrecorded");
-    let old_revision = stale_round
-        .and_then(|r| r.target.target_revision.as_ref())
-        .map(|r| r.object.as_str())
-        .or(stale_target_revision)
+    let old_revision = stale_target_revision
+        .or_else(|| {
+            stale_round
+                .and_then(|r| r.target.target_revision.as_ref())
+                .map(|r| r.object.as_str())
+        })
         .unwrap_or("unrecorded");
     let (stale_round_id, protocol_digest, finding_identity, finding_count) = match stale_round {
         Some(round) => {
@@ -13752,7 +13947,13 @@ fn record_review_target_moved_reassessment(
             work_id: work.id.clone(),
             execution_id: Some(execution.id.clone()),
             classification: "review_target_moved_reassessment".into(),
-            signature: None,
+            signature: Some(
+                serde_json::json!({
+                    "request_id": request_id,
+                    "review_credit": review_credit,
+                })
+                .to_string(),
+            ),
             prerequisites: vec![],
             detail,
             usage_after: serde_json::to_value(&usage).unwrap_or_default(),
@@ -14632,111 +14833,56 @@ fn assess_completion(
     // and its automatic count is bounded per change, so external target
     // movement alone cannot exhaust `max_review_rounds` or wedge the
     // lane.
-    if let Some(target) = current_target(tx, &work.id)?
-        && tx
-            .spec(&work.id, Some(work.approved_spec))?
-            .is_some_and(|spec| spec.payload.lanes.code_review)
-        && latest_round_for_target(tx, &work.id, &target)?.is_none()
-    {
-        let pending_review = tx
-            .pending_requests()?
-            .iter()
-            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
-        let mut review_in_flight = false;
-        let mut bound_current = false;
-        if !pending_review {
-            for i in &invocations {
-                if i.role != InvocationRole::Review {
-                    continue;
-                }
-                if i.state.is_unresolved_writer() {
-                    review_in_flight = true;
-                } else if i.state == InvocationState::Done && review_binds_target(tx, i, &target)? {
-                    bound_current = true;
-                }
+    if let Some(context) = review_target_move_reassessment_context(tx, &work, execution, true)? {
+        let reassessment_bound = work.policy.max_review_arms_per_change;
+        if review_target_move_reassessment_count(tx, &work.id)? >= reassessment_bound {
+            let old_revision = context
+                .moved_round
+                .as_ref()
+                .and_then(|r| r.target.target_revision.as_ref())
+                .map(|r| r.object.as_str())
+                .or_else(|| context.stale_review.as_ref().map(|(_, old)| old.as_str()))
+                .unwrap_or("unrecorded");
+            let new_revision = context
+                .target
+                .target_revision
+                .as_ref()
+                .map(|r| r.object.as_str())
+                .unwrap_or("unrecorded");
+            let detail = format!(
+                "review target revision {old_revision} moved to {new_revision} on head {}, \
+                 and the per-change automatic reassessment bound ({reassessment_bound}) \
+                 is spent; an operator decision is required before another fresh review \
+                 round",
+                context.target.head.object
+            );
+            pause_for_repair_continuation(
+                tx,
+                execution,
+                "review_target_moved_reassessment",
+                &detail,
+                vec![RepairPrerequisite::OperatorDecision],
+                Some(RepairContinuation {
+                    role: Some(InvocationRole::Review),
+                    decision_signature: None,
+                }),
+                now_unix_seconds,
+            )?;
+            if let Some(current) = tx.execution(&execution.id)?
+                && current.state == ExecutionState::Stopping
+            {
+                settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
             }
+            return Ok(());
         }
-        if !pending_review && !review_in_flight && !bound_current {
-            let moved_round = latest_complete_round_for_moved_target(tx, &work.id, &target)?;
-            let mut stale_review: Option<(Invocation, String)> = None;
-            for review in invocations.iter().rev() {
-                if review.role != InvocationRole::Review || review.state != InvocationState::Done {
-                    continue;
-                }
-                if let Some(old_revision) = review_superseded_same_head_target(tx, review, &target)?
-                {
-                    stale_review = Some((review.clone(), old_revision));
-                    break;
-                }
-            }
-            let disposition_owed = match &moved_round {
-                Some(round) => {
-                    let occurrences = tx.occurrences(&round.id)?;
-                    !occurrences.is_empty() && tx.judgment_for_round(&round.id)?.is_none()
-                }
-                None => false,
-            };
-            if !disposition_owed && (moved_round.is_some() || stale_review.is_some()) {
-                let reassessment_bound = work.policy.max_review_arms_per_change;
-                if review_target_move_reassessment_count(tx, &work.id)? >= reassessment_bound {
-                    let old_revision = moved_round
-                        .as_ref()
-                        .and_then(|r| r.target.target_revision.as_ref())
-                        .map(|r| r.object.as_str())
-                        .or_else(|| stale_review.as_ref().map(|(_, old)| old.as_str()))
-                        .unwrap_or("unrecorded");
-                    let new_revision = target
-                        .target_revision
-                        .as_ref()
-                        .map(|r| r.object.as_str())
-                        .unwrap_or("unrecorded");
-                    let detail = format!(
-                        "review target revision {old_revision} moved to {new_revision} on head {}, \
-                         and the per-change automatic reassessment bound ({reassessment_bound}) \
-                         is spent; an operator decision is required before another fresh review \
-                         round",
-                        target.head.object
-                    );
-                    pause_for_repair_continuation(
-                        tx,
-                        execution,
-                        "review_target_moved_reassessment",
-                        &detail,
-                        vec![RepairPrerequisite::OperatorDecision],
-                        Some(RepairContinuation {
-                            role: Some(InvocationRole::Review),
-                            decision_signature: None,
-                        }),
-                        now_unix_seconds,
-                    )?;
-                    if let Some(current) = tx.execution(&execution.id)?
-                        && current.state == ExecutionState::Stopping
-                    {
-                        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
-                    }
-                    return Ok(());
-                }
-                if let Some(next) = admit_queued_reassessment(
-                    tx,
-                    config,
-                    &execution.id,
-                    InvocationRole::Review,
-                    now_unix_seconds,
-                )? {
-                    record_review_target_moved_reassessment(
-                        tx,
-                        &work,
-                        &next,
-                        &target,
-                        moved_round.as_ref(),
-                        stale_review.as_ref().map(|(i, _)| i.id.0.as_str()),
-                        stale_review.as_ref().map(|(_, old)| old.as_str()),
-                    )?;
-                    return Ok(());
-                }
-                return Ok(());
-            }
-        }
+        admit_queued_reassessment(
+            tx,
+            config,
+            &execution.id,
+            InvocationRole::Review,
+            now_unix_seconds,
+        )?;
+        return Ok(());
     }
     // #860: a target-branch-only move leaves the same head covered only
     // by a sealed round bound to the old target revision. When the
