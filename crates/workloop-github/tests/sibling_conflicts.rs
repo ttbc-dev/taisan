@@ -1368,6 +1368,19 @@ fn an_item_bound_merge_scan_remainder_is_not_a_window_cut() {
             &target,
         );
         finish_execution(&store, &work);
+        // A second bound Work that has not recorded the merge keeps the
+        // target's settlement obligation alive (#885), so the scan-bound
+        // remainder path below stays exercised instead of retiring.
+        let witness = submit(&store, &config, &format!("scan-cut-witness-{index}"));
+        record_change(&store, &witness, &change);
+        ingest_head(
+            &store,
+            &config,
+            &witness,
+            &change,
+            &format!("scan-cut-head-{index}"),
+        );
+        finish_execution(&store, &witness);
     }
 
     let mut adapter = GitHubAdapter::new(api);
@@ -2277,16 +2290,20 @@ fn same_second_merge_checks_keep_the_scan_rotation_moving() {
     );
 
     let before = merge_check_positions(&store, &tail_work);
-    let mut extra = 0usize;
-    while merge_check_positions(&store, &tail_work) == before && extra < 3 {
-        adapter
-            .refresh_sources(&store, &config, &mut || NOW, None, None)
-            .unwrap();
-        extra += 1;
-    }
+    // After a full same-second round every recorded merge is fully
+    // recorded and has no open sibling obligation left: the target
+    // retires instead of re-scanning forever (#885).
+    let retired = adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
     assert!(
-        merge_check_positions(&store, &tail_work) > before,
-        "the tail pair is re-serviced after a full same-second round ({extra} extra passes)"
+        retired.retired >= targets,
+        "the obligation-free recorded merges retire: {retired:?}"
+    );
+    assert_eq!(
+        merge_check_positions(&store, &tail_work),
+        before,
+        "a retired target is not re-serviced"
     );
 }
 
