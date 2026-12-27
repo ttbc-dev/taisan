@@ -3959,6 +3959,20 @@ fn paused_requeue_effects(
             });
         }
     }
+    // An operator decision releasing a target-move Review continuation is
+    // an explicit authorization: admission would otherwise apply the
+    // per-change automatic reassessment bound to the queued continuation
+    // and re-pause before admitting. Record a durable marker whose
+    // `decision_seq` is allocated after the queueing's `enqueued_seq` so
+    // only the operator's own release bypasses the automatic bound; an
+    // AutomaticRequeue firing through this same function records no
+    // marker and stays bounded.
+    let operator_authorized_review = next.next_role == Some(InvocationRole::Review)
+        && execution
+            .repair_prerequisites
+            .iter()
+            .any(|p| matches!(p, RepairPrerequisite::OperatorDecision))
+        && review_target_move_reassessment_context(tx, work, execution, false)?.is_some();
     let mut next_work = work.clone();
     next_work.version += 1;
     let next_version = next_work.version;
@@ -3985,6 +3999,30 @@ fn paused_requeue_effects(
     effects.push(Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     });
+    if operator_authorized_review {
+        let usage = tx
+            .work_usage(&work.id)?
+            .unwrap_or_else(|| WorkUsage::new(&work.id));
+        let decision_seq = tx.alloc_seq()?;
+        effects.push(Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work.id.clone(),
+                execution_id: Some(execution.id.clone()),
+                classification: "operator_review_reassessment_authorization".into(),
+                signature: Some(serde_json::json!({"operator_authorized": true}).to_string()),
+                prerequisites: vec![],
+                detail: format!(
+                    "operator decision released the target-move Review hold on {}; \
+                     the queued Review continuation is authorized to replace the stale \
+                     round's charge",
+                    execution.id.0
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq: decision_seq,
+            },
+        });
+    }
     Ok((effects, seq, next_version))
 }
 
@@ -5943,6 +5981,32 @@ fn admit_queued_role_with_review_credit(
     } else {
         None
     };
+    let operator_authorized =
+        role == InvocationRole::Review && review_target_move_operator_authorized(tx, &execution)?;
+    if let Some(context) = reassessment_context.as_ref()
+        && !review_credit_allowed
+        && !operator_authorized
+        && review_target_move_reassessment_count(tx, &work.id)?
+            >= work.policy.max_review_arms_per_change
+    {
+        // An automatic requeue (the moved-target disposition pause's
+        // AutomaticRequeue continuation) reaches admission directly
+        // without the #893 assess_completion branch. Enforce the same
+        // per-change automatic reassessment bound here so external
+        // target movement alone cannot mint credited reassessments past
+        // it; the bound-spent pause asks the operator, whose explicit
+        // resume carries a durable authorization marker that reopens the
+        // credited continuation below.
+        pause_review_target_move_reassessment_bound(
+            tx,
+            config,
+            &execution,
+            context,
+            work.policy.max_review_arms_per_change,
+            now_unix_seconds,
+        )?;
+        return Ok(None);
+    }
     let review_credit = role == InvocationRole::Review
         && execution.review_rounds_used > 0
         && (review_credit_allowed || reassessment_context.is_some());
@@ -13879,6 +13943,80 @@ fn review_target_move_reassessment_count(
         .count() as u32)
 }
 
+fn review_target_move_operator_authorized(
+    tx: &dyn ReadView,
+    execution: &Execution,
+) -> Result<bool, StoreError> {
+    Ok(tx.recovery_decisions(&execution.work_id)?.iter().any(|d| {
+        d.execution_id.as_ref() == Some(&execution.id)
+            && d.classification == "operator_review_reassessment_authorization"
+            && d.seq > execution.enqueued_seq
+            && d.signature
+                .as_deref()
+                .and_then(|signature| serde_json::from_str::<serde_json::Value>(signature).ok())
+                .is_some_and(|value| {
+                    value.get("operator_authorized").and_then(|v| v.as_bool()) == Some(true)
+                })
+    }))
+}
+
+fn pause_review_target_move_reassessment_bound(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    context: &ReviewTargetMoveReassessment,
+    reassessment_bound: u32,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    // The newest superseded evidence is the stale unsealed Review's
+    // target when one exists; an older sealed round stays referenced as
+    // history but never labels the move the operator is being asked
+    // about (same ordering as the admitted reassessment decision).
+    let old_revision = context
+        .stale_review
+        .as_ref()
+        .map(|(_, old)| old.as_str())
+        .or_else(|| {
+            context
+                .moved_round
+                .as_ref()
+                .and_then(|r| r.target.target_revision.as_ref())
+                .map(|r| r.object.as_str())
+        })
+        .unwrap_or("unrecorded");
+    let new_revision = context
+        .target
+        .target_revision
+        .as_ref()
+        .map(|r| r.object.as_str())
+        .unwrap_or("unrecorded");
+    let detail = format!(
+        "review target revision {old_revision} moved to {new_revision} on head {}, \
+         and the per-change automatic reassessment bound ({reassessment_bound}) \
+         is spent; an operator decision is required before another fresh review \
+         round",
+        context.target.head.object
+    );
+    pause_for_repair_continuation(
+        tx,
+        execution,
+        "review_target_moved_reassessment",
+        &detail,
+        vec![RepairPrerequisite::OperatorDecision],
+        Some(RepairContinuation {
+            role: Some(InvocationRole::Review),
+            decision_signature: None,
+        }),
+        now_unix_seconds,
+    )?;
+    if let Some(current) = tx.execution(&execution.id)?
+        && current.state == ExecutionState::Stopping
+    {
+        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_review_target_moved_reassessment(
     tx: &mut dyn TxView,
@@ -14836,43 +14974,14 @@ fn assess_completion(
     if let Some(context) = review_target_move_reassessment_context(tx, &work, execution, true)? {
         let reassessment_bound = work.policy.max_review_arms_per_change;
         if review_target_move_reassessment_count(tx, &work.id)? >= reassessment_bound {
-            let old_revision = context
-                .moved_round
-                .as_ref()
-                .and_then(|r| r.target.target_revision.as_ref())
-                .map(|r| r.object.as_str())
-                .or_else(|| context.stale_review.as_ref().map(|(_, old)| old.as_str()))
-                .unwrap_or("unrecorded");
-            let new_revision = context
-                .target
-                .target_revision
-                .as_ref()
-                .map(|r| r.object.as_str())
-                .unwrap_or("unrecorded");
-            let detail = format!(
-                "review target revision {old_revision} moved to {new_revision} on head {}, \
-                 and the per-change automatic reassessment bound ({reassessment_bound}) \
-                 is spent; an operator decision is required before another fresh review \
-                 round",
-                context.target.head.object
-            );
-            pause_for_repair_continuation(
+            pause_review_target_move_reassessment_bound(
                 tx,
+                config,
                 execution,
-                "review_target_moved_reassessment",
-                &detail,
-                vec![RepairPrerequisite::OperatorDecision],
-                Some(RepairContinuation {
-                    role: Some(InvocationRole::Review),
-                    decision_signature: None,
-                }),
+                &context,
+                reassessment_bound,
                 now_unix_seconds,
             )?;
-            if let Some(current) = tx.execution(&execution.id)?
-                && current.state == ExecutionState::Stopping
-            {
-                settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
-            }
             return Ok(());
         }
         admit_queued_reassessment(

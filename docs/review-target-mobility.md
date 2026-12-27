@@ -66,6 +66,7 @@ keep distinct protocol identities. Counts alone never prove either.
 | No current-target round; a completed stale same-head Review result or a sealed complete same-head round on an old target revision exists | Record `review_target_moved_reassessment` with old/new revision, stale round/protocol digest, and finding identity digest; admit one fresh Review for the current target | Reassessment replaces the stale round's charge (`max_review_rounds` unchanged); automatic count per change bounded by `recovery.max_review_arms_per_change` |
 | Reassessment bound spent | Pause `review_target_moved_reassessment` with `operator_decision` and a Review continuation; resuming it admits one fresh Review replacing the stale charge, including at `max_review_rounds` | No silent wedge and no budget-exhaustion failure caused solely by target movement |
 | Head/change superseded rather than target-only | Do not fabricate a review for an unaccepted head | Normal handoff/produce path owns the new head |
+| Explicit operator decision releases a target-move Review hold (bound-spent pause, #860 moved-target disposition gate, post-refusal Review resume) | Record a queueing-scoped operator authorization; admit one credited fresh Review for the current target | No automatic requeue path carries this authorization; automatic continuations remain bound by `recovery.max_review_arms_per_change` |
 
 ## Verification
 
@@ -84,5 +85,11 @@ keep distinct protocol identities. Counts alone never prove either.
 - `operator_resume_after_reassessment_bound_grants_credited_review_at_max_budget`:
   resuming the bound-spent pause at `max_review_rounds` admits the fresh Review
   for the current target without a `review_budget_exhausted` terminal failure.
+- `automatic_requeue_target_move_reassessment_respects_bound_at_admission`:
+  an `AutomaticRequeue` continuation from the moved-target disposition pause
+  reaches queued admission and still pauses when the per-change reassessment
+  bound is spent, minting no Review and recording no new admitted decision;
+  the operator resume authorization admits once and does not leak into the
+  next automatic queueing.
 - Existing #860 moved-target tests remain green; `bind_review` still returns
   no gate fact for a superseded target.
