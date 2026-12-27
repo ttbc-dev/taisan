@@ -36,12 +36,12 @@ use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
     FixOrigin, GoalRef, GroupedIssue, InvariantItem, InvariantSetBody, InvariantSetRef,
-    IssueBodyRef, IssueSnapshotBody, REFUSAL_CONSTRAINT_PREFIX, RequestBase, RequestBudget,
-    RequiredCapabilities, ReviewSourceBody, ReviewSourceJudgment, ReviewSourceOccurrence,
-    ReviewSourceRef, ReviewSourceRound, SpecRef, TaskBody, VERIFICATION_EVIDENCE_FORMAT,
-    VerificationEvidence, VerificationEvidenceBody, WORKER_REQUEST_V2_FORMAT, WireIssue,
-    WireRepository, WorkerReportV2, WorkerRequestBody, WorkerRequestV2, goal_body_bytes,
-    goal_body_digest,
+    IssueBodyRef, IssueSnapshotBody, REFUSAL_CONSTRAINT_PREFIX, ReportClassification, RequestBase,
+    RequestBudget, RequiredCapabilities, ReviewSourceBody, ReviewSourceJudgment,
+    ReviewSourceOccurrence, ReviewSourceRef, ReviewSourceRound, SpecRef, TaskBody,
+    VERIFICATION_EVIDENCE_FORMAT, VerificationEvidence, VerificationEvidenceBody,
+    WORKER_REQUEST_V2_FORMAT, WireIssue, WireRepository, WorkerReportV2, WorkerRequestBody,
+    WorkerRequestV2, goal_body_bytes, goal_body_digest,
 };
 use workloop_store::retention::CategoryLimits;
 
@@ -757,11 +757,11 @@ struct Durable {
     /// freshness check instead of letting the spec-recorded token go
     /// stale under a `Matches` gate (#703).
     effective_sources: Vec<(String, String)>,
-    /// The newest producing Invocation's accepted report when it
-    /// carried `commit_screen_refused` (#780): `Some` marks the retry
-    /// context owes the bounded refusal evidence — the retained
-    /// report's CAS id, or `None` when the fact kept no bytes (the
-    /// marker still forwards, its coordinates absent).
+    /// The newest report-bearing producing Invocation's accepted report
+    /// when it carried `commit_screen_refused` (#780, #879): `Some`
+    /// marks the retry context owes the bounded refusal evidence — the
+    /// retained report's CAS id, or `None` when the fact kept no bytes
+    /// (the marker still forwards, its coordinates absent).
     refusal_evidence: Option<Option<String>>,
     /// The base commit frozen by the Work's newest prior Coding request
     /// body, if any. Later Coding requests of an existing Work (retry,
@@ -970,9 +970,9 @@ fn gather(
         None
     };
 
-    // The custody-refusal evidence (#780) is producing-lane context
-    // only: Coding and Fix requests scope the newest producing
-    // attempt's accepted report; read-only roles never mint one.
+    // The custody-refusal evidence (#780, #879) is producing-lane
+    // context only: Coding and Fix requests scan the bounded lookback
+    // of producing attempts; read-only roles never mint one.
     let refusal_evidence = if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
         refused_commit_evidence(tx, &work.id)?
     } else {
@@ -1106,33 +1106,62 @@ fn gather(
     })
 }
 
-/// The newest producing Invocation's first-accepted WorkerReport fact
-/// when it carried `commit_screen_refused` (#780) — the outer `Some`
-/// marks the refusal, the inner carries the retained report's CAS id
-/// (`None` when the fact kept no bytes). Any other verdict — or no
-/// verdict at all — forwards nothing: the retry binds the freshest
-/// producing outcome, never an older refusal a successor already
-/// consumed. "Newest" is the last Coding/Fix Invocation across the
-/// Work's executions in record order; first-accepted wins inside one
-/// Invocation, the same rule `terminal_report_outcome` reads.
+/// How many producing Invocations the refusal lookback examines,
+/// newest included, before an old refusal stops resurfacing (#879).
+const REFUSAL_LOOKBACK_INVOCATIONS: usize = 8;
+
+/// The verdict one producing Invocation left on the refusal context.
+#[derive(Clone)]
+enum RefusalVerdict {
+    /// No accepted `WorkerReport` fact, or its classification is
+    /// `absent`: the attempt produced no verdict and does not consume a
+    /// standing refusal (#879).
+    NoVerdict,
+    /// The first accepted report classified `commit_screen_refused`
+    /// (#780), carrying the retained report's CAS id when the fact kept
+    /// bytes.
+    Refused(Option<String>),
+    /// Any other accepted report consumes the refusal and clears it.
+    Consumed,
+}
+
+/// The newest report-bearing producing Invocation's first-accepted
+/// WorkerReport fact when it carried `commit_screen_refused` (#780) —
+/// the outer `Some` marks the refusal, the inner carries the CAS id
+/// (`None` when the fact kept no bytes). A newer report that is
+/// anything other than `absent` clears the forwarding: the retry binds
+/// the freshest producing outcome, never an older refusal a successor
+/// already consumed. An `absent` successor left no report and consumed
+/// no verdict, so the lookback falls through to the newest report-bearing
+/// producing Invocation, bounded to [`REFUSAL_LOOKBACK_INVOCATIONS`]
+/// producing Invocations so an old refusal cannot resurface after a
+/// long gap (#879). "Newest" is the last Coding/Fix Invocation across
+/// the Work's executions in record order; first-accepted wins inside
+/// one Invocation, the same rule `terminal_report_outcome` reads.
 fn refused_commit_evidence(
     tx: &dyn ReadView,
     work_id: &workloop_core::domain::WorkId,
 ) -> Result<Option<Option<String>>, StoreError> {
-    let mut newest: Option<Option<Option<String>>> = None;
+    let mut producing = Vec::new();
     for execution in tx.executions_for_work(work_id)? {
-        let mut accepted: BTreeMap<String, Option<Option<String>>> = BTreeMap::new();
+        let mut accepted: BTreeMap<String, RefusalVerdict> = BTreeMap::new();
         for observation in tx.observations_for_execution(&execution.id)? {
             if let ObservationFact::WorkerReport {
                 invocation_id,
+                classification,
                 reason_code,
                 report,
                 ..
             } = &observation.fact
             {
                 accepted.entry(invocation_id.0.clone()).or_insert_with(|| {
-                    (reason_code.as_deref() == Some("commit_screen_refused"))
-                        .then(|| report.as_ref().map(|e| e.body_id.clone()))
+                    if matches!(classification, ReportClassification::Absent) {
+                        RefusalVerdict::NoVerdict
+                    } else if reason_code.as_deref() == Some("commit_screen_refused") {
+                        RefusalVerdict::Refused(report.as_ref().map(|e| e.body_id.clone()))
+                    } else {
+                        RefusalVerdict::Consumed
+                    }
                 });
             }
         }
@@ -1141,11 +1170,23 @@ fn refused_commit_evidence(
                 invocation.role,
                 InvocationRole::Coding | InvocationRole::Fix
             ) {
-                newest = Some(accepted.get(&invocation.id.0).cloned().flatten());
+                producing.push(
+                    accepted
+                        .get(&invocation.id.0)
+                        .cloned()
+                        .unwrap_or(RefusalVerdict::NoVerdict),
+                );
             }
         }
     }
-    Ok(newest.flatten())
+    for verdict in producing.iter().rev().take(REFUSAL_LOOKBACK_INVOCATIONS) {
+        match verdict {
+            RefusalVerdict::NoVerdict => continue,
+            RefusalVerdict::Refused(body_id) => return Ok(Some(body_id.clone())),
+            RefusalVerdict::Consumed => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 /// Render the `commit_screen_refused` retry context (#780): resolve
