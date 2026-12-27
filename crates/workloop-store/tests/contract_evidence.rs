@@ -139,6 +139,7 @@ fn execution(exec_id: &str, work_id: &str, state: ExecutionState) -> Execution {
         paused_seconds_total: 0,
         next_role: None,
         resume_note: None,
+        paused_waiting_reason: None,
     }
 }
 

@@ -1456,6 +1456,16 @@ pub struct Execution {
     /// the field existed stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_note: Option<String>,
+    /// The Waiting lane reason a source-gate repair pause interrupted
+    /// (#892): the pause holds dispatch/publication dependent on the
+    /// source but must preserve the produced lane's pending
+    /// verification/publication obligation. On requeue, admission
+    /// restores `waiting` with this reason instead of minting a default
+    /// Coding successor; a concrete role continuation supersedes and
+    /// clears it. `None` for every other pause/queued transition so
+    /// rows written before the field existed stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_waiting_reason: Option<WaitingReason>,
 }
 
 /// Which budget bound a next Invocation would exceed. Exhaustion is a

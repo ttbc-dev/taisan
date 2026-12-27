@@ -1,6 +1,6 @@
--- workloop v42 store: current-state tables enforcing structural
+-- workloop v43 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 42` marks the format; a stamped older file with
+-- `PRAGMA user_version = 43` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -88,7 +88,11 @@
 -- the execution-less wait a Work holds once its last nonterminal
 -- Execution settled with no open arm able to mint a successor, and
 -- work_usage.human_wait_seconds_at_first_dispatch, the recorded
--- human-wait baseline at the first-dispatch anchor (#831).
+-- human-wait baseline at the first-dispatch anchor (#831); v43 adds
+-- executions.paused_waiting_reason, the Waiting lane reason a
+-- source-gate repair pause interrupted so requeue admission restores
+-- the pending verification/publication lane instead of minting a
+-- default Coding Invocation (#892).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -238,6 +242,10 @@ CREATE TABLE IF NOT EXISTS executions (
     -- Execution (#704), consumed one-shot by the next Coding/Fix
     -- request mint; null on rows written before the field existed.
     resume_note TEXT,
+    -- The Waiting lane reason a source-gate repair pause interrupted
+    -- (#892), restored on requeue instead of minting a default Coding
+    -- Invocation; null outside that continuation.
+    paused_waiting_reason TEXT,
     UNIQUE (work_id, ordinal)
 );
 
