@@ -757,11 +757,11 @@ struct Durable {
     /// freshness check instead of letting the spec-recorded token go
     /// stale under a `Matches` gate (#703).
     effective_sources: Vec<(String, String)>,
-    /// The newest producing Invocation's accepted report when it
-    /// carried `commit_screen_refused` (#780): `Some` marks the retry
-    /// context owes the bounded refusal evidence — the retained
-    /// report's CAS id, or `None` when the fact kept no bytes (the
-    /// marker still forwards, its coordinates absent).
+    /// The newest report-bearing producing Invocation's accepted report
+    /// when it carried `commit_screen_refused` (#780, #879): `Some`
+    /// marks the retry context owes the bounded refusal evidence — the
+    /// retained report's CAS id, or `None` when the fact kept no bytes
+    /// (the marker still forwards, its coordinates absent).
     refusal_evidence: Option<Option<String>>,
     /// The base commit frozen by the Work's newest prior Coding request
     /// body, if any. Later Coding requests of an existing Work (retry,
@@ -970,9 +970,9 @@ fn gather(
         None
     };
 
-    // The custody-refusal evidence (#780) is producing-lane context
-    // only: Coding and Fix requests scope the newest producing
-    // attempt's accepted report; read-only roles never mint one.
+    // The custody-refusal evidence (#780, #879) is producing-lane
+    // context only: Coding and Fix requests scan the bounded lookback
+    // of producing attempts; read-only roles never mint one.
     let refusal_evidence = if matches!(request.role, InvocationRole::Coding | InvocationRole::Fix) {
         refused_commit_evidence(tx, &work.id)?
     } else {
@@ -1106,8 +1106,8 @@ fn gather(
     })
 }
 
-/// How many producing Invocations the refusal lookback may traverse
-/// past the newest one before an old refusal stops resurfacing (#879).
+/// How many producing Invocations the refusal lookback examines,
+/// newest included, before an old refusal stops resurfacing (#879).
 const REFUSAL_LOOKBACK_INVOCATIONS: usize = 8;
 
 /// The verdict one producing Invocation left on the refusal context.
@@ -1125,9 +1125,9 @@ enum RefusalVerdict {
     Consumed,
 }
 
-/// The newest producing Invocation's first-accepted WorkerReport fact
-/// when it carried `commit_screen_refused` (#780) — the outer `Some`
-/// marks the refusal, the inner carries the retained report's CAS id
+/// The newest report-bearing producing Invocation's first-accepted
+/// WorkerReport fact when it carried `commit_screen_refused` (#780) —
+/// the outer `Some` marks the refusal, the inner carries the CAS id
 /// (`None` when the fact kept no bytes). A newer report that is
 /// anything other than `absent` clears the forwarding: the retry binds
 /// the freshest producing outcome, never an older refusal a successor

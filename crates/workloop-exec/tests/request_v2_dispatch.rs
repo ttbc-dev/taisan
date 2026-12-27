@@ -18956,8 +18956,8 @@ fn a_commit_screen_refusal_does_not_resurface_past_the_lookback_bound() {
         NOW,
     )
     .unwrap();
-    // Eight `absent` successors fill the lookback window (the bound is
-    // REFUSAL_LOOKBACK_INVOCATIONS = 8), pushing the refusal out.
+    // Eight `absent` successors push the refusal out of the window of
+    // REFUSAL_LOOKBACK_INVOCATIONS = 8 producing Invocations (newest included).
     for index in 0..8 {
         let invocation_id = format!("inv-absent-{index}");
         let request_id = format!("req-absent-{index}");
