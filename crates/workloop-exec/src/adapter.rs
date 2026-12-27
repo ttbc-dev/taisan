@@ -1371,6 +1371,36 @@ mod tests {
         );
     }
 
+    /// #810: aggregate exhaustion over mixed attempts is classified
+    /// `declaration_failed` when any attempt observed a real declaration
+    /// failure; only an all-timeout exhaustion stays `probe_timeout`.
+    #[test]
+    fn issue_810_mixed_attempt_exhaustion_is_declaration_failed() {
+        let port = Sequenced::new(vec![
+            Ok(ProbeOutcome::Bounded),
+            exited_failure(3, "mount failed"),
+            exited_failure(3, "mount failed"),
+        ]);
+        let why = observe_worker_declaration(
+            &port,
+            &["worker".into()],
+            Path::new("/tmp"),
+            &WorkerEnv::default(),
+        )
+        .expect_err("mixed exhaustions have no declaration");
+        assert!(why.starts_with("declaration_failed:"), "{why}");
+        assert!(why.contains("probe_timeout:"), "{why}");
+        assert!(why.contains("describe exited non-zero (exit 3)"), "{why}");
+        assert!(why.contains("3/3 bounded attempts"), "{why}");
+
+        let failures = vec![
+            "probe_timeout: describe did not answer within 1s".to_string(),
+            "probe_timeout: describe did not answer within 1s".to_string(),
+        ];
+        let all_timeout = describe_attempts_exhausted(&failures);
+        assert!(all_timeout.starts_with("probe_timeout:"), "{all_timeout}");
+    }
+
     /// #810: a timeout retry that observes a genuinely changed capability
     /// still surfaces the changed declaration; binding selection then
     /// refuses the drift — a transient timeout is never converted into a

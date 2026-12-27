@@ -288,22 +288,35 @@ needs local state — `--state-root` defaults under `/tmp`.
 The cloud-review shim (`workloop-core` `describe_budget`) gives the
 `cwctl --version` probe its own bounded wait (3 s; production healthy
 probes answered in ~0.19 s under six-slot load) and gives each delegate
-`describe` attempt its own window derived from the 10 s inner sub-probe
-budget plus a 1 s handoff allowance, so a cold Node/runtime start is not
-cut short by the earlier cwctl probe. A timed-out delegate probe is
-retried up to two timeout attempts with bounded backoff (200 ms, 400 ms)
-inside one total delegate wait budget; a retry never replenishes that
-budget. Fast declaration failures use the existing three bounded
-attempts. The endpoint's outer bound is sized to cover the whole
-retry-sequence worst case (total waits plus one bounded teardown per
-timed-out attempt) plus the endpoint retry budget and margin (#862/#810),
-so a slow cold-start delegate is reported by the shim instead of the
-endpoint killing the whole `describe` as an opaque timeout, and a wedged
-delegate still exhausts its bounded attempts instead of hanging a
-dispatch pass. The timeout bound is not a flat bound increase: the
-attempt window follows the measured cold-start envelope and every
-refusal distinguishes the retryable timeout class from a declaration
-failure.
+`describe` attempt its own 14 s window: the full 10 s inner sub-probe
+budget plus the 3.5 s bounded post-deadline teardown budget and 0.5 s of
+spawn/scheduling slack so a timed-out delegate shim can finish its
+teardown and report its own classified `probe_timeout` before the
+parent kills it as an opaque timeout, and so a cold Node/runtime start
+is not cut short by the earlier cwctl probe. Delegate retry backoff
+doubles per attempt across the bounded schedule (200 ms then 400 ms,
+with at most three total attempts); timeout attempts are additionally
+capped at two. When the first attempt is itself a timeout, its retry
+waits 200 ms; when a fast declaration failure precedes a timeout, the
+next retry uses the next schedule slot (400 ms) and the 0.5 s scheduling
+slack in the total wait budget still lets it grant a full attempt
+window. All attempt waits and backoff (600 ms total schedule plus 0.5 s
+scheduling slack; 29.1 s total wait budget) stay inside one total
+delegate wait budget; that wait budget charges only attempt waits and
+backoff, never the post-deadline teardown wall-clock, so a prior
+teardown cannot shrink the next attempt's advertised window and a retry
+never replenishes the wait budget. Every retry — whether or not a
+timeout preceded it — must fit a full 14 s attempt window in both the
+remaining wait and wall budgets. The
+endpoint's outer bound is sized to cover the whole retry-sequence worst
+case (total waits plus one bounded teardown per timed-out attempt) plus
+the endpoint retry budget and margin (#862/#810), so a slow cold-start
+delegate is reported by the shim instead of the endpoint killing the
+whole `describe` as an opaque timeout, and a wedged delegate still
+exhausts its bounded attempts instead of hanging a dispatch pass. The
+timeout bound is not a flat bound increase: the attempt window follows
+the measured cold-start envelope plus bounded teardown and every refusal
+distinguishes the retryable timeout class from a declaration failure.
 
 Admission↔launch mismatch has no degraded-probe path into a stored
 binding: every `describe` is a fresh probe (no declaration cache), a
