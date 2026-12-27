@@ -379,7 +379,9 @@ receipts. The coordinator persists the snapshot as an observation when it
 reconciles receipts only after validating every bounded schema field and
 checking that the embedded request, invocation, execution, work, role, task
 kind, bound incarnation, and observer endpoint/incarnation identity match the
-receipt, request, and Invocation; identical snapshots dedupe by digest.
+receipt, request, and recorded executor-binding invocation identity (a pending
+dispatch receipt persists without an Invocation row; dispatch's consume commit
+later dedupes the same snapshot by digest); identical snapshots dedupe by digest.
 Lifecycle snapshots carried by acknowledge receipts and by non-adopted
 different-incarnation observe probes are persisted the same way. A
 worker-planted `out/objects.bundle` is never collected or reported as object

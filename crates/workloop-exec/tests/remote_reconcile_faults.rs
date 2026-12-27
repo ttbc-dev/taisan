@@ -451,6 +451,47 @@ fn running() -> Value {
     })
 }
 
+fn running_lifecycle(seeded: &Seeded) -> InvocationLifecycle {
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: INCARNATION.into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Running);
+    lifecycle.record_milestone(LifecycleMilestoneKind::RunningObserved, NOW, None);
+    lifecycle.process = Some(workloop_core::lifecycle_evidence::LifecycleProcess {
+        evidence_ref: Some("ev-1".into()),
+        leader_pid: Some(41),
+        leader_started_at: Some("start-41".into()),
+        leader_pgid: Some(41),
+        identity_digest: Some("f".repeat(64)),
+        descendant_count: 0,
+    });
+    lifecycle
+}
+
+fn lifecycle_observations(store: &SqliteStore, seeded: &Seeded) -> Vec<InvocationLifecycle> {
+    store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|o| match o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+            _ => None,
+        })
+        .collect()
+}
+
 fn stopped(incarnation: &str) -> Value {
     json!({
         "status": "stopped",
@@ -641,6 +682,192 @@ fn receipt_lifecycle_evidence_is_persisted_and_duplicate_reconcile_dedupes() {
         lifecycles[0].process.as_ref().and_then(|p| p.leader_pid),
         Some(41)
     );
+}
+
+/// #888 shadow: the reconcile replay stage must not discard the
+/// lifecycle snapshot on a receipt it attaches while replaying an
+/// unreceipted operation. The replayed observe receipt's durable
+/// lifecycle evidence persists as a coordinator observation before
+/// the pass mints any follow-up observe.
+#[test]
+fn replayed_receipt_lifecycle_snapshot_is_persisted() {
+    let store = rig("lifecycle-replay");
+    let seeded = seed(&store, "lifecycle-replay", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+    let replayed = record_command(&store, &seeded, OperationKind::Observe, 1, json!({}));
+    let lifecycle = running_lifecycle(&seeded);
+    let receipt = json!({
+        "status": "running",
+        "sequence": 2,
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![Step::Answer(receipt), Step::Answer(running())],
+    );
+
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        transport.sent.len(),
+        2,
+        "replayed observe then fresh observe"
+    );
+    assert_eq!(
+        transport.sent[0].command_digest, replayed.command_digest,
+        "the replay stage issued the recorded command verbatim"
+    );
+    let lifecycles = lifecycle_observations(&store, &seeded);
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the replayed receipt's lifecycle snapshot is persisted"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
+    assert!(
+        lifecycles[0]
+            .milestones
+            .iter()
+            .any(|m| m.kind == LifecycleMilestoneKind::RunningObserved)
+    );
+}
+
+/// #888 shadow: a pending request (no Invocation row yet — crash
+/// between the recorded start command and the consume commit) still
+/// has a request and executor binding identity. A receipt the replay
+/// stage attaches for it must persist its lifecycle snapshot instead
+/// of being discarded for the missing Invocation row.
+#[test]
+fn pending_request_replayed_receipt_lifecycle_snapshot_is_persisted() {
+    let store = rig("lifecycle-pending-replay");
+    let seeded = seed_pending(&store, "lifecycle-pending-replay", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let start = seeded_start(&store, &seeded, None);
+    let lifecycle = running_lifecycle(&seeded);
+    let receipt = json!({
+        "status": "started",
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    let mut transport = FakeTransport::new(
+        INCARNATION,
+        vec![Step::Answer(receipt), Step::Answer(running())],
+    );
+
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(transport.sent.len(), 2, "replayed start then observe");
+    assert_eq!(
+        transport.sent[0].command_digest, start.command_digest,
+        "the replay stage issued the recorded start verbatim"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.invocation_for_request(&seeded.request_id))
+            .unwrap()
+            .is_none(),
+        "the request remains pending with no Invocation row"
+    );
+    let lifecycles = lifecycle_observations(&store, &seeded);
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the pending request's replayed receipt lifecycle snapshot is persisted"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
+}
+
+/// #888 shadow: ensure_started returns a receipt from both the
+/// recorded-ledger replay path and the fresh-mint path; both must
+/// persist the receipt's lifecycle snapshot under the unified
+/// dedupe identity rather than dropping it on return.
+#[test]
+fn ensure_started_records_receipt_lifecycle_snapshot() {
+    for fresh_mint in [false, true] {
+        let tag = if fresh_mint {
+            "lifecycle-ensure-fresh"
+        } else {
+            "lifecycle-ensure-replay"
+        };
+        let store = rig(tag);
+        let seeded = seed(&store, tag, INCARNATION);
+        set_exec_state(&store, &seeded, ExecutionState::Ready);
+        prepared(&store, &seeded);
+        let lifecycle = running_lifecycle(&seeded);
+        let started = json!({
+            "status": "started",
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+            "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+        });
+        let mut transport = if fresh_mint {
+            FakeTransport::new(INCARNATION, vec![Step::Answer(started)])
+        } else {
+            seeded_start(&store, &seeded, Some(started.clone()));
+            FakeTransport::new(INCARNATION, vec![])
+        };
+
+        let outcome =
+            ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+        assert!(matches!(outcome, StartOutcome::Started { .. }));
+        assert_eq!(
+            transport.sent.len(),
+            usize::from(fresh_mint),
+            "a recorded start receipt is replayed without a wire send"
+        );
+        let lifecycles = lifecycle_observations(&store, &seeded);
+        assert_eq!(
+            lifecycles.len(),
+            1,
+            "ensure_started persists the receipt lifecycle snapshot ({tag})"
+        );
+        assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
+        assert_eq!(
+            lifecycles[0].process.as_ref().and_then(|p| p.leader_pid),
+            Some(41)
+        );
+    }
+}
+
+/// #888 shadow: ensure_started's recorded receipt path persists the
+/// lifecycle snapshot for a pending request too, binding the missing
+/// Invocation identity through the executor binding rather than
+/// discarding the evidence.
+#[test]
+fn ensure_started_pending_request_records_receipt_lifecycle_snapshot() {
+    let store = rig("lifecycle-ensure-pending");
+    let seeded = seed_pending(&store, "lifecycle-ensure-pending", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let lifecycle = running_lifecycle(&seeded);
+    let started = json!({
+        "status": "started",
+        "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    seeded_start(&store, &seeded, Some(started));
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(matches!(outcome, StartOutcome::Started { .. }));
+    assert!(transport.sent.is_empty());
+    assert!(
+        store
+            .transact(|tx| tx.invocation_for_request(&seeded.request_id))
+            .unwrap()
+            .is_none()
+    );
+    let lifecycles = lifecycle_observations(&store, &seeded);
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the pending ensure_started receipt lifecycle snapshot is persisted"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Running);
 }
 
 /// #888 shadow: a different-incarnation observe probe receipt may

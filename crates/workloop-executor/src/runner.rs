@@ -1126,6 +1126,15 @@ impl Runner {
                         detail: format!("process identity could not be recorded: {e}"),
                     };
                 }
+                // Durable process identity is already the truth: commit
+                // the lifecycle snapshot here, before the post-launch
+                // verdict path can be interrupted, so a crash between
+                // spawn and the operation receipt never leaves the
+                // lifecycle at Starting without a process identity.
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+                    lifecycle_evidence::note_spawned(lc, &process, now);
+                });
                 // The declared-host grant lives exactly as long as the
                 // worker it serves: held in-memory until stop proof
                 // releases it.
@@ -2050,6 +2059,13 @@ impl Runner {
                         detail: format!("process identity could not be recorded: {e}"),
                     };
                 }
+                // Durable process identity is already the truth: commit
+                // the lifecycle snapshot here, before the post-launch
+                // verdict path can be interrupted.
+                let now = Self::now_seconds();
+                let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+                    lifecycle_evidence::note_spawned(lc, &process, now);
+                });
                 // The declared-host grant lives exactly as long as the
                 // verifier it serves: held in-memory until stop proof
                 // releases it.
@@ -2388,6 +2404,7 @@ impl Runner {
                 let exit_for_evidence = updated.leader_exit_code.flatten();
                 let now = Self::now_seconds();
                 let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+                    lifecycle_evidence::restore_process_identity(lc, &updated);
                     lifecycle_evidence::note_exit(lc, &out_dir, exit_for_evidence, now);
                 });
                 match self.remaining_identities(&updated) {
@@ -2442,6 +2459,7 @@ impl Runner {
         }
         let now = Self::now_seconds();
         let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+            lifecycle_evidence::restore_process_identity(lc, process);
             lifecycle_evidence::note_deadline_enforced(lc, now, deadline);
         });
         match self.stop_escalation(record, process) {
@@ -2574,29 +2592,35 @@ impl Runner {
         // Only a writer/prepared record can be interrupted by the
         // executor restart; an already-stopped or collected record is
         // not rewriting its settled outcome.
+        let lifecycle = self.state.lifecycle(&record.request_id).ok().flatten();
+        let terminal_process_missing = lifecycle
+            .as_ref()
+            .is_some_and(|lc| lc.is_terminal() && lc.process.is_none());
+        let watched_phase = lifecycle.as_ref().is_some_and(|lifecycle| {
+            matches!(
+                lifecycle.phase,
+                workloop_core::lifecycle_evidence::LifecyclePhase::Prepared
+                    | workloop_core::lifecycle_evidence::LifecyclePhase::Starting
+                    | workloop_core::lifecycle_evidence::LifecyclePhase::Running
+                    | workloop_core::lifecycle_evidence::LifecyclePhase::Stopping
+                    | workloop_core::lifecycle_evidence::LifecyclePhase::Exited
+            )
+        });
         if !(record.is_live()
             || record.state == "prepared"
-            || matches!(
-                self.state.lifecycle(&record.request_id).ok().flatten(),
-                Some(lifecycle)
-                    if matches!(
-                        lifecycle.phase,
-                        workloop_core::lifecycle_evidence::LifecyclePhase::Prepared
-                            | workloop_core::lifecycle_evidence::LifecyclePhase::Starting
-                            | workloop_core::lifecycle_evidence::LifecyclePhase::Running
-                            | workloop_core::lifecycle_evidence::LifecyclePhase::Stopping
-                            | workloop_core::lifecycle_evidence::LifecyclePhase::Exited
-                    )
-            ))
+            || watched_phase
+            || terminal_process_missing)
         {
             return;
         }
+        let process = self.state.process(&record.request_id).ok().flatten();
         let now = Self::now_seconds();
         let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
             lifecycle_evidence::note_executor_restart(
                 lc,
                 &record.bound_incarnation_id,
                 current_incarnation,
+                process.as_ref(),
                 now,
             );
         });
@@ -3301,6 +3325,7 @@ impl Runner {
         let now = Self::now_seconds();
         let out_dir = self.request_dir(record).join("out");
         let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+            lifecycle_evidence::restore_process_identity(lc, process);
             lifecycle_evidence::note_stopped(lc, &out_dir, manner, exit_code, now);
         });
         proof

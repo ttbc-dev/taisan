@@ -324,9 +324,11 @@ and survives worker crash, report-write interruption, collection failure, and
 executor reboot; the endpoint retains it as metadata after body reclamation.
 The coordinator validates every bounded schema field and binds the embedded
 request/invocation/execution/work/role/task-kind/bound-incarnation and
-observer endpoint/incarnation identity to the receipt, request, and Invocation
-before persisting it as durable observation evidence; an identical snapshot
-replays as a duplicate. Every receipt path that carries a valid worker
+observer endpoint/incarnation identity to the receipt, request, and bound
+invocation identity before persisting it as durable observation evidence (an
+Invocation row exists after dispatch commits consume; pending dispatch
+receipts still bind to the executor binding's recorded invocation identity);
+an identical snapshot replays as a duplicate. Every receipt path that carries a valid worker
 lifecycle snapshot persists it, including acknowledge receipts and
 non-adopted different-incarnation observe probes. Dispatch commits the consumed Invocation independently
 of lifecycle persistence, so a duplicate snapshot already recorded by reconcile

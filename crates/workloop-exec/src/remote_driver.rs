@@ -1060,7 +1060,7 @@ impl RemoteDispatch for ProtocolDriver {
         };
         let lifecycle = crate::remote_reconcile::lifecycle_observation(
             request,
-            &invocation,
+            &fields.invocation_id,
             &receipt,
             launch.now_unix_seconds,
         );
@@ -1820,7 +1820,6 @@ fn drive_collection(
                     &ops,
                     collection.as_ref().expect("matched Some"),
                     &request,
-                    &invocation,
                     &policy,
                     max_faults,
                     now_unix_seconds,
@@ -1929,7 +1928,7 @@ fn drive_collection(
         crate::remote_reconcile::record_receipt_lifecycle(
             remote,
             &request,
-            &invocation,
+            &fields.invocation_id,
             &receipt,
             now_unix_seconds,
         )?;
@@ -3091,7 +3090,7 @@ fn collect_items(
         crate::remote_reconcile::record_receipt_lifecycle(
             remote,
             request,
-            invocation,
+            &fields.invocation_id,
             receipt,
             now_unix_seconds,
         )?;
@@ -3377,7 +3376,6 @@ fn collect_items(
             .transact(|tx| tx.executor_collection(request_id))?
             .ok_or_else(|| ExecError::Fault("collection row vanished".into()))?,
         request,
-        invocation,
         policy,
         max_faults,
         now_unix_seconds,
@@ -3400,7 +3398,6 @@ fn drive_acknowledge(
     ops: &[ExecutorOperation],
     collection: &ExecutorCollection,
     request: &InvocationRequest,
-    invocation: &Invocation,
     policy: &workloop_core::domain::WorkPolicy,
     max_faults: u32,
     now_unix_seconds: i64,
@@ -3454,7 +3451,7 @@ fn drive_acknowledge(
         crate::remote_reconcile::record_receipt_lifecycle(
             remote,
             request,
-            invocation,
+            &fields.invocation_id,
             &receipt,
             now_unix_seconds,
         )?;
@@ -4710,7 +4707,6 @@ mod tests {
             &[],
             &collection,
             &request,
-            &invocation,
             &WorkPolicy::default(),
             3,
             now,

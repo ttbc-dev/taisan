@@ -1753,14 +1753,11 @@ impl ExecutorService {
                 // Best effort — a lost write leaves `live_unknown`,
                 // which still holds the slot and fences a second
                 // start, while the durable process record replays
-                // this spawn's identity.
+                // this spawn's identity. The lifecycle snapshot is
+                // already committed at the durable spawn inside
+                // `launch`, and restart recovery restores it from
+                // the ProcessRecord when that write was lost.
                 let _ = self.state.put_request(&record);
-                if let Ok(Some(process)) = self.state.process(&record.request_id) {
-                    let now = Self::now_seconds();
-                    let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
-                        lifecycle_evidence::note_spawned(lc, &process, now);
-                    });
-                }
                 json!({
                     "status": "started",
                     "process": {"evidence_ref": evidence_ref, "identity_digest": identity_digest},

@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
-use workloop_core::domain::{ExecutionId, InvocationId, InvocationRole, sha256_hex};
+use workloop_core::domain::{
+    ExecutionId, InvocationId, InvocationRole, ProcessIdentity, sha256_hex,
+};
 use workloop_core::executor::{
     CollectionEntry, EXECUTOR_PROTOCOL_V1, EnvelopeError, ExecutorChunkV1, ExecutorCommandV1,
     ExecutorIdentity, ExecutorReceiptV1, ExecutorTransferV1, OperationKind, TransferItemV1,
@@ -31,7 +33,7 @@ use workloop_executor::adapter::RemoteExecutor;
 use workloop_executor::auth::CredentialDelivery;
 use workloop_executor::config::{CoordinatorEndpoint, EndpointConfig};
 use workloop_executor::service::ExecutorService;
-use workloop_executor::state::{EndpointState, OpRecord, StopProof};
+use workloop_executor::state::{EndpointState, OpRecord, ProcessRecord, StopProof};
 
 const INSTALLATION: &str = "inst-fixture";
 const ENDPOINT: &str = "ep-fixture";
@@ -808,6 +810,207 @@ fn executor_restart_during_an_invocation_is_recorded_without_losing_prior_eviden
             .is_some(),
         "the pre-restart process identity is preserved"
     );
+}
+
+/// #888 shadow: a crash between the durable spawn ProcessRecord and
+/// the post-launch lifecycle write leaves lifecycle evidence at
+/// Starting with no process identity. The next executor incarnation's
+/// restart sweep must restore that identity from the already-durable
+/// ProcessRecord instead of leaving the evidence process-less.
+#[test]
+fn restart_recovery_restores_spawned_process_identity_into_lifecycle() {
+    let dir = test_dir("lifecycle-restart-process-recovery");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let old_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    assert_eq!(prepared.result["status"], "prepared");
+
+    // Crash point: start intent committed (`live_unknown`) and the
+    // durable spawn ProcessRecord written, but lifecycle evidence is
+    // still Starting without the process identity because the service
+    // died before its post-launch update.
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    let now = now_seconds();
+    workloop_executor::lifecycle::update(&fx.state, &record, now, |lc| {
+        workloop_executor::lifecycle::note_start_intent(lc, now);
+    })
+    .unwrap();
+    record.state = "live_unknown".into();
+    fx.state.put_request(&record).unwrap();
+    let identity_digest = "i".repeat(64);
+    let process = ProcessRecord {
+        evidence_ref: "proc-fixture-recovery".into(),
+        identity_digest: identity_digest.clone(),
+        leader: ProcessIdentity {
+            pid: 4242,
+            started_at: "lstart-4242".into(),
+            pgid: Some(4242),
+        },
+        descendants: vec![],
+        snapshot_digest: "s".repeat(64),
+        leader_exit_code: None,
+        local_deadline_unix_ms: deadline * 1000,
+    };
+    fx.state.put_process(REQUEST_ID, &process).unwrap();
+    let before_restart = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before_restart.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Starting
+    );
+    assert!(before_restart.process.is_none());
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let lifecycle = fx
+        .state
+        .lifecycle(REQUEST_ID)
+        .unwrap()
+        .expect("lifecycle survives restart");
+    let recovered = lifecycle
+        .process
+        .as_ref()
+        .expect("restart recovery restores the durable ProcessRecord identity");
+    assert_eq!(
+        recovered.evidence_ref.as_deref(),
+        Some("proc-fixture-recovery")
+    );
+    assert_eq!(recovered.leader_pid, Some(4242));
+    assert_eq!(recovered.leader_started_at.as_deref(), Some("lstart-4242"));
+    assert_eq!(recovered.leader_pgid, Some(4242));
+    assert_eq!(
+        recovered.identity_digest.as_deref(),
+        Some(identity_digest.as_str())
+    );
+    assert_eq!(recovered.descendant_count, 0);
+    assert!(matches!(
+        lifecycle.interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart { .. }
+    ));
+    let kinds: Vec<String> = lifecycle
+        .milestones
+        .iter()
+        .map(|m| format!("{:?}", m.kind))
+        .collect();
+    assert!(kinds.iter().any(|k| k == "ExecutorRestartObserved"));
+}
+
+/// #888 shadow: a terminal lifecycle snapshot whose process identity
+/// was lost by a failed diagnostic write must still be repaired from
+/// the durable ProcessRecord on restart, without regressing its
+/// settled phase, interruption, or milestone history.
+#[test]
+fn restart_recovery_repairs_terminal_lifecycle_process_identity() {
+    let dir = test_dir("lifecycle-terminal-process-repair");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let old_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    assert_eq!(prepared.result["status"], "prepared");
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    record.state = "stopped".into();
+    fx.state.put_request(&record).unwrap();
+    let identity_digest = "i".repeat(64);
+    let process = ProcessRecord {
+        evidence_ref: "proc-terminal-repair".into(),
+        identity_digest,
+        leader: ProcessIdentity {
+            pid: 5252,
+            started_at: "lstart-5252".into(),
+            pgid: Some(5252),
+        },
+        descendants: vec![],
+        snapshot_digest: "s".repeat(64),
+        leader_exit_code: Some(Some(0)),
+        local_deadline_unix_ms: deadline * 1000,
+    };
+    fx.state.put_process(REQUEST_ID, &process).unwrap();
+    let now = now_seconds();
+    let out_dir = fx.state.request_path(REQUEST_ID).join("out");
+    workloop_executor::lifecycle::update(&fx.state, &record, now, |lc| {
+        workloop_executor::lifecycle::note_stopped(lc, &out_dir, "exit", Some(0), now);
+    })
+    .unwrap();
+    let before_restart = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before_restart.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+    assert!(before_restart.process.is_none());
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let lifecycle = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    let repaired = lifecycle
+        .process
+        .as_ref()
+        .expect("terminal restart recovery restores durable process identity");
+    assert_eq!(
+        repaired.evidence_ref.as_deref(),
+        Some("proc-terminal-repair")
+    );
+    assert_eq!(repaired.leader_pid, Some(5252));
+    assert_eq!(lifecycle.phase, before_restart.phase);
+    assert_eq!(lifecycle.interruption, before_restart.interruption);
+    assert_eq!(lifecycle.milestones, before_restart.milestones);
 }
 
 #[test]

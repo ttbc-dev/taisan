@@ -418,6 +418,18 @@ pub fn ensure_started(
             record_and_issue(store, transport, op)?
         }
     };
+    if let Some(receipt) = &receipt
+        && let Some(request) = store.transact(|tx| tx.request(request_id))?
+    {
+        let remote: &dyn RemoteStore = store;
+        record_receipt_lifecycle(
+            remote,
+            &request,
+            &fields.invocation_id,
+            receipt,
+            now_unix_seconds,
+        )?;
+    }
     let status = receipt
         .as_ref()
         .and_then(|r| r.result.get("status"))
@@ -562,7 +574,7 @@ pub(crate) fn issue_or_replay<S: crate::remote_dispatch::RemoteStore + ?Sized>(
 /// supplemental and never fabricates an identity or blocks a receipt.
 pub(crate) fn lifecycle_observation(
     request: &InvocationRequest,
-    invocation: &Invocation,
+    invocation_id: &str,
     receipt: &ExecutorReceiptV1,
     now_unix_seconds: i64,
 ) -> Option<Observation> {
@@ -570,12 +582,11 @@ pub(crate) fn lifecycle_observation(
     let evidence: InvocationLifecycle = serde_json::from_value(raw).ok()?;
     if evidence.validate().is_err()
         || evidence.request_id != request.request_id
-        || evidence.invocation_id != invocation.id.0
+        || evidence.invocation_id != invocation_id
         || evidence.request_id != receipt.request_id
         || evidence.invocation_id != receipt.invocation_id
         || evidence.execution_id.as_deref() != Some(request.execution_id.0.as_str())
         || evidence.work_id.as_deref() != Some(request.work_id.0.as_str())
-        || evidence.role.as_ref() != Some(&invocation.role)
         || evidence.role.as_ref() != Some(&request.role)
         // Every receipt lifecycle snapshot adopted here belongs to a
         // worker Invocation; verification runs carry no Invocation row.
@@ -647,11 +658,12 @@ pub(crate) fn record_lifecycle_observation(
 pub(crate) fn record_receipt_lifecycle(
     store: &dyn RemoteStore,
     request: &InvocationRequest,
-    invocation: &Invocation,
+    invocation_id: &str,
     receipt: &ExecutorReceiptV1,
     now_unix_seconds: i64,
 ) -> Result<(), ExecError> {
-    if let Some(observation) = lifecycle_observation(request, invocation, receipt, now_unix_seconds)
+    if let Some(observation) =
+        lifecycle_observation(request, invocation_id, receipt, now_unix_seconds)
     {
         record_lifecycle_observation(store, &observation)?;
     }
@@ -1025,19 +1037,33 @@ fn reconcile_one_inner(
             break;
         }
         issued += 1;
-        if let Answer::Fault = issue_or_replay(store, transport, op)? {
-            return count_fault(
-                store,
-                config,
-                &request_id,
-                &prior,
-                &policy,
-                max_faults,
-                RemoteFenceClass::TransportExhausted,
-                &format!("transport fault replaying {}", op.operation_id),
-                now_unix_seconds,
-                report,
-            );
+        match issue_or_replay(store, transport, op)? {
+            Answer::Fault => {
+                return count_fault(
+                    store,
+                    config,
+                    &request_id,
+                    &prior,
+                    &policy,
+                    max_faults,
+                    RemoteFenceClass::TransportExhausted,
+                    &format!("transport fault replaying {}", op.operation_id),
+                    now_unix_seconds,
+                    report,
+                );
+            }
+            Answer::Receipt(receipt) => {
+                if let Some(request) = &request {
+                    let remote: &dyn RemoteStore = store;
+                    record_receipt_lifecycle(
+                        remote,
+                        request,
+                        &fields.invocation_id,
+                        &receipt,
+                        now_unix_seconds,
+                    )?;
+                }
+            }
         }
     }
     let ops = if issued > 0 {
@@ -1095,6 +1121,16 @@ fn reconcile_one_inner(
                 );
             }
             Answer::Receipt(receipt) => {
+                if let Some(request) = &request {
+                    let remote: &dyn RemoteStore = store;
+                    record_receipt_lifecycle(
+                        remote,
+                        request,
+                        &fields.invocation_id,
+                        &receipt,
+                        now_unix_seconds,
+                    )?;
+                }
                 // The sealed never-started verdict — reachable on a
                 // dead incarnation only by a record still `prepared` —
                 // closes the writer question for good.
@@ -1373,9 +1409,15 @@ fn reconcile_driven(
             .map_err(|e| ExecError::Fault(format!("observe command cannot seal: {e}")))?;
         let receipt = record_and_issue(store, transport, op)?;
         if let Some(receipt) = &receipt {
-            if let (Some(request), Some(invocation)) = (&request, &invocation) {
+            if let Some(request) = &request {
                 let remote: &dyn RemoteStore = store;
-                record_receipt_lifecycle(remote, request, invocation, receipt, now_unix_seconds)?;
+                record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    receipt,
+                    now_unix_seconds,
+                )?;
             }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
                 && proof_binds(receipt, &fields.bound_incarnation_id)
@@ -1574,9 +1616,15 @@ fn drive_stop(
         .map_err(|e| ExecError::Fault(format!("request_stop command cannot seal: {e}")))?;
     match record_and_issue(store, transport, op)? {
         Some(receipt) => {
-            if let (Some(request), Some(invocation)) = (request, invocation) {
+            if let Some(request) = request {
                 let remote: &dyn RemoteStore = store;
-                record_receipt_lifecycle(remote, request, invocation, &receipt, now_unix_seconds)?;
+                record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    &receipt,
+                    now_unix_seconds,
+                )?;
             }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
                 && proof_binds(&receipt, &fields.bound_incarnation_id)
@@ -1622,9 +1670,15 @@ fn drive_stop(
         .map_err(|e| ExecError::Fault(format!("observe command cannot seal: {e}")))?;
     match record_and_issue(store, transport, op)? {
         Some(receipt) => {
-            if let (Some(request), Some(invocation)) = (request, invocation) {
+            if let Some(request) = request {
                 let remote: &dyn RemoteStore = store;
-                record_receipt_lifecycle(remote, request, invocation, &receipt, now_unix_seconds)?;
+                record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    &receipt,
+                    now_unix_seconds,
+                )?;
             }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
                 && proof_binds(&receipt, &fields.bound_incarnation_id)
@@ -1698,9 +1752,15 @@ fn drive_observe(
         .map_err(|e| ExecError::Fault(format!("observe command cannot seal: {e}")))?;
     match record_and_issue(store, transport, op)? {
         Some(receipt) => {
-            if let (Some(request), Some(invocation)) = (request, invocation) {
+            if let Some(request) = request {
                 let remote: &dyn RemoteStore = store;
-                record_receipt_lifecycle(remote, request, invocation, &receipt, now_unix_seconds)?;
+                record_receipt_lifecycle(
+                    remote,
+                    request,
+                    &fields.invocation_id,
+                    &receipt,
+                    now_unix_seconds,
+                )?;
             }
             let status = receipt
                 .result
@@ -1882,9 +1942,15 @@ pub(crate) fn adopt_terminal(
     now_unix_seconds: i64,
     report: &mut ReconcileReport,
 ) -> Result<(), ExecError> {
-    if let (Some(request), Some(invocation)) = (request, invocation) {
+    if let Some(request) = request {
         let remote: &dyn RemoteStore = store;
-        record_receipt_lifecycle(remote, request, invocation, receipt, now_unix_seconds)?;
+        record_receipt_lifecycle(
+            remote,
+            request,
+            &fields.invocation_id,
+            receipt,
+            now_unix_seconds,
+        )?;
     }
     if let (Some(request), Some(invocation)) = (request, invocation)
         && invocation.state.is_unresolved_writer()

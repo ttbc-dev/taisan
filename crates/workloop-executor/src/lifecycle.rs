@@ -134,6 +134,15 @@ pub fn process_identity(record: &ProcessRecord) -> LifecycleProcess {
     }
 }
 
+/// Restore durable process identity when an earlier diagnostic
+/// lifecycle write missed it; an already-recorded identity is never
+/// overwritten and no unrelated lifecycle field changes.
+pub fn restore_process_identity(lifecycle: &mut InvocationLifecycle, process: &ProcessRecord) {
+    if lifecycle.process.is_none() {
+        lifecycle.process = Some(process_identity(process));
+    }
+}
+
 /// Inspect an output member as metadata only: no worker content ever
 /// enters lifecycle evidence, and a symlink/non-file is refused as
 /// unsafe without following it.
@@ -546,8 +555,15 @@ pub fn note_executor_restart(
     lifecycle: &mut InvocationLifecycle,
     previous_incarnation_id: &str,
     observer_incarnation_id: &str,
+    process: Option<&ProcessRecord>,
     now_unix_seconds: i64,
 ) {
+    // A terminal phase is monotonic for restart observation, but a
+    // durable ProcessRecord may still repair a process identity a
+    // failed diagnostic write left missing.
+    if let Some(process) = process {
+        restore_process_identity(lifecycle, process);
+    }
     if lifecycle.is_terminal() {
         return;
     }
@@ -580,13 +596,11 @@ pub fn note_executor_restart(
     ) {
         lifecycle.set_phase(LifecyclePhase::Interrupted);
     }
-    if changed {
-        lifecycle.record_milestone(
-            LifecycleMilestoneKind::ExecutorRestartObserved,
-            now_unix_seconds,
-            None,
-        );
-    }
+    lifecycle.record_milestone(
+        LifecycleMilestoneKind::ExecutorRestartObserved,
+        now_unix_seconds,
+        None,
+    );
 }
 
 pub fn note_start_intent(lifecycle: &mut InvocationLifecycle, now_unix_seconds: i64) {
@@ -1037,7 +1051,7 @@ mod tests {
         note_exit(&mut lc, &dir, Some(9), 104);
         note_inspection_unknown(&mut lc, 105, true);
         note_deadline_enforced(&mut lc, 106, 123);
-        note_executor_restart(&mut lc, "inc-1", "inc-2", 107);
+        note_executor_restart(&mut lc, "inc-1", "inc-2", None, 107);
         assert_eq!(lc, settled, "terminal Stopped evidence is monotonic");
         lc.collection = CollectionEvidence::Collected {
             collection_id: "col".into(),
@@ -1052,7 +1066,7 @@ mod tests {
         note_stop_requested(&mut lc, 110, None);
         note_exit(&mut lc, &dir, Some(1), 111);
         note_deadline_enforced(&mut lc, 112, 1);
-        note_executor_restart(&mut lc, "inc-1", "inc-2", 113);
+        note_executor_restart(&mut lc, "inc-1", "inc-2", None, 113);
         assert_eq!(lc, acked, "acknowledged evidence is monotonic");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1273,10 +1287,10 @@ mod tests {
         );
 
         let mut restarted = lifecycle_for_collection();
-        note_executor_restart(&mut restarted, "inc-1", "inc-2", 401);
+        note_executor_restart(&mut restarted, "inc-1", "inc-2", None, 401);
         assert_eq!(restarted.phase, LifecyclePhase::Interrupted);
         let settled = restarted.clone();
-        note_executor_restart(&mut restarted, "inc-1", "inc-2", 501);
+        note_executor_restart(&mut restarted, "inc-1", "inc-2", None, 501);
         assert_eq!(
             restarted, settled,
             "repeated restart observation for the same incarnation pair is idempotent"
@@ -1289,6 +1303,78 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn restart_recovery_restores_missing_process_identity() {
+        use workloop_core::domain::ProcessIdentity;
+        let process = ProcessRecord {
+            evidence_ref: "proc-42".into(),
+            identity_digest: "i".repeat(64),
+            leader: ProcessIdentity {
+                pid: 42,
+                started_at: "lstart-42".into(),
+                pgid: Some(42),
+            },
+            descendants: vec![],
+            snapshot_digest: "s".repeat(64),
+            leader_exit_code: None,
+            local_deadline_unix_ms: 5000,
+        };
+        let mut lc = lifecycle_for_collection();
+        note_start_intent(&mut lc, 101);
+        assert_eq!(lc.phase, LifecyclePhase::Starting);
+        assert!(lc.process.is_none());
+        note_executor_restart(&mut lc, "inc-1", "inc-2", Some(&process), 102);
+        assert_eq!(lc.phase, LifecyclePhase::Interrupted);
+        assert_eq!(lc.process, Some(process_identity(&process)));
+        let recovered = lc.clone();
+        note_executor_restart(&mut lc, "inc-1", "inc-2", Some(&process), 103);
+        assert_eq!(
+            lc, recovered,
+            "repeated restart recovery from the same durable process record is idempotent"
+        );
+    }
+
+    #[test]
+    fn terminal_lifecycle_process_identity_is_repaired_without_phase_regression() {
+        use workloop_core::domain::ProcessIdentity;
+        let dir = std::env::temp_dir().join(format!(
+            "lifecycle-terminal-process-repair-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let process = ProcessRecord {
+            evidence_ref: "proc-52".into(),
+            identity_digest: "i".repeat(64),
+            leader: ProcessIdentity {
+                pid: 52,
+                started_at: "lstart-52".into(),
+                pgid: Some(52),
+            },
+            descendants: vec![],
+            snapshot_digest: "s".repeat(64),
+            leader_exit_code: Some(Some(0)),
+            local_deadline_unix_ms: 5000,
+        };
+        let mut lc = lifecycle_for_collection();
+        note_stopped(&mut lc, &dir, "exit", Some(0), 102);
+        assert_eq!(lc.phase, LifecyclePhase::Stopped);
+        assert!(lc.process.is_none());
+        let phase = lc.phase;
+        let interruption = lc.interruption.clone();
+        let milestones = lc.milestones.clone();
+        note_executor_restart(&mut lc, "inc-1", "inc-2", Some(&process), 103);
+        assert_eq!(lc.process, Some(process_identity(&process)));
+        assert_eq!(lc.phase, phase, "terminal phase stays monotonic");
+        assert_eq!(lc.interruption, interruption);
+        assert_eq!(lc.milestones, milestones);
+        let repaired = lc.clone();
+        note_executor_restart(&mut lc, "inc-1", "inc-2", Some(&process), 104);
+        assert_eq!(lc, repaired, "an existing identity is never rewritten");
+        note_executor_restart(&mut lc, "inc-1", "inc-2", None, 105);
+        assert_eq!(lc, repaired, "a missing durable process is a no-op");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
