@@ -152,6 +152,38 @@
   `DELEGATE_DESCRIBE_TOTAL_WAIT` and the full-window gate after any
   timeout attempt.
 
+## Shadow-verdict round 2 finding and dispositions
+
+- **Shadow round-2 FIND — mixed-attempt exhaustion refusal showed a
+  hard-coded `n/3` denominator even when the timeout-attempt cap (2)
+  stopped the loop early.** Resolved: `delegate_attempts_exhausted` now
+  takes the bound that actually stopped the sequence — when the
+  timeout-attempt cap ended the loop before the total attempt cap, the
+  refusal reports the attempts spent against that stopping bound
+  (`n/n`, e.g. `2/2`; never a denominator smaller than the numerator
+  even for a policy with more total attempts than the timeout cap
+  allows), budget-gate stops keep the nominal total attempt cap in
+  force for the probe policy (`policy.attempts`, not a global constant,
+  e.g. `2/3`). The aggregate
+  class rule (all-timeout `probe_timeout`, mixed `declaration_failed`)
+  is unchanged. Pinned by
+  `issue_810_mixed_attempt_exhaustion_reports_reached_attempt_bound`
+  (self-reported classified timeout followed by a timed-out attempt,
+  stopped at the timeout cap) and by the budget-stop assertion in
+  `issue_810_retry_does_not_start_with_less_than_full_attempt_window`.
+- **Prior round-1 FIND-001 (cwctl spawn/wait classification) remains
+  fixed at this head:** the `run_with_env_deadline` error is mapped
+  through `classified_describe_failure(DeclarationFailed, ...)` and
+  pinned by
+  `issue_810_cwctl_spawn_failure_carries_declaration_failed_class`.
+- **Test-fixture portability (no production effect).** Cloud-review
+  tests that assert the cwctl probe version previously used host
+  `/bin/echo --version`; GNU echo prints `--version` while uutils
+  coreutils echo prints its own identity, failing on Ubuntu CI.
+  Healthy cwctl fixtures now use the deterministic
+  `fake_cwctl(tmp)` script printing `cwctl-test 1.2.3`
+  (INV-007).
+
 ## Pi manifest-review round 3 findings and dispositions
 
 - **Pi round-3 FIND-001 — mixed fast-then-timeout retry can use the

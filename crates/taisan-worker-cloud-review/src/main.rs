@@ -367,7 +367,23 @@ fn probe_delegate_declaration(
             && wall_left - backoff >= required;
         if attempt >= policy.attempts || timeout_attempts >= policy.timeout_attempts || !retry_fits
         {
-            return Err(delegate_attempts_exhausted(&failures));
+            // Report attempts against the bound that actually ended the
+            // sequence: the timeout-attempt cap when it stopped the loop
+            // before the total attempt cap, otherwise the total attempt
+            // cap in force for this probe policy (#810 shadow-verdict
+            // round 2). A budget-gate stop keeps the nominal total cap.
+            let bound = if attempt >= policy.attempts {
+                policy.attempts
+            } else if timeout_attempts >= policy.timeout_attempts {
+                // The timeout cap ended the sequence: no further attempt
+                // is admissible, so the spent attempt count is the bound
+                // (never a denominator smaller than the numerator even
+                // for a policy with attempts > timeout_attempts + 1).
+                attempt
+            } else {
+                policy.attempts
+            };
+            return Err(delegate_attempts_exhausted(&failures, bound));
         }
         std::thread::sleep(backoff);
         wait_left = wait_left.saturating_sub(backoff);
@@ -410,8 +426,9 @@ fn validate_delegate_declaration(value: serde_json::Value) -> Result<serde_json:
 
 /// The refusal reason once bounded delegate attempts are spent: a
 /// repeated failure reads as one failure with the attempt count; mixed
-/// failures name each bounded attempt's outcome.
-fn delegate_attempts_exhausted(failures: &[String]) -> String {
+/// failures name each bounded attempt's outcome against `bound`, the
+/// attempt cap that ended the sequence.
+fn delegate_attempts_exhausted(failures: &[String], bound: usize) -> String {
     let attempts = failures.len();
     let last = failures.last().map(String::as_str).unwrap_or_default();
     if attempts == 1 {
@@ -430,7 +447,7 @@ fn delegate_attempts_exhausted(failures: &[String]) -> String {
         classified_describe_failure(
             class,
             format!(
-                "delegate describe failed {attempts}/{DELEGATE_DESCRIBE_ATTEMPTS} bounded attempts: {}",
+                "delegate describe failed {attempts}/{bound} bounded attempts: {}",
                 failures.join("; ")
             ),
         )
@@ -865,6 +882,20 @@ mod tests {
         }
     }
 
+    /// Deterministic fake `cwctl` for cloud-review tests: prints one
+    /// fixed version line regardless of the host `/bin/echo` flavor
+    /// (GNU echo and uutils coreutils echo disagree on `--version`).
+    #[cfg(unix)]
+    fn fake_cwctl(tmp: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp.join("fake-cwctl.sh");
+        if !p.exists() {
+            fs::write(&p, "#!/bin/sh\nprintf '%s\\n' 'cwctl-test 1.2.3'\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
     fn test_probe_policy(
         attempt_ms: u64,
         total_ms: u64,
@@ -1036,7 +1067,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let delegate = make(
             "delegate.sh",
             "#!/bin/sh\necho '{\"roles\":[\"review\",\"coding\",\"fix\"],\"capabilities\":[\"report_json\",\"workspace_read_write\"],\"protocol_versions\":[\"taisan.worker.request/2\"]}'\n",
@@ -1097,7 +1128,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let nonzero = make(
             "nonzero.sh",
             "#!/bin/sh\necho 'delegate down' >&2\nexit 3\n",
@@ -1140,7 +1171,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let flag = tmp.join("flaked");
         let flaky = make(
             "flaky-delegate.sh",
@@ -1194,7 +1225,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let decl_file = tmp.join("delegate-decl.json");
         let healthy = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
         fs::write(&decl_file, healthy).unwrap();
@@ -1337,10 +1368,10 @@ mod tests {
             p
         };
         let slow = make("slow.sh", "#!/bin/sh\nexec sleep 10\n");
-        // A pre-existing binary answers the cwctl probe without a shell
-        // startup racing the small test budget; its first non-empty line
-        // is a syntactically valid version string.
-        let cwctl = PathBuf::from("/bin/echo");
+        // A deterministic fake cwctl prints a fixed version line on every
+        // host (platform-independent; the cwctl wait gets the whole 2 s
+        // budget so shell startup has ample headroom under parallel load).
+        let cwctl = fake_cwctl(&tmp);
         // Generous enough for process startup under parallel test load,
         // small enough that the slow fixture never answers.
         let budget = Duration::from_millis(2000);
@@ -1455,7 +1486,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let declaration = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
         let fast_delegate = make(
             "fast-delegate.sh",
@@ -1486,7 +1517,7 @@ mod tests {
                 "missing role {role}: {roles:?}"
             );
         }
-        assert_eq!(decl["runtime"]["version"], "--version");
+        assert_eq!(decl["runtime"]["version"], "cwctl-test 1.2.3");
 
         // #870: the delayed delegate yields the same declaration — the
         // same capability surface and therefore the same binding digest
@@ -1522,7 +1553,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let declaration = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
         let flag = tmp.join("timed-out-once");
         let slow_once = make(
@@ -1636,7 +1667,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let counter = tmp.join("count");
         let delegate = make(
             "three-phase.sh",
@@ -1669,6 +1700,10 @@ mod tests {
             .unwrap();
         assert_eq!(attempts, 2, "a shrunken third window must not start: {err}");
         assert!(err.contains("delegate describe exited exit 3"), "{err}");
+        assert!(
+            err.contains("2/3 bounded attempts"),
+            "a budget-gate stop keeps the nominal total-attempt bound: {err}"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1689,7 +1724,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let counter = tmp.join("count");
         let delegate = make(
             "slow-fail-three.sh",
@@ -1743,7 +1778,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let counter = tmp.join("count");
         let delegate = make(
             "mixed-schedule.sh",
@@ -1785,6 +1820,106 @@ mod tests {
                 "missing role {role}: {roles:?}"
             );
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810 shadow-verdict round 2: a mixed exhaustion that stopped
+    /// early at the timeout-attempt cap names that cap as the bound
+    /// (2/2), never the larger total-attempt constant (2/3). Two
+    /// failures with different details but the same `probe_timeout`
+    /// class reach the mixed branch; the loop stops at the timeout cap
+    /// after two attempts.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_mixed_attempt_exhaustion_reports_reached_attempt_bound() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-bound-denom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let counter = tmp.join("count");
+        let delegate = make(
+            "reported-timeout-then-wedge.sh",
+            "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then printf '%s\\n' 'probe_timeout: delegate sub-probe deadline elapsed' >&2; exit 1; fi\nsleep 30\n",
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            delegate.to_string_lossy().into(),
+            counter.to_string_lossy().into(),
+        ];
+        let err = build_declaration_with_policy(
+            &cfg,
+            Instant::now() + Duration::from_secs(2),
+            test_probe_policy(200, 1000, 50, 100, 30),
+        )
+        .expect_err("two timed-out attempts exhaust the timeout cap");
+        let attempts: u32 = fs::read_to_string(&counter)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(attempts, 2, "the timeout cap stops the loop: {err}");
+        assert!(err.contains("probe_timeout:"), "{err}");
+        assert!(
+            err.contains("2/2 bounded attempts"),
+            "the refusal names the bound that stopped the loop: {err}"
+        );
+        assert!(!err.contains("2/3 bounded attempts"), "{err}");
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Adjacent case: a policy with more total attempts than the
+        // timeout cap plus fast failures must not report a denominator
+        // smaller than the attempts spent (a `3/2` fraction).
+        let tmp = env::temp_dir().join(format!("cr-810-bound-denom-more-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make_second = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let counter = tmp.join("count");
+        let delegate = make_second(
+            "fast-then-timeouts.sh",
+            "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then exit 3; fi\nif [ $n -eq 2 ]; then printf '%s\\n' 'probe_timeout: delegate sub-probe deadline elapsed' >&2; exit 1; fi\nsleep 30\n",
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            delegate.to_string_lossy().into(),
+            counter.to_string_lossy().into(),
+        ];
+        let mut policy = test_probe_policy(200, 1200, 50, 100, 30);
+        policy.attempts = 4;
+        let err =
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+                .expect_err("two timeouts exhaust the timeout cap before the total cap");
+        let attempts: u32 = fs::read_to_string(&counter)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            attempts, 3,
+            "the timeout cap stops the third attempt: {err}"
+        );
+        assert!(err.contains("declaration_failed:"), "{err}");
+        assert!(
+            err.contains("3/3 bounded attempts"),
+            "the numerator can never exceed the reported bound: {err}"
+        );
+        assert!(!err.contains("3/2 bounded attempts"), "{err}");
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1879,7 +2014,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let flag = tmp.join("stubborn-once");
         let stubborn_once = make(
             "stubborn-once.sh",
@@ -1939,7 +2074,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let flag = tmp.join("changed");
         let delegate = make(
             "changed.sh",
@@ -1992,7 +2127,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = PathBuf::from("/bin/echo");
+        let cwctl = fake_cwctl(&tmp);
         let declaration = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
         let slow_once_script = make(
             "load-slow-once.sh",
