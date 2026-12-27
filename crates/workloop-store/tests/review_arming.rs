@@ -3680,6 +3680,39 @@ fn seed_prior_ship(store: &SqliteStore, w: &WorkId, eid: &ExecutionId, head: &st
         .unwrap();
 }
 
+/// Record the acknowledged handoff the Work-wide produced-head gate
+/// reads for the coding Invocation `seed_prior_ship` leaves behind.
+fn acknowledged_produced_handoff(
+    store: &SqliteStore,
+    w: &WorkId,
+    eid: &ExecutionId,
+    produced: &str,
+) {
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "coding-1/artifact.json".into(),
+                    invocation_id: InvocationId("coding-1".into()),
+                    request_id: format!("{}:inv:0", eid.0),
+                    work_id: w.clone(),
+                    execution_id: eid.clone(),
+                    base: "base-pin".into(),
+                    produced: Some(produced.into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
 /// A work-scoped fact delivery through the real ingest path — the
 /// observation tail resolves the current Execution and runs
 /// `maybe_publish` / `assess_completion` against it.
@@ -4028,6 +4061,216 @@ fn a_sealed_round_discharges_the_review_arm_successor() {
     assert_eq!(rearmed.state, ArmState::Armed);
     let e3 = rearmed.armed_execution_id.clone().unwrap();
     assert_ne!(e3, e2, "the moved head re-arms under a fresh vehicle");
+}
+
+/// #894 (e-2272 sequence): the predecessor ship left a Work-wide
+/// acknowledged handoff at `sha-1`; an external push advances the
+/// observed change head to `sha-2`. The arm gate mints the terminal
+/// ship's `kind: review_arm` successor, which owes the review for the
+/// NEW observed target head — never the predecessor handoff's older
+/// produced commit. It admits (mints one Review request) instead of
+/// parking on `unpublished_produced_head` with a dead requeue intent,
+/// and neither restart nor replay mints a duplicate successor/request.
+#[test]
+fn an_external_head_push_admits_the_review_arm_successor_across_restart() {
+    let unique = format!(
+        "workloop-arming-e2272-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = std::env::temp_dir().join(unique);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+
+    let (work, successor_id, request_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work, e1) = submit(&store, "e2272");
+        bind_change(&store, &work);
+        seed_prior_ship(&store, &work, &e1, "sha-1");
+        acknowledged_produced_handoff(&store, &work, &e1, "sha-1");
+
+        // The prior ship fails `invariant_unproven` (the terminal
+        // class the review-arm successor inherits).
+        emit_fact(
+            &store,
+            &work,
+            ObservationFact::Assessment {
+                invocation_id: None,
+                target: lane_target("sha-1"),
+                set_digest: "invariants".into(),
+                complete: true,
+                items: vec![AssessmentItem {
+                    id: "tests-pass".into(),
+                    verdict: AssessmentVerdict::Inconclusive,
+                    refs: vec![],
+                }],
+            },
+            NOW + 1,
+        );
+        workloop_core::work::sweep(&store, &config(), NOW + 5).unwrap();
+        assert_eq!(
+            store
+                .transact(|tx| tx.execution(&e1))
+                .unwrap()
+                .unwrap()
+                .state,
+            ExecutionState::Failed
+        );
+
+        // The external head push lands after the handoff: the accepted
+        // target is now `sha-2`, outside the predecessor's produced
+        // lineage, and the arm claims review coverage for it.
+        emit_fact(
+            &store,
+            &work,
+            ObservationFact::ChangeHead {
+                change: change(),
+                head: rev("sha-2"),
+            },
+            NOW + 8,
+        );
+        arm_review(
+            &store,
+            &config(),
+            &request(Some(&format!("work/{}", work.0)), "sha-2"),
+            NOW + 10,
+        )
+        .unwrap();
+        service(&store, NOW + 10 + DEBOUNCE as i64);
+
+        let arm = arms_for_change(&store).into_iter().last().unwrap();
+        assert_eq!(
+            arm.state,
+            ArmState::Armed,
+            "the review_arm successor admits past the stale handoff: {arm:?}"
+        );
+        assert_eq!(
+            arm.resolved_head.as_ref(),
+            Some(&rev("sha-2")),
+            "the arm resolves the new observed head"
+        );
+        let successor_id = arm
+            .armed_execution_id
+            .clone()
+            .expect("the arm bound a successor vehicle");
+        assert_ne!(successor_id, e1, "the vehicle is a successor Execution");
+        let request_id = arm
+            .armed_request_id
+            .clone()
+            .expect("the admitted successor minted a Review request");
+
+        let successor = store
+            .transact(|tx| tx.execution(&successor_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            successor.input.input.get("kind").and_then(|k| k.as_str()),
+            Some("review_arm")
+        );
+        assert_eq!(
+            successor.state,
+            ExecutionState::Ready,
+            "the review_arm successor is not paused on the predecessor handoff: {successor:?}"
+        );
+        assert!(
+            successor.pause_reason.is_none(),
+            "no unpublished_produced_head pause: {successor:?}"
+        );
+        assert!(
+            !successor
+                .repair_prerequisites
+                .contains(&RepairPrerequisite::OperatorDecision),
+            "no operator hold on the review successor: {successor:?}"
+        );
+
+        let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "one Review request is minted: {pending:?}"
+        );
+        assert_eq!(pending[0].request_id, request_id);
+        assert_eq!(pending[0].role, InvocationRole::Review);
+        assert!(
+            store
+                .transact(|tx| tx.invocations_for_execution(&successor_id))
+                .unwrap()
+                .is_empty(),
+            "the review vehicle owns no writer invocation"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+        assert!(
+            decisions
+                .iter()
+                .all(|d| d.classification != "unpublished_produced_head"),
+            "the old work-wide handoff never recorded a stale pause: {decisions:?}"
+        );
+        assert!(
+            store
+                .transact(|tx| {
+                    Ok(tx
+                        .recovery_intents()?
+                        .iter()
+                        .all(|i| i.state != RecoveryIntentState::Pending))
+                })
+                .unwrap(),
+            "no dead requeue intent stays pending for the successor"
+        );
+        (work, successor_id, request_id)
+    };
+
+    // The coordinator restarts on the same durable store. The admitted
+    // review successor and its one request persist verbatim; replay
+    // passes mint no duplicate successor, request, or recovery intent.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let arm = arms_for_change(&store).into_iter().last().unwrap();
+    assert_eq!(arm.state, ArmState::Armed, "{arm:?}");
+    assert_eq!(arm.armed_execution_id.as_ref(), Some(&successor_id));
+    assert_eq!(arm.armed_request_id.as_deref(), Some(request_id.as_str()));
+    let successor = store
+        .transact(|tx| tx.execution(&successor_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(successor.state, ExecutionState::Ready, "{successor:?}");
+
+    let counts = |store: &SqliteStore| {
+        store
+            .transact(|tx| {
+                Ok((
+                    tx.executions_for_work(&work)?.len(),
+                    tx.pending_requests()?.len(),
+                    tx.invocations_for_execution(&successor_id)?.len(),
+                    tx.arms_for_change(&repo(), change().change_request.as_str())?
+                        .len(),
+                ))
+            })
+            .unwrap()
+    };
+    let before = counts(&store);
+    assert_eq!(before, (2, 1, 0, 1), "one successor, one Review request");
+    service(&store, NOW + 1000);
+    workloop_core::work::sweep(&store, &config(), NOW + 1001).unwrap();
+    workloop_core::work::consume_due_recovery_intents(
+        &store,
+        &config(),
+        &mut || NOW + 1002,
+        None,
+        None,
+        16,
+    )
+    .unwrap();
+    assert_eq!(
+        counts(&store),
+        before,
+        "restart replay mints no duplicate successor, request, invocation, or arm"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Requirement 3: a sealed review on the stale head never satisfies
