@@ -852,7 +852,7 @@ fn restart_recovery_restores_spawned_process_identity_into_lifecycle() {
     // died before its post-launch update.
     let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
     let now = now_seconds();
-    workloop_executor::lifecycle::update(&fx.state, &record, now, |lc| {
+    workloop_executor::lifecycle::update(&fx.state, &record, &old_incarnation, now, |lc| {
         workloop_executor::lifecycle::note_start_intent(lc, now);
     })
     .unwrap();
@@ -916,6 +916,14 @@ fn restart_recovery_restores_spawned_process_identity_into_lifecycle() {
         lifecycle.interruption,
         workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart { .. }
     ));
+    assert_eq!(
+        lifecycle.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: restarted.incarnation().to_string(),
+        },
+        "restart recovery stamps the serving incarnation as observer"
+    );
     let kinds: Vec<String> = lifecycle
         .milestones
         .iter()
@@ -976,7 +984,7 @@ fn restart_recovery_repairs_terminal_lifecycle_process_identity() {
     fx.state.put_process(REQUEST_ID, &process).unwrap();
     let now = now_seconds();
     let out_dir = fx.state.request_path(REQUEST_ID).join("out");
-    workloop_executor::lifecycle::update(&fx.state, &record, now, |lc| {
+    workloop_executor::lifecycle::update(&fx.state, &record, &old_incarnation, now, |lc| {
         workloop_executor::lifecycle::note_stopped(lc, &out_dir, "exit", Some(0), now);
     })
     .unwrap();
@@ -1011,6 +1019,14 @@ fn restart_recovery_repairs_terminal_lifecycle_process_identity() {
     assert_eq!(lifecycle.phase, before_restart.phase);
     assert_eq!(lifecycle.interruption, before_restart.interruption);
     assert_eq!(lifecycle.milestones, before_restart.milestones);
+    assert_eq!(
+        lifecycle.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: restarted.incarnation().to_string(),
+        },
+        "terminal repair stamps the serving incarnation as observer"
+    );
 }
 
 /// #888 shadow: a durable stop proof is terminal lifecycle authority.
@@ -1090,6 +1106,7 @@ fn durable_stop_proof_repairs_unsettled_lifecycle_on_replay_and_restart() {
         _dir: dir.clone(),
         state,
     };
+    let old_incarnation = fx2.service.incarnation().to_string();
     let prepared = lifecycle_prepare(&fx2, &body, "op-prepare", &launch);
     fx2.port.push_plan(SpawnPlan::Resident);
     let started = lifecycle_start(&fx2, &body, "op-start", &launch, &prepared);
@@ -1114,7 +1131,7 @@ fn durable_stop_proof_repairs_unsettled_lifecycle_on_replay_and_restart() {
         stderr: Vec::new(),
         stderr_truncated: false,
     }));
-    let _restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
         .expect("restarted service boots");
     let lifecycle = fx2.state.lifecycle(REQUEST_ID).unwrap().unwrap();
     assert_eq!(
@@ -1132,6 +1149,149 @@ fn durable_stop_proof_repairs_unsettled_lifecycle_on_replay_and_restart() {
     assert!(
         lifecycle.milestones.iter().any(|m| m.kind
             == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted)
+    );
+    assert_eq!(
+        lifecycle.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: restarted.incarnation().to_string(),
+        },
+        "stop-proof repair on a restarted endpoint stamps the serving incarnation"
+    );
+    assert_eq!(
+        lifecycle.bound_incarnation_id.as_deref(),
+        Some(old_incarnation.as_str()),
+        "the binding keeps the replaced incarnation while the observer advances"
+    );
+
+    // The repaired snapshot rides a receipt emitted by the restarted
+    // incarnation, so the coordinator's observer==responder binding
+    // accepts it instead of dropping the crash-window repair.
+    let command = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: INSTALLATION.into(),
+            endpoint_id: ENDPOINT.into(),
+            endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+            bound_incarnation_id: old_incarnation.clone(),
+            request_id: REQUEST_ID.into(),
+            invocation_id: INVOCATION_ID.into(),
+            request_digest: sha256_hex("taisan.test.request", &body),
+        },
+        "op-observe-restarted",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("restarted observe command seals");
+    let receipt = issue_command(&restarted, &command).expect("restarted observe receipt");
+    assert_eq!(receipt.responder_incarnation_id, restarted.incarnation());
+    assert_eq!(
+        receipt.result["lifecycle"]["observer"]["incarnation_id"].as_str(),
+        Some(restarted.incarnation()),
+        "the receipt carries the repaired Stopped evidence under the responding incarnation"
+    );
+    assert_eq!(receipt.result["lifecycle"]["phase"], "stopped");
+    assert_eq!(
+        receipt.result["lifecycle"]["bound_incarnation_id"].as_str(),
+        Some(old_incarnation.as_str())
+    );
+}
+
+/// #888 shadow: even when the durable lifecycle snapshot still carries
+/// the dead incarnation as observer (a terminal record that restart
+/// recovery does not rewrite), the receipt emitted by the restarted
+/// incarnation stamps its own observer identity on the attached
+/// snapshot so the coordinator's observer==responder binding accepts it.
+#[test]
+fn restarted_receipt_stamps_observer_on_unrepaired_terminal_record() {
+    let dir = test_dir("lifecycle-receipt-observer-stamp");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let old_incarnation = service.incarnation().to_string();
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    assert_eq!(prepared.result["status"], "prepared");
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    record.state = "stopped".into();
+    fx.state.put_request(&record).unwrap();
+    let now = now_seconds();
+    let out_dir = fx.state.request_path(REQUEST_ID).join("out");
+    workloop_executor::lifecycle::update(&fx.state, &record, &old_incarnation, now, |lc| {
+        workloop_executor::lifecycle::note_stopped(lc, &out_dir, "exit", Some(0), now);
+    })
+    .unwrap();
+    let before_restart = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before_restart.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: old_incarnation.clone(),
+        }
+    );
+
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    assert_ne!(restarted.incarnation(), old_incarnation);
+    let durable = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        durable.observer,
+        workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: old_incarnation.clone(),
+        },
+        "the terminal record with an existing process is not rewritten by restart recovery"
+    );
+
+    let command = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: INSTALLATION.into(),
+            endpoint_id: ENDPOINT.into(),
+            endpoint_identity_digest: endpoint_identity_digest(ENDPOINT_CRED),
+            bound_incarnation_id: old_incarnation.clone(),
+            request_id: REQUEST_ID.into(),
+            invocation_id: INVOCATION_ID.into(),
+            request_digest: sha256_hex("taisan.test.request", &body),
+        },
+        "op-observe-unrepaired",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("restarted observe command seals");
+    let receipt = issue_command(&restarted, &command).expect("restarted observe receipt");
+    assert_eq!(receipt.responder_incarnation_id, restarted.incarnation());
+    assert_eq!(
+        receipt.result["lifecycle"]["observer"]["incarnation_id"].as_str(),
+        Some(restarted.incarnation()),
+        "receipt attachment stamps the responding incarnation even without a durable repair"
     );
 }
 

@@ -1,0 +1,172 @@
+# Per-change security review — PR #890 / issue #888 (durable invocation lifecycle evidence)
+
+- **Reviewed head**: base `206f97539b6d4ca924658eb7050b213d5243554c`
+  to head `86afe551adf88d56fa98521af5d3a96f87863b8d`, plus the
+  working-tree fix on `issue-888-agent` (observer-incarnation stamping
+  and this record). Scope is the full PR diff, not only the last
+  commit.
+- **Reviewer**: implementation-session self-review against
+  `docs/security/audit-checklist.md`, restricted to the surfaces the
+  diff touches. Shadow-review rounds and pi manifest reviews are
+  summarized below and in the PR's findings ledger.
+- **Scope / changed surfaces**:
+  - normative text: `docs/executor-transport-contract.md`,
+    `docs/worker-protocol.md` (lifecycle evidence receipt member and
+    diagnostic-only guarantees);
+  - core contract: `crates/workloop-core/src/lifecycle_evidence.rs`
+    (closed schema, bounds, validation, canonical digest),
+    `observation.rs` / `projection.rs` / `work.rs` (observation fact,
+    Attention exclusion, observation normalization);
+  - endpoint: `crates/workloop-executor/src/lifecycle.rs`,
+    `runner.rs`, `service.rs`, `state.rs` — durable `lifecycle.json`,
+    worker receipt attachment, restart/stop-proof repair, process
+    identity recovery, collection/out inspection;
+  - coordinator: `crates/workloop-exec/src/remote_driver.rs`,
+    `remote_reconcile.rs` — receipt lifecycle validation, identity
+    binding, digest-dedupe persistence, diagnostic-only failure
+    isolation;
+  - local supervisor: `crates/workloop-exec/src/supervisor.rs` —
+    `InvocationLifecycle` observation writes, output metadata bounds,
+    artifact custody aggregation, diagnostic-only error handling;
+  - tests/fixtures under `crates/workloop-exec/tests/` and
+    `crates/workloop-executor/tests/`.
+- **Required tier**: `docs/security/review-policy.md` "Review required"
+  — the diff touches `workloop-executor` `runner.rs` / `service.rs` /
+  `state.rs`, `workloop-exec` `supervisor.rs`, normative docs, and adds
+  a new durable file read/write path (`lifecycle.json`) under endpoint
+  request directories. It adds no credential provider, mount
+  destination, env passthrough, `out/` whitelist member, frame format,
+  or isolation profile.
+
+## Verdict
+
+**Approve.** The change adds bounded, credential-free diagnostic
+evidence only. It never satisfies a gate, never replaces writer-stop
+proof, never binds an artifact, and never relaxes recovery or retention
+bounds. Every durable write/read goes through the existing sealed-record
+and atomic-write machinery; every peer-supplied snapshot is validated
+against bounds and receipt/request/invocation identity before
+persistence, and lifecycle persistence failures degrade to missing
+evidence rather than changing operational control flow.
+
+## Invariants checked at the settling code
+
+- **Lifecycle schema and bounds are closed and fail-closed.**
+  `InvocationLifecycle::validate` (`lifecycle_evidence.rs:167`) refuses
+  an unknown format, empty/over-long request/invocation identities,
+  unknown task kind, over-bound milestone count/detail, invalid observer,
+  and any field whose canonical content changes when `enforce_bounds`
+  normalizes a clone (`lifecycle_evidence.rs:221`). `bounded_detail`
+  (`lifecycle_evidence.rs:296`) checks the byte cap on every appended
+  character including the control-character replacement; endpoint
+  `state.rs:486/500` validates before sealing and fails closed on a
+  corrupt record (`StateError::Corrupt`), never reads corruption as
+  absence.
+- **Every peer-supplied receipt snapshot is identity-bound before
+  persistence.** `remote_reconcile::lifecycle_observation`
+  (`remote_reconcile.rs:575`) refuses a malformed/over-bound snapshot
+  unless request/invocation/execution/work/role/task-kind/bound-incarnation
+  and observer endpoint/incarnation all match the receipt, request, and
+  Invocation identity; a foreign snapshot is dropped, never persisted
+  under local subject ids. Receipt persistence uses one digest-derived
+  delivery namespace (`remote_reconcile.rs:638/660`), and dispatch's
+  consume commit is independent of lifecycle persistence
+  (`remote_driver.rs:149`).
+- **Endpoint snapshot observer names the producing incarnation.** The
+  coordinator binds `observer.incarnation_id` to the receipt's
+  `responder_incarnation_id` (`remote_reconcile.rs:606`). Endpoint
+  `lifecycle::update` and the receipt builder stamp the serving
+  incarnation as observer (`lifecycle.rs:104/117`,
+  `service.rs:487`), so a restarted incarnation repairing a record from
+  a durable stop proof or a terminal `ProcessRecord`
+  (`runner.rs:3429`, `runner.rs:2647`) emits a snapshot the coordinator
+  accepts instead of dropping the crash-window repair. The replaced
+  incarnation remains recorded in `bound_incarnation_id` and (when a
+  restart rather than a durable proof is the terminal authority) in
+  `InterruptionEvidence::ExecutorRestart`.
+- **Terminal evidence is monotonic and never regressed by late events.**
+  Terminal phase guards on `note_stop_requested` (`lifecycle.rs:575`),
+  `note_running` (`lifecycle.rs:727`), `note_stopped`
+  (`lifecycle.rs:435`), collection settlement
+  (`lifecycle.rs:817`), launch refusal (`lifecycle.rs:695`), and
+  deadline enforcement preserve `ExecutorRestart` while recording
+  timeout evidence; a late collect/observe after acknowledgement or
+  retention reclamation cannot downgrade a settled snapshot.
+- **Worker output and artifact custody stay untrusted-read bounds.**
+  `inspect_out_member` (`lifecycle.rs:186`) proves `out` itself is a
+  real non-symlink directory before inspecting whitelisted member
+  metadata; content is never copied into lifecycle evidence. The
+  collected object bundle is observed only from the executor-owned
+  `request_dir/objects.bundle` when the actual collection item set
+  carries it, never from a worker-planted `out/objects.bundle`.
+- **Durable writes use the existing sealed atomic machinery.**
+  `put_lifecycle` (`state.rs:500`) seals through `write_record` under
+  the request directory; lifecycle records are metadata retained after
+  body reclamation and contain no credentials, argv, environment, or
+  workspace bytes.
+- **Diagnostic-only isolation holds on receipt and local paths.**
+  Receiver-side lifecycle persistence errors are swallowed (missing
+  evidence) on remote dispatch/reconcile receipt paths
+  (`remote_driver.rs:170`, `remote_reconcile.rs:660`), and local
+  supervisor lifecycle emission (`supervisor.rs:7438`) never aborts
+  launch, stop, or finish. Lifecycle observations are excluded from
+  Attention occurrence counting (`projection.rs:806`) and normalized
+  with bounds on ingest (`work.rs:8358`).
+
+## Findings and dispositions
+
+- **FIND-047 — restarted endpoint's stop-proof repair left
+  `observer.incarnation_id` on the dead incarnation** (shadow review
+  `3b83fbe61b82` on `86afe551`, `runner.rs:3429` / `lifecycle.rs:117`):
+  the coordinator binds observer incarnation to the receipt responder
+  and therefore dropped the repaired Stopped snapshot. **Disposition:
+  resolved in-change** — `lifecycle::update` now stamps the serving
+  incarnation as observer on every changed or observer-only update, and
+  the receipt builder stamps it on the attached snapshot; regression
+  tests `durable_stop_proof_repairs_unsettled_lifecycle_on_replay_and_restart`,
+  `restart_recovery_repairs_terminal_lifecycle_process_identity`, and
+  `restarted_stop_proof_repair_snapshot_is_persisted_with_new_observer`.
+- **FIND-048 — missing per-change security-review record** (shadow
+  review `3b83fbe61b82` on `86afe551`, no inline anchor): the diff is in
+  the required tier and adds a durable file path under endpoint request
+  directories without a record under `docs/security/reviews/`.
+  **Disposition: resolved in-change** — this record.
+- **Prior-round findings (all resolved in prior commits or working
+  tree; full detail in the PR findings ledger):** schema bounds
+  validation including all optional fields; newest-milestone retention on
+  history overflow; coordinator identity binding for
+  execution/work/role/task-kind/observer/bound incarnation; artifact
+  custody across the complete required-artifact set; terminal
+  monotonicity for stop/collection/refused/late-collect/retention
+  reclamation; trusted request-dir object-bundle observation; unified
+  lifecycle delivery dedupe with duplicate-tolerant dispatch consume;
+  receipt lifecycle persistence on acknowledge, non-adopted
+  different-incarnation probes, replay, `ensure_started`, and
+  inline/chunked prepare/start paths with diagnostic-only failure
+  isolation; bounded detail normalization and bounded running output
+  evidence against worker log churn; spawn-time, restart, and terminal
+  process-identity recovery from durable `ProcessRecord`; durable
+  stop-proof lifecycle repair and leader-exit-vs-final-exit custody
+  finality; bounded live receipt lifecycle attachment preserving
+  near-limit verdicts; deadline enforcement preserving an existing
+  `ExecutorRestart` class through settlement.
+
+## Accepted risks / out of scope
+
+Per `AGENTS.md` "Out of scope": malicious code inside the Worker beyond
+existing containment, spawned-tool vulnerabilities, transport
+confidentiality below the framed MAC-authenticated channel, hostile
+same-UID writers to the endpoint state root, multi-tenant endpoint
+hosts/ambient-environment attacks, resource exhaustion within declared
+per-Invocation limits, and platform denial of service. Lifecycle
+evidence is diagnostic metadata only and deliberately never becomes a
+gate authority; its absence is missing evidence, never success.
+
+## Verification
+
+`cargo fmt --check`, `cargo build --workspace`,
+`cargo test -p workloop-core`, `cargo test -p workloop-exec`,
+`cargo test -p workloop-executor --test contract` and the focused
+regressions named above were run on the final working tree; the full
+workspace test and clippy commands are recorded in the PR verification
+summary.

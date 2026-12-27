@@ -1745,6 +1745,67 @@ fn incarnation_change_still_adopts_a_bound_stop_proof() {
     assert_eq!(inv_state(&store, &seeded), InvocationState::Done);
 }
 
+/// #888 shadow: a restarted endpoint that repairs a crash window
+/// from its durable stop proof emits the Stopped snapshot under its
+/// own observer incarnation. The coordinator's observer==responder
+/// binding must accept that repaired snapshot and persist it instead
+/// of dropping the crash-window evidence as foreign.
+#[test]
+fn restarted_stop_proof_repair_snapshot_is_persisted_with_new_observer() {
+    let store = rig("lifecycle-stop-repair-restart");
+    let seeded = seed(&store, "lifecycle-stop-repair-restart", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: "boot-2".into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    lifecycle.set_phase(LifecyclePhase::Stopped);
+    lifecycle.interruption = workloop_core::lifecycle_evidence::InterruptionEvidence::StopProven {
+        at_unix_seconds: NOW,
+        manner: "exit".into(),
+    };
+    lifecycle.record_milestone(LifecycleMilestoneKind::StopProofCommitted, NOW, None);
+    let mut result = stopped(INCARNATION);
+    result["lifecycle"] = serde_json::to_value(&lifecycle).unwrap();
+    let mut transport = FakeTransport::new("boot-2", vec![Step::Answer(result)]);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(report.proven, vec![seeded.request_id.clone()]);
+    assert!(report.fenced.is_empty());
+    let lifecycles = lifecycle_observations(&store, &seeded);
+    assert_eq!(
+        lifecycles.len(),
+        1,
+        "the repaired Stopped snapshot under the responding observer persists"
+    );
+    assert_eq!(lifecycles[0].phase, LifecyclePhase::Stopped);
+    assert_eq!(
+        lifecycles[0].observer,
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: "boot-2".into(),
+        }
+    );
+    assert!(matches!(
+        lifecycles[0].interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::StopProven { .. }
+    ));
+}
+
 /// No release without proof: a `stopped` answer whose proof names a
 /// different incarnation is not the recorded writer's death — it
 /// counts against the bounded budget like any unverifiable answer.

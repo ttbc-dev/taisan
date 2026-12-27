@@ -95,12 +95,29 @@ fn fallback(record: &RequestRecord, now_unix_seconds: i64) -> InvocationLifecycl
     )
 }
 
+/// Stamp the serving incarnation on a snapshot this endpoint writes or
+/// emits. The coordinator binds `observer.incarnation_id` to the
+/// receipt's `responder_incarnation_id`, so a new incarnation that
+/// repairs or serves a record created by a dead one must advance the
+/// observer: the record's `bound_incarnation_id` and any
+/// `ExecutorRestart` interruption preserve the replaced incarnation.
+pub fn stamp_observer(
+    lifecycle: &mut InvocationLifecycle,
+    record: &RequestRecord,
+    incarnation_id: &str,
+) {
+    lifecycle.observer = observer_for(record, incarnation_id);
+}
+
 /// Load, mutate, and persist the lifecycle record when the mutation
-/// changes it. The revision advances exactly once per changed write, so
-/// an idempotent replay never grows the evidence log.
+/// or the observer advance changes it. The revision advances exactly
+/// once per changed write, so an idempotent replay never grows the
+/// evidence log, while a new incarnation's repair always stamps itself
+/// as observer even when the semantic mutation is a no-op.
 pub fn update<F>(
     state: &EndpointState,
     record: &RequestRecord,
+    incarnation_id: &str,
     now_unix_seconds: i64,
     mutate: F,
 ) -> Result<InvocationLifecycle, StateError>
@@ -112,6 +129,7 @@ where
         None => fallback(record, now_unix_seconds),
     };
     let before = serde_json::to_value(&lifecycle).unwrap_or(serde_json::Value::Null);
+    stamp_observer(&mut lifecycle, record, incarnation_id);
     mutate(&mut lifecycle);
     lifecycle.enforce_bounds();
     let after = serde_json::to_value(&lifecycle).unwrap_or(serde_json::Value::Null);
