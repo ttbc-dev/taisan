@@ -6389,7 +6389,10 @@ pub fn admit_queued_role(
 /// the accepted head; a mechanical-evidence Fix and an InvariantCheck
 /// carry no diff target; a review-arm-adopted Review binds the
 /// adopted wire target, which skips the produced-head check by
-/// construction (#311/D2).
+/// construction (#311/D2); and a `kind: review_arm` successor carries
+/// the arm's review obligation for the current observed target head,
+/// never the Work-wide predecessor handoff's older produced commit
+/// (#894).
 fn unpublished_produced_head(
     tx: &dyn ReadView,
     work: &Work,
@@ -6405,8 +6408,24 @@ fn unpublished_produced_head(
     if target.head.object == produced {
         return Ok(None);
     }
+    // Old obligation versus new obligation: the newest acknowledged
+    // handoff is the Work-wide produced commit (the terminal bound
+    // ship's pin), while a review-arm successor is minted to review
+    // the arm's resolved head. When an external push moves the target
+    // past that produced commit, the handoff obligation is already
+    // superseded; comparing the successor against it would park the
+    // review on a head observation the old commit can never satisfy.
+    // The successor's custody is the current observed target, so the
+    // produced-head gate abstains for it (the ordinary lane/converge
+    // Review mint above still binds the Work-wide produced head).
+    let review_arm_successor =
+        execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm");
     match role {
-        InvocationRole::Review if work.provenance != WorkProvenance::Adopted => Ok(Some(produced)),
+        InvocationRole::Review
+            if work.provenance != WorkProvenance::Adopted && !review_arm_successor =>
+        {
+            Ok(Some(produced))
+        }
         InvocationRole::Fix => {
             if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("conflict_repair")
             {
@@ -16252,6 +16271,48 @@ fn stale_requeue_pin(
     Ok(Some((pinned, target.head.object)))
 }
 
+/// Retire one pending requeue intent whose bound pin left the Work's
+/// produced lineage — the old obligation is unreachable and must not
+/// stay pending under an explicit human hold (#592, #894). Returns
+/// whether the intent was retired; the `requeue_pin_moved` decision
+/// it records is the Attention the operator reads while the pause's
+/// own holds stay on the Execution row.
+fn retire_stale_requeue_pin(
+    tx: &mut dyn TxView,
+    intent: &RecoveryIntent,
+    execution: &Execution,
+    work: &Work,
+) -> Result<bool, StoreError> {
+    let Some((pinned, recorded)) = stale_requeue_pin(tx, work)? else {
+        return Ok(false);
+    };
+    retire_intent(tx, intent, "bound_pin_moved")?;
+    let usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work.id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: "requeue_pin_moved".into(),
+            signature: None,
+            prerequisites: vec![RepairPrerequisite::OperatorDecision],
+            detail: format!(
+                "the workspace's recorded pin {pinned} is no longer the \
+                 change's recorded head {recorded}; the pending requeue \
+                 intent {} was dropped instead of minting a doomed \
+                 invocation",
+                intent.intent_id
+            ),
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(true)
+}
+
 /// Fire a due `requeue` intent: re-enter the same `paused` Execution
 /// through the queue when every recorded hold still allows it.
 fn fire_requeue_intent(
@@ -16306,6 +16367,20 @@ fn fire_requeue_intent(
             "equivalent_failure_suppressed".into(),
         ));
     }
+    let Some(work) = tx.work(&intent.work_id)? else {
+        retire_intent(tx, intent, "work_missing")?;
+        return Ok(FireOutcome::Retired);
+    };
+    // Old obligation retirement precedes every Execution-continuation
+    // hold: when the recorded pin left the Work's produced lineage the
+    // pending requeue can never mint a valid invocation, so an explicit
+    // `OperatorDecision` or conflict hold must not keep the dead intent
+    // pending forever (#592, #894). The Execution's own holds stay on
+    // its paused row; only the unreachable intent is retired with the
+    // named `requeue_pin_moved` decision.
+    if retire_stale_requeue_pin(tx, intent, execution, &work)? {
+        return Ok(FireOutcome::Retired);
+    }
     if execution
         .repair_prerequisites
         .iter()
@@ -16333,10 +16408,6 @@ fn fire_requeue_intent(
     }) {
         return Ok(FireOutcome::Held("conflict_escalated".into()));
     }
-    let Some(work) = tx.work(&intent.work_id)? else {
-        retire_intent(tx, intent, "work_missing")?;
-        return Ok(FireOutcome::Retired);
-    };
     let unmet = prerequisites_satisfied(tx, &work, execution, now)?;
     if !unmet.is_empty() {
         return Ok(FireOutcome::Held("prerequisites_unmet".into()));
@@ -16394,45 +16465,7 @@ fn fire_requeue_intent(
             failed_terminal: true,
         });
     }
-    // Every hold has passed: the fire is committed. Re-validate the
-    // bound pin last, at the point a doomed Invocation would be
-    // minted — the requeue's request gate (`verify_existing`) compares
-    // the preserved workspace's `HEAD` to the recorded pin. When the
-    // change's recorded head no longer equals the produced commit the
-    // workspace was left at, the minted invocation could only refuse
-    // `HEAD differs from the recorded pin` into the preserved
-    // workspace — the intent's validity window closed with the move
-    // (#592). Retire it here (the same tombstone `retire_intent`
-    // writes for terminal evidence) and leave a named decision the
-    // Attention derivation surfaces; the pause's own holds still own
-    // the Execution's resume.
-    if let Some((pinned, recorded)) = stale_requeue_pin(tx, &work)? {
-        retire_intent(tx, intent, "bound_pin_moved")?;
-        let usage = tx
-            .work_usage(&work.id)?
-            .unwrap_or_else(|| WorkUsage::new(&work.id));
-        let seq = tx.alloc_seq()?;
-        tx.apply(&Effect::InsertRecoveryDecision {
-            decision: RecoveryDecision {
-                id: new_id("rd"),
-                work_id: work.id.clone(),
-                execution_id: Some(execution.id.clone()),
-                classification: "requeue_pin_moved".into(),
-                signature: None,
-                prerequisites: vec![RepairPrerequisite::OperatorDecision],
-                detail: format!(
-                    "the workspace's recorded pin {pinned} is no longer the \
-                     change's recorded head {recorded}; the pending requeue \
-                     intent {} was dropped instead of minting a doomed \
-                     invocation",
-                    intent.intent_id
-                ),
-                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
-                seq,
-            },
-        })?;
-        return Ok(FireOutcome::Retired);
-    }
+    // Every hold has passed: the fire is committed.
     // #787: a `review_findings` pause armed `AutomaticRequeue` on the
     // premise that recorded decisions cover the sealed round — the
     // level-triggered premise is re-evaluated at fire time because

@@ -325,7 +325,15 @@ coverage scan ──(reconciler)───────────────┤
   recovery-ledger anchor on the bound Work, the same terminal rule
   admission, the sweep, and resume apply (#694); the coverage
   reconciler then classifies the head `declined` while the ceiling
-  holds, so the drop is terminal across scans too (§6).
+  holds, so the drop is terminal across scans too (§6). The successor
+  carries the review obligation for the arm's current observed target
+  head, not the Work-wide predecessor handoff's older produced commit:
+  when an external head push supersedes that handoff,
+  `unpublished_produced_head` abstains for the `kind: review_arm`
+  successor instead of parking it on a head observation the old commit
+  can never satisfy, and a pending requeue intent whose bound pin left
+  the Work's produced lineage retires `bound_pin_moved` ahead of any
+  explicit operator or conflict hold (#894).
 - **Unowned/adopted PR** — no bound Work exists. Per D2, an adopted
   review-only Work keyed by `(repository, change)` carries the arm:
   created once per PR, provenance-marked, re-used by later arms —

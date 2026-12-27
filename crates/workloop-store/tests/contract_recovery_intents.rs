@@ -2483,6 +2483,110 @@ fn a_requeue_intent_retires_when_its_bound_pin_moved() {
     );
 }
 
+/// #894 (e-2272 shape): a pending requeue intent whose bound pin left
+/// the Work's produced lineage is an old obligation that can never
+/// mint a valid invocation. It must retire before an explicit
+/// `OperatorDecision` hold keeps it pending forever — the hold stays
+/// on the paused Execution row, the intent is tombstoned with the
+/// named decision, and the retirement/replay is idempotent across a
+/// restart.
+#[test]
+fn a_stale_requeue_intent_retires_under_an_operator_hold_across_restart() {
+    let (root, db) = file_db("pin-operator-hold");
+    let (work, execution_id, intent_id) = {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (work, execution_id) = submit(&store, "k-pin-operator-hold");
+        produced_workspace(&store, &work, &execution_id, "inv-coding", "produced-pin");
+        seed_change(&store, &work, "produced-pin");
+        pause(
+            &store,
+            &execution_id,
+            vec![RepairPrerequisite::OperatorDecision],
+        );
+        let intent_id = schedule(&store, &work, Some(&execution_id), "requeue", NOW);
+
+        // An external head push moves the target past the handoff's
+        // produced commit while the operator hold stands.
+        seed_head(&store, &work, "external-head");
+
+        let scan = consume(&store, NOW, None, None, 16);
+        assert_eq!(scan.consumed, 0, "a stale intent never fires: {scan:?}");
+        assert_eq!(scan.retired, 1, "the stale pin retires first: {scan:?}");
+        assert!(
+            !scan
+                .held
+                .iter()
+                .any(|(id, reason)| id == &intent_id && reason == "operator_hold"),
+            "the old obligation retires instead of holding pending: {scan:?}"
+        );
+        let row = intent(&store, &intent_id);
+        assert_eq!(row.state, RecoveryIntentState::Retired);
+        assert_eq!(
+            row.retirement_reason.as_deref(),
+            Some("bound_pin_moved"),
+            "the tombstone names the moved pin"
+        );
+        assert_eq!(
+            execution(&store, &execution_id).state,
+            ExecutionState::Paused,
+            "the operator hold remains on the Execution until a Command resumes it"
+        );
+        assert_eq!(
+            pending_requeues(&store, &execution_id),
+            0,
+            "no pending requeue intent is left behind"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+        assert_eq!(
+            decisions
+                .iter()
+                .filter(|d| d.classification == "requeue_pin_moved"
+                    && d.execution_id.as_ref() == Some(&execution_id))
+                .count(),
+            1,
+            "the drop records one named decision: {decisions:?}"
+        );
+        let items = match store
+            .transact(|tx| attention(tx, Some(&work), NOW))
+            .unwrap()
+        {
+            QueryResult::Found { value, .. } => value,
+            other => panic!("expected found, got {other:?}"),
+        };
+        assert!(
+            items.iter().any(|a| a.reason == "requeue_pin_moved"),
+            "the retired old obligation surfaces as a named Attention"
+        );
+        (work, execution_id, intent_id)
+    };
+
+    // Restart: the retirement is durable and a replay pass neither
+    // revives the intent nor writes a duplicate decision.
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let row = intent(&store, &intent_id);
+    assert_eq!(row.state, RecoveryIntentState::Retired);
+    assert_eq!(row.retirement_reason.as_deref(), Some("bound_pin_moved"));
+    let decisions_before = store
+        .transact(|tx| tx.recovery_decisions(&work))
+        .unwrap()
+        .len();
+    let rescan = consume(&store, NOW + 1, None, None, 16);
+    assert_eq!(rescan.consumed, 0, "{rescan:?}");
+    assert_eq!(rescan.retired, 0, "a retired intent is never re-retired");
+    assert!(rescan.held.is_empty(), "{rescan:?}");
+    assert_eq!(pending_requeues(&store, &execution_id), 0);
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work))
+            .unwrap()
+            .len(),
+        decisions_before,
+        "replay writes no duplicate decision"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The other half of #592: while the recorded head still equals the
 /// workspace's produced pin the intent fires and requeues exactly as
 /// before.
