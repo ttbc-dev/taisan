@@ -332,12 +332,22 @@ an identical snapshot replays as a duplicate. Every receipt path that carries a 
 lifecycle snapshot persists it, including acknowledge receipts and
 non-adopted different-incarnation observe probes. Dispatch commits the consumed Invocation independently
 of lifecycle persistence, so a duplicate snapshot already recorded by reconcile
-(or a diagnostic lifecycle persistence failure) never faults the dispatch; the
-reconcile path records later receipt snapshots when available. While the worker runs, each output member is recorded
-at its first observed state and final exit settles the inventory, so
-worker-controlled out metadata churn does not advance the snapshot or grow
-receipt-derived observations; a running observation landing during stop
-escalation or after settlement never regresses the recorded phase. Collected
+(or any diagnostic lifecycle persistence failure) never faults the dispatch,
+reconcile receipt handling, stop-proof adoption, collection, or acknowledgement:
+a failed lifecycle insert degrades to missing evidence. The coordinator records
+later receipt snapshots when available, and a durable stop proof is terminal
+lifecycle authority: observe/stop/finalize/restart replay paths repair
+nonterminal lifecycle evidence from the proof before any restart observation
+marks the request interrupted. While the worker runs, each output member is
+recorded at its first observed state and final exit settles the inventory;
+leader exit with surviving recorded descendants is not final exit and leaves
+absence and artifact custody open, while a later present handoff repairs a
+prior missing custody state once. Worker-controlled out metadata churn does not
+advance the snapshot or grow receipt-derived observations; a running
+observation landing during stop escalation or after settlement never regresses
+the recorded phase. Lifecycle attachment is omitted if it would push an
+otherwise valid operation result over `MAX_RECEIPT_BYTES`, preserving the
+original receipt verdict. Collected
 object-bundle evidence binds only the
 executor-owned request-directory bundle when the collection item set carries
 it, never a worker-planted `out/objects.bundle`. The member is diagnostic only — it never authorizes collection, replaces a stop

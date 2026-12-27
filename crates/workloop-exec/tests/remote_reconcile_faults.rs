@@ -734,6 +734,52 @@ fn replayed_receipt_lifecycle_snapshot_is_persisted() {
     );
 }
 
+#[test]
+fn receipt_lifecycle_failure_never_aborts_reconcile_adoption() {
+    let root = tmp_root("lifecycle-failure-reconcile");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let seeded = seed(&store, "lifecycle-failure-reconcile", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+    let lifecycle = running_lifecycle(&seeded);
+    let mut result = stopped(INCARNATION);
+    result["lifecycle"] = serde_json::to_value(&lifecycle).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_lifecycle_insert BEFORE INSERT ON observations \
+             WHEN NEW.fact LIKE '%invocation_lifecycle%' \
+             BEGIN SELECT RAISE(ABORT, 'injected lifecycle observation failure'); END",
+        )
+        .unwrap();
+    let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(result)]);
+
+    let report = reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+
+    assert_eq!(
+        report.proven,
+        vec![seeded.request_id.clone()],
+        "a lifecycle observation failure must not abort stop-proof adoption"
+    );
+    assert!(report.faults.is_empty());
+    assert_eq!(
+        lifecycle_observations(&store, &seeded).len(),
+        0,
+        "the failed diagnostic lifecycle insert degrades to missing evidence"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+            .unwrap()
+            .iter()
+            .filter(|o| matches!(o.fact, ObservationFact::ProcessState { .. }))
+            .count(),
+        1,
+        "the authoritative process evidence still lands"
+    );
+}
+
 /// #888 shadow: a pending request (no Invocation row yet — crash
 /// between the recorded start command and the consume commit) still
 /// has a request and executor binding identity. A receipt the replay
@@ -829,6 +875,40 @@ fn ensure_started_records_receipt_lifecycle_snapshot() {
             Some(41)
         );
     }
+}
+
+/// #888 shadow: ensure_started's lifecycle-only request read is
+/// diagnostic; a store failure reading the request row must not
+/// abort the start question or hide the receipt's StartOutcome.
+#[test]
+fn ensure_started_lifecycle_request_read_failure_degrades_to_missing_evidence() {
+    let root = tmp_root("lifecycle-ensure-read-failure");
+    let db = root.join("store.db");
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let seeded = seed(&store, "lifecycle-ensure-read-failure", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Ready);
+    prepared(&store, &seeded);
+    let lifecycle = running_lifecycle(&seeded);
+    let known_not_started = json!({
+        "status": "known_not_started",
+        "reason": "known_not_started",
+        "lifecycle": serde_json::to_value(&lifecycle).unwrap(),
+    });
+    seeded_start(&store, &seeded, Some(known_not_started));
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("ALTER TABLE invocation_requests RENAME TO invocation_requests_unreadable;")
+        .unwrap();
+    let mut transport = FakeTransport::new(INCARNATION, vec![]);
+
+    let outcome =
+        ensure_started(&store, &config(), &mut transport, &seeded.request_id, NOW).unwrap();
+
+    assert!(
+        matches!(outcome, StartOutcome::KnownNotStarted { .. }),
+        "lifecycle-only request read failure must not hide the receipt outcome: {outcome:?}"
+    );
+    assert!(transport.sent.is_empty());
 }
 
 /// #888 shadow: ensure_started's recorded receipt path persists the

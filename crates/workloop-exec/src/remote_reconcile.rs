@@ -419,7 +419,7 @@ pub fn ensure_started(
         }
     };
     if let Some(receipt) = &receipt
-        && let Some(request) = store.transact(|tx| tx.request(request_id))?
+        && let Ok(Some(request)) = store.transact(|tx| tx.request(request_id))
     {
         let remote: &dyn RemoteStore = store;
         record_receipt_lifecycle(
@@ -428,7 +428,7 @@ pub fn ensure_started(
             &fields.invocation_id,
             receipt,
             now_unix_seconds,
-        )?;
+        );
     }
     let status = receipt
         .as_ref()
@@ -654,20 +654,21 @@ pub(crate) fn record_lifecycle_observation(
     }
 }
 
-/// Persist the lifecycle snapshot a receipt carries, if any.
+/// Persist the lifecycle snapshot a receipt carries, if any. Evidence
+/// is diagnostic-only: a missing, malformed, or unstorable snapshot
+/// degrades to missing evidence and never aborts the receipt path.
 pub(crate) fn record_receipt_lifecycle(
     store: &dyn RemoteStore,
     request: &InvocationRequest,
     invocation_id: &str,
     receipt: &ExecutorReceiptV1,
     now_unix_seconds: i64,
-) -> Result<(), ExecError> {
+) {
     if let Some(observation) =
         lifecycle_observation(request, invocation_id, receipt, now_unix_seconds)
     {
-        record_lifecycle_observation(store, &observation)?;
+        let _ = record_lifecycle_observation(store, &observation);
     }
-    Ok(())
 }
 
 pub(crate) fn attach_receipt<S: crate::remote_dispatch::RemoteStore + ?Sized>(
@@ -1061,7 +1062,7 @@ fn reconcile_one_inner(
                         &fields.invocation_id,
                         &receipt,
                         now_unix_seconds,
-                    )?;
+                    );
                 }
             }
         }
@@ -1129,7 +1130,7 @@ fn reconcile_one_inner(
                         &fields.invocation_id,
                         &receipt,
                         now_unix_seconds,
-                    )?;
+                    );
                 }
                 // The sealed never-started verdict — reachable on a
                 // dead incarnation only by a record still `prepared` —
@@ -1417,7 +1418,7 @@ fn reconcile_driven(
                     &fields.invocation_id,
                     receipt,
                     now_unix_seconds,
-                )?;
+                );
             }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
                 && proof_binds(receipt, &fields.bound_incarnation_id)
@@ -1624,7 +1625,7 @@ fn drive_stop(
                     &fields.invocation_id,
                     &receipt,
                     now_unix_seconds,
-                )?;
+                );
             }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
                 && proof_binds(&receipt, &fields.bound_incarnation_id)
@@ -1678,7 +1679,7 @@ fn drive_stop(
                     &fields.invocation_id,
                     &receipt,
                     now_unix_seconds,
-                )?;
+                );
             }
             if receipt.result.get("status").and_then(|s| s.as_str()) == Some("stopped")
                 && proof_binds(&receipt, &fields.bound_incarnation_id)
@@ -1760,7 +1761,7 @@ fn drive_observe(
                     &fields.invocation_id,
                     &receipt,
                     now_unix_seconds,
-                )?;
+                );
             }
             let status = receipt
                 .result
@@ -1950,7 +1951,7 @@ pub(crate) fn adopt_terminal(
             &fields.invocation_id,
             receipt,
             now_unix_seconds,
-        )?;
+        );
     }
     if let (Some(request), Some(invocation)) = (request, invocation)
         && invocation.state.is_unresolved_writer()

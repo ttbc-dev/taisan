@@ -200,11 +200,15 @@ fn note_output(
         // Absence while the writer still runs is not a fact yet.
         return;
     }
-    if !final_exit && !matches!(current, OutputEvidence::NotObserved) {
+    let repairs_absent = matches!(current, OutputEvidence::Absent)
+        && matches!(observed, OutputEvidence::Present { .. });
+    if !final_exit && !matches!(current, OutputEvidence::NotObserved) && !repairs_absent {
         // A running worker controls its out files: record only the first
         // observed state per member. Byte growth or file-type toggling
         // after that is not a meaningful lifecycle transition and must
         // not rewrite the durable snapshot; final exit settles inventory.
+        // The one repair exception is a present member replacing an
+        // earlier absence claim once (bounded: the next poll sees Present).
         return;
     }
     if *current == observed {
@@ -331,18 +335,46 @@ pub fn observe_out_inventory(
                 }
             }
         }
+        ArtifactCustodyState::Missing { .. } => {
+            if member_present {
+                lifecycle.artifact.state = ArtifactCustodyState::HandoffObserved;
+            }
+        }
         ArtifactCustodyState::Produced | ArtifactCustodyState::Collected => {}
         _ => {}
     }
 }
 
-/// Observed leader exit: record the proven code or explicit unknown and
-/// finalize the output inventory.
+/// Observed leader exit: record the proven code or explicit unknown
+/// and settle the output inventory according to whether all recorded
+/// identities are stopped. A leader exit with surviving descendants
+/// is not a final exit — absence and artifact custody stay open.
+pub fn note_leader_exit(
+    lifecycle: &mut InvocationLifecycle,
+    out_dir: &Path,
+    exit_code: Option<i32>,
+    now_unix_seconds: i64,
+) {
+    record_exit(lifecycle, out_dir, exit_code, now_unix_seconds, false);
+}
+
+/// Observed final exit: every recorded identity is stopped; record
+/// the proven code or explicit unknown and finalize output inventory.
 pub fn note_exit(
     lifecycle: &mut InvocationLifecycle,
     out_dir: &Path,
     exit_code: Option<i32>,
     now_unix_seconds: i64,
+) {
+    record_exit(lifecycle, out_dir, exit_code, now_unix_seconds, true);
+}
+
+fn record_exit(
+    lifecycle: &mut InvocationLifecycle,
+    out_dir: &Path,
+    exit_code: Option<i32>,
+    now_unix_seconds: i64,
+    final_exit: bool,
 ) {
     if lifecycle.is_terminal() {
         return;
@@ -378,7 +410,7 @@ pub fn note_exit(
             None,
         );
     }
-    observe_out_inventory(lifecycle, out_dir, now_unix_seconds, true);
+    observe_out_inventory(lifecycle, out_dir, now_unix_seconds, final_exit);
 }
 
 /// Record stop proof and finalize termination evidence.
@@ -1431,6 +1463,80 @@ mod tests {
         note_running(&mut refused, None, &dir, 102);
         assert_eq!(refused, before, "settled Refused evidence is monotonic");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_exit_with_surviving_descendants_keeps_inventory_open_and_missing_repairs() {
+        let dir = std::env::temp_dir().join(format!(
+            "lifecycle-leader-exit-inventory-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let mut lc = lifecycle_for_collection();
+        note_running(&mut lc, None, &out_dir, 101);
+        note_leader_exit(&mut lc, &out_dir, Some(0), 102);
+        assert_eq!(lc.phase, LifecyclePhase::Exited);
+        assert_eq!(lc.report, OutputEvidence::NotObserved);
+        assert!(matches!(
+            lc.artifact.state,
+            ArtifactCustodyState::AwaitingWorker
+        ));
+        assert!(!lc.milestones.iter().any(|m| matches!(
+            m.kind,
+            LifecycleMilestoneKind::ReportAbsentAtExit
+                | LifecycleMilestoneKind::HandoffAbsentAtExit
+        )));
+
+        std::fs::write(out_dir.join("handoff.json"), b"handoff").unwrap();
+        note_leader_exit(&mut lc, &out_dir, Some(0), 103);
+        assert!(matches!(
+            lc.artifact.handoff,
+            OutputEvidence::Present { .. }
+        ));
+        assert_eq!(lc.artifact.state, ArtifactCustodyState::HandoffObserved);
+
+        note_exit(&mut lc, &out_dir, Some(0), 104);
+        assert_eq!(lc.report, OutputEvidence::Absent);
+        assert_eq!(lc.artifact.state, ArtifactCustodyState::HandoffObserved);
+        assert!(
+            lc.milestones
+                .iter()
+                .any(|m| m.kind == LifecycleMilestoneKind::ReportAbsentAtExit)
+        );
+        assert!(
+            !lc.milestones
+                .iter()
+                .any(|m| m.kind == LifecycleMilestoneKind::HandoffAbsentAtExit)
+        );
+
+        // A prior Missing custody state repairs when the handoff later
+        // appears, bounded to the single Absent -> Present transition.
+        let repair_dir = dir.join("repair-out");
+        std::fs::create_dir_all(&repair_dir).unwrap();
+        let mut missing = lifecycle_for_collection();
+        note_exit(&mut missing, &repair_dir, Some(0), 201);
+        assert!(matches!(
+            missing.artifact.state,
+            ArtifactCustodyState::Missing { .. }
+        ));
+        std::fs::write(repair_dir.join("handoff.json"), b"handoff").unwrap();
+        note_leader_exit(&mut missing, &repair_dir, Some(0), 202);
+        assert_eq!(
+            missing.artifact.state,
+            ArtifactCustodyState::HandoffObserved,
+            "a present handoff repairs a prior Missing custody state"
+        );
+        assert!(matches!(
+            missing.artifact.handoff,
+            OutputEvidence::Present { .. }
+        ));
+        let repaired = missing.clone();
+        note_leader_exit(&mut missing, &repair_dir, Some(0), 203);
+        assert_eq!(missing, repaired, "the repair is bounded and idempotent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

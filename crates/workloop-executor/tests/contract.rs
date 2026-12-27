@@ -1013,6 +1013,194 @@ fn restart_recovery_repairs_terminal_lifecycle_process_identity() {
     assert_eq!(lifecycle.milestones, before_restart.milestones);
 }
 
+/// #888 shadow: a durable stop proof is terminal lifecycle authority.
+/// Observe/stop replay and restart must repair a crash window where
+/// `put_stop_proof` landed before `note_stopped`, converging to
+/// Stopped instead of returning with nonterminal lifecycle or later
+/// marking the proved request Interrupted.
+#[test]
+fn durable_stop_proof_repairs_unsettled_lifecycle_on_replay_and_restart() {
+    let fx = fixture("lifecycle-stopproof-replay");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let launch = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &launch);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    let process = fx.state.process(REQUEST_ID).unwrap().unwrap();
+    let proof = StopProof {
+        manner: "exit".into(),
+        leader_identity_digest: process.identity_digest.clone(),
+        snapshot_digest: process.snapshot_digest.clone(),
+        incarnation_id: record.bound_incarnation_id.clone(),
+        proven_at_unix_seconds: now_seconds(),
+        proving_operation_id: "op-unsettled-proof".into(),
+        proof_digest: "p".repeat(64),
+    };
+    fx.state.put_stop_proof(REQUEST_ID, &proof).unwrap();
+    assert_ne!(
+        fx.state.lifecycle(REQUEST_ID).unwrap().unwrap().phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped
+    );
+
+    let observed = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe-repair",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(observed.result["status"], "stopped");
+    let lifecycle = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        lifecycle.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped,
+        "durable stop-proof replay repairs nonterminal lifecycle evidence"
+    );
+    assert!(matches!(
+        lifecycle.interruption,
+        workloop_core::lifecycle_evidence::InterruptionEvidence::StopProven { .. }
+    ));
+    assert!(
+        lifecycle.milestones.iter().any(|m| m.kind
+            == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted)
+    );
+
+    // Restart variant: the durable proof must win over restart marking.
+    let dir = test_dir("lifecycle-stopproof-restart");
+    write_credentials(&dir);
+    let config = endpoint_config(&dir);
+    let port = ScriptedProcessControl::new();
+    port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let service = ExecutorService::boot_with_port(config.clone(), Arc::new(port.clone()))
+        .expect("service boots");
+    let state = EndpointState::open(dir.join("state")).unwrap();
+    let fx2 = Fixture {
+        service,
+        port,
+        _dir: dir.clone(),
+        state,
+    };
+    let prepared = lifecycle_prepare(&fx2, &body, "op-prepare", &launch);
+    fx2.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx2, &body, "op-start", &launch, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let record = fx2.state.request(REQUEST_ID).unwrap().unwrap();
+    let process = fx2.state.process(REQUEST_ID).unwrap().unwrap();
+    let proof = StopProof {
+        manner: "exit".into(),
+        leader_identity_digest: process.identity_digest.clone(),
+        snapshot_digest: process.snapshot_digest.clone(),
+        incarnation_id: record.bound_incarnation_id.clone(),
+        proven_at_unix_seconds: now_seconds(),
+        proving_operation_id: "op-unsettled-proof".into(),
+        proof_digest: "p".repeat(64),
+    };
+    fx2.state.put_stop_proof(REQUEST_ID, &proof).unwrap();
+    let new_port = ScriptedProcessControl::new();
+    new_port.set_default_probe(Ok(ProbeOutcome::Exited {
+        stdout: DECLARATION.as_bytes().to_vec(),
+        success: true,
+        exit_code: Some(0),
+        stderr: Vec::new(),
+        stderr_truncated: false,
+    }));
+    let _restarted = ExecutorService::boot_with_port(config, Arc::new(new_port))
+        .expect("restarted service boots");
+    let lifecycle = fx2.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        lifecycle.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopped,
+        "restart repairs from the durable stop proof instead of marking Interrupted"
+    );
+    assert!(
+        !matches!(
+            lifecycle.interruption,
+            workloop_core::lifecycle_evidence::InterruptionEvidence::ExecutorRestart { .. }
+        ),
+        "no ExecutorRestart interruption overrides durable stop proof"
+    );
+    assert!(
+        lifecycle.milestones.iter().any(|m| m.kind
+            == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted)
+    );
+}
+
+/// #888 shadow: leader exit with surviving recorded descendants is
+/// not final exit — absence and artifact custody stay open until all
+/// identities stop, and present output later settles custody.
+#[test]
+fn leader_exit_with_surviving_descendant_does_not_finalize_lifecycle_inventory() {
+    let fx = fixture("lifecycle-surviving-descendant");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+    let descendant = fx.port.adopt_child_in_group(leader, "descendant-writer");
+    fx.port.exit(leader, 0);
+
+    let observed = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe-leader-exit",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(observed.result["status"], "exited");
+    let lc = &observed.result["lifecycle"];
+    assert_eq!(lc["phase"], "exited");
+    assert_eq!(
+        lc["report"]["state"], "not_observed",
+        "absence while recorded descendants still live is not final"
+    );
+    assert_eq!(
+        lc["artifact"]["state"]["state"], "awaiting_worker",
+        "leader exit does not finalize artifact custody Missing"
+    );
+    let kinds: Vec<&str> = lc["milestones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["kind"].as_str())
+        .collect();
+    assert!(!kinds.contains(&"report_absent_at_exit"));
+    assert!(!kinds.contains(&"handoff_absent_at_exit"));
+
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(request_dir.join("out/handoff.json"), b"handoff").unwrap();
+    fx.port.exit(descendant, 0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe-final-exit",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    let lc = &stopped.result["lifecycle"];
+    assert_eq!(lc["artifact"]["handoff"]["state"], "present");
+    assert_eq!(
+        lc["artifact"]["state"]["state"], "handoff_observed",
+        "final exit records the present handoff custody"
+    );
+}
+
 #[test]
 fn interrupted_report_write_is_present_not_absent_and_evidence_is_redacted() {
     let fx = fixture("lifecycle-report-write");

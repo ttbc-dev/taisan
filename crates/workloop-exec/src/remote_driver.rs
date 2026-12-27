@@ -1931,7 +1931,7 @@ fn drive_collection(
             &fields.invocation_id,
             &receipt,
             now_unix_seconds,
-        )?;
+        );
     }
     let status = receipt
         .result
@@ -3093,7 +3093,7 @@ fn collect_items(
             &fields.invocation_id,
             receipt,
             now_unix_seconds,
-        )?;
+        );
     }
     let wire = store
         .transact(|tx| tx.worker_request_body(request_id))?
@@ -3454,7 +3454,7 @@ fn drive_acknowledge(
             &fields.invocation_id,
             &receipt,
             now_unix_seconds,
-        )?;
+        );
     }
     let status = receipt
         .result

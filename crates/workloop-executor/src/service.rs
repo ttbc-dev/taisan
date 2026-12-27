@@ -474,37 +474,19 @@ impl ExecutorService {
         }
         // Attach the bounded durable lifecycle snapshot to worker
         // operation receipts (#888). The snapshot is supplemental
-        // evidence; a missing/corrupt record never fabricates one.
-        if let Ok(Some(record)) = self.state.request(&command.request_id)
+        // evidence; a missing/corrupt record never fabricates one,
+        // and attachment never changes an otherwise-valid verdict or
+        // pushes a near-bound receipt over MAX_RECEIPT_BYTES.
+        let lifecycle = if let Ok(Some(record)) = self.state.request(&command.request_id)
             && record.task_kind == "worker"
             && let Ok(Some(lifecycle)) = self.state.lifecycle(&command.request_id)
-            && let Some(map) = result.as_object_mut()
-            && !map.contains_key("lifecycle")
             && let Ok(value) = serde_json::to_value(lifecycle)
         {
-            map.insert("lifecycle".into(), value);
-        }
-        let build = |result: serde_json::Value| -> Result<Vec<u8>, EnvelopeError> {
-            ExecutorReceiptV1::new(
-                command_identity(command),
-                self.incarnation.clone(),
-                command.operation_id.clone(),
-                command.operation_kind,
-                command.payload_digest.clone(),
-                command.command_digest.clone(),
-                result,
-            )?
-            .to_canonical_bytes()
+            Some(value)
+        } else {
+            None
         };
-        let bytes = build(result)?;
-        if ExecutorReceiptV1::parse(&bytes).is_err() {
-            return build(json!({
-                "status": "unknown",
-                "reason": "unavailable",
-                "diagnostic": "operation result failed the contract vocabulary check",
-            }));
-        }
-        Ok(bytes)
+        build_receipt_with_lifecycle(command, &self.incarnation, result, lifecycle)
     }
 
     /// Resume an effect whose command committed before its receipt:
@@ -2577,5 +2559,133 @@ fn command_identity(command: &ExecutorCommandV1) -> workloop_core::executor::Exe
         request_id: command.request_id.clone(),
         invocation_id: command.invocation_id.clone(),
         request_digest: command.request_digest.clone(),
+    }
+}
+
+fn build_receipt_bytes(
+    command: &ExecutorCommandV1,
+    incarnation: &str,
+    result: serde_json::Value,
+) -> Result<Vec<u8>, EnvelopeError> {
+    ExecutorReceiptV1::new(
+        command_identity(command),
+        incarnation.to_string(),
+        command.operation_id.clone(),
+        command.operation_kind,
+        command.payload_digest.clone(),
+        command.command_digest.clone(),
+        result,
+    )?
+    .to_canonical_bytes()
+}
+
+/// Build the operation receipt, attaching optional lifecycle evidence
+/// only when the resulting receipt still parses under the contract
+/// bound and vocabulary. If attachment would overflow the receipt
+/// or fail validation, omit the supplemental snapshot and seal the
+/// original verdict instead; only an invalid base result degrades to
+/// the `unknown`/`unavailable` fallback.
+fn build_receipt_with_lifecycle(
+    command: &ExecutorCommandV1,
+    incarnation: &str,
+    result: serde_json::Value,
+    lifecycle: Option<serde_json::Value>,
+) -> Result<Vec<u8>, EnvelopeError> {
+    if let Some(lifecycle) = lifecycle
+        && let Some(base) = result.as_object()
+        && !base.contains_key("lifecycle")
+    {
+        let mut with = result.clone();
+        if let Some(map) = with.as_object_mut() {
+            map.insert("lifecycle".into(), lifecycle);
+        }
+        if let Ok(bytes) = build_receipt_bytes(command, incarnation, with)
+            && ExecutorReceiptV1::parse(&bytes).is_ok()
+        {
+            return Ok(bytes);
+        }
+    }
+    let bytes = build_receipt_bytes(command, incarnation, result)?;
+    if ExecutorReceiptV1::parse(&bytes).is_err() {
+        return build_receipt_bytes(
+            command,
+            incarnation,
+            json!({
+                "status": "unknown",
+                "reason": "unavailable",
+                "diagnostic": "operation result failed the contract vocabulary check",
+            }),
+        );
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workloop_core::executor::{ExecutorIdentity, MAX_RECEIPT_BYTES};
+
+    #[test]
+    fn lifecycle_attachment_that_overflows_receipt_bound_is_omitted_without_changing_verdict() {
+        let command = ExecutorCommandV1::new(
+            ExecutorIdentity {
+                installation_id: "install-a".into(),
+                endpoint_id: "executor-a".into(),
+                endpoint_identity_digest: "e".repeat(64),
+                bound_incarnation_id: "inc-1".into(),
+                request_id: "e-1:inv:0".into(),
+                invocation_id: "inv-1".into(),
+                request_digest: "d".repeat(64),
+            },
+            "op-observe-1",
+            OperationKind::Observe,
+            json!({}),
+        )
+        .unwrap();
+        let base_result = json!({
+            "status": "running",
+            "sequence": 1,
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+            "padding": "",
+        });
+        let base_len = build_receipt_bytes(&command, "inc-1", base_result.clone())
+            .unwrap()
+            .len();
+        let padding_len = (MAX_RECEIPT_BYTES as usize).saturating_sub(base_len + 16);
+        let mut result = base_result;
+        result["padding"] = json!("x".repeat(padding_len));
+        let base_bytes = build_receipt_bytes(&command, "inc-1", result.clone()).unwrap();
+        assert!(base_bytes.len() as u64 <= MAX_RECEIPT_BYTES);
+        let base_receipt = ExecutorReceiptV1::parse(&base_bytes).unwrap();
+
+        let lifecycle = serde_json::to_value(
+            workloop_core::lifecycle_evidence::InvocationLifecycle::prepared(
+                workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+                    endpoint_id: "executor-a".into(),
+                    incarnation_id: "inc-1".into(),
+                },
+                "e-1:inv:0",
+                "inv-1",
+                Some("e-1".into()),
+                Some("w-1".into()),
+                Some(workloop_core::domain::InvocationRole::Coding),
+                "worker",
+                Some("inc-1".into()),
+                true,
+                100,
+            ),
+        )
+        .unwrap();
+        let bytes =
+            build_receipt_with_lifecycle(&command, "inc-1", result, Some(lifecycle)).unwrap();
+        assert!(bytes.len() as u64 <= MAX_RECEIPT_BYTES);
+        let receipt = ExecutorReceiptV1::parse(&bytes).unwrap();
+        assert_eq!(receipt.result, base_receipt.result);
+        assert_eq!(receipt.result_digest, base_receipt.result_digest);
+        assert_eq!(
+            receipt.result.get("status").and_then(|s| s.as_str()),
+            Some("running"),
+            "omitting the supplemental lifecycle snapshot preserves the verdict"
+        );
     }
 }

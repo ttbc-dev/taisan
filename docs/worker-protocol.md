@@ -383,7 +383,18 @@ receipt, request, and recorded executor-binding invocation identity (a pending
 dispatch receipt persists without an Invocation row; dispatch's consume commit
 later dedupes the same snapshot by digest); identical snapshots dedupe by digest.
 Lifecycle snapshots carried by acknowledge receipts and by non-adopted
-different-incarnation observe probes are persisted the same way. A
+different-incarnation observe probes are persisted the same way. Coordinator
+lifecycle persistence is diagnostic-only on every receipt path: a failed
+lifecycle observation insert degrades to missing evidence and never aborts
+reconcile receipt handling, stop-proof adoption, collection, or
+acknowledgement. A durable stop proof is terminal lifecycle authority; replay
+and executor restart repair nonterminal lifecycle evidence to Stopped before
+any restart-observation update. Leader exit with surviving recorded
+descendants is not final exit: output absence and artifact custody stay open
+until every recorded identity stops, and a later present handoff repairs a
+prior Missing custody state once. The endpoint omits the supplemental lifecycle
+member when attaching it would overflow `MAX_RECEIPT_BYTES`, so a near-bound
+valid result keeps its original verdict. A
 worker-planted `out/objects.bundle` is never collected or reported as object
 bundle custody; only the executor-owned request-directory bundle named by the
 actual collection item set is observed. The local supervisor writes the same

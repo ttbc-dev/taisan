@@ -2316,9 +2316,12 @@ impl Runner {
             Ok(Some(proof)) => {
                 // A torn prove pass can leave the staged grants behind —
                 // the proof ended their retention, so the replay repairs
-                // the same release tail `prove_stopped` runs.
+                // the same release tail `prove_stopped` runs, and
+                // repairs lifecycle evidence from the durable proof
+                // before any restart observation can mark it Interrupted.
                 self.release_credential(record);
                 self.release_egress_proxy(record);
+                self.repair_lifecycle_from_stop_proof(record, &proof);
                 return ObserveOutcome::Stopped { proof };
             }
             Ok(None) => {}
@@ -2395,19 +2398,26 @@ impl Runner {
             }
             ProcessEvidence::Stopped { exit_code, .. } => {
                 // Record the proven exit once; the descendant set is
-                // inspected before `stopped` may be claimed.
+                // inspected before final exit may finalize output
+                // absence/custody.
                 let mut updated = process.clone();
                 if updated.leader_exit_code.is_none() {
                     updated.leader_exit_code = Some(exit_code);
                     let _ = self.state.put_process(&record.request_id, &updated);
                 }
+                let alive = self.remaining_identities(&updated);
+                let final_exit = matches!(&alive, Ok(alive) if alive.is_empty());
                 let exit_for_evidence = updated.leader_exit_code.flatten();
                 let now = Self::now_seconds();
                 let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
                     lifecycle_evidence::restore_process_identity(lc, &updated);
-                    lifecycle_evidence::note_exit(lc, &out_dir, exit_for_evidence, now);
+                    if final_exit {
+                        lifecycle_evidence::note_exit(lc, &out_dir, exit_for_evidence, now);
+                    } else {
+                        lifecycle_evidence::note_leader_exit(lc, &out_dir, exit_for_evidence, now);
+                    }
                 });
-                match self.remaining_identities(&updated) {
+                match alive {
                     Ok(alive) if alive.is_empty() => {
                         let proof = self.prove_stopped(record, &updated, "exit", "");
                         ObserveOutcome::Stopped { proof }
@@ -2589,6 +2599,18 @@ impl Runner {
     ///   match, or a scan that cannot prove completeness stays
     ///   fail-closed.
     fn note_executor_restart(&self, record: &RequestRecord, current_incarnation: &str) {
+        // A durable stop proof is terminal evidence and dominates any
+        // restart observation: repair nonterminal lifecycle evidence
+        // from the proof instead of marking the already-settled
+        // request Interrupted.
+        match self.state.stop_proof(&record.request_id) {
+            Ok(Some(proof)) => {
+                self.repair_lifecycle_from_stop_proof(record, &proof);
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => return,
+        }
         // Only a writer/prepared record can be interrupted by the
         // executor restart; an already-stopped or collected record is
         // not rewriting its settled outcome.
@@ -2632,7 +2654,7 @@ impl Runner {
         // the release tail could have lost: the staged grants, whose
         // retention the proof ended, and the record advance.
         match self.state.stop_proof(&record.request_id) {
-            Ok(Some(_)) => {
+            Ok(Some(proof)) => {
                 self.release_credential(record);
                 self.release_egress_proxy(record);
                 if record.is_live() || record.state == "prepared" {
@@ -2640,6 +2662,7 @@ impl Runner {
                     advanced.state = "stopped".into();
                     let _ = self.state.put_request(&advanced);
                 }
+                self.repair_lifecycle_from_stop_proof(record, &proof);
                 return;
             }
             Ok(None) => {}
@@ -3059,9 +3082,11 @@ impl Runner {
             Ok(Some(proof)) => {
                 // Same torn-tail repair `observe` runs: the proof ended
                 // the staged grants' retention, so the replay releases
-                // whatever a crashed prove pass left behind.
+                // whatever a crashed prove pass left behind and repairs
+                // lifecycle evidence from the durable proof.
                 self.release_credential(record);
                 self.release_egress_proxy(record);
+                self.repair_lifecycle_from_stop_proof(record, &proof);
                 return StopOutcome::Stopped { proof };
             }
             Ok(None) => {}
@@ -3331,6 +3356,27 @@ impl Runner {
         proof
     }
 
+    /// Repair lifecycle evidence from an already-durable stop proof.
+    /// The proof is terminal authority; a crash or failed diagnostic
+    /// write between `put_stop_proof` and `note_stopped` must converge
+    /// to Stopped (never later Interrupted) on every replay path.
+    fn repair_lifecycle_from_stop_proof(&self, record: &RequestRecord, proof: &StopProof) {
+        let process = self.state.process(&record.request_id).ok().flatten();
+        let exit_code = if matches!(proof.manner.as_str(), "never_started" | "swept") {
+            None
+        } else {
+            process.as_ref().and_then(|p| p.leader_exit_code).flatten()
+        };
+        let now = Self::now_seconds();
+        let out_dir = self.request_dir(record).join("out");
+        let _ = lifecycle_evidence::update(&self.state, record, now, |lc| {
+            if let Some(process) = &process {
+                lifecycle_evidence::restore_process_identity(lc, process);
+            }
+            lifecycle_evidence::note_stopped(lc, &out_dir, &proof.manner, exit_code, now);
+        });
+    }
+
     /// The terminal proof for a request that never committed a start
     /// intent: a `prepared` record plus durable stop intent can never
     /// produce a writer — the start intent is what spawns (identity
@@ -3442,13 +3488,14 @@ impl Runner {
         // proving operation, so an unbound durable proof whose
         // binding write just failed leaves the record provable and
         // the grants held for the binding retry (contract §4).
-        if self
+        if let Some(proof) = self
             .state
             .stop_proof(&record.request_id)
             .ok()
             .flatten()
-            .is_some_and(|p| !p.proving_operation_id.is_empty())
+            .filter(|p| !p.proving_operation_id.is_empty())
         {
+            self.repair_lifecycle_from_stop_proof(record, &proof);
             self.release_credential(record);
             self.release_egress_proxy(record);
             if record.is_live() || record.state == "prepared" {
