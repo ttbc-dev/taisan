@@ -12634,9 +12634,6 @@ fn seal_review_marked_for_target(
     .unwrap();
 }
 
-/// The durable v2 `CodeReview` body a real dispatch records for a
-/// Review Invocation — the proof `review_binds_target` reads to know
-/// which `(change, head, target_revision)` the review examined (#860).
 /// Set the review ledger and state on an Execution so the #893 target-move
 /// fixtures start from a realistic charged-round world.
 fn set_review_execution_state(
@@ -12732,6 +12729,9 @@ fn consume_pending_review_request(store: &SqliteStore, execution_id: &ExecutionI
     );
 }
 
+/// The durable v2 `CodeReview` body a real dispatch records for a
+/// Review Invocation — the proof `review_binds_target` reads to know
+/// which `(change, head, target_revision)` the review examined (#860).
 fn bind_review_request_body_for_target(
     store: &SqliteStore,
     w: &WorkId,

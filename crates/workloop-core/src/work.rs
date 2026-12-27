@@ -13694,19 +13694,11 @@ fn newest_bound_review<'i>(
     Ok(None)
 }
 
-/// Whether the review Invocation's durable request bound the target
-/// the lane currently owes. The retained `worker_request_body` wire
-/// record is the only durable proof of which `(change, head, target
-/// revision)` the dispatch examined — the same authority `bind_review`
-/// and the launch record use — and the comparison follows its
-/// identical-target rule: movement in any field invalidates the
-/// binding, and a wire body minted before the revision binding
-/// existed (absent `target_revision`) proves no match. A request
-/// with no retained v2 body — a legacy v1 dispatch — cannot prove
-/// which target it examined, so its verdict keeps the retry-eligible
-/// reading the closed arm ledger still bounds. A recorded body that
-/// fails verification or carries a non-review task is corrupt
-/// durable state — an `Internal` error, never silently unbound.
+/// The review Invocation's durable wire target, extracted from the
+/// retained v2 `CodeReview` request body. `None` when no v2 body is
+/// retained (a legacy v1 dispatch); a body that fails verification,
+/// fails to parse, or carries a non-review task is corrupt durable
+/// state — an `Internal` error, never silently unbound.
 fn review_wire_target(
     tx: &dyn ReadView,
     review: &Invocation,
@@ -13744,6 +13736,19 @@ fn review_wire_target(
     Ok(Some(wire_target))
 }
 
+/// Whether the review Invocation's durable request bound the target
+/// the lane currently owes. The retained `worker_request_body` wire
+/// record is the only durable proof of which `(change, head, target
+/// revision)` the dispatch examined — the same authority `bind_review`
+/// and the launch record use — and the comparison follows its
+/// identical-target rule: movement in any field invalidates the
+/// binding, and a wire body minted before the revision binding
+/// existed (absent `target_revision`) proves no match. A request
+/// with no retained v2 body — a legacy v1 dispatch — cannot prove
+/// which target it examined, so its verdict keeps the retry-eligible
+/// reading the closed arm ledger still bounds. A recorded body that
+/// fails verification or carries a non-review task is corrupt
+/// durable state — an `Internal` error, never silently unbound.
 fn review_binds_target(
     tx: &dyn ReadView,
     review: &Invocation,
