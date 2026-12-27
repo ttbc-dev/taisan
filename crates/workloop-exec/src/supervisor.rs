@@ -2459,15 +2459,22 @@ impl<P: ProcessControlPort> Supervisor<P> {
             if seeds.iter().any(|(id, ..)| id == &run.artifact_id) {
                 continue;
             }
-            let Some(row) = store.transact(|tx| tx.artifact_handoff(&run.artifact_id))? else {
-                continue;
-            };
-            let Some(invocation) =
-                store.transact(|tx| tx.invocation_for_request(&row.request_id))?
-            else {
-                continue;
+            // A live verification run outlives its producing subject:
+            // the request must never hold the endpoint slot as an
+            // undriven queue head (#891). Resolve the normal seed first;
+            // a run with no driveable handoff/invocation subject is
+            // recovered by the remote-verify drive (stop proof first
+            // when a writer may live; a terminal `lost` with bounded
+            // markers when no writer is possible).
+            let handoff_row = store.transact(|tx| tx.artifact_handoff(&run.artifact_id))?;
+            let invocation = match &handoff_row {
+                Some(row) => store.transact(|tx| tx.invocation_for_request(&row.request_id))?,
+                None => None,
             };
             if let Some(work_id) = scope {
+                let Some(invocation) = &invocation else {
+                    continue;
+                };
                 let in_scope = store
                     .transact(|tx| tx.execution(&invocation.execution_id))?
                     .is_some_and(|e| e.work_id == *work_id);
@@ -2475,8 +2482,26 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     continue;
                 }
             }
-            if let Some((seed, bound)) = self.handoff_seed(store, &invocation)? {
+            let seed = match &invocation {
+                Some(invocation) => self.handoff_seed(store, invocation)?,
+                None => None,
+            };
+            if let Some((seed, bound)) = seed {
                 seeds.push((run.artifact_id.clone(), seed, bound));
+                continue;
+            }
+            if scope.is_some() {
+                continue;
+            }
+            let Some(remote) = &layout.remote_verify else {
+                continue;
+            };
+            match crate::remote_verify::recover_orphan_run(store, remote, run, clock()) {
+                Ok(()) => {}
+                Err(crate::handoff::HandoffError::Transport(_)) => {}
+                Err(crate::handoff::HandoffError::PlacementConflict(_)) => {}
+                Err(crate::handoff::HandoffError::Store(e)) => return Err(ExecError::Store(e)),
+                Err(crate::handoff::HandoffError::Io(e)) => return Err(ExecError::Io(e)),
             }
         }
         // The contained-verification credential mask: a `file:`

@@ -367,6 +367,57 @@ struct RunDetail {
     /// predicate reads both shapes.
     #[serde(default)]
     refused_before_remote_start: bool,
+    /// Durable FIFO admission order for the endpoint's execution
+    /// slot (#891): the subject's recorded enqueue sequence, or the
+    /// run's mint sequence on a pre-queue record. Stable across
+    /// every resumed pass so a waiter cannot lose its queue place.
+    #[serde(default)]
+    queue_seq: Option<i64>,
+    /// When the verification request entered the durable queue.
+    #[serde(default)]
+    queued_unix_seconds: Option<i64>,
+    /// When `prepared` landed — the slot queue's ready point; queue
+    /// wait is measured from here (or from `queued` on a legacy row).
+    #[serde(default)]
+    ready_unix_seconds: Option<i64>,
+    /// When a `started` receipt acquired the endpoint's execution
+    /// slot — the service interval opens here.
+    #[serde(default)]
+    slot_acquired_unix_seconds: Option<i64>,
+    /// When the stop proof (or a pre-start terminal refusal/loss)
+    /// released the slot — the service interval closes here.
+    #[serde(default)]
+    slot_released_unix_seconds: Option<i64>,
+    /// Completed queue wait: `slot_acquired - ready` (or queued for
+    /// a never-prepared refusal).
+    #[serde(default)]
+    queue_wait_unix_seconds: Option<i64>,
+    /// Completed service time: `slot_released - slot_acquired`.
+    #[serde(default)]
+    service_unix_seconds: Option<i64>,
+    /// Why the live request is waiting (`slot_busy`/queue) or the
+    /// terminal disposition when `note` is empty; never a verdict.
+    #[serde(default)]
+    wait_reason: Option<String>,
+    /// 1-based position this request held among same-endpoint
+    /// prepared waiters when it last deferred (the bounded-fairness
+    /// surface); `None` while serving or pre-queue.
+    #[serde(default)]
+    queue_position: Option<u64>,
+    /// A start receipt answered `unknown` and the run moved to
+    /// `started` to reconcile by observation instead of re-spending
+    /// start mints — measured as a recoverable unproven start, never
+    /// a listening failure.
+    #[serde(default)]
+    start_outcome_unproven: bool,
+    /// The last start attempt received the endpoint's verified
+    /// `refused: limit_exceeded` transient backpressure answer: the
+    /// endpoint admitted no writer, so this prepared run does not hold
+    /// the slot against peers while it waits its next turn (#891).
+    /// Cleared before a fresh start mint; any fault/unproven answer
+    /// leaves it false so a possibly-live start fails closed.
+    #[serde(default)]
+    start_admission_refused: bool,
 }
 
 impl RunDetail {
@@ -380,6 +431,82 @@ impl RunDetail {
     /// pre-#670 record.
     fn sealed_limits(&self) -> ExecutorLimits {
         self.limits.clone().unwrap_or_default()
+    }
+
+    /// The stable FIFO admission key — the durable enqueue sequence,
+    /// or the run's current event sequence for a pre-queue legacy row.
+    fn queue_key(&self, run: &VerificationRunRecord) -> (i64, String) {
+        (
+            self.queue_seq.unwrap_or(run.updated_seq),
+            run.verification_id.clone(),
+        )
+    }
+
+    /// Stamp the slot-queue ready point once the staged transfer
+    /// landed. Never moves a previously recorded ready time.
+    fn mark_ready(&mut self, now_unix_seconds: i64) {
+        self.ready_unix_seconds.get_or_insert(now_unix_seconds);
+    }
+
+    /// Stamp slot acquisition and derive the completed queue wait
+    /// from the ready point (or the enqueue time for a legacy row).
+    fn mark_acquired(&mut self, now_unix_seconds: i64) {
+        self.slot_acquired_unix_seconds
+            .get_or_insert(now_unix_seconds);
+        if self.queue_wait_unix_seconds.is_none() {
+            let start = self
+                .ready_unix_seconds
+                .or(self.queued_unix_seconds)
+                .unwrap_or(now_unix_seconds);
+            self.queue_wait_unix_seconds = Some(now_unix_seconds.saturating_sub(start).max(0));
+        }
+    }
+
+    /// Stamp the slot release and derive the completed service time.
+    /// Idempotent: a stop proof followed by the collect tail keeps
+    /// the proof's release instant, never the collection's clock.
+    fn mark_released(&mut self, now_unix_seconds: i64) {
+        let released = *self
+            .slot_released_unix_seconds
+            .get_or_insert(now_unix_seconds);
+        if self.service_unix_seconds.is_none()
+            && let Some(acquired) = self.slot_acquired_unix_seconds
+        {
+            self.service_unix_seconds = Some(released.saturating_sub(acquired).max(0));
+        }
+    }
+
+    /// Close the metrics for a terminal pre-start refusal/loss: no
+    /// slot was ever acquired, so the whole wait is queue wait.
+    fn mark_terminal(&mut self, now_unix_seconds: i64) {
+        self.mark_released(now_unix_seconds);
+        if self.queue_wait_unix_seconds.is_none() {
+            let start = self
+                .ready_unix_seconds
+                .or(self.queued_unix_seconds)
+                .unwrap_or(now_unix_seconds);
+            self.queue_wait_unix_seconds = Some(now_unix_seconds.saturating_sub(start).max(0));
+        }
+    }
+
+    fn start_ordinal(&self) -> u64 {
+        self.op_counts
+            .get(OperationKind::Start.as_str())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Record a queue/slot wait reason only when it changed — a
+    /// waiting pass repeats the same typed marker without rewriting
+    /// the run row's sequence every time.
+    fn note_wait(&mut self, reason: &str, position: Option<u64>) -> bool {
+        let changed =
+            self.wait_reason.as_deref() != Some(reason) || self.queue_position != position;
+        if changed {
+            self.wait_reason = Some(reason.to_string());
+            self.queue_position = position;
+        }
+        changed
     }
 }
 
@@ -473,27 +600,59 @@ pub fn drive(
              different executor than the configured verification drive",
         );
     }
-    // Every requirement already carrying terminal evidence for this
-    // argv and produced commit is final — the drive owes nothing. A
-    // contested slot (conflict-marker row) is settled too: nothing
-    // under the same binding may rewrite it (#602 Stage C, M11).
-    let settled_row = |r: &&VerificationResult, argv: &[String]| {
-        r.argv == argv
-            && (r.result.is_terminal()
-                || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest))
-    };
-    let unsettled: Vec<usize> = (0..argv_set.len())
-        .filter(|i| {
-            let requirement = format!("verification_argv[{i}]");
-            !recorded
-                .get(&requirement)
-                .is_some_and(|r| settled_row(&r, &argv_set[*i]) && r.produced == produced)
-        })
-        .collect();
     let mut attempts =
         store.transact(|tx| tx.verification_runs_for_artifact(subject.artifact_id()))?;
     attempts.sort_by_key(|r| r.updated_seq);
     let live = attempts.last().filter(|r| !r.is_terminal()).cloned();
+    // Every requirement already carrying terminal evidence for this
+    // argv and produced commit is final only when its proof binds the
+    // current request's revision, argv, environment and proof
+    // contract (#891): a terminal row from a drifted profile, egress
+    // set, writable-path declaration, endpoint identity or sealed
+    // limits is history, never a reusable result. A contested slot
+    // (conflict-marker row) stays settled under the same argv and
+    // produced binding — nothing may rewrite it (#602 Stage C, M11).
+    let mut settled: BTreeSet<usize> = BTreeSet::new();
+    let mut anchor: Option<HandoffRepository> = None;
+    for i in 0..argv_set.len() {
+        let requirement = format!("verification_argv[{i}]");
+        let Some(row) = recorded.get(&requirement) else {
+            continue;
+        };
+        if row.argv != argv_set[i] || row.produced != produced {
+            continue;
+        }
+        if workloop_core::domain::is_conflict_bound_marker(&row.environment_digest) {
+            settled.insert(i);
+            continue;
+        }
+        if !row.result.is_terminal()
+            || workloop_core::domain::is_bound_marker(&row.environment_digest)
+        {
+            continue;
+        }
+        if anchor.is_none() {
+            anchor = Some(request_anchor(store, subject)?.1);
+        }
+        if let Some(repository) = anchor.as_ref()
+            && evidence_reuse_matches(
+                remote,
+                spec,
+                argv_set,
+                subject.artifact_id(),
+                &produced,
+                repository,
+                i,
+                row,
+                &attempts,
+            )
+        {
+            settled.insert(i);
+        }
+    }
+    let unsettled: Vec<usize> = (0..argv_set.len())
+        .filter(|i| !settled.contains(i))
+        .collect();
 
     // A run bound to a different endpoint descriptor than the
     // configured verification executor can never be resumed — the
@@ -652,6 +811,7 @@ pub fn drive(
                 "bound incarnation {} no longer answers",
                 run.bound_incarnation_id
             ));
+            detail.mark_terminal(now_unix_seconds);
             run.phase = "lost".into();
             persist_run(store, &mut run, &detail)?;
             record_terminal_inconclusive(
@@ -873,7 +1033,8 @@ fn mint_run(
     let capabilities_digest =
         ExecutorHelloReplyV1::capabilities_digest_of(transport.capabilities())
             .map_err(|e| HandoffError::Transport(format!("capabilities digest: {e}")))?;
-    let detail = RunDetail {
+    let enqueued_seq = subject.enqueued_seq();
+    let mut detail = RunDetail {
         timeout_ms: task.bounds.per_command_timeout_ms,
         output_cap: task.bounds.output_cap_bytes,
         // Mint is the only point live-config limits are read — every
@@ -887,6 +1048,12 @@ fn mint_run(
         // minted from the staged bytes, sealed on the row for every
         // resumed pass (#738).
         prepare_deadline_unix_seconds: Some(attempt_inputs.prepare_deadline),
+        // FIFO slot-queue identity and enqueue clock (#891): the
+        // subject's durable enqueue sequence and this mint pass. A
+        // pre-sequence fixture row carries 0 — the mint sequence below
+        // becomes the stable fallback identity.
+        queue_seq: (enqueued_seq > 0).then_some(enqueued_seq),
+        queued_unix_seconds: Some(now_unix_seconds),
         ..RunDetail::default()
     };
     let mut run = VerificationRunRecord {
@@ -920,6 +1087,9 @@ fn mint_run(
     // sealed digests are what every later command derives from.
     match store.transact(|tx| {
         run.updated_seq = tx.alloc_seq()?;
+        if detail.queue_seq.is_none() {
+            detail.queue_seq = Some(run.updated_seq);
+        }
         run.detail = Some(
             serde_json::to_string(&detail).map_err(|_| StoreError::Internal {
                 detail: "run detail cannot serialize".into(),
@@ -936,6 +1106,79 @@ fn mint_run(
         }
         other => Ok(other.map(|_| Some(run))?),
     }
+}
+
+/// Whether one recorded terminal verification row is reusable under
+/// the current request binding (#891): the acknowledged run's
+/// collected evidence must re-parse, bind the same artifact, produced
+/// commit, repository, command set, profile, egress set, writable
+/// paths and sealed limits, name this endpoint identity, and report
+/// the exact recorded outcome. Revision, argv, environment/dependency
+/// declaration and proof contract all matching is the whole reuse
+/// condition — a stale revision or drifted environment is history.
+#[allow(clippy::too_many_arguments)]
+fn evidence_reuse_matches(
+    remote: &RemoteVerifyDrive,
+    spec: &VerifySpec,
+    argv_set: &[Vec<String>],
+    artifact_id: &str,
+    produced: &str,
+    repository: &HandoffRepository,
+    index: usize,
+    row: &VerificationResult,
+    runs: &[VerificationRunRecord],
+) -> bool {
+    let Ok(command_set) = verify_command_set_digest(argv_set) else {
+        return false;
+    };
+    let egress = declared_egress(spec);
+    let result_argv = &argv_set[index];
+    let outcome_matches = |outcome: &str, recorded: &VerificationOutcome| match outcome {
+        "pass" => *recorded == VerificationOutcome::Pass,
+        "fail" => *recorded == VerificationOutcome::Fail,
+        "insufficient" => *recorded == VerificationOutcome::Insufficient,
+        "infrastructure_error" => *recorded == VerificationOutcome::InfrastructureError,
+        "unavailable" => *recorded == VerificationOutcome::Inconclusive,
+        _ => *recorded == VerificationOutcome::Inconclusive,
+    };
+    runs.iter()
+        .filter(|run| run.collection_body.is_some())
+        .filter(|run| {
+            run.endpoint_id == remote.endpoint.endpoint_id
+                && run.endpoint_identity_digest == remote.endpoint.expected_identity_digest
+                && remote
+                    .endpoint
+                    .allowed_protocols
+                    .iter()
+                    .any(|p| p == &run.protocol_version)
+                && RunDetail::decode(run.detail.as_deref()).sealed_limits() == remote.limits
+        })
+        .any(|run| {
+            let Some(body) = run.collection_body.as_deref() else {
+                return false;
+            };
+            let Ok(parsed) = VerifyResultV1::parse(body, MAX_VERIFY_COMMANDS as u64) else {
+                return false;
+            };
+            let Some(evidence) = parsed.results.get(index) else {
+                return false;
+            };
+            parsed.verification_id == run.verification_id
+                && parsed.artifact_id == artifact_id
+                && parsed.repository == *repository
+                && parsed.produced_commit == produced
+                && parsed.command_set_digest == command_set
+                && parsed.environment.profile_id == remote.profile_id
+                && parsed.environment.egress_hosts == egress
+                && parsed.environment.writable_paths == spec.verification_writable_paths
+                && matches!(
+                    parsed.environment.enforcement.as_str(),
+                    "contained" | "hygiene"
+                )
+                && parsed.environment_digest == row.environment_digest
+                && evidence.argv == *result_argv
+                && outcome_matches(&evidence.outcome, &row.result)
+        })
 }
 
 /// The staged material plus the budgets it resolved (#738): the mint
@@ -1412,6 +1655,64 @@ fn receipt_status(receipt: &ExecutorReceiptV1) -> String {
         .to_string()
 }
 
+/// Whether an earlier prepared verification request on the same
+/// endpoint is ahead of `run` in the durable FIFO slot queue (#891).
+/// Returns the head request id and this request's 1-based queue
+/// position when an earlier waiter exists; `None` when this request
+/// is the head (or the only waiter). Queue order is the stable
+/// enqueue sequence carried by each run detail, tie-broken by
+/// verification id, so a resumed pass never loses its place and a
+/// newer arrival cannot overtake an older waiter.
+fn queue_ahead(
+    store: &impl Store,
+    run: &VerificationRunRecord,
+    detail: &RunDetail,
+) -> Result<Option<(String, u64)>, HandoffError> {
+    let live = store.transact(|tx| tx.live_verification_runs())?;
+    let current = detail.queue_key(run);
+    let mut earlier: Vec<(i64, String)> = Vec::new();
+    for other in live {
+        if other.verification_id == run.verification_id
+            || other.endpoint_id != run.endpoint_id
+            || other.phase != "prepared"
+        {
+            continue;
+        }
+        let other_detail = RunDetail::decode(other.detail.as_deref());
+        let key = other_detail.queue_key(&other);
+        if key < current {
+            earlier.push(key);
+        }
+    }
+    earlier.sort();
+    Ok(earlier
+        .first()
+        .map(|(_, id)| (id.clone(), earlier.len() as u64 + 1)))
+}
+
+/// Record one waiting pass on both durable surfaces: the run detail
+/// carries the typed wait reason/position for the capacity
+/// projection, and the requirement rows carry the existing
+/// `slot_busy` deferral marker (kept pending by the lane classifier).
+#[allow(clippy::too_many_arguments)]
+fn record_slot_wait(
+    store: &impl Store,
+    subject: &VerifySubject,
+    argv_set: &[Vec<String>],
+    produced: &str,
+    recorded: &HashMap<String, VerificationResult>,
+    run: &mut VerificationRunRecord,
+    detail: &mut RunDetail,
+    class: &str,
+    position: Option<u64>,
+    note: &str,
+) -> Result<(), HandoffError> {
+    if detail.note_wait(class, position) {
+        persist_run(store, run, detail)?;
+    }
+    record_deferral(store, subject, argv_set, produced, recorded, class, note)
+}
+
 /// One bounded drive pass over a live run — advances phases until a
 /// remote answer leaves the drive waiting (running/exited/unknown/
 /// transport fault), terminal, or complete.
@@ -1468,6 +1769,7 @@ fn drive_run(
                     &spec.verification_argv,
                     recorded,
                     note,
+                    now_unix_seconds,
                 );
             }
             // Once the transfer lands, `prepared` waits on the
@@ -1501,6 +1803,7 @@ fn drive_run(
                     &spec.verification_argv,
                     recorded,
                     note,
+                    now_unix_seconds,
                 );
             }
             "bound" => {
@@ -1535,6 +1838,7 @@ fn drive_run(
                             &spec.verification_argv,
                             recorded,
                             &reason,
+                            now_unix_seconds,
                         );
                     }
                 };
@@ -1544,8 +1848,9 @@ fn drive_run(
                     .map_err(|e| HandoffError::Transport(format!("task digest: {e}")))?
                     != run.request_digest
                 {
-                    run.phase = "lost".into();
+                    detail.mark_terminal(now_unix_seconds);
                     detail.note = Some("rebuilt task no longer matches the sealed digest".into());
+                    run.phase = "lost".into();
                     persist_run(store, run, &detail)?;
                     continue;
                 }
@@ -1556,9 +1861,10 @@ fn drive_run(
                 let canonical_config = executor_canonical_json(&material.launch_config)
                     .map_err(|e| HandoffError::Transport(format!("launch config: {e}")))?;
                 if launch_config_digest(&canonical_config) != run.launch_config_digest {
-                    run.phase = "lost".into();
+                    detail.mark_terminal(now_unix_seconds);
                     detail.note =
                         Some("rebuilt launch config no longer matches the sealed digest".into());
+                    run.phase = "lost".into();
                     persist_run(store, run, &detail)?;
                     continue;
                 }
@@ -1620,6 +1926,7 @@ fn drive_run(
                             &spec.verification_argv,
                             recorded,
                             "staged input exceeds the inline prepare bound and the endpoint does not declare chunked_prepare",
+                            now_unix_seconds,
                         );
                     }
                     match drive_prepare_transfer(
@@ -1633,6 +1940,7 @@ fn drive_run(
                     )? {
                         PrepareLeg::Prepared { prepared_id } => {
                             detail.prepared_id = prepared_id;
+                            detail.mark_ready(now_unix_seconds);
                             run.phase = "prepared".into();
                             persist_run(store, run, &detail)?;
                         }
@@ -1646,6 +1954,7 @@ fn drive_run(
                                 &spec.verification_argv,
                                 recorded,
                                 &reason,
+                                now_unix_seconds,
                             );
                         }
                         PrepareLeg::Pending => return Ok(()),
@@ -1673,6 +1982,7 @@ fn drive_run(
                         &spec.verification_argv,
                         recorded,
                         "verification staging spent its priced transfer legs",
+                        now_unix_seconds,
                     );
                 }
                 // One inline Prepare is one bounded leg of the same
@@ -1701,6 +2011,7 @@ fn drive_run(
                             .get("prepared_id")
                             .and_then(|p| p.as_str())
                             .map(str::to_string);
+                        detail.mark_ready(now_unix_seconds);
                         run.phase = "prepared".into();
                         persist_run(store, run, &detail)?;
                     }
@@ -1714,38 +2025,96 @@ fn drive_run(
                             &spec.verification_argv,
                             recorded,
                             &receipt_reason(Some(&receipt)),
+                            now_unix_seconds,
                         );
                     }
                     _ => return Ok(()),
                 }
             }
             "prepared" => {
-                // The endpoint's single execution slot may still hold
-                // another live request — capacity admission is
-                // coordinator-side (docs/remote-executor.md §2.3), so a
-                // possibly-live peer defers this start to a later pass
-                // rather than spending a durable refused receipt on it.
-                if crate::remote_reconcile::remote_slot_busy(
-                    store,
-                    &run.endpoint_id,
-                    &run.verification_id,
-                )? {
-                    // The wait is typed knowledge, not a silent pass:
-                    // a `slot_busy` deferred marker records why the
-                    // live run is not advancing — transient
-                    // backpressure the lane classifier keeps pending,
-                    // superseded by real evidence the pass the slot
-                    // frees.
-                    return record_deferral(
+                // A run that already spent a start ordinal may have a
+                // live verifier or an unproven endpoint-side start.
+                // The coordinator-side deferral binds only a *first*
+                // start mint (docs/remote-executor.md §2.3): re-minting
+                // under a fresh ordinal lets the endpoint's own
+                // admission and replay fence answer, while two peers
+                // holding each other's unproven residue would otherwise
+                // defer one another until the deadline (#891). The
+                // endpoint answers `started` for an already-recorded
+                // process and never spawns a second one.
+                let spent_start = detail.start_ordinal() > 0;
+                // A verified `limit_exceeded` answer is not an unproven
+                // start: the endpoint admitted no writer, so this
+                // waiting run re-enters the ordinary slot_busy/queue
+                // admission on its next turn instead of bypassing
+                // every peer probe.
+                let unproven_start = spent_start && !detail.start_admission_refused;
+                if !unproven_start {
+                    // The endpoint's single execution slot may still
+                    // hold another live request — capacity admission
+                    // is coordinator-side (docs/remote-executor.md
+                    // §2.3), so a possibly-live peer defers this
+                    // start to a later pass rather than spending a
+                    // durable refused receipt on it.
+                    if crate::remote_reconcile::remote_slot_busy(
                         store,
-                        subject,
-                        &spec.verification_argv,
-                        &produced,
-                        recorded,
-                        "slot_busy",
-                        "the endpoint's single execution slot is held by a \
-                         possibly-live peer binding or verification run",
-                    );
+                        &run.endpoint_id,
+                        &run.verification_id,
+                    )? {
+                        let position = queue_ahead(store, run, &detail)?
+                            .map(|(_, position)| position)
+                            .or_else(|| {
+                                store
+                                    .transact(|tx| tx.live_verification_runs())
+                                    .ok()
+                                    .map(|runs| {
+                                        runs.into_iter()
+                                            .filter(|r| {
+                                                r.verification_id != run.verification_id
+                                                    && r.endpoint_id == run.endpoint_id
+                                                    && r.phase == "prepared"
+                                            })
+                                            .count() as u64
+                                            + 1
+                                    })
+                            });
+                        return record_slot_wait(
+                            store,
+                            subject,
+                            &spec.verification_argv,
+                            &produced,
+                            recorded,
+                            run,
+                            &mut detail,
+                            "slot_busy",
+                            position,
+                            "the endpoint's single execution slot is held by a \
+                             possibly-live peer binding or verification run",
+                        );
+                    }
+                    // The slot is free but bounded fairness holds it
+                    // for the oldest prepared waiter on this endpoint:
+                    // a newer arrival cannot overtake an earlier queue
+                    // entry, and a continuously producing Work cannot
+                    // starve later Works (#891).
+                    if let Some((head, position)) = queue_ahead(store, run, &detail)? {
+                        let note = format!(
+                            "the endpoint's single execution slot is \
+                             reserved for the earlier queued verification request '{head}'"
+                        );
+                        return record_slot_wait(
+                            store,
+                            subject,
+                            &spec.verification_argv,
+                            &produced,
+                            recorded,
+                            run,
+                            &mut detail,
+                            "slot_busy",
+                            Some(position),
+                            &note,
+                        );
+                    }
                 }
                 let mut payload = deadline_payload(&fields, now_unix_seconds);
                 payload["prepared_id"] = json!(
@@ -1755,6 +2124,10 @@ fn drive_run(
                         .unwrap_or_else(|| format!("prep-{}", &run.request_digest[..16]))
                 );
                 payload["launch_config_digest"] = json!(run.launch_config_digest);
+                // A fresh admission mint clears the prior transient
+                // refusal before send; a fault leaves it false so the
+                // possibly-unreceipted start fails closed.
+                detail.start_admission_refused = false;
                 let Some(receipt) = mint_and_issue(
                     store,
                     run,
@@ -1769,6 +2142,11 @@ fn drive_run(
                 };
                 match receipt_status(&receipt).as_str() {
                     "started" => {
+                        detail.mark_acquired(now_unix_seconds);
+                        detail.wait_reason = None;
+                        detail.queue_position = None;
+                        detail.start_outcome_unproven = false;
+                        detail.start_admission_refused = false;
                         run.phase = "started".into();
                         persist_run(store, run, &detail)?;
                     }
@@ -1788,7 +2166,28 @@ fn drive_run(
                     // slot would burn the retry bound on a condition
                     // the run can simply wait out.
                     "refused" if receipt_reason(Some(&receipt)) == "limit_exceeded" => {
+                        detail.start_admission_refused = true;
+                        detail.note_wait("slot_busy", detail.queue_position);
+                        persist_run(store, run, &detail)?;
                         return Ok(());
+                    }
+                    // A start receipt answered `unknown` proves the
+                    // endpoint processed the start with an unproven
+                    // outcome (live_unknown/torn record). Never
+                    // re-spend another start mint in a blind loop:
+                    // reconcile by observation in the `started`
+                    // phase, holding the slot until a bound stop proof
+                    // lands — bounded by the run deadline, and the
+                    // same observation path handles a live writer
+                    // that actually spawned.
+                    "unknown" => {
+                        detail.start_outcome_unproven = true;
+                        detail.start_admission_refused = false;
+                        detail.wait_reason = Some("start_outcome_unproven".into());
+                        detail.queue_position = None;
+                        run.phase = "started".into();
+                        persist_run(store, run, &detail)?;
+                        continue;
                     }
                     "known_not_started" | "refused" => {
                         return terminal_refused(
@@ -1800,6 +2199,7 @@ fn drive_run(
                             &spec.verification_argv,
                             recorded,
                             &receipt_reason(Some(&receipt)),
+                            now_unix_seconds,
                         );
                     }
                     _ => return Ok(()),
@@ -1834,10 +2234,22 @@ fn drive_run(
                         && proof_binds(&receipt, &run.bound_incarnation_id)
                     {
                         detail.stop_receipt = Some(receipt.receipt_digest.clone());
+                        detail.mark_released(now_unix_seconds);
+                        detail.wait_reason = None;
                         persist_run(store, run, &detail)?;
                     } else {
                         // running / exited / unknown / foreign proof —
                         // nothing proven, nothing released.
+                        if matches!(receipt_status(&receipt).as_str(), "running" | "exited")
+                            && detail.slot_acquired_unix_seconds.is_none()
+                        {
+                            // An unproven start reconciled by observation
+                            // is now proven live/exited: open the service
+                            // interval from the first proven observation.
+                            detail.mark_acquired(now_unix_seconds);
+                            detail.wait_reason = None;
+                            persist_run(store, run, &detail)?;
+                        }
                         return Ok(());
                     }
                 }
@@ -1858,6 +2270,7 @@ fn drive_run(
                         &spec.verification_argv,
                         recorded,
                         "verification deadline elapsed with the collection still outstanding",
+                        now_unix_seconds,
                     );
                 }
                 // Collect is authorized by the proving receipt's
@@ -1901,6 +2314,7 @@ fn drive_run(
                                 &spec.verification_argv,
                                 recorded,
                                 &reason,
+                                now_unix_seconds,
                             );
                         }
                         CollectLeg::Pending => return Ok(()),
@@ -1920,6 +2334,7 @@ fn drive_run(
                                     &spec.verification_argv,
                                     recorded,
                                     "collected set lacks verification.json",
+                                    now_unix_seconds,
                                 );
                             }
                         };
@@ -1970,6 +2385,7 @@ fn drive_run(
                                         &spec.verification_argv,
                                         recorded,
                                         &reason,
+                                        now_unix_seconds,
                                     );
                                 }
                                 CollectLeg::Pending => return Ok(()),
@@ -1984,6 +2400,7 @@ fn drive_run(
                             &spec.verification_argv,
                             recorded,
                             &receipt_reason(Some(&receipt)),
+                            now_unix_seconds,
                         );
                     }
                     "invalid" => {
@@ -1996,6 +2413,7 @@ fn drive_run(
                             &spec.verification_argv,
                             recorded,
                             &receipt_reason(Some(&receipt)),
+                            now_unix_seconds,
                         );
                     }
                     _ => return Ok(()),
@@ -2036,6 +2454,7 @@ fn drive_run(
                         .deadline_unix_seconds
                         .saturating_add(VERIFY_ACKNOWLEDGE_BOUND_SECONDS)
                 {
+                    detail.mark_terminal(now_unix_seconds);
                     run.phase = "lost".into();
                     detail.note =
                         Some("acknowledgement could not be delivered within the bound".into());
@@ -2084,6 +2503,7 @@ fn drive_run(
                                 &spec.verification_argv,
                                 recorded,
                                 &reason,
+                                now_unix_seconds,
                             );
                         }
                         EvidenceRead::Refuse { terminal: None } => {
@@ -3017,8 +3437,10 @@ fn terminal_refused(
     argv_set: &[Vec<String>],
     recorded: &HashMap<String, VerificationResult>,
     reason: &str,
+    now_unix_seconds: i64,
 ) -> Result<(), HandoffError> {
     detail.note = Some(reason.chars().take(1024).collect());
+    detail.mark_terminal(now_unix_seconds);
     run.phase = "refused".into();
     persist_run(store, run, detail)?;
     record_terminal_inconclusive(
@@ -3143,6 +3565,164 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
+/// Recover one live verification run the sweep cannot build a
+/// driveable subject for (#891): a live run whose handoff/provenance
+/// row, invocation or seed is gone must not hold the endpoint's
+/// execution slot forever, nor stay as an unexplained queue head.
+///
+/// The recovery preserves the same safety rules as the driven path:
+/// a run with no possibly-live writer (`bound`, `prepared` with no
+/// start spent, or a run already holding a bound stop proof) settles
+/// `lost` without fabricating stop evidence; a possibly-live writer is
+/// never released without a `stopped` receipt whose proof binds the
+/// recorded incarnation — the endpoint answers the request stop or
+/// the run stays held fail-closed. Every still-open recorded
+/// requirement lands one bounded `Inconclusive` marker naming the
+/// executor, never a fabricated verdict.
+pub fn recover_orphan_run(
+    store: &impl Store,
+    remote: &RemoteVerifyDrive,
+    mut run: VerificationRunRecord,
+    now_unix_seconds: i64,
+) -> Result<(), HandoffError> {
+    if run.is_terminal() || run.endpoint_id != remote.endpoint.endpoint_id {
+        return Ok(());
+    }
+    let mut detail = RunDetail::decode(run.detail.as_deref());
+    let has_bound_proof = detail.stop_receipt.is_some();
+    let possibly_live = matches!(run.phase.as_str(), "started" | "stopping")
+        || (run.phase == "prepared" && detail.start_ordinal() > 0);
+    if !possibly_live || has_bound_proof {
+        // `collected` still owes the acknowledge tombstone to release
+        // the endpoint's staged collection set before settling; every
+        // other no-writer phase (or an already-proven stop) settles
+        // without another proof.
+        if run.phase == "collected" {
+            let mut transport = match remote
+                .port
+                .session(&remote.endpoint, now_unix_seconds.saturating_mul(1000))
+            {
+                Ok(t) => t,
+                Err(_) => return Ok(()),
+            };
+            if transport.session_incarnation() != run.bound_incarnation_id {
+                return Ok(());
+            }
+            let fields = fields_for(&run, &remote.endpoint, &detail.sealed_limits());
+            let mut payload = deadline_payload(&fields, now_unix_seconds);
+            payload["collection_id"] = json!(detail.collection_id);
+            payload["collection_digest"] = json!(run.collection_digest);
+            let receipt = mint_and_issue(
+                store,
+                &mut run,
+                &mut detail,
+                transport.as_mut(),
+                &fields,
+                OperationKind::Acknowledge,
+                payload,
+            )?;
+            if receipt
+                .as_ref()
+                .is_none_or(|r| receipt_status(r) != "acknowledged")
+            {
+                return Ok(());
+            }
+        }
+        let reason =
+            "orphaned verification run has no driveable artifact subject — recovered as lost";
+        detail.note = Some(reason.into());
+        detail.mark_terminal(now_unix_seconds);
+        run.phase = "lost".into();
+        persist_run(store, &mut run, &detail)?;
+        return record_orphan_inconclusive(store, &run.endpoint_id, &run.artifact_id, reason);
+    }
+    let mut transport = match remote
+        .port
+        .session(&remote.endpoint, now_unix_seconds.saturating_mul(1000))
+    {
+        Ok(t) => t,
+        Err(_) => return Ok(()),
+    };
+    if transport.session_incarnation() != run.bound_incarnation_id {
+        let reason = format!(
+            "orphaned verification run lost: bound incarnation {} no longer answers",
+            run.bound_incarnation_id
+        );
+        detail.note = Some(reason.clone());
+        detail.mark_terminal(now_unix_seconds);
+        run.phase = "lost".into();
+        persist_run(store, &mut run, &detail)?;
+        return record_orphan_inconclusive(store, &run.endpoint_id, &run.artifact_id, &reason);
+    }
+    if matches!(run.phase.as_str(), "prepared" | "started") {
+        run.stop_intent = true;
+        run.phase = "stopping".into();
+        persist_run(store, &mut run, &detail)?;
+    }
+    let kind = if detail.op_counts.get("request_stop").copied().unwrap_or(0) == 0 {
+        OperationKind::RequestStop
+    } else {
+        OperationKind::Observe
+    };
+    let fields = fields_for(&run, &remote.endpoint, &detail.sealed_limits());
+    let payload = deadline_payload(&fields, now_unix_seconds);
+    let Some(receipt) = mint_and_issue(
+        store,
+        &mut run,
+        &mut detail,
+        transport.as_mut(),
+        &fields,
+        kind,
+        payload,
+    )?
+    else {
+        return Ok(());
+    };
+    if receipt_status(&receipt) == "stopped" && proof_binds(&receipt, &run.bound_incarnation_id) {
+        detail.stop_receipt = Some(receipt.receipt_digest.clone());
+        detail.mark_released(now_unix_seconds);
+        detail.wait_reason = None;
+        let reason = "orphaned verification run stopped without a driveable artifact subject — recovered as lost";
+        detail.note = Some(reason.into());
+        run.phase = "lost".into();
+        persist_run(store, &mut run, &detail)?;
+        return record_orphan_inconclusive(store, &run.endpoint_id, &run.artifact_id, reason);
+    }
+    Ok(())
+}
+
+/// Land one bounded executor-bound `Inconclusive` marker over every
+/// still-open recorded requirement row of an orphaned run — a
+/// terminal/contested row is preserved, never overwritten.
+fn record_orphan_inconclusive(
+    store: &impl Store,
+    endpoint_id: &str,
+    artifact_id: &str,
+    reason: &str,
+) -> Result<(), HandoffError> {
+    let marker = placement_bound_marker(endpoint_id);
+    let rows = store.transact(|tx| tx.verification_results(artifact_id))?;
+    let output =
+        format!("remote verification on executor '{endpoint_id}' terminated unproven: {reason}");
+    for mut row in rows {
+        if row.result.is_terminal()
+            || workloop_core::domain::is_conflict_bound_marker(&row.environment_digest)
+            || (row.environment_digest == marker
+                && row.result == VerificationOutcome::Inconclusive
+                && row.output == output)
+        {
+            continue;
+        }
+        row.id = String::new();
+        row.environment_digest = marker.clone();
+        row.result = VerificationOutcome::Inconclusive;
+        row.output = output.clone();
+        row.recorded_seq = 0;
+        workloop_core::work::record_verification_result(store, row)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod slot_hold_tests {
     use super::*;
@@ -3203,6 +3783,16 @@ mod slot_hold_tests {
             ("prepared", Some("{}"), false),
             ("prepared", Some(r#"{"op_counts":{"prepare":1}}"#), false),
             ("prepared", Some(r#"{"op_counts":{"start":1}}"#), true),
+            (
+                "prepared",
+                Some(r#"{"op_counts":{"start":1},"start_admission_refused":true}"#),
+                false,
+            ),
+            (
+                "prepared",
+                Some(r#"{"op_counts":{"start":1},"start_admission_refused":"yes"}"#),
+                true,
+            ),
             (
                 "prepared",
                 Some(r#"{"op_counts":{"start":0},"output_cap":"bad"}"#),

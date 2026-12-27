@@ -1315,6 +1315,16 @@ impl VerifySubject {
         }
     }
 
+    /// The durable enqueue sequence of the verification subject —
+    /// the handoff/adopted row's recording sequence, stable across
+    /// every verification drive pass. The slot queue's FIFO key.
+    pub(crate) fn enqueued_seq(&self) -> i64 {
+        match self {
+            Self::Handoff(h) => h.recorded_seq,
+            Self::Adopted(a) => a.recorded_seq,
+        }
+    }
+
     fn set_placement(&mut self, placement: VerificationPlacement) {
         match self {
             Self::Handoff(h) => h.verification_placement = Some(placement),

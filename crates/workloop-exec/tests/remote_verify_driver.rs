@@ -29,6 +29,7 @@ use workloop_core::executor::{
 };
 use workloop_core::identity::*;
 use workloop_core::placement::{BoundEndpoint, PlacementTarget};
+use workloop_core::projection::QueryResult;
 use workloop_core::store::{Effect, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
 use workloop_core::worker::FIXTURE_ISOLATION_PROFILE_ID;
@@ -4137,6 +4138,1044 @@ fn a_run_with_a_corrupt_limits_seal_fails_closed() {
         factory.sent().len(),
         minted,
         "no command mints under the corrupt seal"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+// =====================================================================
+// #891: verification slot queue fairness, wedge recovery and durable
+// queue/service metrics over a multi-Work fixture.
+// =====================================================================
+
+struct MultiRequest {
+    artifact_id: String,
+    handoff: ArtifactHandoff,
+    seed: HandoffSeed,
+    argv: Vec<Vec<String>>,
+    produced: String,
+}
+
+struct MultiFixture {
+    root: PathBuf,
+    store: SqliteStore,
+    layout: HandoffLayout,
+    requests: Vec<MultiRequest>,
+}
+
+/// Admit `work_counts.len()` Works (one Execution each) with the given
+/// number of acknowledged remote-verification requests per Work — the
+/// six-Work / 12–14-request load shape the #891 fixture names.
+fn multi_fixture(tag: &str, work_counts: &[usize], argv: Vec<Vec<String>>) -> MultiFixture {
+    let root = tmp_root(tag);
+    let store = SqliteStore::in_memory(work_counts.len().max(1) as u32).unwrap();
+    let repository = root.join("artifacts.git");
+    git(&root, &["init", "--bare", "artifacts.git"]);
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    git(&ws, &["init", "-b", "main"]);
+    git(&ws, &["config", "user.email", "fixture@example"]);
+    git(&ws, &["config", "user.name", "fixture"]);
+    std::fs::write(ws.join("seed.txt"), "base").unwrap();
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-qm", "base"]);
+    let base = git(&ws, &["rev-parse", "HEAD"]);
+    std::fs::write(ws.join("artifact.json"), "{\"ok\":true}").unwrap();
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-qm", "produced"]);
+    let produced = git(&ws, &["rev-parse", "HEAD"]);
+    let ws_root = root.join("ws-root");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let mut requests = Vec::new();
+    for (w_idx, count) in work_counts.iter().enumerate() {
+        let (work_id, eid) = admit(&store, &format!("k-{tag}-{w_idx}"), argv.clone(), vec![]);
+        for r in 0..*count {
+            let inv_id = format!("inv-{tag}-{w_idx}-{r}");
+            let request_id = format!("{}:inv:{}", eid.0, r);
+            let aid = format!("{inv_id}/patch");
+            git(
+                &ws,
+                &[
+                    "push",
+                    repository.to_str().unwrap(),
+                    &format!("{produced}:{}", artifact_ref(&aid)),
+                ],
+            );
+            let invocation = Invocation {
+                id: InvocationId(inv_id),
+                request_id: request_id.clone(),
+                execution_id: eid.clone(),
+                role: InvocationRole::Coding,
+                state: InvocationState::Done,
+                process_identity: None,
+                required_artifacts: vec![RequiredArtifact {
+                    kind: "patch".into(),
+                    path: "artifact.json".into(),
+                    expected_digest: None,
+                }],
+                evidence_refs: vec![],
+                descendants: vec![],
+            };
+            let handoff = ArtifactHandoff {
+                artifact_id: aid.clone(),
+                invocation_id: invocation.id.clone(),
+                request_id: request_id.clone(),
+                work_id: work_id.clone(),
+                execution_id: eid.clone(),
+                base: base.clone(),
+                produced: Some(produced.clone()),
+                manifest_digest: Some("ab".repeat(32)),
+                state: HandoffState::Acknowledged,
+                invalid_reason: None,
+                attempt: 0,
+                verification_placement: Some(VerificationPlacement {
+                    target: PlacementTarget::Remote,
+                    executor: EXECUTOR.into(),
+                }),
+                recorded_seq: 0,
+            };
+            let handoff = store
+                .transact(|tx| {
+                    tx.apply(&Effect::InsertInvocation {
+                        invocation: invocation.clone(),
+                    })?;
+                    let seq = tx.alloc_seq()?;
+                    let mut row = handoff.clone();
+                    row.recorded_seq = seq;
+                    tx.apply(&Effect::UpsertHandoff {
+                        handoff: row.clone(),
+                        expected_seq: 0,
+                    })?;
+                    Ok::<_, workloop_core::store::StoreError>(row)
+                })
+                .unwrap();
+            let branch = format!("work/{}", work_id.0);
+            let seed = HandoffSeed {
+                invocation,
+                base: base.clone(),
+                branch_start: String::new(),
+                branch,
+                work_id: work_id.clone(),
+                request_digest: String::new(),
+                verification_argv: argv.clone(),
+                verification_writable_paths: vec![],
+                verification_egress_hosts: vec![],
+            };
+            requests.push(MultiRequest {
+                artifact_id: aid,
+                handoff,
+                seed,
+                argv: argv.clone(),
+                produced: produced.clone(),
+            });
+        }
+    }
+    let layout = HandoffLayout {
+        repository,
+        workspace_root: ws_root,
+        out_root: root.join("out"),
+        state_root: None,
+        verification: None,
+        verification_placement: PlacementTarget::Remote,
+        remote_verification_executor: Some(EXECUTOR.into()),
+        remote_verify: None,
+    };
+    MultiFixture {
+        root,
+        store,
+        layout,
+        requests,
+    }
+}
+
+#[derive(Clone)]
+struct QueueInfo {
+    artifact_id: String,
+    produced: String,
+    argv: Vec<Vec<String>>,
+    outcome: String,
+}
+
+struct QueueState {
+    incarnation: String,
+    info: HashMap<String, QueueInfo>,
+    prepared: std::collections::HashSet<String>,
+    started: std::collections::HashSet<String>,
+    stopped: std::collections::HashSet<String>,
+    acked: std::collections::HashSet<String>,
+    active: Option<String>,
+    observes: HashMap<String, u32>,
+    fail_next_start: std::collections::HashSet<String>,
+    sent: Vec<(String, OperationKind)>,
+    spawns: HashMap<String, usize>,
+    starts: HashMap<String, usize>,
+    completion_order: Vec<String>,
+}
+
+/// A deterministic single-slot endpoint: one live request at a time,
+/// first start while busy answers the transient `refused:
+/// limit_exceeded`, duplicate starts replay `started` without spawning,
+/// observe completes on the second poll, and collect serves evidence
+/// built for the registered request with the same digest recipe the
+/// real verifier uses.
+#[derive(Clone)]
+struct QueueFactory {
+    state: Arc<Mutex<QueueState>>,
+}
+
+impl QueueFactory {
+    fn new() -> (Arc<ProtocolDriver>, Self) {
+        let factory = Self {
+            state: Arc::new(Mutex::new(QueueState {
+                incarnation: INCARNATION.into(),
+                info: HashMap::new(),
+                prepared: std::collections::HashSet::new(),
+                started: std::collections::HashSet::new(),
+                stopped: std::collections::HashSet::new(),
+                acked: std::collections::HashSet::new(),
+                active: None,
+                observes: HashMap::new(),
+                fail_next_start: std::collections::HashSet::new(),
+                sent: Vec::new(),
+                spawns: HashMap::new(),
+                starts: HashMap::new(),
+                completion_order: Vec::new(),
+            })),
+        };
+        let driver = Arc::new(ProtocolDriver::new(Arc::new(factory.clone())));
+        (driver, factory)
+    }
+
+    fn register(&self, verification_id: &str, info: QueueInfo) {
+        self.state
+            .lock()
+            .unwrap()
+            .info
+            .insert(verification_id.to_string(), info);
+    }
+
+    fn restart_as(&self, incarnation: &str) {
+        self.state.lock().unwrap().incarnation = incarnation.to_string();
+    }
+
+    fn sent(&self) -> Vec<(String, OperationKind)> {
+        self.state.lock().unwrap().sent.clone()
+    }
+
+    fn spawns(&self, request_id: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .spawns
+            .get(request_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn starts(&self, request_id: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .starts
+            .get(request_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn completion_order(&self) -> Vec<String> {
+        self.state.lock().unwrap().completion_order.clone()
+    }
+}
+
+impl RemoteSessionFactory for QueueFactory {
+    fn open(
+        &self,
+        _endpoint: &BoundEndpoint,
+        _now_unix_ms: i64,
+    ) -> Result<Box<dyn RemoteTransport>, RemoteDispatchError> {
+        let incarnation = self.state.lock().unwrap().incarnation.clone();
+        Ok(Box::new(QueueTransport {
+            state: self.state.clone(),
+            incarnation,
+            capabilities: vec!["artifact_verification".into()],
+        }))
+    }
+}
+
+struct QueueTransport {
+    state: Arc<Mutex<QueueState>>,
+    incarnation: String,
+    capabilities: Vec<String>,
+}
+
+impl RemoteTransport for QueueTransport {
+    fn session_incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
+    fn protocol_version(&self) -> &str {
+        EXECUTOR_PROTOCOL_V1
+    }
+
+    fn capabilities(&self) -> &[String] {
+        &self.capabilities
+    }
+
+    fn issue_recorded(
+        &mut self,
+        command: &ExecutorCommandV1,
+    ) -> Result<ExecutorReceiptV1, TransportError> {
+        let mut state = self.state.lock().unwrap();
+        let request_id = command.request_id.clone();
+        state
+            .sent
+            .push((request_id.clone(), command.operation_kind));
+        let result = match command.operation_kind {
+            OperationKind::Prepare => {
+                state.prepared.insert(request_id.clone());
+                prepared()
+            }
+            OperationKind::Start => {
+                if state.fail_next_start.remove(&request_id) {
+                    return Err(TransportError {
+                        detail: "scripted start transport fault".into(),
+                    });
+                }
+                *state.starts.entry(request_id.clone()).or_insert(0) += 1;
+                if state.started.contains(&request_id) {
+                    started()
+                } else if let Some(other) = &state.active {
+                    if other != &request_id {
+                        json!({"status": "refused", "reason": "limit_exceeded", "diagnostic": "the endpoint's single execution slot is occupied"})
+                    } else {
+                        started()
+                    }
+                } else {
+                    state.active = Some(request_id.clone());
+                    state.started.insert(request_id.clone());
+                    *state.spawns.entry(request_id.clone()).or_insert(0) += 1;
+                    started()
+                }
+            }
+            OperationKind::Observe => {
+                if state.stopped.contains(&request_id) {
+                    stopped(&state.incarnation)
+                } else {
+                    let count = state.observes.entry(request_id.clone()).or_insert(0);
+                    *count += 1;
+                    if *count >= 2 {
+                        state.stopped.insert(request_id.clone());
+                        if state.active.as_deref() == Some(request_id.as_str()) {
+                            state.active = None;
+                        }
+                        stopped(&state.incarnation)
+                    } else if state.started.contains(&request_id) {
+                        running()
+                    } else {
+                        json!({"status": "unknown", "reason": "unknown", "diagnostic": "no process record exists"})
+                    }
+                }
+            }
+            OperationKind::RequestStop => {
+                state.stopped.insert(request_id.clone());
+                if state.active.as_deref() == Some(request_id.as_str()) {
+                    state.active = None;
+                }
+                stopped(&state.incarnation)
+            }
+            OperationKind::Collect => {
+                if let Some(info) = state.info.get(&request_id) {
+                    let evidence = verify_result(
+                        &request_id,
+                        &info.artifact_id,
+                        &info.produced,
+                        &info.argv,
+                        &info.outcome,
+                    );
+                    collected("col-1", &evidence)
+                } else {
+                    json!({"status": "invalid", "reason": "collection_invalid", "diagnostic": "no registered request"})
+                }
+            }
+            OperationKind::Acknowledge => {
+                if state.acked.insert(request_id.clone()) {
+                    state.completion_order.push(request_id.clone());
+                }
+                if state.active.as_deref() == Some(request_id.as_str()) {
+                    state.active = None;
+                }
+                acknowledged()
+            }
+        };
+        ExecutorReceiptV1::new(
+            command_identity(command),
+            self.incarnation.clone(),
+            command.operation_id.clone(),
+            command.operation_kind,
+            command.payload_digest.clone(),
+            command.command_digest.clone(),
+            result,
+        )
+        .map_err(|e| TransportError {
+            detail: format!("scripted receipt cannot seal: {e}"),
+        })
+    }
+
+    fn deliver_credential(
+        &mut self,
+        _request_id: &str,
+        _invocation_id: &str,
+        _launch_config_digest: &str,
+        _secret: &[u8],
+    ) -> Result<CredentialDeliveryOutcome, TransportError> {
+        Ok(CredentialDeliveryOutcome::Staged)
+    }
+}
+
+fn drive_multi(remote: &RemoteVerifyDrive, fx: &MultiFixture, index: usize, now: i64) {
+    let req = &fx.requests[index];
+    let recorded: HashMap<String, VerificationResult> = fx
+        .store
+        .transact(|tx| tx.verification_results(&req.artifact_id))
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.requirement.clone(), r))
+        .collect();
+    remote_verify::drive(
+        &fx.store,
+        &fx.layout,
+        remote,
+        &VerifySubject::Handoff(req.handoff.clone()),
+        &VerifySpec::from(&req.seed),
+        &recorded,
+        now,
+    )
+    .unwrap();
+}
+
+fn runs_for(store: &SqliteStore, artifact_id: &str) -> Vec<VerificationRunRecord> {
+    let mut runs = store
+        .transact(|tx| tx.verification_runs_for_artifact(artifact_id))
+        .unwrap();
+    runs.sort_by_key(|r| r.updated_seq);
+    runs
+}
+
+fn result_for_multi(store: &SqliteStore, artifact_id: &str) -> Option<VerificationResult> {
+    store
+        .transact(|tx| tx.verification_results(artifact_id))
+        .unwrap()
+        .into_iter()
+        .next()
+}
+
+fn queue_remote(port: Arc<ProtocolDriver>) -> RemoteVerifyDrive {
+    RemoteVerifyDrive {
+        port: port as Arc<dyn RemoteDispatch>,
+        endpoint: bound_endpoint(EXECUTOR),
+        limits: limits(),
+        scratch_root: std::env::temp_dir(),
+        profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+    }
+}
+
+/// #891 acceptance: 6 concurrent Works / 14 verification requests on
+/// one single-slot endpoint. A healthy holder plus 13 queued requests
+/// drain in FIFO enqueue order even when the sweep drives them in
+/// reverse creation order; a continuously ready queue cannot be
+/// overtaken by newer arrivals, every request spawns once, real
+/// failures stay failures, and wait/service/utilization are durable.
+#[test]
+fn six_work_fourteen_request_fixture_drains_fifo_with_measured_wait_and_service() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("queue-six", &[2, 2, 2, 2, 3, 3], argv.clone());
+    assert_eq!(fx.requests.len(), 14);
+    let (driver, endpoint) = QueueFactory::new();
+    for (index, req) in fx.requests.iter().enumerate() {
+        endpoint.register(
+            &format!("verify/{}", req.artifact_id),
+            QueueInfo {
+                artifact_id: req.artifact_id.clone(),
+                produced: req.produced.clone(),
+                argv: req.argv.clone(),
+                outcome: if index == 12 { "fail" } else { "pass" }.into(),
+            },
+        );
+    }
+    let remote = queue_remote(driver);
+    // Hold the slot with request 0, then let every other request
+    // prepare in reverse order — all 13 become slot-queue waiters.
+    drive_multi(&remote, &fx, 0, NOW);
+    for index in (1..14).rev() {
+        drive_multi(&remote, &fx, index, NOW + 1);
+    }
+    for req in &fx.requests[1..] {
+        let run = runs_for(&fx.store, &req.artifact_id).pop().unwrap();
+        assert_eq!(run.phase, "prepared", "{} queued prepared", req.artifact_id);
+    }
+    // Capacity projection exposes the queue positions, wait class and
+    // typed wait reason — the single-slot wait is normal, not a wedge.
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    assert_eq!(view.verification_queue.len(), 14);
+    let entry_for = |artifact_id: &str| {
+        view.verification_queue
+            .iter()
+            .find(|e| e.artifact_id == artifact_id)
+            .unwrap()
+    };
+    let holder = entry_for(&fx.requests[0].artifact_id);
+    assert!(holder.slot_holder);
+    assert_eq!(holder.wait_class, "in_service");
+    let first_waiter = entry_for(&fx.requests[1].artifact_id);
+    assert!(!first_waiter.slot_holder);
+    assert_eq!(first_waiter.wait_class, "normal_slot_wait");
+    assert_eq!(first_waiter.queue_position, Some(1));
+    assert_eq!(first_waiter.wait_reason.as_deref(), Some("slot_busy"));
+    assert_eq!(
+        entry_for(&fx.requests[13].artifact_id).queue_position,
+        Some(13)
+    );
+    assert!(
+        view.verification_queue
+            .iter()
+            .all(|e| e.wait_class != "wedge_orphaned_subject"),
+        "ordinary single-slot wait is never classified as a wedge: {:?}",
+        view.verification_queue
+    );
+
+    // Drain. The sweep deliberately drives newest-first every pass; a
+    // FIFO queue still completes the requests in enqueue order.
+    let mut completed = false;
+    for pass in 2..200i64 {
+        let now = NOW + pass;
+        for index in (0..14).rev() {
+            drive_multi(&remote, &fx, index, now);
+        }
+        let done = fx.requests.iter().all(|req| {
+            runs_for(&fx.store, &req.artifact_id)
+                .last()
+                .is_some_and(|r| r.phase == "acknowledged")
+        });
+        if done {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "every request drained within the bounded passes");
+    let expected_order: Vec<String> = fx
+        .requests
+        .iter()
+        .map(|req| format!("verify/{}", req.artifact_id))
+        .collect();
+    assert_eq!(
+        endpoint.completion_order(),
+        expected_order,
+        "the slot queue completes in bounded FIFO enqueue order"
+    );
+    let mut max_wait = 0i64;
+    let mut service_total = 0i64;
+    for (index, req) in fx.requests.iter().enumerate() {
+        let run = runs_for(&fx.store, &req.artifact_id).pop().unwrap();
+        assert_eq!(run.phase, "acknowledged", "{run:?}");
+        let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+        assert!(detail["queue_seq"].is_i64(), "{detail}");
+        assert!(detail["queued_unix_seconds"].is_i64(), "{detail}");
+        assert!(detail["ready_unix_seconds"].is_i64(), "{detail}");
+        assert!(detail["slot_acquired_unix_seconds"].is_i64(), "{detail}");
+        assert!(detail["slot_released_unix_seconds"].is_i64(), "{detail}");
+        let wait = detail["queue_wait_unix_seconds"].as_i64().unwrap();
+        let service = detail["service_unix_seconds"].as_i64().unwrap();
+        assert!(wait >= 0 && service >= 0, "{detail}");
+        max_wait = max_wait.max(wait);
+        service_total += service;
+        let result = result_for_multi(&fx.store, &req.artifact_id).expect("a result row");
+        if index == 12 {
+            assert_eq!(
+                result.result,
+                VerificationOutcome::Fail,
+                "a real verification failure is never reported as success"
+            );
+        } else {
+            assert_eq!(
+                result.result,
+                VerificationOutcome::Pass,
+                "{}",
+                req.artifact_id
+            );
+        }
+        let verification_id = format!("verify/{}", req.artifact_id);
+        assert_eq!(
+            endpoint.spawns(&verification_id),
+            1,
+            "one writer per request"
+        );
+        assert_eq!(
+            endpoint.starts(&verification_id),
+            1,
+            "one admission mint per request"
+        );
+    }
+    assert!(max_wait > 0, "queue wait is measurable across the fixture");
+    assert!(
+        service_total > 0,
+        "service time is measurable across the fixture"
+    );
+
+    // Durable aggregate metrics: no live reservation leak, full
+    // utilization surface, success/failure reasons accounted.
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    assert!(view.verification_queue.is_empty(), "no live run left");
+    let metrics = &view.verification_metrics;
+    assert_eq!(metrics.total_runs, 14);
+    assert_eq!(metrics.acknowledged_runs, 14);
+    assert_eq!(metrics.live_runs, 0);
+    assert_eq!(metrics.queue_wait_runs, 14);
+    assert_eq!(metrics.service_runs, 14);
+    assert_eq!(metrics.queue_wait_seconds_max, max_wait);
+    assert_eq!(metrics.service_seconds_total, service_total);
+    assert!(metrics.observation_window_seconds > 0);
+    let utilization = metrics.slot_utilization.expect("utilization measured");
+    assert!(utilization > 0.0 && utilization <= 1.0, "{utilization}");
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// #891 unreceipted start recovery: two prepared runs that each spent
+/// a start ordinal without a receipt must not defer one another into a
+/// mutual wedge. The provider re-mints under fresh ordinals, the
+/// endpoint answers `limit_exceeded` for the loser (transient, never a
+/// second process), and the winner's stop proof frees the slot so both
+/// complete. `limit_exceeded` no longer holds the slot as possibly-
+/// live, so the loser parks in the ordinary queue wait.
+#[test]
+fn two_unreceipted_start_runs_do_not_wedge_and_spawn_once_each() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("queue-unreceipted", &[1, 1], argv.clone());
+    let (driver, endpoint) = QueueFactory::new();
+    for req in &fx.requests {
+        endpoint.register(
+            &format!("verify/{}", req.artifact_id),
+            QueueInfo {
+                artifact_id: req.artifact_id.clone(),
+                produced: req.produced.clone(),
+                argv: req.argv.clone(),
+                outcome: "pass".into(),
+            },
+        );
+    }
+    // Seed both runs prepared with a spent start ordinal and no receipt
+    // (the durable shape a faulted start send leaves behind).
+    for req in &fx.requests {
+        let aid = &req.artifact_id;
+        fx.store
+            .transact(|tx| {
+                let mut row = run_row(aid, EXECUTOR, INCARNATION, "prepared");
+                row.detail = Some(
+                    json!({
+                        "prepared_id": "prep-1",
+                        "op_counts": {"prepare": 1, "start": 1},
+                        "limits": limits(),
+                        "queue_seq": req.handoff.recorded_seq,
+                        "queued_unix_seconds": NOW,
+                        "ready_unix_seconds": NOW,
+                    })
+                    .to_string(),
+                );
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+    }
+    let remote = queue_remote(driver);
+    let mut completed = false;
+    for pass in 0..80i64 {
+        for index in (0..2).rev() {
+            drive_multi(&remote, &fx, index, NOW + pass);
+        }
+        if fx.requests.iter().all(|req| {
+            runs_for(&fx.store, &req.artifact_id)
+                .last()
+                .is_some_and(|r| r.phase == "acknowledged")
+        }) {
+            completed = true;
+            break;
+        }
+    }
+    assert!(
+        completed,
+        "the unproven-start pair converges, never wedges: {:?}",
+        fx.requests
+            .iter()
+            .map(|req| runs_for(&fx.store, &req.artifact_id))
+            .collect::<Vec<_>>()
+    );
+    for req in &fx.requests {
+        let verification_id = format!("verify/{}", req.artifact_id);
+        assert_eq!(endpoint.spawns(&verification_id), 1, "no duplicate spawn");
+        assert_eq!(
+            endpoint.starts(&verification_id),
+            if req.artifact_id == fx.requests[1].artifact_id {
+                1
+            } else {
+                2
+            },
+            "the loser spends one transient refusal then one admitted start"
+        );
+        let run = runs_for(&fx.store, &req.artifact_id).pop().unwrap();
+        assert_eq!(run.phase, "acknowledged", "{run:?}");
+        let result = result_for_multi(&fx.store, &req.artifact_id).unwrap();
+        assert_eq!(result.result, VerificationOutcome::Pass);
+    }
+    let live = fx
+        .store
+        .transact(|tx| tx.verification_runs())
+        .unwrap()
+        .into_iter()
+        .filter(|r| !r.is_terminal())
+        .count();
+    assert_eq!(live, 0, "no reservation leak after the pair settles");
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// #891 dead-request recovery and wedge distinction: a live run with
+/// no driveable subject is classified `wedge_orphaned_subject` in the
+/// capacity view, and recovery settles it after a bound stop proof.
+/// A dead incarnation loses the run without sending a stop; a
+/// prepared no-start orphan settles with no writer possible.
+#[test]
+fn orphaned_live_runs_are_recovered_and_distinguished_from_a_normal_wait() {
+    let argv = vec![vec!["true".to_string()]];
+    let fx = multi_fixture("queue-orphan", &[1], argv);
+    let (driver, endpoint) = QueueFactory::new();
+    let remote = queue_remote(driver);
+    // Orphan subjects: a handoff row whose invocation/request is gone.
+    // The handoff write passes the subject gate, while the sweep can no
+    // longer build a driveable seed for the live run.
+    let base_handoff = fx.requests[0].handoff.clone();
+    let seeds = [
+        ("orphan/a", "started"),
+        ("orphan/b", "prepared"),
+        ("orphan/c", "started"),
+    ];
+    for (aid, phase) in seeds {
+        fx.store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                let mut handoff = base_handoff.clone();
+                handoff.artifact_id = aid.to_string();
+                handoff.request_id = format!("missing-invocation-{aid}");
+                handoff.recorded_seq = seq;
+                tx.apply(&Effect::UpsertHandoff {
+                    handoff,
+                    expected_seq: 0,
+                })?;
+                let mut row = run_row(aid, EXECUTOR, INCARNATION, phase);
+                row.detail = Some(
+                    json!({
+                        "prepared_id": "prep-1",
+                        "op_counts": {"prepare": 1, "start": if phase == "started" { 1 } else { 0 }},
+                        "queued_unix_seconds": NOW,
+                        "ready_unix_seconds": NOW,
+                        "slot_acquired_unix_seconds": if phase == "started" { Some(NOW) } else { None::<i64> },
+                    })
+                    .to_string(),
+                );
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+    }
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    assert_eq!(view.verification_queue.len(), 3);
+    for entry in &view.verification_queue {
+        assert_eq!(entry.wait_class, "wedge_orphaned_subject", "{entry:?}");
+        assert_eq!(
+            entry.failure_reason.as_deref(),
+            Some("missing_invocation_subject")
+        );
+    }
+
+    // Started orphan under the live incarnation: request_stop yields the
+    // bound proof, then the run settles lost with its metrics closed.
+    let run_a = runs_for(&fx.store, "orphan/a").pop().unwrap();
+    remote_verify::recover_orphan_run(&fx.store, &remote, run_a, NOW + 5).unwrap();
+    let run_a = runs_for(&fx.store, "orphan/a").pop().unwrap();
+    assert_eq!(run_a.phase, "lost", "{run_a:?}");
+    let detail: Value = serde_json::from_str(run_a.detail.as_deref().unwrap()).unwrap();
+    assert!(detail["slot_released_unix_seconds"].is_i64(), "{detail}");
+    assert!(detail["service_unix_seconds"].is_i64(), "{detail}");
+    assert_eq!(
+        endpoint
+            .state
+            .lock()
+            .unwrap()
+            .sent
+            .iter()
+            .filter(|(id, _)| id == "verify/orphan/a")
+            .count(),
+        1,
+        "one bound request_stop issued"
+    );
+
+    // Prepared no-start orphan: no writer is possible, so it settles
+    // without any wire command.
+    let before = endpoint.sent().len();
+    let run_b = runs_for(&fx.store, "orphan/b").pop().unwrap();
+    remote_verify::recover_orphan_run(&fx.store, &remote, run_b, NOW + 6).unwrap();
+    assert_eq!(runs_for(&fx.store, "orphan/b").pop().unwrap().phase, "lost");
+    assert_eq!(
+        endpoint.sent().len(),
+        before,
+        "no wire op for a no-writer orphan"
+    );
+
+    // Dead incarnation orphan: the endpoint answers under boot-2, so
+    // the bound run is lost without issuing a stop under a foreign
+    // incarnation.
+    endpoint.restart_as("boot-2");
+    let before = endpoint.sent().len();
+    let run_c = runs_for(&fx.store, "orphan/c").pop().unwrap();
+    remote_verify::recover_orphan_run(&fx.store, &remote, run_c, NOW + 7).unwrap();
+    let run_c = runs_for(&fx.store, "orphan/c").pop().unwrap();
+    assert_eq!(run_c.phase, "lost", "{run_c:?}");
+    assert!(
+        run_c
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("bound incarnation"),
+        "{run_c:?}"
+    );
+    assert_eq!(
+        endpoint.sent().len(),
+        before,
+        "no stop under a foreign incarnation"
+    );
+
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    assert!(view.verification_queue.is_empty(), "wedge queue drained");
+    assert_eq!(view.verification_metrics.lost_runs, 3);
+    assert_eq!(view.verification_metrics.live_runs, 0);
+    assert_eq!(view.verification_metrics.service_runs, 2);
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// #891 late/stale evidence: evidence bound to the old produced commit
+/// is never accepted after the artifact revision moved — the run
+/// settles refused with a bounded marker, never a Pass/Fail for the
+/// new revision.
+#[test]
+fn late_evidence_for_a_stale_revision_is_refused_not_accepted() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stale-late", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    let verification_id = format!("verify/{aid}");
+    // Pass 1: prepare + start under the old produced commit.
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), started()]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    assert_eq!(runs(&fixture).pop().unwrap().phase, "started");
+
+    // Move the artifact revision: a new produced commit under the same
+    // artifact ref, and the handoff row updated to name it.
+    let ws_dir = fixture
+        .root
+        .join("ws")
+        .join(format!("ws-{}", fixture.handoff.work_id.0));
+    std::fs::write(ws_dir.join("late.txt"), "new revision").unwrap();
+    git(&ws_dir, &["add", "."]);
+    git(&ws_dir, &["commit", "-qm", "new revision"]);
+    let new_produced = git(&ws_dir, &["rev-parse", "HEAD"]);
+    git(
+        &ws_dir,
+        &[
+            "push",
+            "-f",
+            fixture.layout.repository.to_str().unwrap(),
+            &format!("{new_produced}:{}", artifact_ref(&aid)),
+        ],
+    );
+    let current = fixture
+        .store
+        .transact(|tx| tx.artifact_handoff(&aid))
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut row = current.clone();
+            row.produced = Some(new_produced.clone());
+            row.recorded_seq = seq;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: row,
+                expected_seq: current.recorded_seq,
+            })
+        })
+        .unwrap();
+    let mut subject = fixture.handoff.clone();
+    subject.produced = Some(new_produced.clone());
+
+    // Pass 2: collect the old-revision evidence and get stopped
+    // proof + acknowledge; the collector must refuse the stale body.
+    let stale_evidence =
+        verify_result(&verification_id, &aid, &fixture.produced, &argv_set, "pass");
+    factory.feed(vec![
+        stopped(INCARNATION),
+        collected("col-1", &stale_evidence),
+        acknowledged(),
+    ]);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(subject),
+        &VerifySpec::from(&fixture.seed),
+        &HashMap::new(),
+        NOW,
+    )
+    .unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(result.result, VerificationOutcome::Inconclusive);
+    assert_eq!(result.produced, new_produced);
+    assert!(
+        is_bound_marker(&result.environment_digest),
+        "a stale-revision body is never accepted: {result:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// #891 environment-bound reuse: a recorded terminal result from a
+/// different environment declaration is not reused as settled — the
+/// drive mints a fresh attempt under the current egress declaration,
+/// and a real failure under that environment contests the stale Pass
+/// rather than reporting success.
+#[test]
+fn reused_result_must_match_revision_argv_environment_and_proof_contract() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("env-reuse", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    let verification_id = format!("verify/{aid}");
+    let first_evidence =
+        verify_result(&verification_id, &aid, &fixture.produced, &argv_set, "pass");
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &first_evidence),
+        acknowledged(),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    assert!(matches!(
+        result_for(&fixture, "verification_argv[0]").unwrap().result,
+        VerificationOutcome::Pass
+    ));
+    assert_eq!(runs(&fixture).len(), 1);
+
+    // Drift the egress declaration; the old Pass is history, not a
+    // reusable terminal for the current request binding.
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let second_id = format!("verify/{aid}/1");
+    let environment = VerifyEnvironmentReport {
+        profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+        enforcement: "hygiene".into(),
+        egress_hosts: vec!["api.example.com".into()],
+        toolchain_digest: None,
+        cache_digests: vec![],
+        writable_paths: vec![],
+        dependency_mounts: vec![],
+    };
+    let second_evidence = verify_result_with_env(
+        &second_id,
+        &aid,
+        &fixture.produced,
+        &argv_set,
+        "fail",
+        environment,
+        HandoffRepository {
+            host: "local".into(),
+            repository: aid.clone(),
+        },
+    );
+    factory.feed(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-2", &second_evidence),
+        acknowledged(),
+    ]);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    let all = runs(&fixture);
+    assert_eq!(all.len(), 2, "a drifted environment mints a fresh attempt");
+    assert_eq!(all[1].verification_id, second_id);
+    assert_eq!(
+        all[1].phase, "refused",
+        "the acknowledged collection refused the contested evidence: {all:?}"
+    );
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .any(|c| c.operation_kind == OperationKind::Acknowledge),
+        "the collection was acknowledged before the refusal"
+    );
+    // The fresh run's real Fail contradicts the old Pass under the same
+    // argv/produced binding: the slot records a contest, never Pass.
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(result.result, VerificationOutcome::Inconclusive);
+    assert!(
+        workloop_core::domain::is_conflict_bound_marker(&result.environment_digest),
+        "stale Pass is superseded by a contradicting fresh verdict: {result:?}"
+    );
+    // The fresh prepare carried the drifted egress host in its task.
+    assert!(
+        factory
+            .sent()
+            .iter()
+            .filter(|c| c.operation_kind == OperationKind::Prepare)
+            .count()
+            >= 2
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }

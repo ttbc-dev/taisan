@@ -120,6 +120,30 @@ the recorded incarnation proving the writer gone, or operator fencing
 through the named Attention/`remote_fence` flow (§4.3) — never a
 coordinator-side expiry of the recorded binding.
 
+Remote verification shares this single execution slot under a
+durable FIFO admission queue (#891): every prepared run carries the
+subject's stable enqueue sequence, and a free slot admits the oldest
+prepared waiter first, so a newer arrival — including a continuously
+producing Work — cannot overtake an older request (bounded
+fairness). A run that already spent a start ordinal is reconciled
+rather than deferred against its own unproven residue: the drive
+re-mints the start under a fresh ordinal and lets the endpoint's own
+admission answer, and an `unknown` start answer transitions to
+observation-driven reconciliation instead of a blind start loop. A
+verified `refused:limit_exceeded` answer is transient backpressure
+and does not hold the slot against peers while the run waits its
+next turn. A live verification run with no driveable subject is
+recovered: a possibly-live writer is stopped only under a bound stop
+proof, a no-writer phase settles `lost`, and every still-open
+requirement keeps a bounded executor-bound `Inconclusive` marker.
+The capacity surface reports each live request's phase, FIFO queue
+position, queue wait, service time, failure reason and the ordinary
+`normal_slot_wait` / `wedge_orphaned_subject` distinction, with
+durable aggregate queue-wait, service-time and slot-utilization
+measurements. A recorded terminal result is reused only when its
+collected evidence binds the same revision, verification argv,
+environment declaration and proof contract.
+
 Should endpoint-side contention still answer a start
 `refused:limit_exceeded`, that answer is transient backpressure,
 never the operation's verdict: it is sealed on neither ledger. The

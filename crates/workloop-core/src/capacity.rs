@@ -22,6 +22,8 @@
 //! writer keeps both slots and is what the leak/attention surface
 //! reports as retained-pending-proof.
 
+use serde::{Deserialize, Serialize};
+
 use crate::executor::{
     ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, OperationKind, VerificationRunRecord,
 };
@@ -216,6 +218,72 @@ struct RunSlotDetail {
     limits: Option<ExecutorLimits>,
     prepare_deadline_unix_seconds: Option<i64>,
     refused_before_remote_start: bool,
+    queue_seq: Option<i64>,
+    queued_unix_seconds: Option<i64>,
+    ready_unix_seconds: Option<i64>,
+    slot_acquired_unix_seconds: Option<i64>,
+    slot_released_unix_seconds: Option<i64>,
+    queue_wait_unix_seconds: Option<i64>,
+    service_unix_seconds: Option<i64>,
+    wait_reason: Option<String>,
+    queue_position: Option<u64>,
+    start_outcome_unproven: bool,
+    start_admission_refused: bool,
+}
+
+/// The verification queue / slot timing the run detail carries, read
+/// through the same fail-closed decode the slot probe uses. A run
+/// whose detail cannot decode yields no timing rather than fabricated
+/// metrics; the slot-holding decision still fails closed through
+/// [`run_holds_execution_slot`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerificationRunMetrics {
+    pub queue_seq: Option<i64>,
+    pub queued_unix_seconds: Option<i64>,
+    pub ready_unix_seconds: Option<i64>,
+    pub slot_acquired_unix_seconds: Option<i64>,
+    pub slot_released_unix_seconds: Option<i64>,
+    pub queue_wait_unix_seconds: Option<i64>,
+    pub service_unix_seconds: Option<i64>,
+    pub wait_reason: Option<String>,
+    pub queue_position: Option<u64>,
+    pub start_ops: u64,
+    pub start_outcome_unproven: bool,
+    pub start_admission_refused: bool,
+    pub failure_reason: Option<String>,
+}
+
+/// Decode one run's queue/slot metrics from its durable detail — the
+/// readable mirror of the owning `remote_verify::RunDetail`, never a
+/// mutation path. A corrupt detail reads as an empty metric record so
+/// the capacity projection cannot fabricate timing it never recorded.
+pub fn verification_run_metrics(run: &VerificationRunRecord) -> VerificationRunMetrics {
+    let detail = run
+        .detail
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<RunSlotDetail>(raw).ok());
+    match detail {
+        Some(detail) => VerificationRunMetrics {
+            queue_seq: detail.queue_seq,
+            queued_unix_seconds: detail.queued_unix_seconds,
+            ready_unix_seconds: detail.ready_unix_seconds,
+            slot_acquired_unix_seconds: detail.slot_acquired_unix_seconds,
+            slot_released_unix_seconds: detail.slot_released_unix_seconds,
+            queue_wait_unix_seconds: detail.queue_wait_unix_seconds,
+            service_unix_seconds: detail.service_unix_seconds,
+            wait_reason: detail.wait_reason.clone(),
+            queue_position: detail.queue_position,
+            start_ops: detail
+                .op_counts
+                .get(OperationKind::Start.as_str())
+                .copied()
+                .unwrap_or(0),
+            start_outcome_unproven: detail.start_outcome_unproven,
+            start_admission_refused: detail.start_admission_refused,
+            failure_reason: detail.note.clone(),
+        },
+        None => VerificationRunMetrics::default(),
+    }
 }
 
 /// Whether the run's endpoint request record may still hold the
@@ -242,12 +310,17 @@ pub fn run_holds_execution_slot(run: &VerificationRunRecord) -> bool {
         },
         "prepared" => match detail {
             Some(Some(detail)) => {
+                // A verified `limit_exceeded` start answer is transient
+                // backpressure — the endpoint admitted no writer — so
+                // it does not hold the endpoint slot (#891). Any other
+                // spent/unreceipted start still fails closed.
                 detail
                     .op_counts
                     .get(OperationKind::Start.as_str())
                     .copied()
                     .unwrap_or(0)
                     > 0
+                    && !detail.start_admission_refused
             }
             _ => true,
         },
