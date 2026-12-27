@@ -63,6 +63,7 @@ use std::{
 use serde_json::{Value, json};
 use workloop_core::describe_budget::{
     DESCRIBE_INNER_BUDGET, DESCRIBE_SUBPROBE_DRAIN_GRACE, DESCRIBE_SUBPROBE_KILL_GRACE,
+    DescribeProbeFailureClass, classified_describe_failure,
 };
 use workloop_core::{
     domain::{VerificationExitContract, canonical_json, sha256_hex, verification_outcome_contract},
@@ -241,9 +242,9 @@ fn cmd_describe(cfg: &Config) -> i32 {
         Ok(v) => v,
         Err(e) => {
             // A failed probe is `adapter.declaration_unavailable` at the
-            // probe boundary — a non-zero exit with a stderr note, never
-            // a fabricated declaration.
-            eprintln!("runtime probe failed: {e}");
+            // probe boundary — a non-zero exit with a classified stderr
+            // note, never a fabricated declaration.
+            eprintln!("adapter.declaration_unavailable: {e}");
             return 1;
         }
     };
@@ -290,6 +291,14 @@ fn has_non_empty_line(buf: &[u8]) -> bool {
 /// the child may hang; its output may be noisy. All three collapse to
 /// one refusal — the caller never receives a partial version.
 fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<String, String> {
+    probe_runtime_version_within(cfg, adapter, Instant::now() + DESCRIBE_INNER_BUDGET)
+}
+
+fn probe_runtime_version_within(
+    cfg: &Config,
+    adapter: &dyn RuntimeAdapter,
+    deadline: Instant,
+) -> Result<String, String> {
     let mut cmd = Command::new(&cfg.runtime_argv[0]);
     cmd.args(&cfg.runtime_argv[1..])
         .args(adapter.version_args())
@@ -303,7 +312,12 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        classified_describe_failure(
+            DescribeProbeFailureClass::DeclarationFailed,
+            format!("spawn: {e}"),
+        )
+    })?;
     // The probe drains stdout on a reader thread from the start: a
     // --version that floods past the pipe capacity would otherwise
     // deadlock the child until the deadline, and a descendant holding
@@ -331,11 +345,18 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
     } else {
         drop(tx);
     }
-    let deadline = Instant::now() + DESCRIBE_INNER_BUDGET;
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
+        if let Some(status) = child.try_wait().map_err(|e| {
+            classified_describe_failure(
+                DescribeProbeFailureClass::DeclarationFailed,
+                format!("wait: {e}"),
+            )
+        })? {
             if !status.success() {
-                return Err(format!("--version exited {status}"));
+                return Err(classified_describe_failure(
+                    DescribeProbeFailureClass::DeclarationFailed,
+                    format!("--version exited {status}"),
+                ));
             }
             // Bounded post-exit grace for bytes already in flight. A
             // descendant holding the pipe open stops this at the grace
@@ -357,13 +378,19 @@ fn probe_runtime_version(cfg: &Config, adapter: &dyn RuntimeAdapter) -> Result<S
             let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
             let version: String = line.trim().chars().take(256).collect();
             if version.is_empty() {
-                return Err("empty --version output".into());
+                return Err(classified_describe_failure(
+                    DescribeProbeFailureClass::DeclarationFailed,
+                    "empty --version output",
+                ));
             }
             return Ok(version);
         }
         if Instant::now() > deadline {
             kill_tree(&mut child);
-            return Err("version probe timed out".into());
+            return Err(classified_describe_failure(
+                DescribeProbeFailureClass::ProbeTimeout,
+                "version probe timed out",
+            ));
         }
         thread::sleep(POLL);
     }
@@ -2601,6 +2628,51 @@ mod tests {
         assert!(!has_non_empty_line("\u{00a0}\n\u{3000}\n".as_bytes()));
         assert!(!has_non_empty_line("\u{00a0}\nclaude 3.1".as_bytes()));
         assert!(has_non_empty_line("\u{00a0}\nclaude 3.1\n".as_bytes()));
+    }
+
+    /// #810: every reference-shim runtime probe refusal path carries
+    /// the probe_timeout / declaration_failed class token, including the
+    /// timeout path (exercised with a short test deadline) and spawn,
+    /// non-zero exit, and empty-output failures.
+    #[test]
+    fn issue_810_reference_shim_probe_failure_carries_class_token() {
+        let cfg = |runtime_argv: Vec<String>| Config {
+            adapter: AdapterKind::Claude,
+            runtime_argv,
+            runtime_auth: PathBuf::from("/nonexistent-runtime-auth"),
+            provider_config: PathBuf::from("/nonexistent-provider-config"),
+        };
+        let missing = cfg(vec!["/no/such/taisan-runtime-xyz".into()]);
+        let adapter = missing.adapter.instance();
+        let err = probe_runtime_version(&missing, &*adapter)
+            .expect_err("a missing runtime has no version");
+        assert!(err.starts_with("declaration_failed:"), "{err}");
+        assert!(err.contains("spawn:"), "{err}");
+
+        let nonzero = cfg(vec!["/bin/sh".into(), "-c".into(), "exit 3".into()]);
+        let adapter = nonzero.adapter.instance();
+        let err = probe_runtime_version(&nonzero, &*adapter)
+            .expect_err("a non-zero version probe has no version");
+        assert!(err.starts_with("declaration_failed:"), "{err}");
+        assert!(err.contains("--version exited"), "{err}");
+
+        let empty = cfg(vec!["/bin/sh".into(), "-c".into(), "printf ''".into()]);
+        let adapter = empty.adapter.instance();
+        let err = probe_runtime_version(&empty, &*adapter)
+            .expect_err("an empty version output has no version");
+        assert!(err.starts_with("declaration_failed:"), "{err}");
+        assert!(err.contains("empty --version output"), "{err}");
+
+        let slow = cfg(vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()]);
+        let adapter = slow.adapter.instance();
+        let err = probe_runtime_version_within(
+            &slow,
+            &*adapter,
+            Instant::now() + Duration::from_millis(150),
+        )
+        .expect_err("a timed-out version probe has no version");
+        assert!(err.starts_with("probe_timeout:"), "{err}");
+        assert!(err.contains("version probe timed out"), "{err}");
     }
 
     /// #854: the claimed-check runner strips the typed exit-contract

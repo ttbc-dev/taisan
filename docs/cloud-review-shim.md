@@ -275,36 +275,69 @@ needs local state — `--state-root` defaults under `/tmp`.
   the delegate's declared `roles`/`capabilities`/`protocol_versions`
   into its own so the endpoint keeps serving non-review roles. With no
   `--delegate` configured, review-only is the genuine capability.
-- readiness: a configured delegate that does not answer (timeout,
-  non-zero exit, spawn failure, unparseable/role-less declaration) is
+- readiness: a configured delegate that does not answer is
   `adapter.declaration_unavailable` (non-zero exit, stderr note) — never
-  a review-only success. A transient degraded probe therefore cannot
-  become a stored binding that later mismatches the healthy declaration
-  (#870).
+  a review-only success. The refusal carries a class token:
+  `probe_timeout` for a bound-elapsed/wedged sub-probe (transient
+  environmental readiness, eligible for bounded retry/backoff) versus
+  `declaration_failed` for a non-zero exit, invalid/role-less JSON, or
+  spawn failure (deterministic configuration/declaration failure).
+  A transient degraded probe therefore cannot become a stored binding
+  that later mismatches the healthy declaration (#870/#810).
 
-Both sub-probes draw from one shared inner describe budget
-(`workloop-core` `describe_budget`), and the endpoint's outer bound is
-sized to cover that budget plus the retry budget (#862), so a slow
-cold-start delegate probe is reported by the shim instead of killing
-the whole `describe`. Inside that shared deadline, a fast transient
-delegate failure is retried with bounded exponential backoff (three
-attempts, 200 ms then 400 ms) and must still fit the remaining inner
-budget; a timed-out probe has consumed the deadline and is reported as
-`adapter.declaration_unavailable` without a retry.
+The cloud-review shim (`workloop-core` `describe_budget`) gives the
+`cwctl --version` probe its own bounded wait (3 s; production healthy
+probes answered in ~0.19 s under six-slot load) and gives each delegate
+`describe` attempt its own 14 s window: the full 10 s inner sub-probe
+budget plus the 3.5 s bounded post-deadline teardown budget and 0.5 s of
+spawn/scheduling slack so a timed-out delegate shim can finish its
+teardown and report its own classified `probe_timeout` before the
+parent kills it as an opaque timeout, and so a cold Node/runtime start
+is not cut short by the earlier cwctl probe. Delegate retry backoff
+doubles per attempt across the bounded schedule (200 ms then 400 ms,
+with at most three total attempts); timeout attempts are additionally
+capped at two. When the first attempt is itself a timeout, its retry
+waits 200 ms; when a fast declaration failure precedes a timeout, the
+next retry uses the next schedule slot (400 ms) and the 0.5 s scheduling
+slack in the total wait budget still lets it grant a full attempt
+window. All attempt waits and backoff (600 ms total schedule plus 0.5 s
+scheduling slack; 29.1 s total wait budget) stay inside one total
+delegate wait budget; that wait budget charges only attempt waits and
+backoff, never the post-deadline teardown wall-clock, so a prior
+teardown cannot shrink the next attempt's advertised window and a retry
+never replenishes the wait budget. Every retry — whether or not a
+timeout preceded it — must fit a full 14 s attempt window in both the
+remaining wait and wall budgets. The
+endpoint's outer bound is sized to cover the whole retry-sequence worst
+case (total waits plus one bounded teardown per timed-out attempt) plus
+the endpoint retry budget and margin (#862/#810), so a slow cold-start
+delegate is reported by the shim instead of the endpoint killing the
+whole `describe` as an opaque timeout, and a wedged delegate still
+exhausts its bounded attempts instead of hanging a dispatch pass. The
+timeout bound is not a flat bound increase: the attempt window follows
+the measured cold-start envelope plus bounded teardown and every refusal
+distinguishes the retryable timeout class from a declaration failure.
 
 Admission↔launch mismatch has no degraded-probe path into a stored
-binding: every `describe` is a fresh probe (no caching), a configured
-delegate that cannot answer at either point refuses explicitly as
-`adapter.declaration_unavailable` (never a stored reduced binding), and
-repeated fast probe failures are retried with bounded backoff at the
+binding: every `describe` is a fresh probe (no declaration cache), a
+configured delegate that cannot answer at either point refuses
+explicitly as `adapter.declaration_unavailable` (never a stored reduced
+binding), and probe failures are retried with bounded backoff at the
 shim and at the endpoint (`workloop-exec`'s bounded describe attempts,
-#580/#862). An unanswered admission probe abandons that request before
-any binding is recorded, so the repaired configuration binds a fresh
-request; a launch re-probe of a stored binding treats an unanswered
-probe as unavailable, not as a capability shrink. A successful
-declaration that genuinely changed capability under the same argv is
-still a per-field binding mismatch and fails closed as a configuration
-repair — role/capability validation is never bypassed.
+#580/#862/#810). A declaration cache keyed only by binary identity is
+deliberately not used: file identity cannot prove that a delegate's
+loaded scripts/modules/config still declare the same capability surface,
+so stale reuse could hide a genuine capability change (#870); the fresh
+probe plus stored-binding validation stays the freshness authority. An
+unanswered admission probe abandons that request before any binding is
+recorded, so the repaired configuration binds a fresh request; a launch
+re-probe of a stored binding treats an unanswered probe as unavailable,
+not as a capability shrink. A timeout retry is also a fresh probe: if
+the retry observes a genuinely changed capability, that new declaration
+is returned and the endpoint's per-field binding check still fails
+closed as a configuration repair — a transient timeout is never
+converted into a different normal capability declaration that bypasses
+the binding check.
 
 ## Local development / testing
 

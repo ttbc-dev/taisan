@@ -150,10 +150,11 @@ taisan-worker-claude [flags] run --request <path> --out <dir>
 ```
 
 `describe` is effect-free and bounded: it probes the runtime's
-`--version` under the shared inner describe budget
+`--version` under the shared per-attempt inner describe budget
 (`workloop-core` `describe_budget`, covered by the endpoint's outer
 probe bound plus retry budget, #862) and prints one
-`taisan.worker.declaration/1` body. `run` reads one immutable
+`taisan.worker.declaration/1` body. A probe failure carries the
+`probe_timeout` vs `declaration_failed` class token (#810). `run` reads one immutable
 `taisan.worker.request/2` body, spawns the runtime once inside the
 granted workspace, captures a bounded `runtime.log`, and writes one
 bounded `taisan.worker.report/2` `report.json`. Nothing else is

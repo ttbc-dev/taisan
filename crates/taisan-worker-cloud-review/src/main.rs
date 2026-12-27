@@ -56,9 +56,12 @@ use std::{
 
 use serde_json::json;
 use workloop_core::describe_budget::{
-    DELEGATE_DESCRIBE_ATTEMPTS, DELEGATE_DESCRIBE_MAX_RETRY_DELAY_MILLIS,
-    DELEGATE_DESCRIBE_MIN_ATTEMPT_MILLIS, DELEGATE_DESCRIBE_RETRY_DELAY_MILLIS,
-    DESCRIBE_INNER_BUDGET,
+    CLOUD_REVIEW_DESCRIBE_SHIM_WORST_BOUND, CWCTL_DESCRIBE_PROBE_TIMEOUT_MILLIS,
+    DELEGATE_DESCRIBE_ATTEMPT_TIMEOUT, DELEGATE_DESCRIBE_ATTEMPTS,
+    DELEGATE_DESCRIBE_MAX_RETRY_DELAY_MILLIS, DELEGATE_DESCRIBE_MIN_ATTEMPT_MILLIS,
+    DELEGATE_DESCRIBE_RETRY_DELAY_MILLIS, DELEGATE_DESCRIBE_TIMEOUT_ATTEMPTS,
+    DELEGATE_DESCRIBE_TOTAL_WAIT, DESCRIBE_INNER_BUDGET, DescribeProbeFailureClass,
+    classified_describe_failure, classify_describe_failure_message,
 };
 use workloop_core::worker_v2::{
     TaskBody, WORKER_DECLARATION_V1_FORMAT, WORKER_REPORT_V2_FORMAT, WORKER_REQUEST_V2_FORMAT,
@@ -187,12 +190,19 @@ fn probe_cwctl_version(cfg: &Config, deadline: Instant) -> Result<String, String
         &[],
         Some(deadline),
         8 * 1024,
-    )?;
+    )
+    .map_err(|e| classified_describe_failure(DescribeProbeFailureClass::DeclarationFailed, e))?;
     if out.timed_out {
-        return Err(format!("cwctl --version did not answer within {budget:?}"));
+        return Err(classified_describe_failure(
+            DescribeProbeFailureClass::ProbeTimeout,
+            format!("cwctl --version did not answer within {budget:?}"),
+        ));
     }
     if !out.success {
-        return Err(format!("cwctl --version exited {}", out.status_text()));
+        return Err(classified_describe_failure(
+            DescribeProbeFailureClass::DeclarationFailed,
+            format!("cwctl --version exited {}", out.status_text()),
+        ));
     }
     let line = out
         .stdout_text()
@@ -202,7 +212,10 @@ fn probe_cwctl_version(cfg: &Config, deadline: Instant) -> Result<String, String
         .trim()
         .to_string();
     if line.is_empty() {
-        return Err("empty cwctl --version output".into());
+        return Err(classified_describe_failure(
+            DescribeProbeFailureClass::DeclarationFailed,
+            "empty cwctl --version output",
+        ));
     }
     Ok(line.chars().take(256).collect())
 }
@@ -220,6 +233,35 @@ fn cmd_version(cfg: &Config) -> i32 {
     }
 }
 
+/// The bounded retry policy for the delegate `describe` sub-probe.
+/// Production uses the single-sourced constants in `describe_budget`
+/// (#810); tests scale the windows down so timeout/retry behavior is
+/// exercised without multi-second sleeps.
+#[derive(Debug, Clone, Copy)]
+struct DelegateProbePolicy {
+    attempts: usize,
+    timeout_attempts: usize,
+    attempt_timeout: Duration,
+    total_wait: Duration,
+    retry_delay: Duration,
+    max_retry_delay: Duration,
+    min_attempt: Duration,
+}
+
+impl Default for DelegateProbePolicy {
+    fn default() -> Self {
+        Self {
+            attempts: DELEGATE_DESCRIBE_ATTEMPTS,
+            timeout_attempts: DELEGATE_DESCRIBE_TIMEOUT_ATTEMPTS,
+            attempt_timeout: DELEGATE_DESCRIBE_ATTEMPT_TIMEOUT,
+            total_wait: DELEGATE_DESCRIBE_TOTAL_WAIT,
+            retry_delay: Duration::from_millis(DELEGATE_DESCRIBE_RETRY_DELAY_MILLIS),
+            max_retry_delay: Duration::from_millis(DELEGATE_DESCRIBE_MAX_RETRY_DELAY_MILLIS),
+            min_attempt: Duration::from_millis(DELEGATE_DESCRIBE_MIN_ATTEMPT_MILLIS),
+        }
+    }
+}
+
 /// Bounded probe of the delegate's own `describe` — its declared role
 /// set is unioned into ours so the endpoint keeps serving non-review
 /// roles through delegation. Capability and readiness are separate: no
@@ -227,55 +269,125 @@ fn cmd_version(cfg: &Config) -> i32 {
 /// (`Ok(None)`), while a configured delegate that cannot answer is
 /// `Err` (`adapter.declaration_unavailable`) — never a fabricated
 /// reduced declaration that looks like a real capability shrink (#870).
-/// A fast transient failure is retried with bounded backoff; a
-/// timeout has consumed the shared inner deadline and is reported
-/// without a retry (#862 outer-bound accounting is unchanged).
+///
+/// A fast transient failure is retried with bounded backoff; a timed-out
+/// probe is a transient `probe_timeout` readiness failure and is retried
+/// up to `DELEGATE_DESCRIBE_TIMEOUT_ATTEMPTS` times (#810). Each attempt
+/// gets its own bounded window derived from the shared inner sub-probe
+/// budget plus a short handoff allowance, and every window plus backoff
+/// stays inside one total delegate wait budget, so a retry never
+/// replenishes the bound. A declaration failure (`declaration_failed`:
+/// non-zero exit, invalid/role-less JSON, spawn failure) is retried up to
+/// the existing bounded attempts and never converted into a reduced
+/// capability declaration.
 fn probe_delegate_declaration(
     cfg: &Config,
     deadline: Instant,
+    policy: DelegateProbePolicy,
 ) -> Result<Option<serde_json::Value>, String> {
     if cfg.delegate.is_empty() {
         return Ok(None);
     }
+    // Track the bounded *wait* budget separately from per-attempt
+    // teardown: a timed-out attempt's SIGTERM→SIGKILL grace happens after
+    // its wait window and must not shrink the next attempt's advertised
+    // window (#810 FIND-002). The caller's wall deadline still caps the
+    // whole sequence and the outer bound accounts every teardown.
+    let mut wait_left = policy
+        .total_wait
+        .min(deadline.saturating_duration_since(Instant::now()));
     let mut failures: Vec<String> = Vec::new();
-    let mut delay_ms = DELEGATE_DESCRIBE_RETRY_DELAY_MILLIS;
+    let mut timeout_attempts = 0usize;
+    let mut delay = policy.retry_delay;
     loop {
         let attempt = failures.len() + 1;
-        let budget = deadline.saturating_duration_since(Instant::now());
-        let failure = match procutil::run_with_env_deadline(
+        let now = Instant::now();
+        let wall_left = deadline.saturating_duration_since(now);
+        let budget = policy.attempt_timeout.min(wait_left).min(wall_left);
+        let attempt_deadline = now + budget;
+        let (class, failure) = match procutil::run_with_env_deadline(
             &cfg.delegate,
             &["describe".to_string()],
             &[],
-            Some(deadline),
+            Some(attempt_deadline),
             64 * 1024,
         ) {
-            Ok(out) if out.timed_out => {
-                format!("delegate describe did not answer within {budget:?}")
-            }
+            Ok(out) if out.timed_out => (
+                DescribeProbeFailureClass::ProbeTimeout,
+                format!("delegate describe did not answer within {budget:?}"),
+            ),
             Ok(out) if !out.success => {
-                format!("delegate describe exited {}", out.status_text())
+                // Preserve a delegate shim's own sub-probe class token
+                // across the process boundary (#810).
+                let class =
+                    classify_describe_failure_message(&String::from_utf8_lossy(&out.stderr_tail));
+                (
+                    class,
+                    format!("delegate describe exited {}", out.status_text()),
+                )
             }
             Ok(out) => match serde_json::from_str::<serde_json::Value>(out.stdout_text().trim()) {
                 Ok(value) => match validate_delegate_declaration(value) {
                     Ok(value) => return Ok(Some(value)),
-                    Err(why) => format!("delegate describe declaration invalid: {why}"),
+                    Err(why) => (
+                        DescribeProbeFailureClass::DeclarationFailed,
+                        format!("delegate describe declaration invalid: {why}"),
+                    ),
                 },
-                Err(e) => format!("delegate describe output is not JSON: {e}"),
+                Err(e) => (
+                    DescribeProbeFailureClass::DeclarationFailed,
+                    format!("delegate describe output is not JSON: {e}"),
+                ),
             },
-            Err(e) => format!("delegate describe spawn failed: {e}"),
+            Err(e) => (
+                DescribeProbeFailureClass::DeclarationFailed,
+                format!("delegate describe spawn failed: {e}"),
+            ),
         };
-        failures.push(failure);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let backoff = Duration::from_millis(delay_ms);
-        let retry_fits = remaining > backoff
-            && remaining - backoff >= Duration::from_millis(DELEGATE_DESCRIBE_MIN_ATTEMPT_MILLIS);
-        if attempt >= DELEGATE_DESCRIBE_ATTEMPTS || !retry_fits {
-            return Err(delegate_attempts_exhausted(&failures));
+        if class == DescribeProbeFailureClass::ProbeTimeout {
+            timeout_attempts += 1;
+        }
+        failures.push(classified_describe_failure(class, failure));
+        // Charge only the attempt's wait window against the wait budget,
+        // never the post-deadline teardown wall-clock.
+        let waited = now.elapsed().min(budget);
+        wait_left = wait_left.saturating_sub(waited);
+        let backoff = delay.min(policy.max_retry_delay);
+        let wall_left = deadline.saturating_duration_since(Instant::now());
+        // Every retry must be able to grant a full attempt window
+        // (inner budget + bounded teardown + spawn slack); a shrunken
+        // window would kill a healthy delegate as an opaque probe_timeout
+        // (pi-review round-2 FIND-003 / round-4 FIND-002). The scheduling
+        // slack in the total wait budget keeps fast-then-timeout retries
+        // admissible.
+        let required = policy.attempt_timeout.max(policy.min_attempt);
+        let retry_fits = wait_left > backoff
+            && wait_left - backoff >= required
+            && wall_left > backoff
+            && wall_left - backoff >= required;
+        if attempt >= policy.attempts || timeout_attempts >= policy.timeout_attempts || !retry_fits
+        {
+            // Report attempts against the bound that actually ended the
+            // sequence: the timeout-attempt cap when it stopped the loop
+            // before the total attempt cap, otherwise the total attempt
+            // cap in force for this probe policy (#810 shadow-verdict
+            // round 2). A budget-gate stop keeps the nominal total cap.
+            let bound = if attempt >= policy.attempts {
+                policy.attempts
+            } else if timeout_attempts >= policy.timeout_attempts {
+                // The timeout cap ended the sequence: no further attempt
+                // is admissible, so the spent attempt count is the bound
+                // (never a denominator smaller than the numerator even
+                // for a policy with attempts > timeout_attempts + 1).
+                attempt
+            } else {
+                policy.attempts
+            };
+            return Err(delegate_attempts_exhausted(&failures, bound));
         }
         std::thread::sleep(backoff);
-        delay_ms = delay_ms
-            .saturating_mul(2)
-            .min(DELEGATE_DESCRIBE_MAX_RETRY_DELAY_MILLIS);
+        wait_left = wait_left.saturating_sub(backoff);
+        delay = delay.saturating_mul(2).min(policy.max_retry_delay);
     }
 }
 
@@ -314,8 +426,9 @@ fn validate_delegate_declaration(value: serde_json::Value) -> Result<serde_json:
 
 /// The refusal reason once bounded delegate attempts are spent: a
 /// repeated failure reads as one failure with the attempt count; mixed
-/// failures name each bounded attempt's outcome.
-fn delegate_attempts_exhausted(failures: &[String]) -> String {
+/// failures name each bounded attempt's outcome against `bound`, the
+/// attempt cap that ended the sequence.
+fn delegate_attempts_exhausted(failures: &[String], bound: usize) -> String {
     let attempts = failures.len();
     let last = failures.last().map(String::as_str).unwrap_or_default();
     if attempts == 1 {
@@ -324,19 +437,41 @@ fn delegate_attempts_exhausted(failures: &[String]) -> String {
     if failures.iter().all(|f| f == last) {
         format!("{last} ({attempts} delegate describe attempts exhausted)")
     } else {
-        format!(
-            "delegate describe failed {attempts}/{DELEGATE_DESCRIBE_ATTEMPTS} bounded attempts: {}",
-            failures.join("; ")
+        let class = if failures.iter().all(|f| {
+            classify_describe_failure_message(f) == DescribeProbeFailureClass::ProbeTimeout
+        }) {
+            DescribeProbeFailureClass::ProbeTimeout
+        } else {
+            DescribeProbeFailureClass::DeclarationFailed
+        };
+        classified_describe_failure(
+            class,
+            format!(
+                "delegate describe failed {attempts}/{bound} bounded attempts: {}",
+                failures.join("; ")
+            ),
         )
     }
 }
 
 fn build_declaration(cfg: &Config) -> Result<serde_json::Value, String> {
-    build_declaration_within(cfg, Instant::now() + DESCRIBE_INNER_BUDGET)
+    build_declaration_within(cfg, Instant::now() + CLOUD_REVIEW_DESCRIBE_SHIM_WORST_BOUND)
 }
 
 fn build_declaration_within(cfg: &Config, deadline: Instant) -> Result<serde_json::Value, String> {
-    let version = probe_cwctl_version(cfg, deadline)
+    build_declaration_with_policy(cfg, deadline, DelegateProbePolicy::default())
+}
+
+fn build_declaration_with_policy(
+    cfg: &Config,
+    deadline: Instant,
+    policy: DelegateProbePolicy,
+) -> Result<serde_json::Value, String> {
+    // cwctl has its own short wait so a slow cwctl probe cannot consume
+    // the delegate attempt window (#810).
+    let cwctl_deadline =
+        deadline.min(Instant::now() + Duration::from_millis(CWCTL_DESCRIBE_PROBE_TIMEOUT_MILLIS));
+    let version = probe_cwctl_version(cfg, cwctl_deadline)
         .map_err(|e| format!("adapter.declaration_unavailable: {e}"))?;
 
     let mut roles: Vec<String> = vec!["review".into()];
@@ -353,7 +488,7 @@ fn build_declaration_within(cfg: &Config, deadline: Instant) -> Result<serde_jso
         WORKER_REQUEST_V2_FORMAT.into(),
         WORKER_REPORT_V2_FORMAT.into(),
     ];
-    if let Some(delegate) = probe_delegate_declaration(cfg, deadline)
+    if let Some(delegate) = probe_delegate_declaration(cfg, deadline, policy)
         .map_err(|e| format!("adapter.declaration_unavailable: {e}"))?
     {
         let merge = |member: &str, into: &mut Vec<String>| {
@@ -747,6 +882,38 @@ mod tests {
         }
     }
 
+    /// Deterministic fake `cwctl` for cloud-review tests: prints one
+    /// fixed version line regardless of the host `/bin/echo` flavor
+    /// (GNU echo and uutils coreutils echo disagree on `--version`).
+    #[cfg(unix)]
+    fn fake_cwctl(tmp: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = tmp.join("fake-cwctl.sh");
+        if !p.exists() {
+            fs::write(&p, "#!/bin/sh\nprintf '%s\\n' 'cwctl-test 1.2.3'\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
+    fn test_probe_policy(
+        attempt_ms: u64,
+        total_ms: u64,
+        retry_ms: u64,
+        max_retry_ms: u64,
+        min_ms: u64,
+    ) -> DelegateProbePolicy {
+        DelegateProbePolicy {
+            attempts: DELEGATE_DESCRIBE_ATTEMPTS,
+            timeout_attempts: DELEGATE_DESCRIBE_TIMEOUT_ATTEMPTS,
+            attempt_timeout: Duration::from_millis(attempt_ms),
+            total_wait: Duration::from_millis(total_ms),
+            retry_delay: Duration::from_millis(retry_ms),
+            max_retry_delay: Duration::from_millis(max_retry_ms),
+            min_attempt: Duration::from_millis(min_ms),
+        }
+    }
+
     /// Shadow-review R2-F3: worker-writable reads go through
     /// symlink_metadata + a regular-file gate — a planted symlink is a
     /// typed refusal, never a follow.
@@ -900,7 +1067,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let cwctl = fake_cwctl(&tmp);
         let delegate = make(
             "delegate.sh",
             "#!/bin/sh\necho '{\"roles\":[\"review\",\"coding\",\"fix\"],\"capabilities\":[\"report_json\",\"workspace_read_write\"],\"protocol_versions\":[\"taisan.worker.request/2\"]}'\n",
@@ -961,7 +1128,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let cwctl = fake_cwctl(&tmp);
         let nonzero = make(
             "nonzero.sh",
             "#!/bin/sh\necho 'delegate down' >&2\nexit 3\n",
@@ -979,7 +1146,7 @@ mod tests {
             let mut cfg = test_cfg(&tmp);
             cfg.cwctl = cwctl.to_string_lossy().into();
             cfg.delegate = vec!["/bin/sh".into(), script.to_string_lossy().into()];
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + CLOUD_REVIEW_DESCRIBE_SHIM_WORST_BOUND;
             let why = build_declaration_within(&cfg, deadline)
                 .expect_err("a broken configured delegate has no declaration");
             assert!(why.contains("adapter.declaration_unavailable"), "{why}");
@@ -1004,7 +1171,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let cwctl = fake_cwctl(&tmp);
         let flag = tmp.join("flaked");
         let flaky = make(
             "flaky-delegate.sh",
@@ -1017,8 +1184,11 @@ mod tests {
         cfg.cwctl = cwctl.to_string_lossy().into();
         cfg.delegate = vec!["/bin/sh".into(), flaky.to_string_lossy().into()];
         let started = Instant::now();
-        let decl = build_declaration_within(&cfg, Instant::now() + Duration::from_secs(10))
-            .expect("a transient delegate failure is retried to a declaration");
+        let decl = build_declaration_within(
+            &cfg,
+            Instant::now() + CLOUD_REVIEW_DESCRIBE_SHIM_WORST_BOUND,
+        )
+        .expect("a transient delegate failure is retried to a declaration");
         assert!(flag.exists(), "the first probe failed as scripted");
         assert!(
             started.elapsed()
@@ -1055,7 +1225,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let cwctl = fake_cwctl(&tmp);
         let decl_file = tmp.join("delegate-decl.json");
         let healthy = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
         fs::write(&decl_file, healthy).unwrap();
@@ -1198,10 +1368,10 @@ mod tests {
             p
         };
         let slow = make("slow.sh", "#!/bin/sh\nexec sleep 10\n");
-        // A pre-existing binary answers the cwctl probe without a shell
-        // startup racing the small test budget; its first non-empty line
-        // is a syntactically valid version string.
-        let cwctl = PathBuf::from("/bin/echo");
+        // A deterministic fake cwctl prints a fixed version line on every
+        // host (platform-independent; the cwctl wait gets the whole 2 s
+        // budget so shell startup has ample headroom under parallel load).
+        let cwctl = fake_cwctl(&tmp);
         // Generous enough for process startup under parallel test load,
         // small enough that the slow fixture never answers.
         let budget = Duration::from_millis(2000);
@@ -1316,7 +1486,7 @@ mod tests {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let cwctl = make("cwctl.sh", "#!/bin/sh\necho 'cwctl 1.2.3'\n");
+        let cwctl = fake_cwctl(&tmp);
         let declaration = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
         let fast_delegate = make(
             "fast-delegate.sh",
@@ -1347,7 +1517,7 @@ mod tests {
                 "missing role {role}: {roles:?}"
             );
         }
-        assert_eq!(decl["runtime"]["version"], "cwctl 1.2.3");
+        assert_eq!(decl["runtime"]["version"], "cwctl-test 1.2.3");
 
         // #870: the delayed delegate yields the same declaration — the
         // same capability surface and therefore the same binding digest
@@ -1359,6 +1529,693 @@ mod tests {
             decl, baseline,
             "a delayed delegate must not shrink capability"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810: a timed-out delegate probe is `probe_timeout` and is
+    /// retried with bounded backoff to a declaration; a wedged delegate
+    /// still fails bounded after the timeout-attempt budget, and a
+    /// non-zero exit stays the distinct deterministic
+    /// `declaration_failed` class. A shim that classifies its own
+    /// sub-probe timeout propagates that class across the process
+    /// boundary and is retried as a timeout, not flattened into a
+    /// declaration failure.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_timeout_is_classified_retried_and_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-class-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let declaration = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
+        let flag = tmp.join("timed-out-once");
+        let slow_once = make(
+            "slow-once.sh",
+            &format!(
+                "#!/bin/sh\nflag=\"$1\"\nif [ ! -f \"$flag\" ]; then touch \"$flag\"; sleep 4; fi\nprintf '%s\\n' '{}'\n",
+                declaration
+            ),
+        );
+        let policy = test_probe_policy(250, 900, 50, 50, 30);
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            slow_once.to_string_lossy().into(),
+            flag.to_string_lossy().into(),
+        ];
+        let started = Instant::now();
+        let decl =
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+                .expect("a timed-out first probe is retried to a declaration");
+        assert!(flag.exists(), "the first probe timed out as scripted");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the retry did not wait out the full blocked probe: {:?}",
+            started.elapsed()
+        );
+        let roles = decl["roles"].as_array().unwrap();
+        for role in ["review", "coding", "fix"] {
+            assert!(
+                roles.iter().any(|v| v == role),
+                "missing role {role}: {roles:?}"
+            );
+        }
+
+        // A wedged delegate: timeout retries are bounded and classified.
+        let wedged = make("wedged.sh", "#!/bin/sh\nexec sleep 30\n");
+        cfg.delegate = vec!["/bin/sh".into(), wedged.to_string_lossy().into()];
+        let started = Instant::now();
+        let why =
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+                .expect_err("a wedged delegate has no declaration");
+        assert!(why.contains("adapter.declaration_unavailable"), "{why}");
+        assert!(why.contains("probe_timeout:"), "{why}");
+        assert!(!why.contains("declaration_failed:"), "{why}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the wedged probe stayed bounded: {:?}",
+            started.elapsed()
+        );
+
+        // A deterministic declaration failure is classified separately.
+        let broken = make("broken.sh", "#!/bin/sh\nexit 3\n");
+        cfg.delegate = vec!["/bin/sh".into(), broken.to_string_lossy().into()];
+        let why =
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+                .expect_err("a broken delegate has no declaration");
+        assert!(why.contains("adapter.declaration_unavailable"), "{why}");
+        assert!(why.contains("declaration_failed:"), "{why}");
+        assert!(why.contains("delegate describe exited exit 3"), "{why}");
+        assert!(!why.contains("probe_timeout:"), "{why}");
+
+        // A delegate shim's own classified timeout crosses the process
+        // boundary as `probe_timeout` and is retried as a timeout.
+        let child_flag = tmp.join("child-timeout-once");
+        let child_timeout = make(
+            "child-timeout.sh",
+            &format!(
+                "#!/bin/sh\nflag=\"$1\"\nif [ ! -f \"$flag\" ]; then touch \"$flag\"; echo 'adapter.declaration_unavailable: probe_timeout: delegate describe did not answer within 11s' >&2; exit 1; fi\nprintf '%s\\n' '{}'\n",
+                declaration
+            ),
+        );
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            child_timeout.to_string_lossy().into(),
+            child_flag.to_string_lossy().into(),
+        ];
+        let decl =
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+                .expect("a classified child timeout is retried");
+        assert!(child_flag.exists());
+        assert!(
+            decl["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "coding")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810 pi-review FIND-003: once a timeout attempt has occurred,
+    /// a later retry may start only when the remaining wait and wall
+    /// budgets cover a full attempt window (inner + bounded teardown
+    /// and spawn slack). A slow non-timeout failure after a timeout must
+    /// not launch a third attempt with a shrunken window that kills a
+    /// healthy delegate as probe_timeout.
+    ///
+    /// The doc comment above is one paragraph; the regression pins the
+    /// full-window retry gate.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_retry_does_not_start_with_less_than_full_attempt_window() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-window-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let counter = tmp.join("count");
+        let delegate = make(
+            "three-phase.sh",
+            &format!(
+                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then sleep 30; fi\nif [ $n -eq 2 ]; then sleep 0.15; exit 3; fi\nsleep 0.18\nprintf '%s\\n' '{}'\n",
+                r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
+            ),
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            delegate.to_string_lossy().into(),
+            counter.to_string_lossy().into(),
+        ];
+        // total wait 600 ms: attempt1 timeout charges 200 ms, backoff 50,
+        // attempt2 slow non-timeout charges ~150 ms, backoff 100 → only
+        // 150 ms left, shorter than a full 200 ms window. The old gate
+        // (min 30 ms) would launch attempt3 with 150 ms and kill it.
+        let err = build_declaration_with_policy(
+            &cfg,
+            Instant::now() + Duration::from_secs(2),
+            test_probe_policy(200, 600, 50, 100, 30),
+        )
+        .expect_err("no declaration after the slow non-timeout failure");
+        let attempts: u32 = fs::read_to_string(&counter)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(attempts, 2, "a shrunken third window must not start: {err}");
+        assert!(err.contains("delegate describe exited exit 3"), "{err}");
+        assert!(
+            err.contains("2/3 bounded attempts"),
+            "a budget-gate stop keeps the nominal total-attempt bound: {err}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810 pi-review round-4 FIND-002: the full-attempt-window retry
+    /// gate applies even without any prior timeout. Two slow
+    /// non-timeout declaration failures must not start a third attempt
+    /// with a shrunken window that could kill a healthy delegate.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_retry_never_starts_with_less_than_full_attempt_window_without_prior_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-window-gate-fast-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let counter = tmp.join("count");
+        let delegate = make(
+            "slow-fail-three.sh",
+            &format!(
+                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -le 2 ]; then sleep 0.15; exit 3; fi\nsleep 0.18\nprintf '%s\\n' '{}'\n",
+                r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
+            ),
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            delegate.to_string_lossy().into(),
+            counter.to_string_lossy().into(),
+        ];
+        let err = build_declaration_with_policy(
+            &cfg,
+            Instant::now() + Duration::from_secs(2),
+            test_probe_policy(200, 600, 50, 100, 30),
+        )
+        .expect_err("no declaration after two slow declaration failures");
+        let attempts: u32 = fs::read_to_string(&counter)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            attempts, 2,
+            "a third attempt with 150 ms would be shrunken: {err}"
+        );
+        assert!(err.contains("delegate describe exited exit 3"), "{err}");
+        assert!(!err.contains("probe_timeout:"), "{err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810 pi-review round 3: the backoff doubles per attempt across
+    /// the bounded schedule (200 ms then 400 ms in production). A fast
+    /// declaration failure followed by a self-reported probe_timeout
+    /// therefore uses the next slot (400 ms), and the full-window retry
+    /// gate still grants the third attempt a complete window.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_mixed_fast_then_timeout_retry_follows_backoff_schedule() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-mixed-backoff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let counter = tmp.join("count");
+        let delegate = make(
+            "mixed-schedule.sh",
+            &format!(
+                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then exit 3; fi\nif [ $n -eq 2 ]; then sleep 30; fi\nsleep 0.1\nprintf '%s\\n' '{}'\n",
+                r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
+            ),
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            delegate.to_string_lossy().into(),
+            counter.to_string_lossy().into(),
+        ];
+        // Retry delays double: 100 ms then 200 ms in this scaled policy.
+        let started = Instant::now();
+        let decl = build_declaration_with_policy(
+            &cfg,
+            Instant::now() + Duration::from_secs(2),
+            test_probe_policy(200, 1000, 100, 200, 30),
+        )
+        .expect("the mixed fast->timeout retry declares on the third attempt");
+        let attempts: u32 = fs::read_to_string(&counter)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(attempts, 3);
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "the doubling schedule elapsed on the mixed path: {:?}",
+            started.elapsed()
+        );
+        let roles = decl["roles"].as_array().unwrap();
+        for role in ["review", "coding", "fix"] {
+            assert!(
+                roles.iter().any(|v| v == role),
+                "missing role {role}: {roles:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810 shadow-verdict round 2: a mixed exhaustion that stopped
+    /// early at the timeout-attempt cap names that cap as the bound
+    /// (2/2), never the larger total-attempt constant (2/3). Two
+    /// failures with different details but the same `probe_timeout`
+    /// class reach the mixed branch; the loop stops at the timeout cap
+    /// after two attempts.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_mixed_attempt_exhaustion_reports_reached_attempt_bound() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-bound-denom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let counter = tmp.join("count");
+        let delegate = make(
+            "reported-timeout-then-wedge.sh",
+            "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then printf '%s\\n' 'probe_timeout: delegate sub-probe deadline elapsed' >&2; exit 1; fi\nsleep 30\n",
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            delegate.to_string_lossy().into(),
+            counter.to_string_lossy().into(),
+        ];
+        let err = build_declaration_with_policy(
+            &cfg,
+            Instant::now() + Duration::from_secs(2),
+            test_probe_policy(200, 1000, 50, 100, 30),
+        )
+        .expect_err("two timed-out attempts exhaust the timeout cap");
+        let attempts: u32 = fs::read_to_string(&counter)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(attempts, 2, "the timeout cap stops the loop: {err}");
+        assert!(err.contains("probe_timeout:"), "{err}");
+        assert!(
+            err.contains("2/2 bounded attempts"),
+            "the refusal names the bound that stopped the loop: {err}"
+        );
+        assert!(!err.contains("2/3 bounded attempts"), "{err}");
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Adjacent case: a policy with more total attempts than the
+        // timeout cap plus fast failures must not report a denominator
+        // smaller than the attempts spent (a `3/2` fraction).
+        let tmp = env::temp_dir().join(format!("cr-810-bound-denom-more-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make_second = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let counter = tmp.join("count");
+        let delegate = make_second(
+            "fast-then-timeouts.sh",
+            "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then exit 3; fi\nif [ $n -eq 2 ]; then printf '%s\\n' 'probe_timeout: delegate sub-probe deadline elapsed' >&2; exit 1; fi\nsleep 30\n",
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            delegate.to_string_lossy().into(),
+            counter.to_string_lossy().into(),
+        ];
+        let mut policy = test_probe_policy(200, 1200, 50, 100, 30);
+        policy.attempts = 4;
+        let err =
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+                .expect_err("two timeouts exhaust the timeout cap before the total cap");
+        let attempts: u32 = fs::read_to_string(&counter)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            attempts, 3,
+            "the timeout cap stops the third attempt: {err}"
+        );
+        assert!(err.contains("declaration_failed:"), "{err}");
+        assert!(
+            err.contains("3/3 bounded attempts"),
+            "the numerator can never exceed the reported bound: {err}"
+        );
+        assert!(!err.contains("3/2 bounded attempts"), "{err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810 FIND-001: the cwctl sub-probe has its own dedicated three
+    /// second bound — independent of the delegate retry budget — and a
+    /// timed-out cwctl refuses before the delegate is ever probed.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_cwctl_probe_is_bounded_at_three_seconds() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-cwctl-bound-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let slow_cwctl = make("slow-cwctl.sh", "#!/bin/sh\nexec sleep 30\n");
+        let marker = tmp.join("delegate-probed");
+        let delegate = make(
+            "delegate.sh",
+            "#!/bin/sh\ntouch \"$1\"\necho '{\"roles\":[\"review\",\"coding\"],\"capabilities\":[],\"protocol_versions\":[\"taisan.worker.request/2\"]}'\n",
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = slow_cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            delegate.to_string_lossy().into(),
+            marker.to_string_lossy().into(),
+        ];
+        assert_eq!(
+            workloop_core::describe_budget::CWCTL_DESCRIBE_PROBE_TIMEOUT_MILLIS,
+            3000
+        );
+        let started = Instant::now();
+        let why = build_declaration_with_policy(
+            &cfg,
+            Instant::now() + Duration::from_secs(10),
+            DelegateProbePolicy::default(),
+        )
+        .expect_err("a wedged cwctl has no declaration");
+        let elapsed = started.elapsed();
+        assert!(why.contains("probe_timeout:"), "{why}");
+        assert!(why.contains("cwctl --version did not answer"), "{why}");
+        assert!(
+            elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_secs(7),
+            "the cwctl wait stays inside its dedicated 3 s bound: {elapsed:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "a failed cwctl probe returns before the delegate is probed"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810 FIND-001: every cwctl probe refusal carries the
+    /// `declaration_failed` class token, including a spawn/wait failure
+    /// that never produced an exit status (the endpoint's fail-closed
+    /// default must not be the only classifier).
+    #[test]
+    fn issue_810_cwctl_spawn_failure_carries_declaration_failed_class() {
+        let tmp = env::temp_dir().join(format!("cr-810-cwctl-class-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = "definitely-not-cwctl".into();
+        let why = build_declaration(&cfg).expect_err("a missing cwctl has no declaration");
+        assert!(why.contains("adapter.declaration_unavailable"), "{why}");
+        assert!(why.contains("declaration_failed:"), "{why}");
+        assert!(!why.contains("probe_timeout:"), "{why}");
+        assert!(
+            why.contains("cwctl --version") || why.contains("spawn"),
+            "{why}"
+        );
+    }
+
+    /// #810 FIND-002: a prior attempt's bounded post-deadline teardown
+    /// must not eat the second timeout attempt's window. The first probe
+    /// ignores SIGTERM (using the full teardown grace), then the retry
+    /// still gets its full attempt window and declares.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_teardown_does_not_shrink_the_second_timeout_attempt_window() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-teardown-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let flag = tmp.join("stubborn-once");
+        let stubborn_once = make(
+            "stubborn-once.sh",
+            &format!(
+                "#!/bin/sh\nflag=\"$1\"\nif [ ! -f \"$flag\" ]; then touch \"$flag\"; trap '' TERM; sleep 30; fi\nsleep 0.12\nprintf '%s\\n' '{}'\n",
+                r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
+            ),
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            stubborn_once.to_string_lossy().into(),
+            flag.to_string_lossy().into(),
+        ];
+        // The total delegate wait is only 500 ms: the first 200 ms
+        // attempt plus 50 ms backoff leaves 250 ms for the second 200 ms
+        // window. The ~3 s teardown must be accounted separately, not
+        // subtracted from that wait budget.
+        let started = Instant::now();
+        let decl = build_declaration_with_policy(
+            &cfg,
+            Instant::now() + Duration::from_secs(6),
+            test_probe_policy(200, 500, 50, 50, 30),
+        )
+        .expect("the retry keeps its full attempt window after teardown");
+        assert!(flag.exists());
+        assert!(
+            started.elapsed() >= workloop_core::describe_budget::DESCRIBE_SUBPROBE_KILL_GRACE,
+            "the first attempt actually consumed the SIGTERM grace: {:?}",
+            started.elapsed()
+        );
+        let roles = decl["roles"].as_array().unwrap();
+        for role in ["review", "coding", "fix"] {
+            assert!(
+                roles.iter().any(|v| v == role),
+                "missing role {role}: {roles:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810: a timeout retry performs a fresh probe — if the delegate
+    /// genuinely changed capability by the retry, the new declaration is
+    /// returned verbatim (never a cached or synthesized old surface), so
+    /// the endpoint's stored-binding check still refuses the drift.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_timeout_retry_returns_fresh_changed_declaration() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-change-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let flag = tmp.join("changed");
+        let delegate = make(
+            "changed.sh",
+            &format!(
+                "#!/bin/sh\nflag=\"$1\"\nif [ ! -f \"$flag\" ]; then touch \"$flag\"; sleep 4; fi\nprintf '%s\\n' '{}'\n",
+                r#"{"roles":["review"],"capabilities":[],"protocol_versions":["taisan.worker.request/2"]}"#
+            ),
+        );
+        let mut cfg = test_cfg(&tmp);
+        cfg.cwctl = cwctl.to_string_lossy().into();
+        cfg.delegate = vec![
+            "/bin/sh".into(),
+            delegate.to_string_lossy().into(),
+            flag.to_string_lossy().into(),
+        ];
+        let decl = build_declaration_with_policy(
+            &cfg,
+            Instant::now() + Duration::from_secs(2),
+            test_probe_policy(250, 900, 50, 50, 30),
+        )
+        .expect("the retry declares");
+        assert!(flag.exists());
+        assert_eq!(decl["roles"], json!(["review"]));
+        assert!(
+            decl["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v != "workspace_write"),
+            "a changed capability must be surfaced fresh, not cached: {decl}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #810: six concurrent probes (the production six-slot contention
+    /// envelope) all survive one timed-out first probe through bounded
+    /// retry, and six concurrent wedged delegates all refuse bounded
+    /// with the `probe_timeout` class — positive and negative load
+    /// regressions.
+    #[cfg(unix)]
+    #[test]
+    fn issue_810_six_parallel_timeout_retries_and_wedges_stay_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("cr-810-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let make = |name: &str, body: &str| {
+            let p = tmp.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cwctl = fake_cwctl(&tmp);
+        let declaration = r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#;
+        let slow_once_script = make(
+            "load-slow-once.sh",
+            &format!(
+                "#!/bin/sh\nflag=\"$1\"\nif [ ! -f \"$flag\" ]; then touch \"$flag\"; sleep 4; fi\nprintf '%s\\n' '{}'\n",
+                declaration
+            ),
+        );
+        let wedged_script = make("load-wedged.sh", "#!/bin/sh\nexec sleep 30\n");
+
+        // Positive: six slots time out on their first probe together and
+        // every one recovers on the bounded retry.
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let tmp = tmp.clone();
+                let cwctl = cwctl.clone();
+                let script = slow_once_script.clone();
+                let flag = tmp.join(format!("slow-flag-{i}"));
+                std::thread::spawn(move || {
+                    let mut cfg = test_cfg(&tmp);
+                    cfg.cwctl = cwctl.to_string_lossy().into();
+                    cfg.delegate = vec![
+                        "/bin/sh".into(),
+                        script.to_string_lossy().into(),
+                        flag.to_string_lossy().into(),
+                    ];
+                    let started = Instant::now();
+                    let decl = build_declaration_with_policy(
+                        &cfg,
+                        Instant::now() + Duration::from_secs(3),
+                        test_probe_policy(250, 900, 50, 50, 30),
+                    )
+                    .unwrap_or_else(|e| panic!("slot {i} failed to recover: {e}"));
+                    (flag.exists(), started.elapsed(), decl)
+                })
+            })
+            .collect();
+        for (i, handle) in handles.into_iter().enumerate() {
+            let (probed, elapsed, decl) = handle.join().expect("parallel positive thread");
+            assert!(probed, "slot {i} first probe ran");
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "slot {i} did not wait out the blocked first probe: {elapsed:?}"
+            );
+            let roles = decl["roles"].as_array().unwrap();
+            for role in ["review", "coding", "fix"] {
+                assert!(
+                    roles.iter().any(|v| v == role),
+                    "slot {i} missing {role}: {roles:?}"
+                );
+            }
+        }
+
+        // Negative: six slots contend with a wedged delegate together;
+        // each still fails bounded with the timeout class, never pauses
+        // unbounded or fabricates capability.
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let tmp = tmp.clone();
+                let cwctl = cwctl.clone();
+                let script = wedged_script.clone();
+                std::thread::spawn(move || {
+                    let mut cfg = test_cfg(&tmp);
+                    cfg.cwctl = cwctl.to_string_lossy().into();
+                    cfg.delegate = vec!["/bin/sh".into(), script.to_string_lossy().into()];
+                    let started = Instant::now();
+                    let err = build_declaration_with_policy(
+                        &cfg,
+                        Instant::now() + Duration::from_secs(3),
+                        test_probe_policy(250, 700, 50, 50, 30),
+                    )
+                    .expect_err("a wedged delegate has no declaration");
+                    (started.elapsed(), err)
+                })
+            })
+            .collect();
+        for (i, handle) in handles.into_iter().enumerate() {
+            let (elapsed, err) = handle.join().expect("parallel negative thread");
+            assert!(
+                err.contains("adapter.declaration_unavailable"),
+                "slot {i}: {err}"
+            );
+            assert!(err.contains("probe_timeout:"), "slot {i}: {err}");
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "slot {i} wedged test not bounded: {elapsed:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }
