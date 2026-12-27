@@ -1039,6 +1039,7 @@ fn requeue_empty_produce(
     next.enqueued_seq = seq;
     next.waiting_reason = None;
     next.next_role = Some(role.clone());
+    next.paused_waiting_reason = None;
     tx.apply(&Effect::UpdateExecution {
         execution: next,
         expected_state: execution.state.clone(),
@@ -2215,6 +2216,7 @@ pub(crate) fn new_execution(
         paused_seconds_total: 0,
         next_role: None,
         resume_note: None,
+        paused_waiting_reason: None,
     })
 }
 
@@ -3706,6 +3708,7 @@ fn paused_limit_effects(
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Failed;
+    next.paused_waiting_reason = None;
     // The accepted resume's note stays recorded for audit even though
     // no mint will ever consume it (#704).
     next.resume_note = note.map(str::to_string);
@@ -3958,6 +3961,13 @@ fn paused_requeue_effects(
                 InvocationRole::InvariantCheck
             });
         }
+    }
+    // A concrete role continuation supersedes an interrupted Waiting
+    // lane; only the unarmed source-gate continuation restores it
+    // (#892). A default Coding mint never silently replaces a
+    // preserved verification/publication obligation.
+    if next.next_role.is_some() {
+        next.paused_waiting_reason = None;
     }
     let mut next_work = work.clone();
     next_work.version += 1;
@@ -4509,6 +4519,7 @@ fn decide_cancel(
         ExecutionState::Queued => {
             let mut next = execution.clone();
             next.state = ExecutionState::Cancelled;
+            next.paused_waiting_reason = None;
             next.terminal_code = Some("cancelled".into());
             next.outcome = Some(Outcome {
                 state: ExecutionState::Cancelled,
@@ -4556,6 +4567,7 @@ fn decide_cancel(
             // No writer can act: direct cancellation, reservation released.
             let mut next = execution.clone();
             next.state = ExecutionState::Cancelled;
+            next.paused_waiting_reason = None;
             next.terminal_code = Some("cancelled".into());
             next.outcome = Some(Outcome {
                 state: ExecutionState::Cancelled,
@@ -5599,6 +5611,7 @@ fn decide_release_judgment(
     next.repair_prerequisites = vec![];
     next.close_pause_span(now_unix_seconds);
     next.waiting_reason = None;
+    next.paused_waiting_reason = None;
     // `fix` dispositions route the next admission to the bounded fix
     // account; terminal dispositions leave the recorded or default
     // role. The judged continuation outranks even an arm-recorded
@@ -5710,6 +5723,174 @@ fn record_stale_seal_resolution(
     Ok(())
 }
 
+/// Restore the Waiting lane a source-gate repair paused (#892): the
+/// paused Execution's pending verification/publication obligation is
+/// still live, so requeue admission re-enters `waiting` under the
+/// ordinary slot/gate checks instead of minting a default Coding
+/// Invocation. This is `queued → waiting` rather than `queued → ready`:
+/// no request is created, no Invocation is charged, and the Work-wide
+/// dispatch/progress clocks are not re-anchored. Source, spec, budget,
+/// resource and capacity gates all re-check inside the deciding
+/// transaction; a still-blocked gate leaves the marker attached so a
+/// later bounded reconciliation can release the hold.
+fn restore_paused_waiting(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<Option<Execution>, StoreError> {
+    let Some(waiting_reason) = execution.paused_waiting_reason.clone() else {
+        return Ok(None);
+    };
+    let Some(work) = tx.work(&execution.work_id)? else {
+        return Ok(None);
+    };
+    if tx.spec(&work.id, Some(work.approved_spec))?.is_none() {
+        return Ok(None);
+    }
+    // Same spent-budget gates as a request-minting admission: an
+    // Execution crossing a bound while requeued must settle terminal,
+    // never re-enter `waiting` (or mint) past the limit. An outstanding
+    // delivery-bound write reconciles first.
+    if execution.runtime_spent(now_unix_seconds) {
+        let limit = BudgetLimit::Runtime;
+        if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
+            return Ok(None);
+        }
+        fail_terminal(
+            tx,
+            execution,
+            limit.terminal_code(),
+            &limit.detail(),
+            now_unix_seconds,
+        )?;
+        return Ok(None);
+    }
+    {
+        let usage = tx
+            .work_usage(&work.id)?
+            .unwrap_or_else(|| WorkUsage::new(&work.id));
+        if automatic_seconds_used(&usage, now_unix_seconds)
+            .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds)
+        {
+            if defer_terminal_while_outstanding(
+                tx,
+                &work.id,
+                &execution.id,
+                "automatic_time_exhausted",
+            )? {
+                return Ok(None);
+            }
+            fail_terminal(
+                tx,
+                execution,
+                "automatic_time_exhausted",
+                "Work-wide automatic time limit reached",
+                now_unix_seconds,
+            )?;
+            return Ok(None);
+        }
+    }
+    match work.source_gate {
+        SourceGate::NotApplicable | SourceGate::Matches => {}
+        SourceGate::NeedsCheck => {
+            tx.apply(&Effect::RecordDeferral {
+                execution_id: execution.id.clone(),
+                reason: "source_check".into(),
+                diagnostic: "awaiting authoritative source read".into(),
+            })?;
+            return Ok(None);
+        }
+        SourceGate::Unavailable => {
+            return pause_preserving_waiting(
+                tx,
+                execution,
+                "source_unavailable",
+                "source read unavailable; a fresh matching read is required",
+                RepairPrerequisite::SourceRead,
+                now_unix_seconds,
+            );
+        }
+        SourceGate::Changed => {
+            return pause_preserving_waiting(
+                tx,
+                execution,
+                "source_changed",
+                "source changed after spec approval; a new spec revision and reapproval are required",
+                RepairPrerequisite::SpecReapproval,
+                now_unix_seconds,
+            );
+        }
+    }
+    if work.spec != work.approved_spec {
+        return pause_preserving_waiting(
+            tx,
+            execution,
+            "spec_unapproved",
+            "current spec is not the approved revision",
+            RepairPrerequisite::SpecReapproval,
+            now_unix_seconds,
+        );
+    }
+    let resources = work_resources(&work);
+    for res in &resources {
+        if let Some(existing) = tx.reservation(&res.key())? {
+            if matches!(
+                &existing.holder,
+                ReservationHolder::Execution { execution_id: holder } if holder == &execution.id
+            ) {
+                continue;
+            }
+            if !is_expired(&existing, now_unix_seconds) {
+                tx.apply(&Effect::RecordDeferral {
+                    execution_id: execution.id.clone(),
+                    reason: "resource_conflict".into(),
+                    diagnostic: serde_json::to_string(&existing).unwrap_or_default(),
+                })?;
+                return Ok(None);
+            }
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys: vec![res.key()],
+                holder: existing.holder.clone(),
+            })?;
+        }
+    }
+    let holds_slot = tx
+        .slot_holders()?
+        .iter()
+        .any(|(holder, _)| holder == &execution.id);
+    if !holds_slot && tx.slot_holders()?.len() >= tx.slot_limit()? as usize {
+        tx.apply(&Effect::RecordDeferral {
+            execution_id: execution.id.clone(),
+            reason: "capacity_exhausted".into(),
+            diagnostic: "no free capacity slot".into(),
+        })?;
+        return Ok(None);
+    }
+    let mut next = execution.clone();
+    next.state = ExecutionState::Waiting;
+    next.waiting_reason = Some(waiting_reason);
+    next.paused_waiting_reason = None;
+    next.pause_reason = None;
+    next.repair_prerequisites = vec![];
+    next.paused_since_unix_seconds = None;
+    next.next_role = None;
+    next.desired_action = None;
+    next.stop_cause = None;
+    if !holds_slot {
+        tx.apply(&Effect::ClaimSlot {
+            execution_id: execution.id.clone(),
+        })?;
+    }
+    tx.apply(&Effect::UpdateExecution {
+        execution: next.clone(),
+        expected_state: ExecutionState::Queued,
+    })?;
+    tx.apply(&Effect::ClearDeferral {
+        execution_id: execution.id.clone(),
+    })?;
+    Ok(Some(next))
+}
+
 /// The dispatch-time admission: `queued → ready` in one transaction —
 /// slot claim, writer-resource reservation, and the first durable request.
 /// Returns the admitted Execution, or records a deferral and returns None.
@@ -5722,6 +5903,12 @@ pub fn admit_queued(
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
+    if execution.state == ExecutionState::Queued
+        && execution.next_role.is_none()
+        && execution.paused_waiting_reason.is_some()
+    {
+        return restore_paused_waiting(tx, &execution, now_unix_seconds);
+    }
     let work = tx.work(&execution.work_id)?;
     // Both review-only flavors count as adopted — the `adopt` binding
     // (`change_binding`) and the review-arm Work (`provenance == Adopted`,
@@ -5996,33 +6183,33 @@ pub fn admit_queued_role(
             return Ok(None);
         }
         SourceGate::Unavailable => {
-            return pause_for_repair(
+            return pause_preserving_waiting(
                 tx,
                 &execution,
                 "source_unavailable",
                 "source read unavailable; a fresh matching read is required",
-                vec![RepairPrerequisite::SourceRead],
+                RepairPrerequisite::SourceRead,
                 now_unix_seconds,
             );
         }
         SourceGate::Changed => {
-            return pause_for_repair(
+            return pause_preserving_waiting(
                 tx,
                 &execution,
                 "source_changed",
                 "source changed after spec approval; a new spec revision and reapproval are required",
-                vec![RepairPrerequisite::SpecReapproval],
+                RepairPrerequisite::SpecReapproval,
                 now_unix_seconds,
             );
         }
     }
     if work.spec != work.approved_spec {
-        return pause_for_repair(
+        return pause_preserving_waiting(
             tx,
             &execution,
             "spec_unapproved",
             "current spec is not the approved revision",
-            vec![RepairPrerequisite::SpecReapproval],
+            RepairPrerequisite::SpecReapproval,
             now_unix_seconds,
         );
     }
@@ -6122,6 +6309,7 @@ pub fn admit_queued_role(
                     Some(RepairContinuation {
                         role: Some(InvocationRole::Review),
                         decision_signature: None,
+                        preserve_waiting: false,
                     }),
                     now_unix_seconds,
                 );
@@ -6310,6 +6498,7 @@ pub fn admit_queued_role(
         next.review_rounds_used += 1;
     }
     next.next_role = None;
+    next.paused_waiting_reason = None;
     if matches!(role, InvocationRole::Coding | InvocationRole::Fix) {
         next.resume_note = None;
     }
@@ -6788,6 +6977,34 @@ fn pause_for_repair(
     )
 }
 
+/// Pause for a source-gate repair while preserving an interrupted
+/// Waiting lane's verification/publication obligation (#892). Used by
+/// both the observation-driven gate assessment and dispatch-time
+/// admission so the same pause shape schedules the bounded requeue
+/// with the Waiting continuation attached.
+fn pause_preserving_waiting(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    classification: &str,
+    detail: &str,
+    prerequisite: RepairPrerequisite,
+    now_unix_seconds: i64,
+) -> Result<Option<Execution>, StoreError> {
+    pause_for_repair_continuation(
+        tx,
+        execution,
+        classification,
+        detail,
+        vec![prerequisite],
+        Some(RepairContinuation {
+            role: None,
+            decision_signature: None,
+            preserve_waiting: true,
+        }),
+        now_unix_seconds,
+    )
+}
+
 /// The human-wait anchor for a pause transition: never move an
 /// existing anchor backwards when a caller supplies an older time.
 fn pause_anchor(previous: Option<i64>, now_unix_seconds: i64) -> Option<i64> {
@@ -6804,6 +7021,12 @@ fn pause_anchor(previous: Option<i64>, now_unix_seconds: i64) -> Option<i64> {
 struct RepairContinuation {
     role: Option<InvocationRole>,
     decision_signature: Option<String>,
+    /// A source-gate repair holds dispatch/publication dependent on the
+    /// source; it must not discard an already-progressed Waiting lane's
+    /// verification/publication obligation. The paused row carries the
+    /// interrupted waiting reason and admission restores `waiting` on
+    /// requeue instead of minting a default Coding Invocation (#892).
+    preserve_waiting: bool,
 }
 
 /// `pause_for_repair` plus an optional continuation (see
@@ -6846,6 +7069,16 @@ fn pause_for_repair_continuation(
             next.desired_action = Some(DesiredAction::Pause);
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
+            if execution.state == ExecutionState::Waiting
+                && continuation.as_ref().is_some_and(|c| c.preserve_waiting)
+            {
+                next.paused_waiting_reason = Some(
+                    execution
+                        .waiting_reason
+                        .clone()
+                        .unwrap_or(WaitingReason::Reconciliation),
+                );
+            }
             if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }
@@ -8251,6 +8484,7 @@ fn escalate_conflict(
             signature.map(|decision_signature| RepairContinuation {
                 role: None,
                 decision_signature: Some(decision_signature),
+                preserve_waiting: false,
             }),
             now_unix_seconds,
         )?;
@@ -9059,12 +9293,12 @@ fn assess_source_gate(
                     RepairPrerequisite::SourceRead,
                 ),
             };
-            pause_for_repair(
+            pause_preserving_waiting(
                 tx,
                 &execution,
                 classification,
                 detail,
-                vec![prereq],
+                prereq,
                 now_unix_seconds,
             )?;
         }
@@ -9642,6 +9876,7 @@ fn settle_after_writer_gone(
     next.stop_cause = None;
     next.uncertain_since_unix_seconds = None;
     if release_reservations {
+        next.paused_waiting_reason = None;
         // A terminal commit retires the Work's unattempted intents in
         // the same transaction — a dead Execution owns no live write
         // (#576). The deferral above already kept `unknown` intents
@@ -11431,6 +11666,7 @@ fn mechanical_lane_settle(
                 Some(RepairContinuation {
                     role: Some(InvocationRole::Fix),
                     decision_signature: None,
+                    preserve_waiting: false,
                 }),
                 now_unix_seconds,
             )?;
@@ -14281,6 +14517,7 @@ fn pause_for_undispositioned_findings(
                 Some(RepairContinuation {
                     role: Some(InvocationRole::Review),
                     decision_signature: None,
+                    preserve_waiting: false,
                 }),
                 now_unix_seconds,
             )?;
@@ -14902,6 +15139,7 @@ fn assess_completion(
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Succeeded;
+    next.paused_waiting_reason = None;
     next.terminal_code = Some("succeeded".into());
     next.outcome = Some(Outcome {
         state: ExecutionState::Succeeded,
@@ -15144,6 +15382,7 @@ fn assess_review_arm_discharge(
     let mut next = execution.clone();
     next.state = discharged.clone();
     next.waiting_reason = None;
+    next.paused_waiting_reason = None;
     next.terminal_code = Some("review_discharged".into());
     next.outcome = Some(Outcome {
         state: discharged,
@@ -15883,6 +16122,7 @@ fn fail_terminal(
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Failed;
+    next.paused_waiting_reason = None;
     next.terminal_code = Some(code.to_string());
     next.outcome = Some(Outcome {
         state: ExecutionState::Failed,

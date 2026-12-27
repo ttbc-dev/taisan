@@ -2424,6 +2424,7 @@ fn paused_successor(store: &SqliteStore, w: &WorkId) -> ExecutionId {
                     paused_seconds_total: 0,
                     next_role: Some(InvocationRole::Fix),
                     resume_note: None,
+                    paused_waiting_reason: None,
                 },
             })?;
             Ok(eid)
