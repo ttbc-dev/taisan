@@ -5833,26 +5833,52 @@ fn restore_paused_waiting(
     }
     let resources = work_resources(&work);
     for res in &resources {
-        if let Some(existing) = tx.reservation(&res.key())? {
-            if matches!(
-                &existing.holder,
-                ReservationHolder::Execution { execution_id: holder } if holder == &execution.id
-            ) {
-                continue;
-            }
-            if !is_expired(&existing, now_unix_seconds) {
-                tx.apply(&Effect::RecordDeferral {
-                    execution_id: execution.id.clone(),
-                    reason: "resource_conflict".into(),
-                    diagnostic: serde_json::to_string(&existing).unwrap_or_default(),
+        match tx.reservation(&res.key())? {
+            Some(existing)
+                if matches!(
+                    &existing.holder,
+                    ReservationHolder::Execution { execution_id: holder } if holder == &execution.id
+                ) =>
+            {
+                if !is_expired(&existing, now_unix_seconds) {
+                    continue;
+                }
+                tx.apply(&Effect::DeleteReservations {
+                    resource_keys: vec![res.key()],
+                    holder: existing.holder.clone(),
                 })?;
-                return Ok(None);
             }
-            tx.apply(&Effect::DeleteReservations {
-                resource_keys: vec![res.key()],
-                holder: existing.holder.clone(),
-            })?;
+            Some(existing) => {
+                if !is_expired(&existing, now_unix_seconds) {
+                    tx.apply(&Effect::RecordDeferral {
+                        execution_id: execution.id.clone(),
+                        reason: "resource_conflict".into(),
+                        diagnostic: serde_json::to_string(&existing).unwrap_or_default(),
+                    })?;
+                    return Ok(None);
+                }
+                tx.apply(&Effect::DeleteReservations {
+                    resource_keys: vec![res.key()],
+                    holder: existing.holder.clone(),
+                })?;
+            }
+            None => {}
         }
+        // A Waiting lane that entered without a reservation (the
+        // review-suppression path, #773) or whose own row was lost
+        // re-acquires the same write-resource declaration ordinary
+        // admission writes; the resource gate never passes an unheld
+        // workspace/branch (#892).
+        tx.apply(&Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: res.key(),
+                resource: res.clone(),
+                holder: ReservationHolder::Execution {
+                    execution_id: execution.id.clone(),
+                },
+                expires_at_unix_seconds: None,
+            },
+        })?;
     }
     let holds_slot = tx
         .slot_holders()?
@@ -7095,6 +7121,17 @@ fn pause_for_repair_continuation(
             next.stop_cause = None;
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
+            // An uncertain writer can still carry the Waiting lane
+            // reason it held before liveness became unverifiable
+            // (#892): a source-gate pause must preserve that lane just
+            // as the direct Waiting pause does, so the later requeue
+            // restores waiting instead of minting Coding.
+            if continuation.as_ref().is_some_and(|c| c.preserve_waiting)
+                && next.paused_waiting_reason.is_none()
+                && let Some(reason) = execution.waiting_reason.clone()
+            {
+                next.paused_waiting_reason = Some(reason);
+            }
             if let Some(role) = continuation.as_ref().and_then(|c| c.role.as_ref()) {
                 next.next_role = Some(role.clone());
             }

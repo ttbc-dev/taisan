@@ -11,8 +11,9 @@ use workloop_core::identity::*;
 use workloop_core::observation::*;
 use workloop_core::store::*;
 use workloop_core::work::{
-    HostTemplate, IngestReceipt, RecoveryScan, WorkloopConfig, consume_due_recovery_intents,
-    dispatch_once, handle_command, handle_observation, sweep,
+    HostTemplate, IngestReceipt, RecoveryScan, WorkloopConfig, admit_queued_role,
+    consume_due_recovery_intents, dispatch_once, handle_command, handle_observation, sweep,
+    work_resources,
 };
 use workloop_store::sqlite::SqliteStore;
 
@@ -668,6 +669,390 @@ fn source_gate_pause_requeue_restores_waiting_and_publication_progresses() {
         "publication progress still runs under the original writer"
     );
     assert_eq!(pending_requeues(&store, &execution_id), 0);
+}
+
+#[test]
+fn uncertain_waiting_source_gate_pause_requeue_restores_waiting() {
+    let cfg = base_config();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, execution_id) = ready_work(&store, &cfg, "sg-uncertain", vec![]);
+    let invocation_id = start_waiting(
+        &store,
+        &cfg,
+        &work_id,
+        &execution_id,
+        "inv-uncertain",
+        "produced-head",
+    );
+    // A writer-liveness report can move the Waiting lane to Uncertain
+    // while retaining its Waiting reason (a lost/late terminal fact).
+    handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(execution_id.clone()),
+            fact: ObservationFact::ProcessState {
+                invocation_id: invocation_id.clone(),
+                process_identity: "1@1".into(),
+                state: ProcessStateFact::Unknown,
+                exit_code: None,
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    let uncertain = read_execution(&store, &execution_id);
+    assert_eq!(uncertain.state, ExecutionState::Uncertain);
+    assert!(
+        uncertain.waiting_reason.is_some(),
+        "the Waiting lane reason is retained while uncertain: {uncertain:?}"
+    );
+    assert!(uncertain.paused_waiting_reason.is_none());
+
+    // A source-gate pause while Uncertain must preserve the interrupted
+    // Waiting lane exactly as the direct Waiting pause does.
+    assert_eq!(
+        emit_issue(
+            &store,
+            &cfg,
+            &work_id,
+            "digest-1",
+            IssueState::Unavailable,
+            NOW + 10,
+            Some("ev-uncertain-unavailable"),
+        ),
+        IngestReceipt::Recorded
+    );
+    let pausing = read_execution(&store, &execution_id);
+    assert_eq!(pausing.state, ExecutionState::Uncertain);
+    assert_eq!(pausing.desired_action, Some(DesiredAction::Pause));
+    assert!(
+        pausing.paused_waiting_reason.is_some(),
+        "the pause preserves the interrupted Waiting lane from Uncertain: {pausing:?}"
+    );
+    emit_process_exit(&store, &cfg, &execution_id, &invocation_id, NOW + 20);
+    let paused = read_execution(&store, &execution_id);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert!(
+        paused.paused_waiting_reason.is_some(),
+        "writer-stop settlement keeps the Waiting continuation: {paused:?}"
+    );
+
+    assert_eq!(
+        emit_issue(
+            &store,
+            &cfg,
+            &work_id,
+            "digest-1",
+            IssueState::Open,
+            NOW + 30,
+            Some("ev-uncertain-recovered"),
+        ),
+        IngestReceipt::Recorded
+    );
+    let scan = fire_due_recovery(&store, &cfg, NOW + 40);
+    assert_eq!(scan.requeued, 1);
+    let queued = read_execution(&store, &execution_id);
+    assert_eq!(queued.state, ExecutionState::Queued);
+    assert!(queued.paused_waiting_reason.is_some());
+    store
+        .transact(|tx| dispatch_once(tx, &cfg, NOW + 50).map(|_| ()))
+        .unwrap();
+    let waiting = read_execution(&store, &execution_id);
+    assert_eq!(
+        waiting.state,
+        ExecutionState::Waiting,
+        "admission restores the interrupted Waiting lane, not Coding"
+    );
+    assert!(waiting.paused_waiting_reason.is_none());
+    assert!(waiting.waiting_reason.is_some());
+    assert_eq!(waiting.invocations_used, 1);
+    assert_eq!(coding_invocations(&store, &execution_id).len(), 1);
+    assert_eq!(execution_requests(&store, &execution_id).len(), 1);
+    assert_eq!(held_slots(&store).len(), 1);
+}
+
+#[test]
+fn admission_source_gate_pause_preserves_waiting() {
+    let cfg = base_config();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, execution_id) = ready_work(&store, &cfg, "sg-admit-pause", vec![]);
+    let _invocation_id = start_waiting(
+        &store,
+        &cfg,
+        &work_id,
+        &execution_id,
+        "inv-admit-pause",
+        "produced-head",
+    );
+    let mut work = read_work(&store, &work_id);
+    work.source_gate = SourceGate::Unavailable;
+    let version = work.version;
+    work.version += 1;
+    apply_effects(
+        &store,
+        &[Effect::UpdateWork {
+            work,
+            expected: version,
+        }],
+    );
+    let admitted = store
+        .transact(|tx| admit_queued_role(tx, &cfg, &execution_id, InvocationRole::Review, NOW + 10))
+        .unwrap();
+    assert!(admitted.is_none());
+    let pausing = read_execution(&store, &execution_id);
+    assert_eq!(pausing.state, ExecutionState::Stopping);
+    assert_eq!(pausing.desired_action, Some(DesiredAction::Pause));
+    assert!(
+        pausing.paused_waiting_reason.is_some(),
+        "dispatch-time admission preserves the Waiting lane: {pausing:?}"
+    );
+}
+
+#[test]
+fn restore_capacity_exhausted_defers_without_losing_marker() {
+    let cfg = base_config();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, execution_id) = ready_work(&store, &cfg, "sg-capacity", vec![]);
+    let invocation_id = start_waiting(
+        &store,
+        &cfg,
+        &work_id,
+        &execution_id,
+        "inv-capacity",
+        "produced-head",
+    );
+    source_pause_and_settle(&store, &cfg, &work_id, &execution_id, &invocation_id);
+    assert_eq!(
+        emit_issue(
+            &store,
+            &cfg,
+            &work_id,
+            "digest-1",
+            IssueState::Open,
+            NOW + 30,
+            Some("ev-capacity-recovered"),
+        ),
+        IngestReceipt::Recorded
+    );
+    let scan = fire_due_recovery(&store, &cfg, NOW + 40);
+    assert_eq!(scan.requeued, 1);
+    let other = ExecutionId("other-slot".into());
+    apply_effects(
+        &store,
+        &[Effect::ClaimSlot {
+            execution_id: other.clone(),
+        }],
+    );
+    store
+        .transact(|tx| dispatch_once(tx, &cfg, NOW + 50).map(|_| ()))
+        .unwrap();
+    let queued = read_execution(&store, &execution_id);
+    assert_eq!(queued.state, ExecutionState::Queued);
+    assert!(queued.paused_waiting_reason.is_some());
+    assert_eq!(execution_requests(&store, &execution_id).len(), 1);
+    apply_effects(
+        &store,
+        &[Effect::ReleaseSlot {
+            execution_id: other,
+        }],
+    );
+    store
+        .transact(|tx| dispatch_once(tx, &cfg, NOW + 60).map(|_| ()))
+        .unwrap();
+    assert_eq!(
+        read_execution(&store, &execution_id).state,
+        ExecutionState::Waiting
+    );
+    assert_eq!(held_slots(&store).len(), 1);
+}
+
+#[test]
+fn restore_resource_conflict_defers_and_reacquires_missing_reservation() {
+    let cfg = base_config();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, execution_id) = ready_work(&store, &cfg, "sg-resource", vec![]);
+    let invocation_id = start_waiting(
+        &store,
+        &cfg,
+        &work_id,
+        &execution_id,
+        "inv-resource",
+        "produced-head",
+    );
+    source_pause_and_settle(&store, &cfg, &work_id, &execution_id, &invocation_id);
+    assert_eq!(
+        emit_issue(
+            &store,
+            &cfg,
+            &work_id,
+            "digest-1",
+            IssueState::Open,
+            NOW + 30,
+            Some("ev-resource-recovered"),
+        ),
+        IngestReceipt::Recorded
+    );
+    let scan = fire_due_recovery(&store, &cfg, NOW + 40);
+    assert_eq!(scan.requeued, 1);
+    let resources = work_resources(&read_work(&store, &work_id));
+    let keys: Vec<String> = resources.iter().map(WriteResource::key).collect();
+    apply_effects(
+        &store,
+        &[Effect::DeleteReservations {
+            resource_keys: keys.clone(),
+            holder: ReservationHolder::Execution {
+                execution_id: execution_id.clone(),
+            },
+        }],
+    );
+    let blocker = ReservationHolder::External {
+        actor_id: "external-writer".into(),
+    };
+    apply_effects(
+        &store,
+        &[Effect::InsertReservation {
+            reservation: ResourceReservation {
+                resource_key: keys[0].clone(),
+                resource: resources[0].clone(),
+                holder: blocker.clone(),
+                expires_at_unix_seconds: Some(NOW + 1000),
+            },
+        }],
+    );
+    store
+        .transact(|tx| dispatch_once(tx, &cfg, NOW + 50).map(|_| ()))
+        .unwrap();
+    let deferred = read_execution(&store, &execution_id);
+    assert_eq!(deferred.state, ExecutionState::Queued);
+    assert!(deferred.paused_waiting_reason.is_some());
+    apply_effects(
+        &store,
+        &[Effect::DeleteReservations {
+            resource_keys: keys.clone(),
+            holder: blocker,
+        }],
+    );
+    store
+        .transact(|tx| dispatch_once(tx, &cfg, NOW + 60).map(|_| ()))
+        .unwrap();
+    let restored = read_execution(&store, &execution_id);
+    assert_eq!(restored.state, ExecutionState::Waiting);
+    let reservations = store.transact(|tx| tx.reservations()).unwrap();
+    for key in keys {
+        assert!(
+            reservations.iter().any(|r| {
+                r.resource_key == key
+                    && matches!(
+                        &r.holder,
+                        ReservationHolder::Execution { execution_id: holder }
+                            if holder == &execution_id
+                    )
+            }),
+            "restoring Waiting re-acquires the write-resource reservation for {key}: {reservations:?}"
+        );
+    }
+}
+
+#[test]
+fn restore_spec_unapproved_keeps_waiting_marker() {
+    let cfg = base_config();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, execution_id) = ready_work(&store, &cfg, "sg-spec", vec![]);
+    let invocation_id = start_waiting(
+        &store,
+        &cfg,
+        &work_id,
+        &execution_id,
+        "inv-spec",
+        "produced-head",
+    );
+    source_pause_and_settle(&store, &cfg, &work_id, &execution_id, &invocation_id);
+    assert_eq!(
+        emit_issue(
+            &store,
+            &cfg,
+            &work_id,
+            "digest-1",
+            IssueState::Open,
+            NOW + 30,
+            Some("ev-spec-recovered"),
+        ),
+        IngestReceipt::Recorded
+    );
+    let scan = fire_due_recovery(&store, &cfg, NOW + 40);
+    assert_eq!(scan.requeued, 1);
+    let mut work = read_work(&store, &work_id);
+    work.spec += 1;
+    let version = work.version;
+    work.version += 1;
+    apply_effects(
+        &store,
+        &[Effect::UpdateWork {
+            work,
+            expected: version,
+        }],
+    );
+    store
+        .transact(|tx| dispatch_once(tx, &cfg, NOW + 50).map(|_| ()))
+        .unwrap();
+    let paused = read_execution(&store, &execution_id);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert!(paused.paused_waiting_reason.is_some());
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::SpecReapproval]
+    );
+    assert_eq!(execution_requests(&store, &execution_id).len(), 1);
+}
+
+#[test]
+fn concrete_role_requeue_clears_paused_waiting_reason() {
+    let cfg = base_config();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, execution_id) = ready_work(&store, &cfg, "sg-role", vec![]);
+    let invocation_id = start_waiting(
+        &store,
+        &cfg,
+        &work_id,
+        &execution_id,
+        "inv-role",
+        "produced-head",
+    );
+    source_pause_and_settle(&store, &cfg, &work_id, &execution_id, &invocation_id);
+    let mut paused = read_execution(&store, &execution_id);
+    paused.next_role = Some(InvocationRole::Fix);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: paused,
+            expected_state: ExecutionState::Paused,
+        }],
+    );
+    assert_eq!(
+        emit_issue(
+            &store,
+            &cfg,
+            &work_id,
+            "digest-1",
+            IssueState::Open,
+            NOW + 30,
+            Some("ev-role-recovered"),
+        ),
+        IngestReceipt::Recorded
+    );
+    let scan = fire_due_recovery(&store, &cfg, NOW + 40);
+    assert_eq!(scan.requeued, 1);
+    let queued = read_execution(&store, &execution_id);
+    assert_eq!(queued.state, ExecutionState::Queued);
+    assert_eq!(queued.next_role, Some(InvocationRole::Fix));
+    assert!(
+        queued.paused_waiting_reason.is_none(),
+        "a concrete role continuation supersedes the preserved Waiting lane: {queued:?}"
+    );
 }
 
 #[test]
