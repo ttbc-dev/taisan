@@ -3256,22 +3256,25 @@ impl FixtureGithub {
                         },
                         None => BranchState::Absent,
                     };
-                    self.emit(
-                        store,
-                        config,
-                        Observation {
-                            delivery: None,
-                            subject_work_id: Some(work_id.clone()),
-                            subject_execution_id: None,
-                            fact: ObservationFact::BranchState {
-                                repository: change_ref.repository.clone(),
-                                branch: target_branch,
-                                state: branch_state,
+                    let branch_fact = ObservationFact::BranchState {
+                        repository: change_ref.repository.clone(),
+                        branch: target_branch,
+                        state: branch_state,
+                    };
+                    if crate::adapter::poll_fact_is_new(store, &work_id, &None, &branch_fact)? {
+                        self.emit(
+                            store,
+                            config,
+                            Observation {
+                                delivery: None,
+                                subject_work_id: Some(work_id.clone()),
+                                subject_execution_id: None,
+                                fact: branch_fact,
+                                observed_unix_seconds: now,
                             },
-                            observed_unix_seconds: now,
-                        },
-                        now,
-                    )?;
+                            now,
+                        )?;
+                    }
                     let latest = latest_recorded_head(store, &work_id, change_ref)?;
                     if latest.as_deref() == Some(head.as_str()) {
                         report.unchanged += 1;
@@ -5053,7 +5056,10 @@ pub(crate) struct MergeObligation {
 /// Collect the store-wide open merge obligations for this installation,
 /// ignoring `scope`: a scoped `--work` refresh may service only its own
 /// Works, but retirement and durable arrival cleanup must never be
-/// computed from that filtered view (#885).
+/// computed from that filtered view (#885). Every attributed change
+/// pair counts — adoption bindings and recorded action intents/effects
+/// attribute an open sibling before any `ChangeHead` observation lands,
+/// matching `attribute_change` in the sibling scan.
 pub(crate) fn store_merge_obligations(
     store: &impl Store,
     config: &WorkloopConfig,
@@ -5073,7 +5079,7 @@ pub(crate) fn store_merge_obligations(
     })?;
     let mut groups: Vec<(ChangeRequestRef, Vec<ObligationMember>)> = Vec::new();
     let mut positions: BTreeMap<ChangeRequestRef, usize> = BTreeMap::new();
-    for (work_id, change) in recorded_change_pairs(store, None)? {
+    for (work_id, change) in crate::adapter::attributed_change_pairs(store, None)? {
         if change.repository != config.host.repository
             || !crate::adapter::work_bound_to_config(store, config, bound_host, &work_id)?
         {

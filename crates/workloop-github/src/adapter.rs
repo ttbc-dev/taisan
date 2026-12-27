@@ -6997,7 +6997,7 @@ pub(crate) fn work_bound_to_config(
     })
 }
 
-fn poll_fact_is_new(
+pub(crate) fn poll_fact_is_new(
     store: &impl Store,
     work_id: &WorkId,
     execution_id: &Option<ExecutionId>,
@@ -7163,7 +7163,7 @@ fn change_pair_key(
     )
 }
 
-fn attributed_change_pairs(
+pub(crate) fn attributed_change_pairs(
     store: &impl Store,
     scope: Option<&WorkId>,
 ) -> Result<Vec<(WorkId, ChangeRequestRef)>, StoreError> {

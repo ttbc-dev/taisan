@@ -8,14 +8,15 @@ use std::collections::BTreeSet;
 
 use workloop_core::command::{CommandBody, CommandDecision, CommandRequest};
 use workloop_core::domain::{
-    Actor, ActorKind, AllowedEffects, ExecutionBudget, ExecutionState, LanePolicy, Origin,
-    PollTarget, WorkId, WorkPolicy, WorkUsage,
+    Actor, ActorKind, AllowedEffects, ChangeBinding, ExecutionBudget, ExecutionState, LanePolicy,
+    Origin, PollTarget, WorkId, WorkPolicy, WorkUsage,
 };
 use workloop_core::identity::{
     ActorRole, AdapterId, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef,
     HostActorId, HostActorRef, HostCapability, HostInstanceId, IssueId, IssueRef, RepositoryId,
     RepositoryRef, RoleBinding, SourceSnapshot,
 };
+use workloop_core::mergeability::MergeabilityState;
 use workloop_core::observation::{
     BranchState, DeliveryId, DeliveryScope, HostActionStatus, IssueState, NormalizedEffectFact,
     Observation, ObservationFact,
@@ -294,6 +295,48 @@ fn merge_check_count(store: &SqliteStore, work: &WorkId) -> usize {
         .unwrap()
         .map(|usage| usage.merge_check_services.len())
         .unwrap_or(0)
+}
+
+fn branch_state_count(store: &SqliteStore, work: &WorkId) -> usize {
+    store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(work)?
+                .into_iter()
+                .filter(|o| matches!(o.fact, ObservationFact::BranchState { .. }))
+                .count())
+        })
+        .unwrap()
+}
+
+/// Record a durable adoption binding on an existing Work without any
+/// action intent or ChangeHead observation: the coordinator-authorized
+/// attribution path an obligation lookup must still recognize.
+fn record_binding(store: &SqliteStore, work: &WorkId, change: &ChangeRequestRef, target: &str) {
+    store
+        .transact(|tx| {
+            let adopted_seq = tx.alloc_seq()?;
+            let mut entry = tx.work(work)?.expect("work");
+            let expected = entry.version;
+            entry.change_binding = Some(Box::new(ChangeBinding {
+                change: change.clone(),
+                source_branch: format!("work/{}", work.0),
+                target_branch: target.into(),
+                head: rev("binding-head"),
+                base: rev("binding-base"),
+                adopted_by: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                adopted_seq,
+            }));
+            tx.apply(&Effect::UpdateWork {
+                work: entry,
+                expected,
+            })?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 fn open_change_work(
@@ -1361,5 +1404,212 @@ fn fixture_scoped_refresh_keeps_out_of_scope_sibling_obligation_and_enqueue() {
         merge_check_count(&store, &outside_work),
         0,
         "fixture scoped pass records nothing for the out-of-scope Work"
+    );
+}
+
+#[test]
+fn fixture_unchanged_branch_state_is_not_re_emitted_every_poll() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let work = submit(&store, "fixture-branch-dedupe");
+    let change = change("cr-fixture-branch-dedupe");
+    record_change(&store, &work, &change, "main");
+    let mut fixture = FixtureGithub::new();
+    fixture.set_change_head(&change, "moved-head", &actor());
+    fixture.set_branch(&repo(), "main", "main-sha", &actor());
+    fixture
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        branch_state_count(&store, &work),
+        1,
+        "the first poll emits one target-branch observation"
+    );
+    fixture
+        .refresh_sources(&store, &config(), &mut || NOW + 1, None, None)
+        .unwrap();
+    assert_eq!(
+        branch_state_count(&store, &work),
+        1,
+        "an unchanged re-poll does not append an identical BranchState observation"
+    );
+}
+
+#[test]
+fn intent_attributed_open_sibling_keeps_recorded_merge_obligation() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let mut api = remote();
+    api.seed_branch(&repo(), "main", "new-base");
+    let merged_work = submit(&store, "intent-merged");
+    let merged_change = change("cr-intent-merged");
+    record_change(&store, &merged_work, &merged_change, "main");
+    ingest_head(&store, &merged_work, &merged_change, "merged-head", NOW);
+    ingest_merged(
+        &store,
+        &merged_work,
+        &merged_change,
+        "merged-head",
+        "old-base",
+        "main",
+    );
+    finish_execution(&store, &merged_work);
+    // An open sibling attributed only by a recorded action intent —
+    // no ChangeHead observation has landed for it yet.
+    let sibling_work = submit(&store, "intent-sibling");
+    api.seed_branch(&repo(), "work/intent-sibling", "sibling-head");
+    let sibling_pull = api
+        .open_pull(&repo(), "work/intent-sibling", "main", "intent-sibling", "")
+        .unwrap();
+    let sibling_change = change(&sibling_pull.id);
+    record_change(&store, &sibling_work, &sibling_change, "main");
+    api.set_pull_mergeability(
+        &repo(),
+        &sibling_pull.id,
+        Some(false),
+        "dirty",
+        "new-base",
+        &["src/shared.rs"],
+    );
+    let mut adapter = GitHubAdapter::new(api);
+    let report = adapter
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        report.retired, 0,
+        "intent-attributed open sibling keeps the recorded merge target alive: {report:?}"
+    );
+    assert!(
+        merge_check_count(&store, &merged_work) > 0,
+        "the kept merge target still services its scan: {report:?}"
+    );
+    let sibling_observed = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&sibling_work)?
+                .iter()
+                .any(|o| matches!(o.fact, ObservationFact::Mergeability { .. })))
+        })
+        .unwrap();
+    assert!(
+        sibling_observed,
+        "the sibling scan recognized the intent-attributed open change"
+    );
+}
+
+#[test]
+fn fixture_intent_attributed_open_sibling_keeps_recorded_merge_obligation() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let merged_work = submit(&store, "fixture-intent-merged");
+    let merged_change = change("cr-fixture-intent-merged");
+    record_change(&store, &merged_work, &merged_change, "main");
+    ingest_head(&store, &merged_work, &merged_change, "merged-head", NOW);
+    ingest_merged(
+        &store,
+        &merged_work,
+        &merged_change,
+        "merged-head",
+        "old-base",
+        "main",
+    );
+    finish_execution(&store, &merged_work);
+    let sibling_work = submit(&store, "fixture-intent-sibling");
+    let sibling_change = change("cr-fixture-intent-sibling");
+    record_change(&store, &sibling_work, &sibling_change, "main");
+    let mut fixture = FixtureGithub::new();
+    fixture.set_change_head(&sibling_change, "sibling-head", &actor());
+    fixture.set_branch(&repo(), "main", "new-base", &actor());
+    fixture.set_change_mergeability(
+        &sibling_change,
+        MergeabilityState::Conflicting,
+        &["src/shared.rs"],
+    );
+    let report = fixture
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        report.retired, 0,
+        "fixture keeps the recorded merge target for an intent-attributed sibling: {report:?}"
+    );
+    assert!(
+        merge_check_count(&store, &merged_work) > 0,
+        "fixture services the kept merge target: {report:?}"
+    );
+    let sibling_observed = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&sibling_work)?
+                .iter()
+                .any(|o| matches!(o.fact, ObservationFact::Mergeability { .. })))
+        })
+        .unwrap();
+    assert!(
+        sibling_observed,
+        "fixture sibling scan recognized the intent-attributed open change"
+    );
+}
+
+#[test]
+fn adoption_binding_attributed_open_sibling_keeps_recorded_merge_obligation() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let mut api = remote();
+    api.seed_branch(&repo(), "main", "new-base");
+    let merged_work = submit(&store, "binding-merged");
+    let merged_change = change("cr-binding-merged");
+    record_change(&store, &merged_work, &merged_change, "main");
+    ingest_head(&store, &merged_work, &merged_change, "merged-head", NOW);
+    ingest_merged(
+        &store,
+        &merged_work,
+        &merged_change,
+        "merged-head",
+        "old-base",
+        "main",
+    );
+    finish_execution(&store, &merged_work);
+    // An open sibling attributed only by an adoption binding — no
+    // intent, effect, or ChangeHead observation exists for it.
+    let sibling_work = submit(&store, "binding-sibling");
+    api.seed_branch(&repo(), "work/binding-sibling", "sibling-head");
+    let sibling_pull = api
+        .open_pull(
+            &repo(),
+            "work/binding-sibling",
+            "main",
+            "binding-sibling",
+            "",
+        )
+        .unwrap();
+    let sibling_change = change(&sibling_pull.id);
+    record_binding(&store, &sibling_work, &sibling_change, "main");
+    api.set_pull_mergeability(
+        &repo(),
+        &sibling_pull.id,
+        Some(false),
+        "dirty",
+        "new-base",
+        &["src/shared.rs"],
+    );
+    let mut adapter = GitHubAdapter::new(api);
+    let report = adapter
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        report.retired, 0,
+        "adoption-binding open sibling keeps the recorded merge target alive: {report:?}"
+    );
+    assert!(
+        merge_check_count(&store, &merged_work) > 0,
+        "the kept merge target still services its scan: {report:?}"
+    );
+    let sibling_observed = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&sibling_work)?
+                .iter()
+                .any(|o| matches!(o.fact, ObservationFact::Mergeability { .. })))
+        })
+        .unwrap();
+    assert!(
+        sibling_observed,
+        "the sibling scan recognized the adoption-binding open change"
     );
 }
