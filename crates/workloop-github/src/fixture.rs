@@ -2850,7 +2850,7 @@ impl FixtureGithub {
         let open_obligations = store_merge_obligations(store, config, self.bound_host.as_ref())?;
         let mut scan_ports: BTreeMap<(String, String), usize> = BTreeMap::new();
         for entry in merge_entries {
-            if entry.all_closed {
+            if entry.all_closed && entry.recorded.is_none() {
                 retired += 1;
                 for member in &entry.bound {
                     retired_targets
@@ -2865,7 +2865,7 @@ impl FixtureGithub {
                         && (open.target.is_none()
                             || open.target.as_deref() == Some(&entry.target_branch))
                 });
-                if entry.all_recorded && !open_obligation {
+                if (entry.all_closed || entry.all_recorded) && !open_obligation {
                     retired += 1;
                     for member in &entry.bound {
                         retired_targets
@@ -3275,7 +3275,7 @@ impl FixtureGithub {
                         branch: target_branch,
                         state: branch_state,
                     };
-                    if crate::adapter::poll_fact_is_new(
+                    let branch_recorded = if crate::adapter::poll_fact_is_new(
                         store,
                         &work_id,
                         &execution_id,
@@ -3293,10 +3293,17 @@ impl FixtureGithub {
                             },
                             now,
                         )?;
-                    }
+                        true
+                    } else {
+                        false
+                    };
                     let latest = latest_recorded_head(store, &work_id, change_ref)?;
                     if latest.as_deref() == Some(head.as_str()) {
-                        report.unchanged += 1;
+                        if branch_recorded {
+                            report.ingested += 1;
+                        } else {
+                            report.unchanged += 1;
+                        }
                         report.progress_processed += 1;
                         continue;
                     }
@@ -3365,12 +3372,12 @@ impl FixtureGithub {
                     let deferred = report.deferred.len() - before_deferred;
                     if task_class == FixturePollClass::Progress {
                         if deferred > 0 {
-                            report.progress_deferred += deferred;
+                            report.progress_deferred += 1;
                         } else {
                             report.progress_processed += 1;
                         }
                     } else if deferred > 0 {
-                        report.maintenance_deferred += deferred;
+                        report.maintenance_deferred += 1;
                     } else {
                         report.maintenance_processed += 1;
                     }
@@ -3729,6 +3736,7 @@ impl FixtureGithub {
                     .change_sources
                     .get(sibling_id)
                     .map(|(_, target)| target.clone())
+                    .or(recorded_change_target_branch(store, sibling)?)
                     .unwrap_or_else(|| "main".to_string());
                 if sibling_target != target_branch {
                     continue;

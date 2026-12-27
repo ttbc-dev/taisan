@@ -2570,12 +2570,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     let deferred = report.deferred.len() - before_deferred;
                     if task.class == PollClass::Progress {
                         if deferred > 0 {
-                            report.progress_deferred += deferred;
+                            report.progress_deferred += 1;
                         } else {
                             report.progress_processed += 1;
                         }
                     } else if deferred > 0 {
-                        report.maintenance_deferred += deferred;
+                        report.maintenance_deferred += 1;
                     } else {
                         report.maintenance_processed += 1;
                     }
@@ -2729,21 +2729,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 }
                 closed
             };
-            if all_closed {
-                worklist.retired += 1;
-                for member in &candidate.members {
-                    worklist.retired_targets.push((
-                        member.work_id.clone(),
-                        PollTarget::MergeCheck(candidate.change.clone()),
-                    ));
-                }
-                continue;
-            }
             let recorded = candidate
                 .members
                 .iter()
                 .find_map(|member| member.recorded.clone());
             let Some((_, _, target_branch)) = recorded else {
+                if all_closed {
+                    worklist.retired += 1;
+                    for member in &candidate.members {
+                        worklist.retired_targets.push((
+                            member.work_id.clone(),
+                            PollTarget::MergeCheck(candidate.change.clone()),
+                        ));
+                    }
+                    continue;
+                }
                 worklist.detections.push((live, candidate));
                 continue;
             };
@@ -2751,7 +2751,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 .members
                 .iter()
                 .all(|member| member.recorded.is_some());
-            if all_recorded {
+            if all_closed || all_recorded {
                 let obligation = open_obligations.iter().any(|open| {
                     open.repository == candidate.change.repository
                         && (open.target.is_none() || open.target.as_deref() == Some(&target_branch))

@@ -289,6 +289,28 @@ fn ingest_merged(
     .unwrap();
 }
 
+fn ingest_closed(store: &SqliteStore, work: &WorkId, change: &ChangeRequestRef, observed_at: i64) {
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: Some(DeliveryId {
+                scope: DeliveryScope::Local,
+                source: "fair-test".into(),
+                event_id: format!("closed:{}:{}", work.0, change.change_request),
+            }),
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeClosed {
+                change: change.clone(),
+            },
+            observed_unix_seconds: observed_at,
+        },
+        observed_at,
+    )
+    .unwrap();
+}
+
 fn merge_check_count(store: &SqliteStore, work: &WorkId) -> usize {
     store
         .transact(|tx| tx.work_usage(work))
@@ -1649,6 +1671,164 @@ fn intent_attributed_open_sibling_keeps_recorded_merge_obligation() {
 }
 
 #[test]
+fn closed_merged_change_with_open_sibling_keeps_target_scan() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let mut api = remote();
+    api.seed_branch(&repo(), "main", "new-base");
+    let merged_work = submit(&store, "closed-merged");
+    let merged_change = change("cr-closed-merged");
+    record_change(&store, &merged_work, &merged_change, "main");
+    ingest_head(&store, &merged_work, &merged_change, "merged-head", NOW);
+    ingest_merged(
+        &store,
+        &merged_work,
+        &merged_change,
+        "merged-head",
+        "old-base",
+        "main",
+    );
+    ingest_closed(&store, &merged_work, &merged_change, NOW + 1);
+    finish_execution(&store, &merged_work);
+    let sibling_work = submit(&store, "closed-merged-sibling");
+    api.seed_branch(&repo(), "work/closed-merged-sibling", "sibling-head");
+    let sibling_pull = api
+        .open_pull(
+            &repo(),
+            "work/closed-merged-sibling",
+            "main",
+            "closed-merged-sibling",
+            "",
+        )
+        .unwrap();
+    let sibling_change = change(&sibling_pull.id);
+    record_change(&store, &sibling_work, &sibling_change, "main");
+    ingest_head(&store, &sibling_work, &sibling_change, "sibling-head", NOW);
+    api.set_pull_mergeability(
+        &repo(),
+        &sibling_pull.id,
+        Some(false),
+        "dirty",
+        "new-base",
+        &["src/shared.rs"],
+    );
+    let mut adapter = GitHubAdapter::new(api);
+    let report = adapter
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        report.retired, 0,
+        "a recorded merge with a newer close still owes the open sibling a scan: {report:?}"
+    );
+    assert!(
+        merge_check_count(&store, &merged_work) > 0,
+        "the kept target scan services the closed merged change: {report:?}"
+    );
+    let sibling_observed = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&sibling_work)?
+                .iter()
+                .any(|o| matches!(o.fact, ObservationFact::Mergeability { .. })))
+        })
+        .unwrap();
+    assert!(
+        sibling_observed,
+        "the kept target scan still observes the open sibling conflict"
+    );
+}
+
+#[test]
+fn fixture_closed_merged_change_with_open_sibling_keeps_target_scan() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let merged_work = submit(&store, "fixture-closed-merged");
+    let merged_change = change("cr-fixture-closed-merged");
+    record_change(&store, &merged_work, &merged_change, "main");
+    ingest_head(&store, &merged_work, &merged_change, "merged-head", NOW);
+    ingest_merged(
+        &store,
+        &merged_work,
+        &merged_change,
+        "merged-head",
+        "old-base",
+        "main",
+    );
+    ingest_closed(&store, &merged_work, &merged_change, NOW + 1);
+    finish_execution(&store, &merged_work);
+    let sibling_work = submit(&store, "fixture-closed-sibling");
+    let sibling_change = change("cr-fixture-closed-sibling");
+    record_change(&store, &sibling_work, &sibling_change, "main");
+    let mut fixture = FixtureGithub::new();
+    fixture.set_change_head(&sibling_change, "sibling-head", &actor());
+    fixture.set_merged(&merged_change);
+    fixture.set_branch(&repo(), "main", "new-base", &actor());
+    fixture.set_change_mergeability(
+        &sibling_change,
+        MergeabilityState::Conflicting,
+        &["src/shared.rs"],
+    );
+    let report = fixture
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        report.retired, 0,
+        "fixture keeps the target scan for a closed recorded merge with an open sibling: {report:?}"
+    );
+    assert!(
+        merge_check_count(&store, &merged_work) > 0,
+        "fixture services the kept target scan: {report:?}"
+    );
+    let sibling_observed = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&sibling_work)?
+                .iter()
+                .any(|o| matches!(o.fact, ObservationFact::Mergeability { .. })))
+        })
+        .unwrap();
+    assert!(
+        sibling_observed,
+        "fixture target scan still observes the open sibling conflict"
+    );
+}
+
+#[test]
+fn grouped_merge_scan_deadline_cut_counts_one_deferred_task() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    for index in 0..2 {
+        let key = format!("grouped-merged-{index}");
+        let work = submit(&store, &key);
+        let change = change(&format!("cr-{key}"));
+        record_change(&store, &work, &change, "main");
+        ingest_head(&store, &work, &change, &format!("{key}-head"), NOW);
+        ingest_merged(
+            &store,
+            &work,
+            &change,
+            &format!("{key}-head"),
+            "old-base",
+            "main",
+        );
+    }
+    let sibling_work = submit(&store, "grouped-sibling");
+    let sibling_change = change("cr-grouped-sibling");
+    record_change(&store, &sibling_work, &sibling_change, "main");
+    finish_execution(&store, &sibling_work);
+    let mut fixture = FixtureGithub::new();
+    fixture.set_branch(&repo(), "main", "base", &actor());
+    let report = fixture
+        .refresh_sources(&store, &config(), &mut || NOW, Some(NOW), None)
+        .unwrap();
+    assert_eq!(
+        report.progress_deferred, 1,
+        "a grouped MergeScan is one progress poll task left for later: {report:?}"
+    );
+    assert_eq!(
+        report.progress_processed, 0,
+        "the deferred group was not processed: {report:?}"
+    );
+}
+
+#[test]
 fn fixture_intent_attributed_open_sibling_keeps_recorded_merge_obligation() {
     let store = SqliteStore::in_memory(8).unwrap();
     let merged_work = submit(&store, "fixture-intent-merged");
@@ -1697,6 +1877,92 @@ fn fixture_intent_attributed_open_sibling_keeps_recorded_merge_obligation() {
     assert!(
         sibling_observed,
         "fixture sibling scan recognized the intent-attributed open change"
+    );
+}
+
+#[test]
+fn fixture_fresh_branch_state_poll_counts_as_ingested() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let work = submit(&store, "fixture-branch-ingested");
+    let change = change("cr-fixture-branch-ingested");
+    record_change(&store, &work, &change, "main");
+    let mut fixture = FixtureGithub::new();
+    fixture.set_change_head(&change, "stable-head", &actor());
+    fixture.set_branch(&repo(), "main", "main-sha", &actor());
+    let first = fixture
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    assert_eq!(
+        first.ingested, 1,
+        "first poll records head and branch: {first:?}"
+    );
+    assert_eq!(first.unchanged, 0, "{first:?}");
+    // Only the target branch moves; the head stays unchanged, but the
+    // fresh BranchState is a recorded poll fact and counts as ingested.
+    fixture.set_branch(&repo(), "main", "moved-sha", &actor());
+    let second = fixture
+        .refresh_sources(&store, &config(), &mut || NOW + 1, None, None)
+        .unwrap();
+    assert_eq!(
+        second.ingested, 1,
+        "a fresh BranchState with an unchanged head is ingested: {second:?}"
+    );
+    assert_eq!(
+        second.unchanged, 0,
+        "the task is not unchanged when BranchState was recorded: {second:?}"
+    );
+    assert!(second.progress_processed >= 1, "{second:?}");
+}
+
+#[test]
+fn fixture_sibling_scan_resolves_durable_non_main_target() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let merged_work = submit(&store, "fixture-durable-sibling-merged");
+    let merged_change = change("cr-fixture-durable-sibling-merged");
+    record_change(&store, &merged_work, &merged_change, "release");
+    ingest_head(&store, &merged_work, &merged_change, "merged-head", NOW);
+    ingest_merged(
+        &store,
+        &merged_work,
+        &merged_change,
+        "merged-head",
+        "old-release-base",
+        "release",
+    );
+    finish_execution(&store, &merged_work);
+    let sibling_work = submit(&store, "fixture-durable-sibling");
+    let sibling_change = change("cr-fixture-durable-sibling");
+    record_change(&store, &sibling_work, &sibling_change, "release");
+    let mut fixture = FixtureGithub::new();
+    // Both change heads are known to the remote, but neither carries a
+    // change_sources tuple: the non-main target branch comes only from
+    // durable applied opening effects / merge evidence.
+    fixture.set_change_head(&merged_change, "merged-head", &actor());
+    fixture.set_change_head(&sibling_change, "sibling-head", &actor());
+    fixture.set_branch(&repo(), "release", "fresh-release-base", &actor());
+    fixture.set_change_mergeability(
+        &sibling_change,
+        MergeabilityState::Conflicting,
+        &["src/shared.rs"],
+    );
+    let report = fixture
+        .refresh_sources(&store, &config(), &mut || NOW, None, None)
+        .unwrap();
+    let sibling_observed = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&sibling_work)?
+                .iter()
+                .any(|o| matches!(o.fact, ObservationFact::Mergeability { .. })))
+        })
+        .unwrap();
+    assert!(
+        sibling_observed,
+        "fixture sibling scan resolves the durable release target and observes the sibling: {report:?}"
+    );
+    assert!(
+        report.sibling_conflicts >= 1,
+        "the durable release sibling conflict is reported: {report:?}"
     );
 }
 

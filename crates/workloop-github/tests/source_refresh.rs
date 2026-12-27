@@ -289,13 +289,17 @@ fn refresh_ingests_a_moved_head_once_and_a_matching_head_is_a_noop() {
     let before = change_head_observations(&store, &w1);
     assert_eq!(before.len(), 1, "the outbox recorded the opening head");
 
-    // The synthetic remote moves; the read-back ingests exactly one
-    // new observation under the Work that owns the change.
+    // The synthetic remote moves; the read-back records the moved head
+    // under the Work that owns the change plus each pair's first
+    // target-branch observation.
     gh.set_head("cr-1", "sha-moved");
     let report = gh
         .refresh_sources(&store, &config(), &mut || NOW, None, None)
         .unwrap();
-    assert_eq!(report.ingested, 1);
+    assert_eq!(
+        report.ingested, 2,
+        "the moved head and the first BranchState observations are poll facts"
+    );
     assert_eq!(report.deferred, Vec::<String>::new());
     let after = change_head_observations(&store, &w1);
     assert_eq!(after.len(), 2);
@@ -1300,7 +1304,10 @@ fn a_closed_bound_change_records_the_close_once() {
     let report = gh
         .refresh_sources(&store, &config(), &mut || NOW, None, None)
         .unwrap();
-    assert_eq!(report.ingested, 1);
+    assert_eq!(
+        report.ingested, 2,
+        "the close and the other pair's first BranchState observation are poll facts"
+    );
     let closed = |store: &SqliteStore| -> usize {
         store
             .transact(|tx| {
@@ -1477,6 +1484,27 @@ fn a_unchanged_change_poll_stamps_its_cursor_and_rotates() {
     queue_open_change(&store, &w2);
     let mut gh = FixtureGithub::new();
     gh.apply_outbox(&store, &config(), NOW).unwrap();
+    // Seed each pair's first target-branch observation so every change
+    // poll in the loop below is a genuinely deduped no-op.
+    for (work, execution) in [(&w1, &e1), (&w2, &e2)] {
+        gh.emit(
+            &store,
+            &config(),
+            Observation {
+                delivery: None,
+                subject_work_id: Some(work.clone()),
+                subject_execution_id: Some(execution.clone()),
+                fact: ObservationFact::BranchState {
+                    repository: repo(),
+                    branch: "main".into(),
+                    state: BranchState::Absent,
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    }
 
     // Neither head moves: both change polls are deduped no-ops. A
     // one-slot window still services one pair and stamps its cursor,
