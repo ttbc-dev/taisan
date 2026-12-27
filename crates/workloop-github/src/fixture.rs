@@ -497,14 +497,16 @@ pub struct SourceRefreshReport {
     /// produced pushes the same `deferred` list but stops no window,
     /// so it never sets this flag.
     pub deadline_cut: bool,
-    /// Eligible poll tasks the pass considered before retirement (#885).
+    /// Poll tasks eligible for scheduling this pass after retirement (#885).
     pub poll_tasks: usize,
     /// Poll tasks retired because the target no longer carries a
     /// settlement obligation — a closed change already observed on every
     /// bound Work, or a fully recorded merge with no open managed
-    /// sibling on its target branch. A shared change is one poll task
-    /// and counts once while every bound member's arrival record is
-    /// cleared.
+    /// sibling on its target branch. A grouped recorded-merge candidate
+    /// shared by several bound Works counts once while every bound
+    /// member's arrival record is cleared; a closed change's live-head
+    /// poll is owned by each bound Work, so each retired
+    /// `(Work, change)` pair counts once.
     pub retired: usize,
     /// Progress-critical poll tasks serviced this pass (live change
     /// pairs and live merge/settlement/conflict-repair observations).
@@ -3256,19 +3258,36 @@ impl FixtureGithub {
                         },
                         None => BranchState::Absent,
                     };
+                    // Bind the target-branch observation to the Work's
+                    // Execution and run the same execution-scoped
+                    // freshness check as the production adapter, so a
+                    // re-poll dedupes against the Execution-scoped
+                    // observation the outbox reconciliation path emits.
+                    let execution = store.transact(|tx| {
+                        Ok(tx
+                            .executions_for_work(&work_id)?
+                            .into_iter()
+                            .max_by_key(|e| e.ordinal))
+                    })?;
+                    let execution_id = execution.as_ref().map(|e| e.id.clone());
                     let branch_fact = ObservationFact::BranchState {
                         repository: change_ref.repository.clone(),
                         branch: target_branch,
                         state: branch_state,
                     };
-                    if crate::adapter::poll_fact_is_new(store, &work_id, &None, &branch_fact)? {
+                    if crate::adapter::poll_fact_is_new(
+                        store,
+                        &work_id,
+                        &execution_id,
+                        &branch_fact,
+                    )? {
                         self.emit(
                             store,
                             config,
                             Observation {
                                 delivery: None,
                                 subject_work_id: Some(work_id.clone()),
-                                subject_execution_id: None,
+                                subject_execution_id: execution_id.clone(),
                                 fact: branch_fact,
                                 observed_unix_seconds: now,
                             },
@@ -3281,12 +3300,6 @@ impl FixtureGithub {
                         report.progress_processed += 1;
                         continue;
                     }
-                    let execution = store.transact(|tx| {
-                        Ok(tx
-                            .executions_for_work(&work_id)?
-                            .into_iter()
-                            .max_by_key(|e| e.ordinal))
-                    })?;
                     let head_revision =
                         CommitRevision::new(change_ref.repository.clone(), head.clone())
                             .map_err(|detail| StoreError::Internal { detail })?;
@@ -3296,7 +3309,7 @@ impl FixtureGithub {
                         Observation {
                             delivery: None,
                             subject_work_id: Some(work_id.clone()),
-                            subject_execution_id: execution.map(|e| e.id),
+                            subject_execution_id: execution_id,
                             fact: ObservationFact::ChangeHead {
                                 change: change_ref.clone(),
                                 head: head_revision,

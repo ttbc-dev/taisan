@@ -1052,6 +1052,10 @@ fn scoped_refresh_keeps_out_of_scope_sibling_obligation_and_enqueue() {
         merge_check_count(&store, &merged_work) > 0,
         "the kept obligation services the target on the next scoped pass: {second:?}"
     );
+    assert!(
+        second.progress_processed >= 1,
+        "the store-wide out-of-scope live obligation keeps the target scan progress-critical: {second:?}"
+    );
     assert_eq!(
         merge_check_count(&store, &outside_work),
         0,
@@ -1083,6 +1087,10 @@ fn fixture_retires_recorded_merge_from_durable_evidence_without_remote_merged_fl
         merge_check_count(&store, &work),
         0,
         "the retired fixture target stamps no service cursor"
+    );
+    assert_eq!(
+        report.poll_tasks, 0,
+        "poll_tasks counts tasks eligible for scheduling after retirement: {report:?}"
     );
 }
 
@@ -1400,10 +1408,56 @@ fn fixture_scoped_refresh_keeps_out_of_scope_sibling_obligation_and_enqueue() {
         .unwrap();
     assert_eq!(second.retired, 0, "{second:?}");
     assert!(merge_check_count(&store, &merged_work) > 0, "{second:?}");
+    assert!(
+        second.progress_processed >= 1,
+        "fixture keeps the scan progress-critical from the store-wide live obligation: {second:?}"
+    );
     assert_eq!(
         merge_check_count(&store, &outside_work),
         0,
         "fixture scoped pass records nothing for the out-of-scope Work"
+    );
+}
+
+#[test]
+fn shared_closed_change_retires_change_poll_per_bound_work() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let w1 = submit(&store, "shared-closed-1");
+    let w2 = submit(&store, "shared-closed-2");
+    let change = change("cr-shared-closed");
+    record_change(&store, &w1, &change, "main");
+    record_change(&store, &w2, &change, "main");
+    ingest_head(&store, &w1, &change, "closed-head", NOW);
+    ingest_head(&store, &w2, &change, "closed-head", NOW);
+    for work in [&w1, &w2] {
+        handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(work.clone()),
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeClosed {
+                    change: change.clone(),
+                },
+                observed_unix_seconds: NOW + 1,
+            },
+            NOW + 1,
+        )
+        .unwrap();
+    }
+    let mut fixture = FixtureGithub::new();
+    fixture.set_change_head(&change, "closed-head", &actor());
+    let report = fixture
+        .refresh_sources(&store, &config(), &mut || NOW + 2, None, None)
+        .unwrap();
+    assert_eq!(
+        report.retired, 3,
+        "two per-Work ChangePoll retirements plus one shared merge candidate: {report:?}"
+    );
+    assert_eq!(
+        report.poll_tasks, 0,
+        "no retired target remains scheduled: {report:?}"
     );
 }
 
@@ -1432,6 +1486,105 @@ fn fixture_unchanged_branch_state_is_not_re_emitted_every_poll() {
         1,
         "an unchanged re-poll does not append an identical BranchState observation"
     );
+}
+
+#[test]
+fn fixture_branch_state_dedupes_against_execution_scoped_observation() {
+    let store = SqliteStore::in_memory(8).unwrap();
+    let work = submit(&store, "fixture-execution-scope");
+    let change = change("cr-fixture-execution-scope");
+    record_change(&store, &work, &change, "main");
+    let execution = store
+        .transact(|tx| tx.active_execution(&work))
+        .unwrap()
+        .expect("active execution");
+    let mut fixture = FixtureGithub::new();
+    fixture.set_change_head(&change, "moved-head", &actor());
+    fixture.set_branch(&repo(), "main", "main-sha", &actor());
+    // Outbox reconciliation emits BranchState under the Work's Execution;
+    // the change poll must run the same execution-scoped freshness check
+    // and emit under that Execution too, never append a None-scoped twin.
+    fixture
+        .emit(
+            &store,
+            &config(),
+            Observation {
+                delivery: None,
+                subject_work_id: Some(work.clone()),
+                subject_execution_id: Some(execution.id.clone()),
+                fact: ObservationFact::BranchState {
+                    repository: repo(),
+                    branch: "main".into(),
+                    state: BranchState::At {
+                        revision: rev("main-sha"),
+                    },
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    fixture
+        .refresh_sources(&store, &config(), &mut || NOW + 1, None, None)
+        .unwrap();
+    let states = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&work)?
+                .into_iter()
+                .filter_map(|o| match o.fact {
+                    ObservationFact::BranchState {
+                        branch,
+                        state: BranchState::At { revision },
+                        ..
+                    } if branch == "main" => Some((o.subject_execution_id, revision.object)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert_eq!(
+        states.len(),
+        1,
+        "the poll dedupes against the execution-scoped reconciliation observation: {states:?}"
+    );
+    assert_eq!(
+        states[0].0,
+        Some(execution.id.clone()),
+        "the existing BranchState stays bound to the Work's Execution"
+    );
+    fixture.set_branch(&repo(), "main", "moved-sha", &actor());
+    fixture
+        .refresh_sources(&store, &config(), &mut || NOW + 2, None, None)
+        .unwrap();
+    let states = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_work(&work)?
+                .into_iter()
+                .filter_map(|o| match o.fact {
+                    ObservationFact::BranchState {
+                        branch,
+                        state: BranchState::At { revision },
+                        ..
+                    } if branch == "main" => Some((o.subject_execution_id, revision.object)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert_eq!(
+        states.len(),
+        2,
+        "a moved target branch records one fresh BranchState: {states:?}"
+    );
+    assert!(
+        states
+            .iter()
+            .all(|(exec, _)| exec.as_ref() == Some(&execution.id)),
+        "every target-branch observation is bound to the Work's Execution: {states:?}"
+    );
+    assert!(states.iter().any(|(_, o)| o == "moved-sha"), "{states:?}");
 }
 
 #[test]
