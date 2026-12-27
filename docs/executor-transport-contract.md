@@ -322,9 +322,13 @@ evidence, interruption class (including executor restart), report/log
 presence, artifact custody, and collection/recovery state. It is incremental
 and survives worker crash, report-write interruption, collection failure, and
 executor reboot; the endpoint retains it as metadata after body reclamation.
-The coordinator validates identity and bounds and persists it as durable
-observation evidence; an identical snapshot replays as a duplicate. The
-member is diagnostic only — it never authorizes collection, replaces a stop
+The coordinator validates every bounded schema field and binds the embedded
+request/invocation/execution/work/role/task-kind/bound-incarnation and
+observer endpoint/incarnation identity to the receipt, request, and Invocation
+before persisting it as durable observation evidence; an identical snapshot
+replays as a duplicate. Collected object-bundle evidence binds only the
+executor-owned request-directory bundle when the collection item set carries
+it, never a worker-planted `out/objects.bundle`. The member is diagnostic only — it never authorizes collection, replaces a stop
 proof, binds an artifact, or changes recovery budgets, and omission or
 malformation never changes a receipt's verdict.
 

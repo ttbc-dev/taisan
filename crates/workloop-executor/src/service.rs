@@ -2060,14 +2060,14 @@ impl ExecutorService {
                 let now = Self::now_seconds();
                 let item_names: Vec<String> =
                     items.iter().map(|(item, _)| item.item_id.clone()).collect();
-                let out_dir = self.state.request_path(&record.request_id).join("out");
+                let request_dir = self.state.request_path(&record.request_id);
                 let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
                     lifecycle_evidence::note_collection_collected(
                         lc,
                         &collection_id,
                         &collection_digest,
                         item_names.len() as u64,
-                        &out_dir,
+                        &request_dir,
                         &item_names,
                         now,
                     );
@@ -2268,14 +2268,14 @@ impl ExecutorService {
                 let now = Self::now_seconds();
                 let item_names: Vec<String> =
                     items.iter().map(|item| item.item_id.clone()).collect();
-                let out_dir = self.state.request_path(&record.request_id).join("out");
+                let request_dir = self.state.request_path(&record.request_id);
                 let _ = lifecycle_evidence::update(&self.state, &record, now, |lc| {
                     lifecycle_evidence::note_collection_collected(
                         lc,
                         &collection_id,
                         &collection_digest,
                         item_names.len() as u64,
-                        &out_dir,
+                        &request_dir,
                         &item_names,
                         now,
                     );

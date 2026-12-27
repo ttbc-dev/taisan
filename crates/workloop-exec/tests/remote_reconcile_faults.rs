@@ -644,6 +644,108 @@ fn receipt_lifecycle_evidence_is_persisted_and_duplicate_reconcile_dedupes() {
 }
 
 #[test]
+fn receipt_lifecycle_identity_mismatch_and_overflow_are_rejected() {
+    let store = rig("lifecycle-bounds");
+    let seeded = seed(&store, "lifecycle-bounds", INCARNATION);
+    set_exec_state(&store, &seeded, ExecutionState::Running);
+    live_writer(&store, &seeded);
+
+    let mut base = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: "executor-a".into(),
+            incarnation_id: INCARNATION.into(),
+        },
+        seeded.request_id.clone(),
+        seeded.invocation_id.clone(),
+        Some(seeded.execution_id.0.clone()),
+        Some(seeded.work_id.0.clone()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some(INCARNATION.into()),
+        true,
+        NOW,
+    );
+    base.set_phase(LifecyclePhase::Running);
+    base.record_milestone(LifecycleMilestoneKind::ProcessSpawned, NOW, None);
+    let running = |lifecycle: &InvocationLifecycle| {
+        json!({
+            "status": "running",
+            "sequence": 1,
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)},
+            "lifecycle": serde_json::to_value(lifecycle).unwrap(),
+        })
+    };
+
+    let mut bad_execution = base.clone();
+    bad_execution.execution_id = Some("e-foreign".into());
+    let mut bad_work = base.clone();
+    bad_work.work_id = Some("w-foreign".into());
+    let mut bad_endpoint = base.clone();
+    bad_endpoint.observer = LifecycleObserver::Executor {
+        endpoint_id: "executor-foreign".into(),
+        incarnation_id: INCARNATION.into(),
+    };
+    let mut bad_incarnation = base.clone();
+    bad_incarnation.observer = LifecycleObserver::Executor {
+        endpoint_id: "executor-a".into(),
+        incarnation_id: "inc-foreign".into(),
+    };
+    let mut bad_bound = base.clone();
+    bad_bound.bound_incarnation_id = Some("inc-foreign".into());
+    let mut bad_role = base.clone();
+    bad_role.role = Some(InvocationRole::Fix);
+    let mut bad_task_kind = base.clone();
+    bad_task_kind.task_kind = "verify".into();
+    let mut bad_request_id = base.clone();
+    bad_request_id.request_id = "e-foreign:inv:9".into();
+    let mut bad_invocation_id = base.clone();
+    bad_invocation_id.invocation_id = "inv-foreign".into();
+    let mut bad_observer_kind = base.clone();
+    bad_observer_kind.observer = LifecycleObserver::Supervisor;
+    let mut over_bound = base.clone();
+    over_bound.collection = workloop_core::lifecycle_evidence::CollectionEvidence::Invalid {
+        reason: "x".repeat(workloop_core::lifecycle_evidence::MAX_LIFECYCLE_DETAIL_BYTES + 1),
+    };
+
+    for bad in [
+        &bad_execution,
+        &bad_work,
+        &bad_endpoint,
+        &bad_incarnation,
+        &bad_bound,
+        &bad_role,
+        &bad_task_kind,
+        &bad_request_id,
+        &bad_invocation_id,
+        &bad_observer_kind,
+        &over_bound,
+    ] {
+        let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(running(bad))]);
+        reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+        let count = store
+            .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+            .unwrap()
+            .iter()
+            .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+            .count();
+        assert_eq!(
+            count, 0,
+            "foreign/over-bound lifecycle snapshot must not persist"
+        );
+    }
+
+    let mut transport = FakeTransport::new(INCARNATION, vec![Step::Answer(running(&base))]);
+    reconcile_once(&store, &config(), &mut transport, NOW).unwrap();
+    let lifecycles = store
+        .transact(|tx| tx.observations_for_execution(&seeded.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+    assert_eq!(lifecycles, 1, "matching lifecycle snapshot persists once");
+}
+
+#[test]
 fn lost_start_answer_replays_verbatim_and_adopts() {
     let store = rig("lost-start");
     let seeded = seed(&store, "lost-start", INCARNATION);

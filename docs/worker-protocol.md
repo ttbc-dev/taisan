@@ -376,8 +376,15 @@ The endpoint writes the sealed record under its request directory
 retains it as durable metadata through acknowledgement/body reclamation and
 retention (#336), and attaches the bounded snapshot to worker operation
 receipts. The coordinator persists the snapshot as an observation when it
-reconciles receipts; identical snapshots dedupe by digest. The local
-supervisor writes the same snapshot shape directly to the observation log.
+reconciles receipts only after validating every bounded schema field and
+checking that the embedded request, invocation, execution, work, role, task
+kind, bound incarnation, and observer endpoint/incarnation identity match the
+receipt, request, and Invocation; identical snapshots dedupe by digest. A
+worker-planted `out/objects.bundle` is never collected or reported as object
+bundle custody; only the executor-owned request-directory bundle named by the
+actual collection item set is observed. The local supervisor writes the same
+snapshot shape directly to the observation log and aggregates artifact
+custody across the complete required-artifact set.
 Report/log content, credentials, argv, and workspace bytes never enter the
 record — only bounded identities, closed tokens, timestamps, sizes, and
 durations.

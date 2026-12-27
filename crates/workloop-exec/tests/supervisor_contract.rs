@@ -3873,3 +3873,84 @@ fn local_supervisor_persists_bounded_lifecycle_evidence() {
         .count();
     assert_eq!(before, after);
 }
+
+/// #888 shadow: a partially present required-artifact set is Missing (or
+/// Invalid when corrupt), never Produced because one member happened to be
+/// present.
+#[test]
+fn local_lifecycle_artifact_custody_requires_the_full_required_set() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-partial-artifact");
+    let (w, eid) = submit_and_admit(&store, "k-lifecycle-partial");
+    let sup = supervisor("clean-exit", root);
+    let request = store
+        .transact(|tx| {
+            let reqs = tx.pending_requests()?;
+            Ok(reqs.into_iter().next().expect("one request"))
+        })
+        .unwrap();
+    let workspace = sup.workspace_of(&w);
+    std::fs::create_dir_all(&workspace).unwrap();
+    let port = PosixProcessControl;
+    let identity = port
+        .spawn(
+            &[fixture_bin(), "clean-exit".into()],
+            &workspace,
+            &WorkerEnv::default(),
+        )
+        .expect("spawn");
+    wait_for(
+        || matches!(port.inspect(&identity), ProcessEvidence::Stopped { .. }),
+        "worker exit",
+    );
+    // Guarantee one required artifact is actually Present and another
+    // required artifact is absent, independent of fixture behavior.
+    std::fs::write(
+        workspace.join("artifact.json"),
+        b"{\"status\":\"done\",\"worker\":\"fixture\"}\n",
+    )
+    .unwrap();
+    store
+        .transact(|tx| {
+            let inv_id = tx.alloc_id("inv")?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(inv_id),
+                    request_id: request.request_id.clone(),
+                    execution_id: eid.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Running,
+                    process_identity: Some(identity.clone()),
+                    required_artifacts: vec![artifact("artifact.json"), artifact("second.json")],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request.request_id.clone(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    sup.poll_invocations(&store, NOW).unwrap();
+    let observations = store
+        .transact(|tx| tx.observations_for_execution(&eid))
+        .unwrap();
+    let lifecycle = observations
+        .iter()
+        .rev()
+        .find_map(|o| match &o.fact {
+            ObservationFact::InvocationLifecycle { evidence } => Some(evidence.as_ref().clone()),
+            _ => None,
+        })
+        .expect("lifecycle observation recorded");
+    assert!(
+        matches!(
+            lifecycle.artifact.state,
+            workloop_core::lifecycle_evidence::ArtifactCustodyState::Missing { .. }
+        ),
+        "one present and one missing required artifact must not record Produced: {:?}",
+        lifecycle.artifact.state
+    );
+    let _ = port.reap(identity.pid);
+}

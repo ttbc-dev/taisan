@@ -55,7 +55,7 @@ use workloop_core::work::{IngestReceipt, WorkloopConfig, handle_observation};
 
 use crate::remote_dispatch::RemoteStore;
 use crate::supervisor::ExecError;
-use workloop_core::lifecycle_evidence::InvocationLifecycle;
+use workloop_core::lifecycle_evidence::{InvocationLifecycle, LifecycleObserver};
 
 /// The replay fan-out one pass admits for one request — a restart
 /// behind many unreceipted operations drains them across passes, so a
@@ -572,6 +572,33 @@ pub(crate) fn lifecycle_observation(
     if evidence.validate().is_err()
         || evidence.request_id != request.request_id
         || evidence.invocation_id != invocation.id.0
+        || evidence.request_id != receipt.request_id
+        || evidence.invocation_id != receipt.invocation_id
+        || evidence.execution_id.as_deref() != Some(request.execution_id.0.as_str())
+        || evidence.work_id.as_deref() != Some(request.work_id.0.as_str())
+        || evidence.role.as_ref() != Some(&invocation.role)
+        || evidence.role.as_ref() != Some(&request.role)
+        // Every receipt lifecycle snapshot adopted here belongs to a
+        // worker Invocation; verification runs carry no Invocation row.
+        || evidence.task_kind != "worker"
+        || evidence.bound_incarnation_id.as_deref() != Some(receipt.bound_incarnation_id.as_str())
+    {
+        return None;
+    }
+    let LifecycleObserver::Executor {
+        endpoint_id,
+        incarnation_id,
+    } = &evidence.observer
+    else {
+        return None;
+    };
+    if endpoint_id != &receipt.endpoint_id
+        || incarnation_id != &receipt.responder_incarnation_id
+        || request
+            .placement
+            .as_ref()
+            .and_then(|p| p.endpoint.as_ref())
+            .is_some_and(|endpoint| endpoint.endpoint_id != *endpoint_id)
     {
         return None;
     }

@@ -307,6 +307,9 @@ pub fn note_exit(
     exit_code: Option<i32>,
     now_unix_seconds: i64,
 ) {
+    if lifecycle.is_terminal() {
+        return;
+    }
     let phase_before = lifecycle.phase;
     let exit_before = lifecycle.termination.exit_status.clone();
     if !matches!(
@@ -349,6 +352,12 @@ pub fn note_stopped(
     exit_code: Option<i32>,
     now_unix_seconds: i64,
 ) {
+    if matches!(
+        lifecycle.phase,
+        LifecyclePhase::Collected | LifecyclePhase::Acknowledged
+    ) {
+        return;
+    }
     let already = lifecycle.phase == LifecyclePhase::Stopped
         && lifecycle
             .milestones
@@ -429,6 +438,9 @@ pub fn note_deadline_enforced(
     now_unix_seconds: i64,
     local_deadline_unix_ms: i64,
 ) {
+    if lifecycle.is_terminal() {
+        return;
+    }
     lifecycle.interruption = InterruptionEvidence::DeadlineEnforced {
         at_unix_seconds: now_unix_seconds,
         local_deadline_unix_ms: Some(local_deadline_unix_ms),
@@ -450,14 +462,24 @@ pub fn note_stop_requested(
     now_unix_seconds: i64,
     operation_id: Option<&str>,
 ) {
-    // A deadline interruption already owns the cause — never overwrite
-    // timeout with a generic stop request.
+    // Settled terminal evidence is monotonic: a late/replayed stop
+    // request after stop proof, collection, or acknowledgement never
+    // regresses the phase back to Stopping.
+    if lifecycle.is_terminal() {
+        return;
+    }
+    // A deadline/restart interruption already owns the cause — never
+    // overwrite timeout or restart evidence with a generic stop request.
     if matches!(
         lifecycle.interruption,
         InterruptionEvidence::DeadlineEnforced { .. }
             | InterruptionEvidence::ExecutorRestart { .. }
+            | InterruptionEvidence::StopRequested { .. }
+            | InterruptionEvidence::StopProven { .. }
     ) {
-        lifecycle.set_phase(LifecyclePhase::Stopping);
+        if lifecycle.phase != LifecyclePhase::Stopping {
+            lifecycle.set_phase(LifecyclePhase::Stopping);
+        }
         return;
     }
     lifecycle.interruption = InterruptionEvidence::StopRequested {
@@ -482,6 +504,9 @@ pub fn note_executor_restart(
     observer_incarnation_id: &str,
     now_unix_seconds: i64,
 ) {
+    if lifecycle.is_terminal() {
+        return;
+    }
     let changed = !matches!(
         &lifecycle.interruption,
         InterruptionEvidence::ExecutorRestart {
@@ -534,6 +559,9 @@ pub fn note_spawned(
     lifecycle.process = Some(process_identity(process));
     lifecycle.started_at_unix_seconds = Some(now_unix_seconds);
     lifecycle.phase = LifecyclePhase::Running;
+    // A retried launch after a prior refusal starts fresh termination
+    // evidence; the refusal milestone remains in bounded history.
+    lifecycle.termination = TerminationEvidence::pending();
     lifecycle.record_milestone(
         LifecycleMilestoneKind::ProcessSpawned,
         now_unix_seconds,
@@ -546,7 +574,11 @@ pub fn note_launch_refused(
     now_unix_seconds: i64,
     detail: Option<&str>,
 ) {
-    lifecycle.set_phase(LifecyclePhase::Prepared);
+    lifecycle.set_phase(LifecyclePhase::Refused);
+    lifecycle.termination.exit_status = ExitStatusEvidence::NotApplicable {
+        reason: "launch refused before process creation".into(),
+    };
+    lifecycle.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
     lifecycle.record_milestone(
         LifecycleMilestoneKind::LaunchRefused,
         now_unix_seconds,
@@ -608,6 +640,9 @@ pub fn note_inspection_unknown(
     now_unix_seconds: i64,
     final_exit: bool,
 ) {
+    if lifecycle.is_terminal() {
+        return;
+    }
     let mut changed = false;
     if !matches!(
         lifecycle.termination.exit_status,
@@ -646,12 +681,13 @@ fn detail_changed(current: &Option<String>, next: Option<&str>) -> bool {
     current.as_deref() != next
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn note_collection_collected(
     lifecycle: &mut InvocationLifecycle,
     collection_id: &str,
     collection_digest: &str,
     item_count: u64,
-    out_dir: &Path,
+    request_dir: &Path,
     item_names: &[String],
     now_unix_seconds: i64,
 ) {
@@ -680,34 +716,38 @@ pub fn note_collection_collected(
     if lifecycle.phase != LifecyclePhase::Acknowledged {
         lifecycle.set_phase(LifecyclePhase::Collected);
     }
-    // Collection bytes re-confirm the members that were actually
-    // collected; presence in `items` never rewrites an already settled
-    // unsafe/unreadable verdict.
-    let member = |names: &[&str]| -> Option<OutputEvidence> {
-        for name in names {
-            let observed = inspect_member(&out_dir.join(name));
-            if matches!(observed, OutputEvidence::Present { .. }) {
-                return Some(observed);
-            }
+    // Only members the actual collection carries are inspected: a
+    // worker-planted out/objects.bundle is not in the executor
+    // whitelist and must never be reported as the collected object
+    // bundle. The real bundle lives at request_dir/objects.bundle.
+    let out_dir = request_dir.join("out");
+    let carries =
+        |names: &[&str]| -> bool { item_names.iter().any(|item| names.contains(&item.as_str())) };
+    let out_member = |names: &[&str], file: &str| -> Option<OutputEvidence> {
+        if !carries(names) {
+            return None;
         }
-        None
+        let observed = inspect_member(&out_dir.join(file));
+        matches!(observed, OutputEvidence::Present { .. }).then_some(observed)
     };
-    if let Some(observed) = member(&["report.json"]) {
+    if let Some(observed) = out_member(&["report.json", "report"], "report.json") {
         lifecycle.report = observed;
     }
-    if let Some(observed) = member(&["runtime.log"]) {
+    if let Some(observed) = out_member(&["runtime.log", "log"], "runtime.log") {
         lifecycle.log = observed;
     }
-    if let Some(observed) = member(&["handoff.json"]) {
+    if let Some(observed) = out_member(&["handoff.json", "handoff"], "handoff.json") {
         lifecycle.artifact.handoff = observed;
     }
-    if let Some(observed) = member(&["artifact.json"]) {
+    if let Some(observed) = out_member(&["artifact.json", "artifact"], "artifact.json") {
         lifecycle.artifact.artifact_member = observed;
     }
-    if let Some(observed) = member(&["objects.bundle"]) {
-        lifecycle.artifact.objects_bundle = observed;
+    if carries(&["objects.bundle", "export-bundle"]) {
+        let observed = inspect_member(&request_dir.join("objects.bundle"));
+        if matches!(observed, OutputEvidence::Present { .. }) {
+            lifecycle.artifact.objects_bundle = observed;
+        }
     }
-    let _ = item_names;
     if !matches!(lifecycle.artifact.state, ArtifactCustodyState::NotRequired)
         && lifecycle.phase != LifecyclePhase::Acknowledged
     {
@@ -854,4 +894,87 @@ pub fn no_artifact() -> ArtifactCustodyEvidence {
 /// callers building the same bounded shape.
 pub fn pending_termination() -> TerminationEvidence {
     TerminationEvidence::pending()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_identity_extracts_v2_role_and_execution_id() {
+        let body = br#"{
+            "format_version":"taisan.worker.request/2",
+            "role":"coding",
+            "execution_id":"e-7",
+            "invocation_id":"inv-41"
+        }"#;
+        let (role, execution_id) = request_identity(Some(body));
+        assert_eq!(role, Some(InvocationRole::Coding));
+        assert_eq!(execution_id.as_deref(), Some("e-7"));
+        // A placeholder or malformed body yields explicit absence, never
+        // a fabricated identity; production v2 bodies always carry both.
+        assert_eq!(request_identity(Some(b"not-json")), (None, None));
+        assert_eq!(request_identity(None), (None, None));
+    }
+
+    #[test]
+    fn settled_terminal_lifecycle_is_never_regressed_by_late_updates() {
+        use workloop_core::domain::ProcessIdentity;
+        let process = ProcessRecord {
+            evidence_ref: "ev".into(),
+            identity_digest: "d".repeat(64),
+            leader: ProcessIdentity {
+                pid: 41,
+                started_at: "start".into(),
+                pgid: Some(41),
+            },
+            descendants: vec![],
+            snapshot_digest: "s".repeat(64),
+            leader_exit_code: Some(Some(0)),
+            local_deadline_unix_ms: 1,
+        };
+        let dir = std::env::temp_dir().join(format!("lifecycle-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lc = InvocationLifecycle::prepared(
+            LifecycleObserver::Executor {
+                endpoint_id: "ep".into(),
+                incarnation_id: "inc-1".into(),
+            },
+            "e-1:inv:0",
+            "inv-1",
+            Some("e-1".into()),
+            Some("w-1".into()),
+            Some(InvocationRole::Coding),
+            "worker",
+            Some("inc-1".into()),
+            true,
+            100,
+        );
+        note_spawned(&mut lc, &process, 101);
+        note_stopped(&mut lc, &dir, "exit", Some(0), 102);
+        assert_eq!(lc.phase, LifecyclePhase::Stopped);
+        let settled = lc.clone();
+        note_stop_requested(&mut lc, 103, None);
+        note_exit(&mut lc, &dir, Some(9), 104);
+        note_inspection_unknown(&mut lc, 105, true);
+        note_deadline_enforced(&mut lc, 106, 123);
+        note_executor_restart(&mut lc, "inc-1", "inc-2", 107);
+        assert_eq!(lc, settled, "terminal Stopped evidence is monotonic");
+        lc.collection = CollectionEvidence::Collected {
+            collection_id: "col".into(),
+            collection_digest: "d".repeat(64),
+            item_count: 1,
+        };
+        lc.set_phase(LifecyclePhase::Collected);
+        note_acknowledged(&mut lc, 108);
+        assert_eq!(lc.phase, LifecyclePhase::Acknowledged);
+        let acked = lc.clone();
+        note_stopped(&mut lc, &dir, "swept", None, 109);
+        note_stop_requested(&mut lc, 110, None);
+        note_exit(&mut lc, &dir, Some(1), 111);
+        note_deadline_enforced(&mut lc, 112, 1);
+        note_executor_restart(&mut lc, "inc-1", "inc-2", 113);
+        assert_eq!(lc, acked, "acknowledged evidence is monotonic");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

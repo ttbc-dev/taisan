@@ -193,6 +193,19 @@ impl InvocationLifecycle {
         if !observer_valid(&self.observer) {
             return Err("lifecycle observer is over-bound or empty".into());
         }
+        // Every bounded member — not only the subset checked above —
+        // must already be inside its contract bound. Normalizing a clone
+        // and comparing canonical bytes catches any over-bound optional
+        // identity, process, output, artifact, collection, termination,
+        // or interruption field that a peer supplied.
+        let before = canonical_json(&serde_json::to_value(self).unwrap_or(serde_json::Value::Null));
+        let mut bounded = self.clone();
+        bounded.enforce_bounds();
+        let after =
+            canonical_json(&serde_json::to_value(&bounded).unwrap_or(serde_json::Value::Null));
+        if before != after {
+            return Err("lifecycle record contains an over-bound or unnormalizable field".into());
+        }
         Ok(())
     }
 
@@ -241,11 +254,13 @@ impl InvocationLifecycle {
         for milestone in &mut self.milestones {
             milestone.detail = milestone.detail.as_deref().map(bounded_detail);
         }
-        self.milestones.truncate(MAX_LIFECYCLE_MILESTONES);
+        if self.milestones.len() > MAX_LIFECYCLE_MILESTONES {
+            let drop = self.milestones.len() - MAX_LIFECYCLE_MILESTONES;
+            self.milestones.drain(0..drop);
+        }
         self.termination.bound();
         self.interruption.bound();
-        self.artifact.state.bound();
-        self.artifact.detail = self.artifact.detail.as_deref().map(bounded_detail);
+        self.artifact.bound();
         self.collection.bound();
         self.report.bound();
         self.log.bound();
@@ -260,9 +275,9 @@ fn observer_valid(observer: &LifecycleObserver) -> bool {
             incarnation_id,
         } => {
             !endpoint_id.is_empty()
-                && endpoint_id.len() <= MAX_LIFECYCLE_DETAIL_BYTES
+                && endpoint_id.len() <= 512
                 && !incarnation_id.is_empty()
-                && incarnation_id.len() <= MAX_LIFECYCLE_DETAIL_BYTES
+                && incarnation_id.len() <= 512
         }
     }
 }
@@ -592,6 +607,16 @@ pub struct ArtifactCustodyEvidence {
     pub detail: Option<String>,
 }
 
+impl ArtifactCustodyEvidence {
+    fn bound(&mut self) {
+        self.state.bound();
+        self.handoff.bound();
+        self.artifact_member.bound();
+        self.objects_bundle.bound();
+        self.detail = self.detail.as_deref().map(bounded_detail);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ArtifactCustodyState {
@@ -672,10 +697,16 @@ impl CollectionEvidence {
                 *collection_id = bounded_token(collection_id);
                 *collection_digest = bounded_token(collection_digest);
             }
-            Self::Incomplete { reason }
-            | Self::Invalid { reason }
-            | Self::Unknown { reason }
-            | Self::Reclaimed { reason, .. } => *reason = bounded_detail(reason),
+            Self::Incomplete { reason } | Self::Invalid { reason } | Self::Unknown { reason } => {
+                *reason = bounded_detail(reason)
+            }
+            Self::Reclaimed {
+                collection_id,
+                reason,
+            } => {
+                *collection_id = collection_id.as_deref().map(bounded_token);
+                *reason = bounded_detail(reason);
+            }
             Self::NotApplicable | Self::NotAttempted => {}
         }
     }
@@ -746,6 +777,192 @@ mod tests {
         let value = serde_json::to_value(&unknown).unwrap();
         assert_eq!(value["termination"]["exit_status"]["state"], "unknown");
         assert_eq!(value["termination"]["timeout"]["state"], "unknown");
+    }
+
+    #[test]
+    fn lifecycle_milestones_keep_the_newest_bounded_window() {
+        let mut record = sample();
+        for i in 0..(MAX_LIFECYCLE_MILESTONES + 8) {
+            record.record_milestone(
+                LifecycleMilestoneKind::RunningObserved,
+                200 + i as i64,
+                None,
+            );
+        }
+        record.record_milestone(LifecycleMilestoneKind::StopProofCommitted, 300, None);
+        record.record_milestone(LifecycleMilestoneKind::CollectionCollected, 301, None);
+        assert_eq!(record.milestones.len(), MAX_LIFECYCLE_MILESTONES);
+        assert_eq!(
+            record.milestones.last().map(|m| m.kind),
+            Some(LifecycleMilestoneKind::CollectionCollected),
+            "newest terminal milestone survives the bounded window"
+        );
+        assert_eq!(
+            record.last_progress.kind,
+            LifecycleMilestoneKind::CollectionCollected
+        );
+        assert!(
+            record
+                .milestones
+                .iter()
+                .any(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted),
+            "terminal stop-proof milestone is retained with the newest window"
+        );
+        assert_eq!(record.validate(), Ok(()));
+    }
+
+    #[test]
+    fn lifecycle_validation_rejects_every_over_bound_field() {
+        let over = "x".repeat(MAX_LIFECYCLE_DETAIL_BYTES + 1);
+        let long_token = "t".repeat(513);
+        let check = |mut record: InvocationLifecycle, label: &str| {
+            assert!(record.validate().is_err(), "{label} must be rejected");
+            record.enforce_bounds();
+            assert_eq!(record.validate(), Ok(()), "{label} must normalize closed");
+        };
+        let mut r = sample();
+        r.execution_id = Some(long_token.clone());
+        check(r, "execution_id");
+        let mut r = sample();
+        r.work_id = Some(long_token.clone());
+        check(r, "work_id");
+        let mut r = sample();
+        r.observer = LifecycleObserver::Executor {
+            endpoint_id: long_token.clone(),
+            incarnation_id: "inc-1".into(),
+        };
+        check(r, "observer endpoint");
+        let mut r = sample();
+        r.observer = LifecycleObserver::Executor {
+            endpoint_id: "ep-1".into(),
+            incarnation_id: long_token.clone(),
+        };
+        check(r, "observer incarnation");
+        let mut r = sample();
+        r.bound_incarnation_id = Some(long_token.clone());
+        check(r, "bound incarnation");
+        let mut r = sample();
+        r.process = Some(LifecycleProcess {
+            evidence_ref: Some(long_token.clone()),
+            leader_pid: Some(1),
+            leader_started_at: Some(long_token.clone()),
+            leader_pgid: Some(1),
+            identity_digest: Some(long_token.clone()),
+            descendant_count: 0,
+        });
+        check(r, "process fields");
+        let mut r = sample();
+        r.termination.exit_status = ExitStatusEvidence::Unknown {
+            reason: over.clone(),
+        };
+        check(r, "exit status reason");
+        let mut r = sample();
+        r.termination.exit_status = ExitStatusEvidence::Signaled {
+            signal: SignalEvidence::Unknown {
+                reason: over.clone(),
+            },
+        };
+        check(r, "signal reason");
+        let mut r = sample();
+        r.termination.timeout = TimeoutStatusEvidence::Unknown {
+            reason: over.clone(),
+        };
+        check(r, "timeout reason");
+        let mut r = sample();
+        r.termination.detail = Some(over.clone());
+        check(r, "termination detail");
+        let mut r = sample();
+        r.interruption = InterruptionEvidence::Unknown {
+            at_unix_seconds: 1,
+            reason: over.clone(),
+        };
+        check(r, "interruption reason");
+        let mut r = sample();
+        r.interruption = InterruptionEvidence::SupervisorRestart {
+            at_unix_seconds: 1,
+            detail: Some(over.clone()),
+        };
+        check(r, "supervisor restart detail");
+        let mut r = sample();
+        r.report = OutputEvidence::Unsafe {
+            reason: over.clone(),
+        };
+        check(r, "report reason");
+        let mut r = sample();
+        r.log = OutputEvidence::Unreadable {
+            reason: over.clone(),
+        };
+        check(r, "log reason");
+        let mut r = sample();
+        r.artifact.detail = Some(over.clone());
+        check(r, "artifact detail");
+        let mut r = sample();
+        r.artifact.state = ArtifactCustodyState::Invalid {
+            reason: over.clone(),
+        };
+        check(r, "artifact state reason");
+        let mut r = sample();
+        r.artifact.handoff = OutputEvidence::Unsafe {
+            reason: over.clone(),
+        };
+        check(r, "artifact handoff reason");
+        let mut r = sample();
+        r.artifact.artifact_member = OutputEvidence::Unreadable {
+            reason: over.clone(),
+        };
+        check(r, "artifact member reason");
+        let mut r = sample();
+        r.artifact.objects_bundle = OutputEvidence::Unsafe {
+            reason: over.clone(),
+        };
+        check(r, "artifact objects bundle reason");
+        let mut r = sample();
+        r.artifact.state = ArtifactCustodyState::Missing {
+            reason: over.clone(),
+        };
+        check(r, "artifact missing reason");
+        let mut r = sample();
+        r.collection = CollectionEvidence::Collected {
+            collection_id: long_token.clone(),
+            collection_digest: long_token.clone(),
+            item_count: 1,
+        };
+        check(r, "collection ids");
+        let mut r = sample();
+        r.collection = CollectionEvidence::Invalid {
+            reason: over.clone(),
+        };
+        check(r, "collection invalid reason");
+        let mut r = sample();
+        r.collection = CollectionEvidence::Reclaimed {
+            collection_id: Some(long_token.clone()),
+            reason: over.clone(),
+        };
+        assert!(r.validate().is_err());
+        r.enforce_bounds();
+        match &r.collection {
+            CollectionEvidence::Reclaimed {
+                collection_id: Some(id),
+                reason,
+            } => {
+                assert!(id.len() <= 512, "reclaimed collection_id must be bounded");
+                assert!(reason.len() <= MAX_LIFECYCLE_DETAIL_BYTES);
+            }
+            other => panic!("expected reclaimed collection, got {other:?}"),
+        }
+        assert_eq!(r.validate(), Ok(()));
+        let mut r = sample();
+        r.collection = CollectionEvidence::Reclaimed {
+            collection_id: Some(long_token.clone()),
+            reason: "ok".into(),
+        };
+        assert!(
+            r.validate().is_err(),
+            "over-bound reclaimed collection_id must be rejected even with an in-bound reason"
+        );
+        let mut r = sample();
+        r.milestones[0].detail = Some(over.clone());
+        check(r, "milestone detail");
     }
 
     #[test]

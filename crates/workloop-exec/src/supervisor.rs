@@ -6564,16 +6564,16 @@ impl<P: ProcessControlPort> Supervisor<P> {
         let v2_manifest = store
             .transact(|tx| tx.worker_request_body(&invocation.request_id))?
             .is_some();
-        let mut artifact_present = false;
-        let mut artifact_invalid = false;
+        let mut artifact_present_count = 0usize;
+        let mut artifact_invalid_count = 0usize;
         let mut artifact_checked = 0usize;
         for required in &invocation.required_artifacts {
             let state = artifact_fact(&workspace, required, invocation, v2_manifest);
             artifact_checked += 1;
             match &state {
-                ArtifactFact::Present { .. } => artifact_present = true,
+                ArtifactFact::Present { .. } => artifact_present_count += 1,
                 ArtifactFact::Corrupt { .. } | ArtifactFact::Unfulfillable { .. } => {
-                    artifact_invalid = true
+                    artifact_invalid_count += 1
                 }
                 ArtifactFact::Missing | ArtifactFact::ManifestDebris { .. } => {}
             }
@@ -6623,15 +6623,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
         })?;
         let artifact_state = if artifact_checked == 0 {
             ArtifactCustodyState::NotRequired
-        } else if artifact_present {
+        } else if artifact_present_count == artifact_checked {
             ArtifactCustodyState::Produced
-        } else if artifact_invalid {
+        } else if artifact_invalid_count > 0 {
             ArtifactCustodyState::Invalid {
                 reason: "artifact_unfulfillable_or_corrupt".into(),
             }
         } else {
             ArtifactCustodyState::Missing {
-                reason: "required artifact absent at exit".into(),
+                reason: "required artifact set incomplete at exit".into(),
             }
         };
         let out_dir = self.out_dir_for(&invocation.id.0);

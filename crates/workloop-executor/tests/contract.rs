@@ -908,6 +908,284 @@ fn duplicate_observe_and_collect_reconciliation_is_idempotent() {
     assert!(lifecycle_after_replay.revision >= lifecycle_after_stop.revision);
 }
 
+#[test]
+fn late_stop_request_never_regresses_settled_lifecycle_phase() {
+    let fx = fixture("lifecycle-late-stop");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    assert_eq!(stopped.result["lifecycle"]["phase"], "stopped");
+
+    let late = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop-late",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("late stop");
+    assert_eq!(late.result["status"], "stopped");
+    assert_eq!(
+        late.result["lifecycle"]["phase"], "stopped",
+        "a late stop request must not regress the settled stopped phase"
+    );
+    assert_ne!(
+        late.result["lifecycle"]["interruption"]["state"], "stop_requested",
+        "settled stop interruption is not overwritten by a late request"
+    );
+
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue_v2(
+        &fx.service,
+        &body,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["lifecycle"]["phase"], "acknowledged");
+    let after_ack_stop = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop-after-ack",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("stop after ack");
+    assert_eq!(
+        after_ack_stop.result["lifecycle"]["phase"], "acknowledged",
+        "a stop after acknowledgement never regresses the settled phase"
+    );
+}
+
+#[test]
+fn known_not_started_launch_refusal_records_refused_phase() {
+    let fx = fixture("lifecycle-refused");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Refused {
+        reason: "no capacity".into(),
+    });
+    let refused = lifecycle_start(&fx, &body, "op-start-1", &config, &prepared);
+    assert_eq!(refused.result["status"], "known_not_started");
+    assert_eq!(
+        refused.result["lifecycle"]["phase"], "refused",
+        "known_not_started is a refused phase, not Prepared"
+    );
+    assert_eq!(
+        refused.result["lifecycle"]["termination"]["exit_status"]["state"],
+        "not_applicable"
+    );
+    assert_eq!(
+        refused.result["lifecycle"]["termination"]["timeout"]["state"],
+        "not_timed_out"
+    );
+    assert!(
+        refused.result["lifecycle"]["milestones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "launch_refused")
+    );
+
+    // A refused launch left the constructed workspace behind; the
+    // retry path rebuilds it from staging (the fixture is uncontained).
+    let _ = std::fs::remove_dir_all(fx.state.request_path(REQUEST_ID).join("workspace"));
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start-2", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    assert_eq!(started.result["lifecycle"]["phase"], "running");
+    assert_eq!(
+        started.result["lifecycle"]["termination"]["exit_status"]["state"], "not_observed",
+        "an admitted retry resets termination evidence for the live process"
+    );
+}
+
+#[test]
+fn worker_planted_out_bundle_never_counts_as_collected_custody() {
+    let fx = fixture("lifecycle-planted-bundle");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let _ = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    let request_dir = fx.state.request_path(REQUEST_ID);
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(
+        request_dir.join("out/report.json"),
+        br#"{"format_version":"taisan.worker.report/2","status":"completed"}"#,
+    )
+    .unwrap();
+    // A worker-planted file at the untrusted out path is never the
+    // executor's retained object bundle.
+    std::fs::write(
+        request_dir.join("out/objects.bundle"),
+        b"untrusted worker bytes",
+    )
+    .unwrap();
+    fx.port.exit_all(0);
+    let stopped = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(stopped.result["status"], "stopped");
+    assert_ne!(
+        stopped.result["lifecycle"]["artifact"]["objects_bundle"]["state"],
+        "present"
+    );
+    let collected = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stopped.receipt_digest}),
+    )
+    .expect("collect");
+    assert_eq!(collected.result["status"], "collected");
+    assert_ne!(
+        collected.result["lifecycle"]["artifact"]["objects_bundle"]["state"], "present",
+        "out/objects.bundle is not the collected bundle"
+    );
+    assert_eq!(
+        collected.result["lifecycle"]["artifact"]["state"]["state"], "missing",
+        "planted out bundle cannot flip artifact custody to collected"
+    );
+}
+
+#[test]
+fn collection_carried_objects_bundle_is_observed_from_request_dir() {
+    use workloop_core::lifecycle_evidence::{
+        ArtifactCustodyState, InvocationLifecycle, LifecycleObserver, OutputEvidence,
+    };
+    let dir = test_dir("lifecycle-bundle-positive");
+    let request_dir = dir.join("req");
+    std::fs::create_dir_all(request_dir.join("out")).unwrap();
+    std::fs::write(request_dir.join("out/report.json"), b"report").unwrap();
+    std::fs::write(request_dir.join("out/handoff.json"), b"handoff").unwrap();
+    std::fs::write(request_dir.join("objects.bundle"), b"REAL-BUNDLE").unwrap();
+    // A planted out/objects.bundle is ignored even when the item is carried.
+    std::fs::write(request_dir.join("out/objects.bundle"), b"FAKE-OUT").unwrap();
+
+    let mut lifecycle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: "inc-test".into(),
+        },
+        REQUEST_ID,
+        INVOCATION_ID,
+        Some(EXECUTION_ID.into()),
+        Some("w-fixture".into()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some("inc-test".into()),
+        true,
+        100,
+    );
+    let items = vec![
+        "report.json".to_string(),
+        "handoff.json".to_string(),
+        "objects.bundle".to_string(),
+    ];
+    workloop_executor::lifecycle::note_collection_collected(
+        &mut lifecycle,
+        "col-1",
+        &"d".repeat(64),
+        items.len() as u64,
+        &request_dir,
+        &items,
+        101,
+    );
+    assert_eq!(
+        lifecycle.artifact.objects_bundle,
+        OutputEvidence::Present {
+            bytes: b"REAL-BUNDLE".len() as u64
+        },
+        "the executor-owned request-dir bundle is recorded when the collection carries it"
+    );
+    assert_eq!(lifecycle.report, OutputEvidence::Present { bytes: 6 });
+    assert_eq!(lifecycle.artifact.state, ArtifactCustodyState::Collected);
+
+    // When the collection does not carry the bundle, even an existing
+    // request-dir bundle is not reported as collected custody.
+    let mut without_bundle = InvocationLifecycle::prepared(
+        LifecycleObserver::Executor {
+            endpoint_id: ENDPOINT.into(),
+            incarnation_id: "inc-test".into(),
+        },
+        REQUEST_ID,
+        INVOCATION_ID,
+        Some(EXECUTION_ID.into()),
+        Some("w-fixture".into()),
+        Some(InvocationRole::Coding),
+        "worker",
+        Some("inc-test".into()),
+        true,
+        100,
+    );
+    workloop_executor::lifecycle::note_collection_collected(
+        &mut without_bundle,
+        "col-2",
+        &"e".repeat(64),
+        1,
+        &request_dir,
+        &["report.json".to_string()],
+        101,
+    );
+    assert_eq!(
+        without_bundle.artifact.objects_bundle,
+        OutputEvidence::NotObserved,
+        "an un-carried bundle is never observed"
+    );
+    assert_eq!(
+        without_bundle.artifact.state,
+        ArtifactCustodyState::Missing {
+            reason: "collection carried no artifact custody members".into()
+        }
+    );
+}
+
 // ---------------------------------------------------------------------
 // Replay and fencing
 // ---------------------------------------------------------------------
