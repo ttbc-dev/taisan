@@ -326,7 +326,15 @@ The coordinator validates every bounded schema field and binds the embedded
 request/invocation/execution/work/role/task-kind/bound-incarnation and
 observer endpoint/incarnation identity to the receipt, request, and Invocation
 before persisting it as durable observation evidence; an identical snapshot
-replays as a duplicate. Collected object-bundle evidence binds only the
+replays as a duplicate. Dispatch commits the consumed Invocation independently
+of lifecycle persistence, so a duplicate snapshot already recorded by reconcile
+(or a diagnostic lifecycle persistence failure) never faults the dispatch; the
+reconcile path records later receipt snapshots when available. While the worker runs, each output member is recorded
+at its first observed state and final exit settles the inventory, so
+worker-controlled out metadata churn does not advance the snapshot or grow
+receipt-derived observations; a running observation landing during stop
+escalation or after settlement never regresses the recorded phase. Collected
+object-bundle evidence binds only the
 executor-owned request-directory bundle when the collection item set carries
 it, never a worker-planted `out/objects.bundle`. The member is diagnostic only — it never authorizes collection, replaces a stop
 proof, binds an artifact, or changes recovery budgets, and omission or

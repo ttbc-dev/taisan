@@ -7527,13 +7527,19 @@ impl<P: ProcessControlPort> Supervisor<P> {
             ) {
                 return;
             }
+            let phase_before = lc.phase;
             if let Some(process_identity) = process_identity {
-                lc.process = Some(process_identity);
+                // A running invocation's descendant count can change
+                // under the worker; a repeated poll is not a lifecycle
+                // transition. Bind the identity on entry to Running only.
+                if lc.process.is_none() || phase_before != LifecyclePhase::Running {
+                    lc.process = Some(process_identity);
+                }
                 if lc.started_at_unix_seconds.is_none() {
                     lc.started_at_unix_seconds = Some(at);
                 }
             }
-            let phase_changed = lc.phase != LifecyclePhase::Running;
+            let phase_changed = phase_before != LifecyclePhase::Running;
             lc.set_phase(LifecyclePhase::Running);
             local_observe_out(lc, &out_dir, at, false);
             if phase_changed {
@@ -7820,6 +7826,13 @@ fn local_observe_out(
             2 => &lifecycle.artifact.handoff,
             _ => &lifecycle.artifact.artifact_member,
         };
+        if !final_exit && !matches!(current, OutputEvidence::NotObserved) {
+            // Worker-owned out metadata is untrusted churn while the
+            // writer runs: record only the first observed state per
+            // member so repeated polling cannot grow the durable
+            // observation log; final exit settles the inventory.
+            return;
+        }
         if *current == observed && !(final_exit && matches!(current, OutputEvidence::NotObserved)) {
             return;
         }

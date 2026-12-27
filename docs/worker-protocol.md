@@ -384,7 +384,12 @@ worker-planted `out/objects.bundle` is never collected or reported as object
 bundle custody; only the executor-owned request-directory bundle named by the
 actual collection item set is observed. The local supervisor writes the same
 snapshot shape directly to the observation log and aggregates artifact
-custody across the complete required-artifact set.
+custody across the complete required-artifact set. While a worker runs, each
+output member records only its first observed state (presence or unsafe
+class); final exit settles the full inventory, so worker-controlled byte
+growth or file-type churn cannot append lifecycle evidence on every poll. An
+observe landing during stop escalation or after settlement never regresses
+the lifecycle phase back to `running`.
 Report/log content, credentials, argv, and workspace bytes never enter the
 record — only bounded identities, closed tokens, timestamps, sizes, and
 durations.

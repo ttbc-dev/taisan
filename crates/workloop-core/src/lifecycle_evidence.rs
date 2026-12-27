@@ -297,6 +297,9 @@ pub fn bounded_detail(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
         if ch.is_control() {
+            if out.len() >= MAX_LIFECYCLE_DETAIL_BYTES {
+                break;
+            }
             out.push(' ');
             continue;
         }
@@ -963,6 +966,31 @@ mod tests {
         let mut r = sample();
         r.milestones[0].detail = Some(over.clone());
         check(r, "milestone detail");
+    }
+
+    #[test]
+    fn bounded_detail_caps_control_character_expansion_and_validates() {
+        let hostile = "a\u{1}".repeat(MAX_LIFECYCLE_DETAIL_BYTES);
+        let bounded = bounded_detail(&hostile);
+        assert!(
+            bounded.len() <= MAX_LIFECYCLE_DETAIL_BYTES,
+            "control-character expansion must stay inside the byte cap: {}",
+            bounded.len()
+        );
+        let mut record = sample();
+        record.record_milestone(LifecycleMilestoneKind::ProcessSpawned, 101, Some(hostile));
+        assert_eq!(
+            record.validate(),
+            Ok(()),
+            "a record built through record_milestone must normalize and validate"
+        );
+        assert!(
+            record
+                .last_progress
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.len() <= MAX_LIFECYCLE_DETAIL_BYTES)
+        );
     }
 
     #[test]

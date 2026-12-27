@@ -191,6 +191,13 @@ fn note_output(
         // Absence while the writer still runs is not a fact yet.
         return;
     }
+    if !final_exit && !matches!(current, OutputEvidence::NotObserved) {
+        // A running worker controls its out files: record only the first
+        // observed state per member. Byte growth or file-type toggling
+        // after that is not a meaningful lifecycle transition and must
+        // not rewrite the durable snapshot; final exit settles inventory.
+        return;
+    }
     if *current == observed {
         if final_exit {
             if matches!(current, OutputEvidence::NotObserved) {
@@ -375,7 +382,7 @@ pub fn note_stopped(
 ) {
     if matches!(
         lifecycle.phase,
-        LifecyclePhase::Collected | LifecyclePhase::Acknowledged
+        LifecyclePhase::Collected | LifecyclePhase::Acknowledged | LifecyclePhase::Refused
     ) {
         return;
     }
@@ -647,9 +654,18 @@ pub fn note_running(
     out_dir: &Path,
     now_unix_seconds: i64,
 ) {
+    // A stop escalation or settled terminal state dominates any live
+    // inspection: a late observe must never regress Stopping/terminal
+    // evidence back to Running, clear exit evidence, or append a
+    // RunningObserved milestone after StopRequested.
+    if lifecycle.is_terminal() || lifecycle.phase == LifecyclePhase::Stopping {
+        return;
+    }
     let phase_before = lifecycle.phase;
     let process_before = lifecycle.process.clone();
-    if let Some(process) = process {
+    if let Some(process) = process
+        && (lifecycle.process.is_none() || phase_before != LifecyclePhase::Running)
+    {
         lifecycle.process = Some(process);
     }
     lifecycle.set_phase(LifecyclePhase::Running);
@@ -826,7 +842,9 @@ fn collection_evidence_settled(lifecycle: &InvocationLifecycle) -> bool {
         LifecyclePhase::Collected | LifecyclePhase::Acknowledged
     ) || matches!(
         lifecycle.collection,
-        CollectionEvidence::Acknowledged { .. } | CollectionEvidence::Reclaimed { .. }
+        CollectionEvidence::Collected { .. }
+            | CollectionEvidence::Acknowledged { .. }
+            | CollectionEvidence::Reclaimed { .. }
     )
 }
 
@@ -1271,5 +1289,125 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn endpoint_note_running_never_regresses_stopping_or_terminal_phase() {
+        let dir =
+            std::env::temp_dir().join(format!("lifecycle-running-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut stopping = lifecycle_for_collection();
+        note_stop_requested(&mut stopping, 201, Some("op-stop"));
+        let before = stopping.clone();
+        note_running(&mut stopping, None, &dir, 202);
+        assert_eq!(
+            stopping, before,
+            "an observe during stop escalation must not regress Stopping to Running"
+        );
+
+        let mut deadline_stopping = lifecycle_for_collection();
+        note_deadline_enforced(&mut deadline_stopping, 201, 5000);
+        let before = deadline_stopping.clone();
+        note_running(&mut deadline_stopping, None, &dir, 202);
+        assert_eq!(
+            deadline_stopping, before,
+            "a deadline-enforced Stopping lifecycle must not regress to Running"
+        );
+
+        let mut stopped = lifecycle_for_collection();
+        note_spawned(
+            &mut stopped,
+            &ProcessRecord {
+                evidence_ref: "ev".into(),
+                identity_digest: "d".repeat(64),
+                leader: workloop_core::domain::ProcessIdentity {
+                    pid: 41,
+                    started_at: "start".into(),
+                    pgid: Some(41),
+                },
+                descendants: vec![],
+                snapshot_digest: "s".repeat(64),
+                leader_exit_code: Some(Some(0)),
+                local_deadline_unix_ms: 1,
+            },
+            101,
+        );
+        note_stopped(&mut stopped, &dir, "exit", Some(0), 102);
+        let before = stopped.clone();
+        note_running(&mut stopped, None, &dir, 103);
+        assert_eq!(stopped, before, "settled Stopped evidence is monotonic");
+
+        let mut refused = lifecycle_for_collection();
+        note_launch_refused(&mut refused, 101, Some("no capacity"));
+        let before = refused.clone();
+        note_running(&mut refused, None, &dir, 102);
+        assert_eq!(refused, before, "settled Refused evidence is monotonic");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_running_output_inventory_is_bounded_against_worker_churn() {
+        let dir =
+            std::env::temp_dir().join(format!("lifecycle-running-output-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("runtime.log"), b"a").unwrap();
+
+        let mut lc = lifecycle_for_collection();
+        note_running(&mut lc, None, &out_dir, 101);
+        assert_eq!(lc.log, OutputEvidence::Present { bytes: 1 });
+        let before = lc.clone();
+        std::fs::write(out_dir.join("runtime.log"), vec![b'x'; 4096]).unwrap();
+        note_running(&mut lc, None, &out_dir, 102);
+        assert_eq!(
+            lc, before,
+            "worker log growth during a running poll must not rewrite the snapshot"
+        );
+
+        note_exit(&mut lc, &out_dir, Some(0), 103);
+        assert_eq!(lc.log, OutputEvidence::Present { bytes: 4096 });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_launch_is_terminal_against_a_late_stop_proof() {
+        let dir =
+            std::env::temp_dir().join(format!("lifecycle-refused-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lc = lifecycle_for_collection();
+        note_launch_refused(&mut lc, 101, Some("no capacity"));
+        let refused = lc.clone();
+        note_stopped(&mut lc, &dir, "never_started", None, 102);
+        assert_eq!(
+            lc, refused,
+            "a late never_started stop proof must not overwrite settled Refused evidence"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collected_evidence_is_settled_even_if_the_phase_changed() {
+        let dir = std::env::temp_dir().join(format!(
+            "lifecycle-collected-evidence-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_dir = dir.join("out");
+        let mut lc = lifecycle_for_collection();
+        note_collection_collected(&mut lc, "col-1", &"d".repeat(64), 0, &dir, &[], 101);
+        lc.set_phase(LifecyclePhase::Stopping);
+        let settled = lc.clone();
+        note_collection_failure(&mut lc, &out_dir, true, "late", 102);
+        note_collection_unknown(&mut lc, "late", 103);
+        note_collection_collected(&mut lc, "col-2", &"e".repeat(64), 1, &dir, &[], 104);
+        assert_eq!(
+            lc, settled,
+            "direct CollectionEvidence::Collected is settled regardless of phase"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

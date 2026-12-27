@@ -4088,3 +4088,62 @@ fn local_lifecycle_ignores_symlinked_out_directory() {
         workloop_core::lifecycle_evidence::OutputEvidence::Unsafe { .. }
     ));
 }
+
+/// #888 shadow: a running worker owns its out files, so repeatedly
+/// appending to runtime.log across polls must not append a new durable
+/// lifecycle observation per poll. The first observed presence is
+/// recorded once; final exit settles the inventory.
+#[test]
+fn local_lifecycle_observations_do_not_grow_with_worker_log_churn() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-log-churn");
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-log-churn");
+    let sup = supervisor("hang", root);
+    sup.run_once(&store, NOW).unwrap();
+    wait_for(
+        || execution(&store, &eid).state == ExecutionState::Running,
+        "running",
+    );
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("invocation spawned");
+    let out_dir = workloop_exec::request_v2::invocation_io_root(&sup.workspace_root)
+        .join(workloop_exec::isolation::sanitize_key(&invocation.id.0))
+        .join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let lifecycle_count = |store: &SqliteStore| -> usize {
+        store
+            .transact(|tx| tx.observations_for_execution(&eid))
+            .unwrap()
+            .into_iter()
+            .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+            .count()
+    };
+    std::fs::write(out_dir.join("runtime.log"), b"a").unwrap();
+    sup.poll_invocations(&store, NOW + 1).unwrap();
+    let baseline = lifecycle_count(&store);
+    for i in 2..8usize {
+        std::fs::write(out_dir.join("runtime.log"), vec![b'x'; i * 1024]).unwrap();
+        sup.poll_invocations(&store, NOW + 1 + i as i64).unwrap();
+        assert_eq!(
+            lifecycle_count(&store),
+            baseline,
+            "worker log growth must not append lifecycle observations per poll"
+        );
+    }
+
+    // Clean up the resident fixture worker.
+    let e = execution(&store, &eid);
+    cancel(&store, &e.work_id, "k-lifecycle-log-churn-cancel");
+    for _ in 0..80 {
+        sup.run_once(&store, NOW).unwrap();
+        if execution(&store, &eid).state == ExecutionState::Cancelled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Cancelled);
+}

@@ -1469,6 +1469,109 @@ fn reclaimed_collection_is_idempotent_and_not_regressed_by_late_collect() {
     assert_eq!(unchanged, acked);
 }
 
+/// #888 shadow: an observe during stop escalation must not regress a
+/// Stopping lifecycle back to Running or append RunningObserved after
+/// StopRequested.
+#[test]
+fn observe_during_stop_escalation_keeps_stopping_lifecycle_phase() {
+    let fx = fixture("lifecycle-stop-observe");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let mut config = launch_config(deadline);
+    config["stop_grace_ms"] = json!(50);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let started = lifecycle_start(&fx, &body, "op-start", &config, &prepared);
+    assert_eq!(started.result["status"], "started");
+    let leader = fx.port.spawned()[0].pid;
+    fx.port.set_survives_signal(leader, true);
+
+    let stop = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("request stop");
+    assert_eq!(stop.result["status"], "stop_requested");
+    let stopping = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        stopping.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopping
+    );
+
+    let observed = issue_v2(
+        &fx.service,
+        &body,
+        "op-observe",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("observe");
+    assert_eq!(observed.result["status"], "running");
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Stopping,
+        "an observe during stop escalation must not regress Stopping to Running"
+    );
+    assert_eq!(after.interruption, stopping.interruption);
+    let kinds: Vec<_> = after.milestones.iter().map(|m| m.kind).collect();
+    let stop_idx = kinds
+        .iter()
+        .rposition(|k| {
+            *k == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopRequested
+        })
+        .expect("StopRequested milestone settled");
+    assert!(
+        !kinds[stop_idx + 1..]
+            .contains(&workloop_core::lifecycle_evidence::LifecycleMilestoneKind::RunningObserved),
+        "RunningObserved must never follow StopRequested: {kinds:?}"
+    );
+}
+
+/// #888 shadow: a known_not_started launch already settled the Refused
+/// phase; a later stopping of the prepared residue records its durable
+/// stop proof but must not overwrite the Refused lifecycle evidence.
+#[test]
+fn refused_launch_stays_refused_after_stop_proof() {
+    let fx = fixture("lifecycle-refused-stop");
+    let deadline = now_seconds() + 3600;
+    let body = v2_request_body(&"0".repeat(40));
+    let config = launch_config(deadline);
+    let prepared = lifecycle_prepare(&fx, &body, "op-prepare", &config);
+    fx.port.push_plan(SpawnPlan::Refused {
+        reason: "no capacity".into(),
+    });
+    let refused = lifecycle_start(&fx, &body, "op-start-1", &config, &prepared);
+    assert_eq!(refused.result["status"], "known_not_started");
+    let before = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        before.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Refused
+    );
+
+    let stop = issue_v2(
+        &fx.service,
+        &body,
+        "op-stop",
+        OperationKind::RequestStop,
+        json!({}),
+    )
+    .expect("request stop after refusal");
+    assert_eq!(stop.result["status"], "stopped");
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after.phase,
+        workloop_core::lifecycle_evidence::LifecyclePhase::Refused,
+        "a stop proof over a refused launch must not regress Refused to Stopped"
+    );
+    assert!(!after.milestones.iter().any(|m| {
+        m.kind == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted
+    }));
+}
+
 // ---------------------------------------------------------------------
 // Replay and fencing
 // ---------------------------------------------------------------------

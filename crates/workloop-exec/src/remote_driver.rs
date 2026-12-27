@@ -48,7 +48,9 @@ use workloop_core::executor::{
     TransferItemV1, collection_digest, executor_canonical_json, item_content_digest,
     launch_config_digest,
 };
-use workloop_core::observation::{ObservationFact, RemoteFenceClass, WorkerReportEvidence};
+use workloop_core::observation::{
+    Observation, ObservationFact, RemoteFenceClass, WorkerReportEvidence,
+};
 use workloop_core::placement::{BoundEndpoint, PlacementTarget};
 use workloop_core::store::{Effect, Store, StoreError, TxView};
 use workloop_core::work::WorkloopConfig;
@@ -138,6 +140,36 @@ fn rs_write(
     mut effect: impl FnMut(&mut dyn TxView) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     store.transact(&mut effect)
+}
+
+/// Commit the consumed Invocation transaction, then persist its
+/// diagnostic lifecycle snapshot best-effort. The consume commit is
+/// authoritative and must not fail because reconcile already persisted
+/// the identical digest-derived lifecycle observation.
+fn commit_consumed_invocation(
+    store: &dyn RemoteStore,
+    invocation: &Invocation,
+    request_id: &str,
+    lifecycle: Option<&Observation>,
+) -> Result<(), StoreError> {
+    rs_write(store, |tx| {
+        tx.apply(&Effect::InsertInvocation {
+            invocation: invocation.clone(),
+        })?;
+        tx.apply(&Effect::MarkRequestConsumed {
+            request_id: request_id.to_string(),
+        })?;
+        Ok(())
+    })?;
+    if let Some(observation) = lifecycle {
+        // Lifecycle evidence is diagnostic-only: an identical snapshot
+        // already persisted by reconcile (or any lifecycle persistence
+        // failure) must never fault the dispatch whose consume commit
+        // already landed. Reconcile records later receipt snapshots
+        // again when available.
+        let _ = crate::remote_reconcile::record_lifecycle_observation(store, observation);
+    }
+    Ok(())
 }
 
 /// The launch-config JSON the endpoint's `prepare` verifies — the
@@ -1032,21 +1064,8 @@ impl RemoteDispatch for ProtocolDriver {
             &receipt,
             launch.now_unix_seconds,
         );
-        rs_write(store, |tx| {
-            tx.apply(&Effect::InsertInvocation {
-                invocation: invocation.clone(),
-            })?;
-            tx.apply(&Effect::MarkRequestConsumed {
-                request_id: request.request_id.clone(),
-            })?;
-            if let Some(observation) = &lifecycle {
-                tx.apply(&Effect::InsertObservation {
-                    observation: observation.clone(),
-                })?;
-            }
-            Ok(())
-        })
-        .map_err(|e| fault(e.to_string()))?;
+        commit_consumed_invocation(store, &invocation, &request.request_id, lifecycle.as_ref())
+            .map_err(|e| fault(e.to_string()))?;
 
         Ok(RemoteDispatchOutcome {
             invocation_id: invocation_id.clone(),
@@ -4291,6 +4310,16 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
 mod tests {
     use super::*;
 
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+    use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
+    use workloop_core::domain::*;
+    use workloop_core::identity::*;
+    use workloop_core::observation::{DeliveryId, DeliveryScope};
+    use workloop_core::work::HostTemplate;
+    use workloop_store::sqlite::SqliteStore;
+
     #[test]
     fn base64_round_trips() {
         for case in [
@@ -4304,5 +4333,175 @@ mod tests {
         }
         assert!(base64_decode("a").is_err());
         assert!(base64_decode("a=a!").is_err());
+    }
+
+    /// #888 shadow: dispatch's consume commit must not fault when
+    /// reconcile already persisted the same digest-derived lifecycle
+    /// observation; the commit lands and the duplicate is ignored.
+    #[test]
+    fn dispatch_consume_commit_survives_prelanded_duplicate_lifecycle_observation() {
+        let now = 1_700_000_000;
+        let store = SqliteStore::in_memory(1).unwrap();
+        let repository = RepositoryRef {
+            host: HostInstanceId::trusted("fixture"),
+            repository: RepositoryId::trusted("repo"),
+        };
+        let config = WorkloopConfig {
+            host: HostTemplate {
+                adapter: AdapterId::trusted("fixture"),
+                repository,
+                contract_version: 1,
+                actors: vec![RoleBinding {
+                    role: ActorRole::Publication,
+                    actor: HostActorRef {
+                        host: HostInstanceId::trusted("fixture"),
+                        actor: HostActorId::trusted("pub"),
+                    },
+                    credential_ref: CredentialRef::trusted("cred"),
+                }],
+            },
+            declared_capabilities: BTreeSet::from([
+                HostCapability::RepositoryRead,
+                HostCapability::PushRef,
+                HostCapability::ChangeRequestCreate,
+                HostCapability::ChangeRequestRead,
+                HostCapability::ChecksRead,
+                HostCapability::ReviewFindingsRead,
+            ]),
+            placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+            reviewer: workloop_core::stage::Reviewer::Both,
+            review_arm_revisit_seconds: 3600,
+            review_arm_debounce_seconds: 300,
+            lanes: LanePolicy::default(),
+            required_checks: vec![],
+            invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
+            allowed_effects: AllowedEffects {
+                workspace_write: true,
+                host_write: false,
+                network: false,
+            },
+            budget: ExecutionBudget::default(),
+            policy: WorkPolicy::default(),
+        };
+        let decision = workloop_core::work::handle_command(
+            &store,
+            &config,
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("dispatch-dedupe".into()),
+                idempotency_key: "dispatch-dedupe".into(),
+                body: CommandBody::Submit {
+                    intent: "remote work".into(),
+                    sources: vec![],
+                    constraints: vec![],
+                    verification_argv: vec![],
+                    verification_writable_paths: vec![],
+                },
+            },
+            now,
+        )
+        .unwrap();
+        let (work_id, execution_id) = match decision {
+            CommandDecision::Accepted {
+                work_id: Some(work_id),
+                effect: CommandEffect::WorkCreated { execution_id },
+                ..
+            } => (work_id, execution_id),
+            other => panic!("expected accepted submit, got {other:?}"),
+        };
+        let request_id = format!("{}:inv:0", execution_id.0);
+        let invocation_id = "inv-dispatch-dedupe".to_string();
+        let lifecycle = workloop_core::lifecycle_evidence::InvocationLifecycle::prepared(
+            workloop_core::lifecycle_evidence::LifecycleObserver::Executor {
+                endpoint_id: "executor-a".into(),
+                incarnation_id: "boot-1".into(),
+            },
+            request_id.clone(),
+            invocation_id.clone(),
+            Some(execution_id.0.clone()),
+            Some(work_id.0.clone()),
+            Some(InvocationRole::Coding),
+            "worker",
+            Some("boot-1".into()),
+            true,
+            now,
+        );
+        let observation = Observation {
+            delivery: Some(DeliveryId {
+                scope: DeliveryScope::Local,
+                source: "remote_lifecycle".into(),
+                event_id: format!("rec:{}:lifecycle:{}", request_id, lifecycle.digest()),
+            }),
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(execution_id.clone()),
+            fact: ObservationFact::InvocationLifecycle {
+                evidence: Box::new(lifecycle),
+            },
+            observed_unix_seconds: now,
+        };
+        workloop_core::store::Store::transact(&store, |tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: observation.clone(),
+            })?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+        let invocation = Invocation {
+            id: InvocationId(invocation_id.clone()),
+            request_id: request_id.clone(),
+            execution_id: execution_id.clone(),
+            role: InvocationRole::Coding,
+            state: InvocationState::Prepared,
+            process_identity: None,
+            descendants: vec![],
+            required_artifacts: vec![],
+            evidence_refs: vec![],
+        };
+        commit_consumed_invocation(&store, &invocation, &request_id, Some(&observation)).unwrap();
+
+        let invocations = workloop_core::store::Store::transact(&store, |tx| {
+            tx.invocations_for_execution(&execution_id)
+        })
+        .unwrap();
+        assert_eq!(invocations.len(), 1);
+        assert_eq!(invocations[0].id.0, invocation_id);
+        assert_eq!(invocations[0].state, InvocationState::Prepared);
+        assert!(
+            workloop_core::store::Store::transact(&store, |tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .all(|request| request.request_id != request_id),
+            "the consume mark lands despite the duplicate lifecycle snapshot"
+        );
+        let lifecycles = workloop_core::store::Store::transact(&store, |tx| {
+            tx.observations_for_execution(&execution_id)
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|o| matches!(o.fact, ObservationFact::InvocationLifecycle { .. }))
+        .count();
+        assert_eq!(
+            lifecycles, 1,
+            "the pre-landed identical lifecycle snapshot dedupes to one observation"
+        );
     }
 }
