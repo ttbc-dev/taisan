@@ -446,6 +446,89 @@ fn migrate_adopted_artifact_sequences(conn: &Connection) -> Result<(), StoreErro
     Ok(())
 }
 
+/// Store-meta marker for the one-time backfill of `verification_runs.detail`
+/// queue_seq values on legacy live rows: pre-#891 run details carry no
+/// durable FIFO key, so `queue_key` would fall back to the mutable
+/// `updated_seq` and let waits reorder the queue (#891).
+const VERIFICATION_QUEUE_SEQ_KEY: &str = "verification_run_queue_seq_backfilled";
+
+/// Backfill a stable `queue_seq` into every legacy verification run detail
+/// that lacks one (missing or null), using the row's current event tail as
+/// the one-time anchor and preserving every other detail member. Completed
+/// stores pay one read only; malformed/non-object details are left untouched
+/// (their fail-closed decode path stays as before).
+fn migrate_verification_run_queue_seq(conn: &Connection) -> Result<(), StoreError> {
+    let done: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM store_meta WHERE key=?1)",
+            params![VERIFICATION_QUEUE_SEQ_KEY],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if done {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(internal)?;
+    let done: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM store_meta WHERE key=?1)",
+            params![VERIFICATION_QUEUE_SEQ_KEY],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if !done {
+        let rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT verification_id, detail, updated_seq \
+                     FROM verification_runs WHERE detail IS NOT NULL",
+                )
+                .map_err(internal)?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(internal)?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row.map_err(internal)?);
+            }
+            rows
+        };
+        for (verification_id, raw, updated_seq) in rows {
+            let Ok(serde_json::Value::Object(mut detail)) =
+                serde_json::from_str::<serde_json::Value>(&raw)
+            else {
+                continue;
+            };
+            let missing = matches!(
+                detail.get("queue_seq"),
+                None | Some(serde_json::Value::Null)
+            );
+            if !missing {
+                continue;
+            }
+            detail.insert(
+                "queue_seq".to_string(),
+                serde_json::Value::from(updated_seq),
+            );
+            let written =
+                serde_json::to_string(&serde_json::Value::Object(detail)).map_err(internal)?;
+            tx.execute(
+                "UPDATE verification_runs SET detail=?2 WHERE verification_id=?1",
+                params![verification_id, written],
+            )
+            .map_err(internal)?;
+        }
+        tx.execute(
+            "INSERT INTO store_meta (key, value) VALUES (?1, '1')",
+            params![VERIFICATION_QUEUE_SEQ_KEY],
+        )
+        .map_err(internal)?;
+    }
+    tx.commit().map_err(internal)?;
+    Ok(())
+}
+
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -2210,6 +2293,7 @@ impl SqliteStore {
             tx.commit().map_err(internal)?;
         }
         migrate_adopted_artifact_sequences(&conn)?;
+        migrate_verification_run_queue_seq(&conn)?;
         // The evidence epoch is a durable per-file identity: minted
         // once, never touched by additive migrations, and carried by
         // the file itself so tokens from another store generation
@@ -9081,6 +9165,121 @@ mod tests {
              next={next_seq}, second={}",
             second.recorded_seq
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_verification_runs_backfill_a_stable_queue_seq_at_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "workloop-store-verify-queue-seq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        {
+            let store = SqliteStore::open(&db, 1).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM store_meta WHERE key=?1",
+                params![VERIFICATION_QUEUE_SEQ_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO verification_runs \
+                 (verification_id, artifact_id, endpoint_id, bound_incarnation_id, \
+                  endpoint_identity_digest, protocol_version, capabilities_digest, \
+                  launch_config_digest, request_digest, deadline_unix_seconds, \
+                  phase, stop_intent, collection_body, collection_digest, detail, \
+                  updated_seq) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,NULL,?13,?14)",
+                params![
+                    "verify/legacy/a",
+                    "a",
+                    "edge-1",
+                    "inc-1",
+                    "e",
+                    "p",
+                    "c",
+                    "l",
+                    "r",
+                    1_700_000_000i64,
+                    "prepared",
+                    0,
+                    r#"{"op_counts":{"prepare":1},"note":"legacy"}"#,
+                    42i64,
+                ],
+            )
+            .unwrap();
+            // A malformed detail stays untouched rather than being
+            // rewritten into a decodable default row.
+            conn.execute(
+                "INSERT INTO verification_runs \
+                 (verification_id, artifact_id, endpoint_id, bound_incarnation_id, \
+                  endpoint_identity_digest, protocol_version, capabilities_digest, \
+                  launch_config_digest, request_digest, deadline_unix_seconds, \
+                  phase, stop_intent, collection_body, collection_digest, detail, \
+                  updated_seq) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,NULL,?13,?14)",
+                params![
+                    "verify/legacy/corrupt",
+                    "a",
+                    "edge-1",
+                    "inc-1",
+                    "e",
+                    "p",
+                    "c",
+                    "l",
+                    "r",
+                    1_700_000_000i64,
+                    "prepared",
+                    0,
+                    "not-json",
+                    43i64,
+                ],
+            )
+            .unwrap();
+        }
+        let reopened = SqliteStore::open(&db, 1).unwrap();
+        let detail: String = reopened
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM verification_runs WHERE verification_id=?1",
+                params!["verify/legacy/a"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(parsed["queue_seq"].as_i64(), Some(42), "{detail}");
+        assert_eq!(parsed["op_counts"]["prepare"].as_i64(), Some(1), "{detail}");
+        assert_eq!(parsed["note"].as_str(), Some("legacy"), "{detail}");
+        let corrupt: String = reopened
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM verification_runs WHERE verification_id=?1",
+                params!["verify/legacy/corrupt"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(corrupt, "not-json", "malformed detail is never rewritten");
+        drop(reopened);
+        // Reopening keeps the frozen value and the migration marker.
+        let again = SqliteStore::open(&db, 1).unwrap();
+        let detail_again: String = again
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM verification_runs WHERE verification_id=?1",
+                params!["verify/legacy/a"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(detail_again, detail, "the backfill is idempotent");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

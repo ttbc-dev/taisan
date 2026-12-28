@@ -945,6 +945,9 @@ pub fn drive(
         // update stale digests and clear entries whose stale row is gone,
         // without touching the row until it actually differs.
         let mut detail = RunDetail::decode(run.detail.as_deref());
+        if detail.queue_seq.is_none() {
+            detail.queue_seq = Some(run.updated_seq);
+        }
         if detail.stale_terminal_results != stale_terminal_results {
             detail.stale_terminal_results = stale_terminal_results.clone();
             persist_run(store, &mut run, &detail)?;
@@ -1970,6 +1973,9 @@ fn drive_run(
     now_unix_seconds: i64,
 ) -> Result<(), HandoffError> {
     let mut detail = RunDetail::decode(run.detail.as_deref());
+    if detail.queue_seq.is_none() {
+        detail.queue_seq = Some(run.updated_seq);
+    }
     let fields = fields_for(run, &remote.endpoint, &detail.sealed_limits());
     let produced = subject.produced().unwrap_or_default().to_string();
     // At most this many stage advances per pass — a fresh observe
@@ -3888,6 +3894,9 @@ pub fn recover_orphan_run(
         return Ok(());
     }
     let mut detail = RunDetail::decode(run.detail.as_deref());
+    if detail.queue_seq.is_none() {
+        detail.queue_seq = Some(run.updated_seq);
+    }
     // Fail closed on the same durable predicate the endpoint slot probe
     // uses: a corrupt/missing detail holds a `prepared` run as possibly
     // live, while a verified `limit_exceeded` preparation admits no

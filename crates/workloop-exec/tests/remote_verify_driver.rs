@@ -7780,3 +7780,85 @@ fn live_run_pin_mismatch_defers_without_superseding_terminal_evidence() {
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
+
+/// Shadow verdict 8ab33f24 FIND-030 / INV-021: a legacy prepared run
+/// without queue_seq must freeze its stable FIFO key before the first
+/// slot-wait persist advances updated_seq, so it cannot lose position.
+#[test]
+fn legacy_prepared_run_freezes_queue_seq_across_wait_persists() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("legacy-waiter-seq", &[2], argv.clone());
+    let holder = &fx.requests[0];
+    let waiter = &fx.requests[1];
+    let mut waiter_initial_seq = 0i64;
+    fx.store
+        .transact(|tx| {
+            // Live holder on the same endpoint keeps the slot busy.
+            let holder_seq = tx.alloc_seq()?;
+            let mut holder_run = run_row(&holder.artifact_id, EXECUTOR, INCARNATION, "started");
+            holder_run.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": holder.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "slot_acquired_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1, "start": 1},
+                })
+                .to_string(),
+            );
+            holder_run.updated_seq = holder_seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: holder_run,
+                expected_seq: 0,
+            })?;
+
+            // Legacy waiter row: valid detail predating queue_seq.
+            waiter_initial_seq = tx.alloc_seq()?;
+            let mut waiter_run = run_row(&waiter.artifact_id, EXECUTOR, INCARNATION, "prepared");
+            waiter_run.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queued_unix_seconds": NOW - 10,
+                    "ready_unix_seconds": NOW - 10,
+                    "op_counts": {"prepare": 1},
+                })
+                .to_string(),
+            );
+            waiter_run.updated_seq = waiter_initial_seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: waiter_run,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![]);
+    let remote = queue_remote(driver);
+    drive_multi(&remote, &fx, 1, NOW);
+    let run = runs_for(&fx.store, &waiter.artifact_id).pop().unwrap();
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["queue_seq"].as_i64(),
+        Some(waiter_initial_seq),
+        "the legacy row freezes its pre-mutation updated_seq as queue_seq: {detail}"
+    );
+    assert!(
+        run.updated_seq > waiter_initial_seq,
+        "the wait persist advanced updated_seq as expected: {run:?}"
+    );
+    assert_eq!(
+        workloop_core::capacity::verification_run_metrics(&run).queue_seq,
+        Some(waiter_initial_seq),
+        "the stable queue key no longer depends on mutable updated_seq"
+    );
+    // A second wait pass cannot reorder the row behind newer waiters.
+    drive_multi(&remote, &fx, 1, NOW + 1);
+    let run_again = runs_for(&fx.store, &waiter.artifact_id).pop().unwrap();
+    let detail_again: Value = serde_json::from_str(run_again.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail_again["queue_seq"].as_i64(),
+        Some(waiter_initial_seq),
+        "the frozen queue key survives later passes: {detail_again}"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
