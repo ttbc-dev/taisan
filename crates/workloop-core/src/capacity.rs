@@ -233,6 +233,7 @@ struct RunSlotDetail {
     subject_produced: Option<String>,
     subject_argv_digests: Vec<String>,
     stop_fenced: bool,
+    stop_observe_attempted: bool,
 }
 
 /// The verification queue / slot timing the run detail carries, read

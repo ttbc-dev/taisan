@@ -3237,6 +3237,31 @@ fn prepared_spent_start_deadline_reconciles_and_fences_while_holding_slot() {
     let run = runs(&fx).pop().expect("a run row exists");
     assert_eq!(run.phase, "stopping", "{run:?}");
     let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_ne!(
+        detail["stop_fenced"],
+        json!(true),
+        "an Observe is minted before the fence: {detail}"
+    );
+    assert_eq!(
+        detail["stop_observe_attempted"],
+        json!(true),
+        "the post-stop Observe attempt is recorded: {detail}"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        2,
+        "one Observe minted before the fence"
+    );
+    assert_eq!(factory.sent()[1].operation_kind, OperationKind::Observe);
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the observed run still holds the slot fail-closed: {run:?}"
+    );
+
+    drive_at(&fx, &remote, fence_at + 1);
+    let run = runs(&fx).pop().expect("a run row exists");
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
     assert_eq!(
         detail["stop_fenced"],
         json!(true),
@@ -3244,7 +3269,7 @@ fn prepared_spent_start_deadline_reconciles_and_fences_while_holding_slot() {
     );
     assert_eq!(
         factory.sent().len(),
-        1,
+        2,
         "no stop/observe mint past the fence"
     );
     assert!(
@@ -5653,17 +5678,43 @@ fn unknown_start_without_stop_proof_fences_after_stop_attempt_while_holding_slot
         "the unproven start keeps the endpoint slot held fail-closed"
     );
 
-    // Past deadline + reconcile bound: fenced, no further mints, slot
-    // still held, never a terminal release.
+    // Past deadline + reconcile bound: one Observe is minted to try
+    // to collect the bound stop proof before any fence, then the next
+    // sweep fences with no further mints while the slot stays held.
     let fence_at = deadline + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS;
+    factory.feed(vec![json!({
+        "status": "unknown",
+        "reason": "unknown",
+        "diagnostic": "no process record to stop",
+    })]);
     drive_at(&fixture, &remote, fence_at);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_ne!(detail["stop_fenced"], json!(true), "{detail}");
+    assert_eq!(
+        detail["stop_observe_attempted"],
+        json!(true),
+        "the post-stop Observe attempt is recorded: {detail}"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        after_stop + 1,
+        "one Observe minted before the fence"
+    );
+    assert_eq!(
+        factory.sent().last().unwrap().operation_kind,
+        OperationKind::Observe
+    );
+    assert!(workloop_core::capacity::run_holds_execution_slot(&run));
+    drive_at(&fixture, &remote, fence_at + 1);
     let run = runs(&fixture).pop().expect("a run row exists");
     assert_eq!(run.phase, "stopping", "{run:?}");
     let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
     assert_eq!(detail["stop_fenced"], json!(true), "{detail}");
     assert_eq!(
         factory.sent().len(),
-        after_stop,
+        after_stop + 1,
         "no stop/observe mint past the fence"
     );
     assert!(
@@ -6113,11 +6164,27 @@ fn unknown_start_proven_live_holds_slot_until_bound_stop_proof_or_fence() {
     );
     let sent_before_fence = factory.sent().len();
     let fence_at = deadline + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS;
+    factory.feed(vec![json!({
+        "status": "unknown",
+        "reason": "unknown",
+        "diagnostic": "no process record to stop",
+    })]);
     drive_at(&fixture, &remote, fence_at);
     let run = runs(&fixture).pop().unwrap();
     let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_ne!(detail["stop_fenced"], json!(true), "{detail}");
+    assert_eq!(detail["stop_observe_attempted"], json!(true), "{detail}");
+    assert_eq!(factory.sent().len(), sent_before_fence + 1);
+    assert_eq!(
+        factory.sent().last().unwrap().operation_kind,
+        OperationKind::Observe
+    );
+    assert!(workloop_core::capacity::run_holds_execution_slot(&run));
+    drive_at(&fixture, &remote, fence_at + 1);
+    let run = runs(&fixture).pop().unwrap();
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
     assert_eq!(detail["stop_fenced"], json!(true), "{detail}");
-    assert_eq!(factory.sent().len(), sent_before_fence);
+    assert_eq!(factory.sent().len(), sent_before_fence + 1);
     assert!(workloop_core::capacity::run_holds_execution_slot(&run));
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
@@ -6958,15 +7025,37 @@ fn orphaned_unknown_start_reconciles_with_stop_attempt_and_fences_without_releas
         "the unproven start keeps the endpoint slot held fail-closed"
     );
 
-    // At deadline + reconcile bound: fenced with no further operation
-    // and the slot still held (never a terminal release).
+    // At deadline + reconcile bound: one Observe is minted to try to
+    // collect the bound stop proof, then the next sweep fences with
+    // no further operation and the slot still held.
     let bound = NOW + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS;
+    factory.feed(vec![json!({
+        "status": "unknown",
+        "reason": "unknown",
+        "diagnostic": "no process record to stop",
+    })]);
     remote_verify::recover_orphan_run(&fixture.store, &remote, run, bound).unwrap();
     let run = runs(&fixture).pop().unwrap();
     assert_eq!(run.phase, "stopping", "{run:?}");
     let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_ne!(detail["stop_fenced"], json!(true), "{detail}");
+    assert_eq!(detail["stop_observe_attempted"], json!(true), "{detail}");
+    assert_eq!(
+        factory.sent().len(),
+        2,
+        "one Observe minted before the fence"
+    );
+    assert_eq!(
+        factory.sent().last().unwrap().operation_kind,
+        OperationKind::Observe
+    );
+    assert!(workloop_core::capacity::run_holds_execution_slot(&run));
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run, bound + 1).unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
     assert_eq!(detail["stop_fenced"], json!(true), "{detail}");
-    assert_eq!(factory.sent().len(), 1, "no further stop/observe mint");
+    assert_eq!(factory.sent().len(), 2, "no further stop/observe mint");
     assert!(
         workloop_core::capacity::run_holds_execution_slot(&run),
         "the fenced orphan still holds the slot fail-closed"
@@ -7127,4 +7216,331 @@ fn concurrent_terminal_or_conflict_row_is_not_overwritten_by_stale_fresh_evidenc
         );
         let _ = std::fs::remove_dir_all(&fixture.root);
     }
+}
+
+/// Seed a fresh fixture with one verified Pass under its initial
+/// environment declaration, the baseline for drift regressions.
+fn seed_passing_result(fixture: &Fixture, argv_set: &[Vec<String>]) {
+    let aid = fixture.handoff.artifact_id.clone();
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, &aid, &fixture.produced, argv_set, "pass");
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &evidence),
+        acknowledged(),
+    ]);
+    let remote = drive_with(fixture, driver);
+    drive(fixture, &remote);
+    assert_eq!(
+        result_for(fixture, "verification_argv[0]")
+            .expect("the initial Pass row")
+            .result,
+        VerificationOutcome::Pass
+    );
+    assert_eq!(factory.sent().len(), 5, "the initial verified pass ran");
+}
+
+/// Shadow verdict 4ec6ebc6 FIND-024 / INV-015: after environment drift,
+/// a stale Pass rejected by the reuse check must not stay the newest
+/// accepted proof when the retry lands a refused/lost marker.
+#[test]
+fn stale_terminal_result_is_superseded_by_refusal_marker_not_left_as_proof() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stale-refusal-marker", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    seed_passing_result(&fixture, &argv_set);
+
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let (driver, _factory) = ScriptedFactory::up(vec![
+        prepared(),
+        json!({"status": "refused", "reason": "capability_missing", "diagnostic": "stale refusal probe"}),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    let run = runs(&fixture)
+        .into_iter()
+        .find(|r| r.verification_id == format!("verify/{aid}/1"))
+        .expect("the fresh refused attempt");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR),
+        "the stale Pass is superseded by the bounded refusal marker: {standing:?}"
+    );
+    assert_eq!(standing.result, VerificationOutcome::Inconclusive);
+    assert!(
+        standing.output.contains("terminated unproven"),
+        "the marker names the bounded refusal: {standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 4ec6ebc6 FIND-024 / INV-015: when the attempt bound
+/// is exhausted with a stale Pass present, the drive must supersede
+/// that stale terminal row rather than return leaving it accepted.
+#[test]
+fn stale_terminal_result_is_superseded_when_attempt_bound_is_exhausted() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stale-attempt-exhausted", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    seed_passing_result(&fixture, &argv_set);
+    for attempt in 1..MAX_VERIFY_ATTEMPTS {
+        fixture
+            .store
+            .transact(|tx| {
+                let mut row = run_row(&aid, EXECUTOR, INCARNATION, "acknowledged");
+                row.verification_id = format!("verify/{aid}/{attempt}");
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+    }
+    assert_eq!(runs(&fixture).len(), MAX_VERIFY_ATTEMPTS);
+
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let (driver, factory) = ScriptedFactory::down();
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        runs(&fixture).len(),
+        MAX_VERIFY_ATTEMPTS,
+        "no fourth attempt is minted"
+    );
+    assert!(factory.sent().is_empty());
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR),
+        "the stale Pass is superseded by the exhaustion marker: {standing:?}"
+    );
+    assert_eq!(standing.result, VerificationOutcome::Inconclusive);
+    assert!(
+        standing.output.contains("attempts exhausted"),
+        "the marker names the exhaustion: {standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 4ec6ebc6 FIND-024 / INV-015 (same-class sibling):
+/// a transient session deferral after environment drift must also
+/// supersede the stale terminal row instead of preserving it.
+#[test]
+fn stale_terminal_result_is_superseded_by_session_deferral_marker() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stale-deferral-marker", argv_set.clone(), vec![]);
+    seed_passing_result(&fixture, &argv_set);
+
+    // Under the current binding the deferral marker preserves the
+    // valid terminal result (and a repeated pass is idempotent).
+    let (driver, factory) = ScriptedFactory::down();
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&fixture.seed),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        result_for(&fixture, "verification_argv[0]").unwrap().result,
+        VerificationOutcome::Pass,
+        "a valid same-binding terminal row is preserved by the deferral marker path"
+    );
+    assert_eq!(
+        runs(&fixture).len(),
+        1,
+        "no fresh attempt on session failure"
+    );
+    assert!(factory.sent().is_empty());
+
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let (driver, factory) = ScriptedFactory::down();
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        runs(&fixture).len(),
+        1,
+        "no fresh attempt on session failure"
+    );
+    assert!(factory.sent().is_empty());
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.environment_digest,
+        workloop_core::domain::deferred_bound_marker("session_unavailable", EXECUTOR),
+        "the stale Pass is superseded by the session deferral marker: {standing:?}"
+    );
+    assert_eq!(standing.result, VerificationOutcome::Inconclusive);
+    assert!(
+        standing.output.contains("session_unavailable"),
+        "{standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 4ec6ebc6 FIND-023 / INV-015: after a first
+/// RequestStop answered `stop_requested`, the next sweep must mint an
+/// Observe and adopt its bound stopped proof instead of fencing
+/// prematurely; the orphan path shares the rule.
+#[test]
+fn stop_requested_answer_observes_bound_proof_before_fencing() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stop-requested-observe-driven", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    fixture
+        .store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "started");
+            row.deadline_unix_seconds = NOW;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": fixture.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 20,
+                    "ready_unix_seconds": NOW - 20,
+                    "slot_acquired_unix_seconds": NOW - 10,
+                    "op_counts": {"prepare": 1, "start": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(vec![
+        json!({"status": "stop_requested"}),
+        stopped(INCARNATION),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    let after_bound = NOW + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS + 100;
+    drive_at(&fixture, &remote, after_bound);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["stop_fenced"], json!(false), "{detail}");
+    assert_eq!(detail["stop_observe_attempted"], json!(false), "{detail}");
+    assert_eq!(factory.sent().len(), 1);
+    assert_eq!(factory.sent()[0].operation_kind, OperationKind::RequestStop);
+    assert!(workloop_core::capacity::run_holds_execution_slot(&run));
+
+    drive_at(&fixture, &remote, after_bound + 1);
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail["stop_receipt"].is_string(),
+        "bound proof adopted: {detail}"
+    );
+    assert_ne!(detail["stop_fenced"], json!(true), "{detail}");
+    assert_eq!(detail["stop_observe_attempted"], json!(true), "{detail}");
+    assert_eq!(factory.sent().len(), 2);
+    assert_eq!(factory.sent()[1].operation_kind, OperationKind::Observe);
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 4ec6ebc6 FIND-023 / INV-015 (orphan path): after a
+/// RequestStop answered `stop_requested`, orphan recovery must observe
+/// the bound stopped proof before any fence or terminal settlement.
+#[test]
+fn orphan_stop_requested_answer_observes_bound_proof_before_fencing() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stop-requested-observe-orphan", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    fixture
+        .store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "started");
+            row.deadline_unix_seconds = NOW;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": fixture.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 20,
+                    "ready_unix_seconds": NOW - 20,
+                    "slot_acquired_unix_seconds": NOW - 10,
+                    "op_counts": {"prepare": 1, "start": 1},
+                    "subject_produced": fixture.produced,
+                    "subject_argv_digests": [
+                        workloop_core::executor::verify_argv_digest(&argv_set[0]).unwrap()
+                    ],
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(vec![
+        json!({"status": "stop_requested"}),
+        stopped(INCARNATION),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    let after_bound = NOW + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS + 100;
+    let run = runs(&fixture).pop().unwrap();
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run, after_bound).unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["stop_fenced"], json!(false), "{detail}");
+    assert_eq!(detail["stop_observe_attempted"], json!(false), "{detail}");
+    assert_eq!(factory.sent().len(), 1);
+    assert_eq!(factory.sent()[0].operation_kind, OperationKind::RequestStop);
+    assert!(workloop_core::capacity::run_holds_execution_slot(&run));
+
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run, after_bound + 1).unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "lost", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail["stop_receipt"].is_string(),
+        "bound proof adopted: {detail}"
+    );
+    assert_eq!(detail["stop_observe_attempted"], json!(true), "{detail}");
+    assert_eq!(factory.sent().len(), 2);
+    assert_eq!(factory.sent()[1].operation_kind, OperationKind::Observe);
+    let _ = std::fs::remove_dir_all(&fixture.root);
 }

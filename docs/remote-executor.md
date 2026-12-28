@@ -159,15 +159,21 @@ durable aggregate queue-wait, service-time and slot-utilization
 measurements. A non-driveable/orphaned subject is classified as a
 wedge, never a FIFO waiter or queue head, so it cannot block later
 driveable waiters. The stop-reconcile fence applies only after at least
-one `request_stop` operation was attempted: a live run first observed
-after the bound (downtime or orphan discovery) still asks a healthy
-endpoint to stop once and adopts the bound proof before any fence. A
-recorded terminal result is reused only when its collected evidence
-binds the same revision, verification argv, environment declaration and
-proof contract; fresh evidence under the current sealed environment
-supersedes a stale terminal row whose old declaration or proof binding
-no longer matches (keeping conflicting-terminal contest and valid-binding
-finality intact).
+one `request_stop` operation and a following `observe` attempt were
+minted: a live run first observed after the bound (downtime or orphan
+discovery) still asks a healthy endpoint to stop once, and if that
+answer is `stop_requested` or `unknown` a later Observe can still
+collect the bound proof before any fence. A recorded terminal result is
+reused only when its collected evidence binds the same revision,
+verification argv, environment declaration and proof contract; fresh
+evidence under the current sealed environment supersedes a stale
+terminal row whose old declaration or proof binding no longer matches
+(keeping conflicting-terminal contest and valid-binding finality
+intact). A stale terminal row rejected by that reuse check is never
+left as the newest accepted proof: refusal/loss/deferral marker paths
+and attempt exhaustion supersede it through the same guarded write
+transaction while a valid terminal row and a sticky contest stay
+final.
 
 Should endpoint-side contention still answer a start
 `refused:limit_exceeded`, that answer is transient backpressure,

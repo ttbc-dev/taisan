@@ -439,6 +439,12 @@ struct RunDetail {
     /// held fail-closed.
     #[serde(default)]
     stop_fenced: bool,
+    /// At least one Observe was minted after a RequestStop in the
+    /// stop-reconcile flow (#891): the fence waits for this attempt so a
+    /// later Observe can still collect a bound stop proof before mints
+    /// are fenced past `deadline + VERIFY_STOP_RECONCILE_BOUND_SECONDS`.
+    #[serde(default)]
+    stop_observe_attempted: bool,
 }
 
 impl RunDetail {
@@ -613,9 +619,10 @@ pub fn drive(
         return record_deferral(
             store,
             subject,
-            argv_set,
+            spec,
             &produced,
             recorded,
+            Some(remote),
             "pin_mismatch",
             "the subject's recorded verification placement names a \
              different executor than the configured verification drive",
@@ -684,9 +691,10 @@ pub fn drive(
         return record_deferral(
             store,
             subject,
-            argv_set,
+            spec,
             &produced,
             recorded,
+            Some(remote),
             "pin_mismatch",
             "the live run is bound to a different endpoint than the \
              configured verification drive — the recorded identity \
@@ -710,7 +718,19 @@ pub fn drive(
         .filter(|r| !r.refused_before_remote_start())
         .count();
     if live.is_none() && spent_attempts >= MAX_VERIFY_ATTEMPTS {
-        return Ok(());
+        // Attempts are exhausted, but a stale terminal row rejected as
+        // settled evidence above must not stay the newest accepted
+        // proof under the drifted binding (#891): supersede only the
+        // stale terminal rows with the bounded terminated-unproven
+        // marker; pending/valid rows are untouched.
+        return supersede_stale_terminal_markers(
+            store,
+            remote,
+            subject,
+            spec,
+            &produced,
+            "verification attempts exhausted without a bound result under the current verification environment",
+        );
     }
     // A recorded deterministic refusal is durable knowledge under
     // the material rules that wrote it — but the staged-input
@@ -772,9 +792,10 @@ pub fn drive(
                 return record_deferral(
                     store,
                     subject,
-                    argv_set,
+                    spec,
                     &produced,
                     recorded,
+                    Some(remote),
                     "artifact_unavailable",
                     &format!("ref {reference} resolves {resolved}, not {produced}"),
                 );
@@ -783,9 +804,10 @@ pub fn drive(
                 return record_deferral(
                     store,
                     subject,
-                    argv_set,
+                    spec,
                     &produced,
                     recorded,
+                    Some(remote),
                     "artifact_unavailable",
                     &format!("ref {reference} unresolvable: {e}"),
                 );
@@ -813,9 +835,10 @@ pub fn drive(
             return record_deferral(
                 store,
                 subject,
-                argv_set,
+                spec,
                 &produced,
                 recorded,
+                Some(remote),
                 "session_unavailable",
                 &format!("remote verification session: {detail}"),
             );
@@ -839,9 +862,8 @@ pub fn drive(
                 store,
                 remote,
                 subject,
-                argv_set,
+                spec,
                 &produced,
-                recorded,
                 "remote run lost: bound endpoint incarnation no longer answers",
             )?;
             if spent_attempts >= MAX_VERIFY_ATTEMPTS {
@@ -890,9 +912,8 @@ pub fn drive(
             store,
             remote,
             subject,
-            argv_set,
+            spec,
             &produced,
-            recorded,
             detail.note.as_deref().unwrap_or("remote run refused"),
         )?;
         return Ok(());
@@ -1501,6 +1522,19 @@ fn request_anchor(
     ))
 }
 
+/// The repository marker writes bind evidence-reuse against: the
+/// subject's live anchor, or the documented local fallback when the
+/// adopted work/request anchor cannot be resolved — marker paths must
+/// keep failing closed without introducing a new store error.
+fn evidence_repository(store: &impl Store, subject: &VerifySubject) -> HandoffRepository {
+    request_anchor(store, subject)
+        .map(|(_, repository)| repository)
+        .unwrap_or_else(|_| HandoffRepository {
+            host: "local".into(),
+            repository: subject.artifact_id().to_string(),
+        })
+}
+
 /// `git bundle create` over the artifact ref inside the installation
 /// repository — the produced commit's full reachable history under
 /// the ref name the endpoint resolves. Staged under a deterministic
@@ -1604,25 +1638,66 @@ fn persist_run(
 pub fn record_deferral(
     store: &impl Store,
     subject: &VerifySubject,
-    argv_set: &[Vec<String>],
+    spec: &VerifySpec,
     produced: &str,
     recorded: &HashMap<String, VerificationResult>,
+    remote: Option<&RemoteVerifyDrive>,
     class: &str,
     note: &str,
 ) -> Result<(), HandoffError> {
+    let argv_set = &spec.verification_argv;
     let executor = subject
         .placement()
         .map(|p| p.executor.as_str())
         .unwrap_or_default();
     let marker = workloop_core::domain::deferred_bound_marker(class, executor);
+    let reuse_context = remote.map(|remote| (remote, evidence_repository(store, subject)));
     for (i, argv) in argv_set.iter().enumerate() {
         let requirement = format!("verification_argv[{i}]");
         let output = format!(
             "remote verification deferred ({class}) on pinned executor '{executor}': {note}"
         );
-        // A settled row (terminal verdict or contested slot) is
-        // final; an identical deferred row already landed by an
-        // earlier pass is a replay — never a second record.
+        if let Some((remote, repository)) = reuse_context.as_ref() {
+            let result = VerificationResult {
+                id: String::new(),
+                artifact_id: subject.artifact_id().to_string(),
+                requirement,
+                argv: argv.clone(),
+                produced: produced.to_string(),
+                environment_digest: marker.clone(),
+                result: VerificationOutcome::Inconclusive,
+                output,
+                recorded_seq: 0,
+            };
+            // A valid terminal row/contested slot stays final; a stale
+            // terminal row rejected by the current reuse binding is
+            // superseded by the deferral marker so it cannot remain
+            // accepted proof (#891).
+            let _ = workloop_core::work::record_verification_result_superseding_stale(
+                store,
+                result,
+                |tx, recorded_row| {
+                    let runs = tx.verification_runs_for_artifact(subject.artifact_id())?;
+                    Ok(!evidence_reuse_matches(
+                        remote,
+                        spec,
+                        argv_set,
+                        subject.artifact_id(),
+                        produced,
+                        repository,
+                        i,
+                        recorded_row,
+                        &runs,
+                    ))
+                },
+            )?;
+            continue;
+        }
+        // Remote placement without a wired drive has no live endpoint
+        // contract to re-bind against: a settled row (terminal verdict
+        // or contested slot) is preserved; an identical deferred row
+        // already landed by an earlier pass is a replay — never a
+        // second record.
         if recorded.get(&requirement).is_some_and(|r| {
             r.argv == *argv
                 && r.produced == produced
@@ -1745,8 +1820,9 @@ fn queue_ahead(
 #[allow(clippy::too_many_arguments)]
 fn record_slot_wait(
     store: &impl Store,
+    remote: &RemoteVerifyDrive,
     subject: &VerifySubject,
-    argv_set: &[Vec<String>],
+    spec: &VerifySpec,
     produced: &str,
     recorded: &HashMap<String, VerificationResult>,
     run: &mut VerificationRunRecord,
@@ -1758,7 +1834,90 @@ fn record_slot_wait(
     if detail.note_wait(class, position) {
         persist_run(store, run, detail)?;
     }
-    record_deferral(store, subject, argv_set, produced, recorded, class, note)
+    record_deferral(
+        store,
+        subject,
+        spec,
+        produced,
+        recorded,
+        Some(remote),
+        class,
+        note,
+    )
+}
+
+/// Supersede stale terminal verification rows with the bounded
+/// terminated-unproven marker when the drive can no longer mint a
+/// fresh attempt (#891): the stale row was rejected by the reuse
+/// binding check and must not remain the newest accepted proof.
+/// Pending markers and valid terminal rows are left untouched through
+/// the same guarded write transaction.
+#[allow(clippy::too_many_arguments)]
+fn supersede_stale_terminal_markers(
+    store: &impl Store,
+    remote: &RemoteVerifyDrive,
+    subject: &VerifySubject,
+    spec: &VerifySpec,
+    produced: &str,
+    reason: &str,
+) -> Result<(), HandoffError> {
+    let argv_set = &spec.verification_argv;
+    let repository = evidence_repository(store, subject);
+    let marker = placement_bound_marker(&remote.endpoint.endpoint_id);
+    for (i, argv) in argv_set.iter().enumerate() {
+        let requirement = format!("verification_argv[{i}]");
+        let current = store.transact(|tx| {
+            Ok(tx
+                .verification_results(subject.artifact_id())?
+                .into_iter()
+                .find(|r| r.requirement == requirement))
+        })?;
+        let Some(current) = current else {
+            continue;
+        };
+        if current.argv != *argv
+            || current.produced != produced
+            || !current.result.is_terminal()
+            || workloop_core::domain::is_bound_marker(&current.environment_digest)
+            || workloop_core::domain::is_conflict_bound_marker(&current.environment_digest)
+        {
+            continue;
+        }
+        let output = format!(
+            "remote verification on executor '{}' terminated unproven: {reason}",
+            remote.endpoint.endpoint_id
+        );
+        let result = VerificationResult {
+            id: String::new(),
+            artifact_id: subject.artifact_id().to_string(),
+            requirement,
+            argv: argv.clone(),
+            produced: produced.to_string(),
+            environment_digest: marker.clone(),
+            result: VerificationOutcome::Inconclusive,
+            output,
+            recorded_seq: 0,
+        };
+        let _ = workloop_core::work::record_verification_result_superseding_stale(
+            store,
+            result,
+            |tx, recorded_row| {
+                let runs = tx.verification_runs_for_artifact(subject.artifact_id())?;
+                Ok(!evidence_reuse_matches(
+                    remote,
+                    spec,
+                    argv_set,
+                    subject.artifact_id(),
+                    produced,
+                    &repository,
+                    i,
+                    recorded_row,
+                    &runs,
+                ))
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// One bounded drive pass over a live run — advances phases until a
@@ -1814,8 +1973,7 @@ fn drive_run(
                     run,
                     &mut detail,
                     subject,
-                    &spec.verification_argv,
-                    recorded,
+                    spec,
                     note,
                     now_unix_seconds,
                 );
@@ -1863,8 +2021,7 @@ fn drive_run(
                     run,
                     &mut detail,
                     subject,
-                    &spec.verification_argv,
-                    recorded,
+                    spec,
                     note,
                     now_unix_seconds,
                 );
@@ -1898,8 +2055,7 @@ fn drive_run(
                             run,
                             &mut detail,
                             subject,
-                            &spec.verification_argv,
-                            recorded,
+                            spec,
                             &reason,
                             now_unix_seconds,
                         );
@@ -1986,8 +2142,7 @@ fn drive_run(
                             run,
                             &mut detail,
                             subject,
-                            &spec.verification_argv,
-                            recorded,
+                            spec,
                             "staged input exceeds the inline prepare bound and the endpoint does not declare chunked_prepare",
                             now_unix_seconds,
                         );
@@ -2014,8 +2169,7 @@ fn drive_run(
                                 run,
                                 &mut detail,
                                 subject,
-                                &spec.verification_argv,
-                                recorded,
+                                spec,
                                 &reason,
                                 now_unix_seconds,
                             );
@@ -2042,8 +2196,7 @@ fn drive_run(
                         run,
                         &mut detail,
                         subject,
-                        &spec.verification_argv,
-                        recorded,
+                        spec,
                         "verification staging spent its priced transfer legs",
                         now_unix_seconds,
                     );
@@ -2085,8 +2238,7 @@ fn drive_run(
                             run,
                             &mut detail,
                             subject,
-                            &spec.verification_argv,
-                            recorded,
+                            spec,
                             &receipt_reason(Some(&receipt)),
                             now_unix_seconds,
                         );
@@ -2135,8 +2287,9 @@ fn drive_run(
                         );
                         return record_slot_wait(
                             store,
+                            remote,
                             subject,
-                            &spec.verification_argv,
+                            spec,
                             &produced,
                             recorded,
                             run,
@@ -2159,8 +2312,9 @@ fn drive_run(
                         );
                         return record_slot_wait(
                             store,
+                            remote,
                             subject,
-                            &spec.verification_argv,
+                            spec,
                             &produced,
                             recorded,
                             run,
@@ -2251,8 +2405,7 @@ fn drive_run(
                             run,
                             &mut detail,
                             subject,
-                            &spec.verification_argv,
-                            recorded,
+                            spec,
                             &receipt_reason(Some(&receipt)),
                             now_unix_seconds,
                         );
@@ -2289,7 +2442,14 @@ fn drive_run(
                         .copied()
                         .unwrap_or(0)
                         > 0;
+                    // The reconcile fence waits for both a RequestStop
+                    // and a following Observe attempt: a healthy endpoint
+                    // may answer the stop request `stop_requested` or
+                    // `unknown`, and a later Observe can still collect
+                    // the bound stopped proof before further mints are
+                    // fenced (#891).
                     if stop_attempted
+                        && detail.stop_observe_attempted
                         && now_unix_seconds
                             >= run
                                 .deadline_unix_seconds
@@ -2322,6 +2482,9 @@ fn drive_run(
                     } else {
                         OperationKind::Observe
                     };
+                    if kind == OperationKind::Observe && stop_attempted {
+                        detail.stop_observe_attempted = true;
+                    }
                     let payload = deadline_payload(&fields, now_unix_seconds);
                     let Some(receipt) =
                         mint_and_issue(store, run, &mut detail, transport, &fields, kind, payload)?
@@ -2366,8 +2529,7 @@ fn drive_run(
                         run,
                         &mut detail,
                         subject,
-                        &spec.verification_argv,
-                        recorded,
+                        spec,
                         "verification deadline elapsed with the collection still outstanding",
                         now_unix_seconds,
                     );
@@ -2410,8 +2572,7 @@ fn drive_run(
                                 run,
                                 &mut detail,
                                 subject,
-                                &spec.verification_argv,
-                                recorded,
+                                spec,
                                 &reason,
                                 now_unix_seconds,
                             );
@@ -2430,8 +2591,7 @@ fn drive_run(
                                     run,
                                     &mut detail,
                                     subject,
-                                    &spec.verification_argv,
-                                    recorded,
+                                    spec,
                                     "collected set lacks verification.json",
                                     now_unix_seconds,
                                 );
@@ -2481,8 +2641,7 @@ fn drive_run(
                                         run,
                                         &mut detail,
                                         subject,
-                                        &spec.verification_argv,
-                                        recorded,
+                                        spec,
                                         &reason,
                                         now_unix_seconds,
                                     );
@@ -2496,8 +2655,7 @@ fn drive_run(
                             run,
                             &mut detail,
                             subject,
-                            &spec.verification_argv,
-                            recorded,
+                            spec,
                             &receipt_reason(Some(&receipt)),
                             now_unix_seconds,
                         );
@@ -2509,8 +2667,7 @@ fn drive_run(
                             run,
                             &mut detail,
                             subject,
-                            &spec.verification_argv,
-                            recorded,
+                            spec,
                             &receipt_reason(Some(&receipt)),
                             now_unix_seconds,
                         );
@@ -2561,9 +2718,8 @@ fn drive_run(
                         store,
                         remote,
                         subject,
-                        &spec.verification_argv,
+                        spec,
                         &produced,
-                        recorded,
                         "remote run lost: the collection acknowledge could not be delivered within the bound",
                     );
                 }
@@ -2598,8 +2754,7 @@ fn drive_run(
                                 run,
                                 &mut detail,
                                 subject,
-                                &spec.verification_argv,
-                                recorded,
+                                spec,
                                 &reason,
                                 now_unix_seconds,
                             );
@@ -3537,8 +3692,7 @@ fn terminal_refused(
     run: &mut VerificationRunRecord,
     detail: &mut RunDetail,
     subject: &VerifySubject,
-    argv_set: &[Vec<String>],
-    recorded: &HashMap<String, VerificationResult>,
+    spec: &VerifySpec,
     reason: &str,
     now_unix_seconds: i64,
 ) -> Result<(), HandoffError> {
@@ -3550,9 +3704,8 @@ fn terminal_refused(
         store,
         remote,
         subject,
-        argv_set,
+        spec,
         subject.produced().unwrap_or_default(),
-        recorded,
         reason,
     )
 }
@@ -3565,11 +3718,12 @@ fn record_terminal_inconclusive(
     store: &impl Store,
     remote: &RemoteVerifyDrive,
     subject: &VerifySubject,
-    argv_set: &[Vec<String>],
+    spec: &VerifySpec,
     produced: &str,
-    recorded: &HashMap<String, VerificationResult>,
     reason: &str,
 ) -> Result<(), HandoffError> {
+    let argv_set = &spec.verification_argv;
+    let repository = evidence_repository(store, subject);
     let marker = placement_bound_marker(&remote.endpoint.endpoint_id);
     for (i, argv) in argv_set.iter().enumerate() {
         let requirement = format!("verification_argv[{i}]");
@@ -3577,22 +3731,6 @@ fn record_terminal_inconclusive(
             "remote verification on executor '{}' terminated unproven: {reason}",
             remote.endpoint.endpoint_id
         );
-        // A recorded terminal result for this argv and produced is
-        // final, a contested slot is settled (nothing under the same
-        // binding may rewrite it), and an identical terminated row
-        // already landed by a faulted pass is a replay — never a
-        // second evidence record.
-        if recorded.get(&requirement).is_some_and(|r| {
-            r.argv == *argv
-                && r.produced == produced
-                && (r.result.is_terminal()
-                    || workloop_core::domain::is_conflict_bound_marker(&r.environment_digest)
-                    || (r.environment_digest == marker
-                        && r.result == VerificationOutcome::Inconclusive
-                        && r.output == output))
-        }) {
-            continue;
-        }
         let result = VerificationResult {
             id: String::new(),
             artifact_id: subject.artifact_id().to_string(),
@@ -3604,7 +3742,30 @@ fn record_terminal_inconclusive(
             output,
             recorded_seq: 0,
         };
-        workloop_core::work::record_verification_result(store, result)?;
+        // The single guarded write transaction decides: a valid
+        // terminal row under the current binding is preserved, a
+        // contested slot stays sticky, and a stale terminal row whose
+        // old environment/proof contract no longer binds this request
+        // is superseded by the bounded terminated-unproven marker so
+        // it cannot remain accepted as proof (#891).
+        let _ = workloop_core::work::record_verification_result_superseding_stale(
+            store,
+            result,
+            |tx, recorded_row| {
+                let runs = tx.verification_runs_for_artifact(subject.artifact_id())?;
+                Ok(!evidence_reuse_matches(
+                    remote,
+                    spec,
+                    argv_set,
+                    subject.artifact_id(),
+                    produced,
+                    &repository,
+                    i,
+                    recorded_row,
+                    &runs,
+                ))
+            },
+        )?;
     }
     Ok(())
 }
@@ -3804,6 +3965,7 @@ pub fn recover_orphan_run(
         .unwrap_or(0)
         > 0;
     if stop_attempted
+        && detail.stop_observe_attempted
         && now_unix_seconds
             >= run
                 .deadline_unix_seconds
@@ -3836,6 +3998,9 @@ pub fn recover_orphan_run(
     } else {
         OperationKind::Observe
     };
+    if kind == OperationKind::Observe && stop_attempted {
+        detail.stop_observe_attempted = true;
+    }
     let fields = fields_for(&run, &remote.endpoint, &detail.sealed_limits());
     let payload = deadline_payload(&fields, now_unix_seconds);
     let Some(receipt) = mint_and_issue(

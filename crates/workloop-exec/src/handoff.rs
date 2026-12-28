@@ -710,9 +710,10 @@ pub(crate) fn run_verifications(
             crate::remote_verify::record_deferral(
                 store,
                 subject,
-                &spec.verification_argv,
+                spec,
                 subject.produced().unwrap_or_default(),
                 &recorded,
+                None,
                 "drive_unwired",
                 "verification is remote-placed but no remote \
                  verification drive is configured",
