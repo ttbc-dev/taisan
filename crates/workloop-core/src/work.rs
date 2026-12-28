@@ -1048,6 +1048,68 @@ fn requeue_empty_produce(
     Ok(())
 }
 
+/// The resolved change/target-branch source for a Work. `adopted` is
+/// the adopted-binding-row presence (not merely provenance) — the same
+/// predicate both the head/diff observations and the target-branch
+/// timeline read below and the reassessment old-revision ranking share.
+struct TargetBranchSource {
+    change: ChangeRequestRef,
+    target_branch: String,
+    adopted: bool,
+    binding_target_revision: Option<CommitRevision>,
+}
+
+/// Resolve the Work's change and target branch: the applied
+/// `open_change_request` receipt first, then the durable adopted
+/// binding row (`change_bindings`) for an adopted Work whose embedded
+/// `change_binding` column is NULL (review-arming.md §4.1, D2).
+/// `None` when neither exists.
+fn resolve_target_branch_source(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Option<TargetBranchSource>, StoreError> {
+    let adopted_binding = if work.provenance == WorkProvenance::Adopted {
+        tx.change_binding_for_work(&work.id)?
+    } else {
+        None
+    };
+    if let Some((change, target_branch)) = applied_opened_change(tx, &work.id)? {
+        return Ok(Some(TargetBranchSource {
+            change,
+            target_branch,
+            adopted: adopted_binding.is_some(),
+            binding_target_revision: adopted_binding.and_then(|binding| binding.target_revision),
+        }));
+    }
+    Ok(adopted_binding.map(|binding| TargetBranchSource {
+        change: ChangeRequestRef {
+            repository: binding.repository,
+            change_request: ChangeRequestId::trusted(binding.change_request),
+            display_number: None,
+        },
+        target_branch: binding.target_branch.unwrap_or_default(),
+        adopted: true,
+        binding_target_revision: binding.target_revision,
+    }))
+}
+
+/// The observations that order target-branch revision movement: an
+/// adopted-bound Work reads the host-wide branch-state stream (its
+/// change-scoped reads cannot be subject-scoped), a lane Work reads its
+/// Work/Execution observations. `current_target` and the reassessment
+/// old-revision ranking both consume this one selection rule.
+fn target_timeline_observations(
+    tx: &dyn ReadView,
+    work: &Work,
+    adopted: bool,
+) -> Result<Vec<Observation>, StoreError> {
+    if adopted {
+        tx.observations_of_kind("branch_state")
+    } else {
+        tx.observations_for_work(&work.id)
+    }
+}
+
 /// The Work's current diff target, derived from persisted evidence:
 /// the change request its `open_change_request` receipt opened, the
 /// latest observed head for it, and the latest target-branch revision.
@@ -1058,37 +1120,25 @@ pub fn current_target(
 ) -> Result<Option<DiffTarget>, StoreError> {
     let work = tx.work(work_id)?;
     let Some(work) = work else { return Ok(None) };
-    // Adopted (review-only) Work has no `open_change_request` receipt:
-    // the bound-change record carries change and branches in place of
-    // the handoff chain (review-arming.md §4.1, D2), and observations
-    // are read unscoped (ingest does not subject-bind them to the
-    // adopted Work).
-    let adopted_binding = if work.provenance == WorkProvenance::Adopted {
-        tx.change_binding_for_work(work_id)?
-    } else {
-        None
-    };
-    let (change, target_branch) = match applied_opened_change(tx, work_id)? {
-        Some(pair) => pair,
-        None => match &adopted_binding {
-            Some(b) => (
-                ChangeRequestRef {
-                    repository: b.repository.clone(),
-                    change_request: ChangeRequestId::trusted(b.change_request.clone()),
-                    display_number: None,
-                },
-                b.target_branch.clone().unwrap_or_default(),
-            ),
-            None => return Ok(None),
-        },
+    let Some(TargetBranchSource {
+        change,
+        target_branch,
+        adopted,
+        binding_target_revision,
+    }) = resolve_target_branch_source(tx, &work)?
+    else {
+        return Ok(None);
     };
     // The adopted path cannot subject-scope its reads, so it scopes by
     // the bound change identity and the branch-state kind instead —
     // index-driven reads, not the full log (#733).
-    let observations = if adopted_binding.is_some() {
-        tx.observations_for_change(&change)?
+    let timeline_observations = target_timeline_observations(tx, &work, adopted)?;
+    let change_observations;
+    let observations: &[Observation] = if adopted {
+        change_observations = tx.observations_for_change(&change)?;
+        &change_observations
     } else {
-        tx.observations_for_work(work_id)?
+        &timeline_observations
     };
     // The latest ChangeHead for that change, ordered by observed time
     // with insertion order breaking ties. For adopted Work — which
@@ -1139,14 +1189,7 @@ pub fn current_target(
     // Latest target-branch revision, so a target-only move changes the
     // diff target without any head change. An adopted binding falls
     // back to the host-read revision recorded at bind time.
-    let adopted_branch_states;
-    let target_revision_observations: &[Observation] = if adopted_binding.is_some() {
-        adopted_branch_states = tx.observations_of_kind("branch_state")?;
-        &adopted_branch_states
-    } else {
-        &observations
-    };
-    let target_revision = target_revision_observations
+    let target_revision = timeline_observations
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {
@@ -1164,11 +1207,7 @@ pub fn current_target(
         })
         .max_by_key(|(t, i, _)| (*t, *i))
         .map(|(_, _, r)| r)
-        .or_else(|| {
-            adopted_binding
-                .as_ref()
-                .and_then(|b| b.target_revision.clone())
-        });
+        .or(binding_target_revision);
     Ok(Some(DiffTarget {
         change,
         head,
@@ -6747,7 +6786,7 @@ fn admit_queued_role_with_review_credit(
                 .stale_review
                 .as_ref()
                 .map(|(invocation, _)| invocation.id.0.as_str()),
-            context.stale_review.as_ref().map(|(_, old)| old.as_str()),
+            context.superseded_revision.as_deref(),
             &request_id,
             review_credit,
             operator_authorized,
@@ -14104,6 +14143,10 @@ struct ReviewTargetMoveReassessment {
     target: DiffTarget,
     moved_round: Option<ReviewRound>,
     stale_review: Option<(Invocation, String)>,
+    /// The newest superseded target revision among the stale evidence,
+    /// ranked by the observed target-branch timeline so both the
+    /// admitted decision and the bound-spent pause name the same move.
+    superseded_revision: Option<String>,
 }
 
 fn review_request_refused(
@@ -14199,10 +14242,114 @@ fn review_target_move_reassessment_context(
         return Ok(None);
     }
     Ok(Some(ReviewTargetMoveReassessment {
+        superseded_revision: newest_superseded_target_revision(
+            tx,
+            work,
+            stale_review.as_ref().map(|(_, old)| old.as_str()),
+            moved_round.as_ref(),
+        )?,
         target,
         moved_round,
         stale_review,
     }))
+}
+
+/// Rank a target-branch revision in the Work's observed target timeline
+/// by `(observed_unix_seconds, index)` — the same latest-wins ordering
+/// `current_target` applies. `None` when no branch-state fact recorded
+/// that revision (for example a revision that only the adopted binding
+/// or the evidence records).
+fn observed_target_revision_rank(
+    work: &Work,
+    target_branch: &str,
+    observations: &[Observation],
+    revision: &str,
+) -> Option<(i64, usize)> {
+    let mut latest: Option<(i64, usize)> = None;
+    for (index, observation) in observations.iter().enumerate() {
+        if let ObservationFact::BranchState {
+            repository,
+            branch,
+            state: BranchState::At { revision: observed },
+        } = &observation.fact
+            && repository == &work.binding.repository
+            && branch == target_branch
+            && observed.object == revision
+        {
+            let rank = (observation.observed_unix_seconds, index);
+            if latest.is_none_or(|current| current < rank) {
+                latest = Some(rank);
+            }
+        }
+    }
+    latest
+}
+
+/// The target branch and its timeline observations for reassessment old-
+/// revision ranking, resolved through the same source as `current_target`.
+fn reassessment_target_timeline(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Option<(String, Vec<Observation>)>, StoreError> {
+    let Some(source) = resolve_target_branch_source(tx, work)? else {
+        return Ok(None);
+    };
+    let observations = target_timeline_observations(tx, work, source.adopted)?;
+    Ok(Some((source.target_branch, observations)))
+}
+
+/// The newest superseded target revision among the reassessment's stale
+/// evidence. Candidate revisions (completed stale Review result, then
+/// latest complete moved-target round) are ranked by the Work's
+/// observed target-branch timeline, so whichever target revision moved
+/// most recently labels both the admitted reassessment decision and
+/// the bound-spent pause — not an older stale result of the other
+/// kind. A ranked candidate outranks an unranked one; when no candidate
+/// has a recorded branch-state observation, the newest-evidence
+/// fallback order (stale Review, then stale round) applies.
+fn newest_superseded_target_revision(
+    tx: &dyn ReadView,
+    work: &Work,
+    stale_review: Option<&str>,
+    moved_round: Option<&ReviewRound>,
+) -> Result<Option<String>, StoreError> {
+    let moved_round_revision = moved_round
+        .and_then(|round| round.target.target_revision.as_ref())
+        .map(|revision| revision.object.as_str());
+    let mut candidates: Vec<&str> = Vec::new();
+    for revision in [stale_review, moved_round_revision].into_iter().flatten() {
+        if !candidates.contains(&revision) {
+            candidates.push(revision);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let Some((target_branch, observations)) = reassessment_target_timeline(tx, work)? else {
+        return Ok(candidates.into_iter().next().map(str::to_string));
+    };
+    let mut newest_ranked: Option<(String, (i64, usize))> = None;
+    let mut first_unranked: Option<String> = None;
+    for candidate in candidates {
+        match observed_target_revision_rank(work, &target_branch, &observations, candidate) {
+            Some(rank) => {
+                if newest_ranked
+                    .as_ref()
+                    .is_none_or(|(_, current)| *current < rank)
+                {
+                    newest_ranked = Some((candidate.to_string(), rank));
+                }
+            }
+            None => {
+                if first_unranked.is_none() {
+                    first_unranked = Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    Ok(newest_ranked
+        .map(|(revision, _)| revision)
+        .or(first_unranked))
 }
 
 /// The target-independent identity of a sealed round's finding set —
@@ -14276,21 +14423,13 @@ fn pause_review_target_move_reassessment_bound(
     reassessment_bound: u32,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
-    // The newest superseded evidence is the stale unsealed Review's
-    // target when one exists; an older sealed round stays referenced as
-    // history but never labels the move the operator is being asked
-    // about (same ordering as the admitted reassessment decision).
+    // The newest superseded target revision is chosen by the observed
+    // target-branch timeline in the shared context; both this pause and
+    // the admitted reassessment decision consume the same field so an
+    // older stale Review result can never mislabel a newer moved round.
     let old_revision = context
-        .stale_review
-        .as_ref()
-        .map(|(_, old)| old.as_str())
-        .or_else(|| {
-            context
-                .moved_round
-                .as_ref()
-                .and_then(|r| r.target.target_revision.as_ref())
-                .map(|r| r.object.as_str())
-        })
+        .superseded_revision
+        .as_deref()
         .unwrap_or("unrecorded");
     let new_revision = context
         .target
@@ -14334,7 +14473,7 @@ fn record_review_target_moved_reassessment(
     target: &DiffTarget,
     stale_round: Option<&ReviewRound>,
     stale_review_id: Option<&str>,
-    stale_target_revision: Option<&str>,
+    superseded_revision: Option<&str>,
     request_id: &str,
     review_credit: bool,
     operator_authorized: bool,
@@ -14344,13 +14483,7 @@ fn record_review_target_moved_reassessment(
         .as_ref()
         .map(|r| r.object.as_str())
         .unwrap_or("unrecorded");
-    let old_revision = stale_target_revision
-        .or_else(|| {
-            stale_round
-                .and_then(|r| r.target.target_revision.as_ref())
-                .map(|r| r.object.as_str())
-        })
-        .unwrap_or("unrecorded");
+    let old_revision = superseded_revision.unwrap_or("unrecorded");
     let (stale_round_id, protocol_digest, finding_identity, finding_count) = match stale_round {
         Some(round) => {
             let (identity, count) = review_finding_identity_digest(tx, round)?;

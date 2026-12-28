@@ -63,11 +63,17 @@ keep distinct protocol identities. Counts alone never prove either.
 | Current target has a complete round | Keep it; no reassessment mint | Identical-target duplicate suppressed (#773/#784) |
 | Pending or in-flight Review owns the obligation | Wait for that result | No duplicate Review minted |
 | Current-bound Review with transient failure | Existing bounded retry path | `recovery.unavailable_retries` |
-| No current-target round; a completed stale same-head Review result or a sealed complete same-head round on an old target revision exists | Record `review_target_moved_reassessment` with old/new revision, stale round/protocol digest, and finding identity digest; admit one fresh Review for the current target | Reassessment replaces the stale round's charge (`max_review_rounds` unchanged); automatic count per change bounded by `recovery.max_review_arms_per_change` |
+| No current-target round; a completed stale same-head Review result or a sealed complete same-head round on an old target revision exists | Record `review_target_moved_reassessment` with old/new revision (the old revision observed latest in the target-branch timeline among stale evidence), stale round/protocol digest, and finding identity digest; admit one fresh Review for the current target | Reassessment replaces the stale round's charge (`max_review_rounds` unchanged); automatic count per change bounded by `recovery.max_review_arms_per_change` |
 | Reassessment bound spent | Pause `review_target_moved_reassessment` with `operator_decision` and a Review continuation; resuming it admits one fresh Review replacing the stale charge, including at `max_review_rounds` | No silent wedge and no budget-exhaustion failure caused solely by target movement |
 | Head/change superseded rather than target-only | Do not fabricate a review for an unaccepted head | Normal handoff/produce path owns the new head |
 | Explicit operator decision releases a target-move Review hold (bound-spent pause, #860 moved-target disposition gate, post-refusal Review resume) | Record a queueing-scoped operator authorization; admit one credited fresh Review for the current target | No automatic requeue path carries this authorization; automatic continuations remain bound by `recovery.max_review_arms_per_change`, and the operator-authorized decision records `OperatorDecision` so it consumes no automatic reassessment slot |
 | Fresh Execution (`review_rounds_used == 0`) with Work-level stale rounds | Derive the reassessment context from the Work's rounds and evaluated target; record the reassessment decision (credit false, first round charged normally) and enforce the Work-level automatic bound; an operator-authorized admission records `OperatorDecision` and consumes no automatic slot | No bypass of `max_review_arms_per_change` or missing reassessment decision on a zero-round Execution |
+
+Old-revision ranking across stale evidence shares `current_target`'s target
+branch and timeline observation resolution: the applied open receipt and
+Work-scoped observations for lane Works, and the durable `change_bindings` row
+(whose embedded `change_binding` column is NULL) plus host-wide branch-state
+observations for adopted review-only Works.
 
 ## Verification
 
@@ -92,12 +98,26 @@ keep distinct protocol identities. Counts alone never prove either.
   bound is spent, minting no Review and recording no new admitted decision;
   the operator resume authorization admits once and does not leak into the
   next automatic queueing.
-- `reassessment_bound_pause_does_not_preempt_terminal_invocation_budget` and
-  `reassessment_bound_pause_does_not_preempt_terminal_runtime_budget`: terminal
-  invocation/runtime budget gates run before the reassessment-bound pause on
-  both the queued admission and waiting assess-completion reassessment paths,
-  so an already exhausted Execution fails terminally instead of pausing for an
-  operator decision.
+- `reassessment_bound_pause_does_not_preempt_terminal_invocation_budget`,
+  `reassessment_bound_pause_does_not_preempt_terminal_runtime_budget`, and
+  `reassessment_bound_pause_does_not_preempt_terminal_automatic_time_budget`: terminal
+  invocation/runtime/automatic-time budget gates run before the
+  reassessment-bound pause on both the queued admission and waiting
+  assess-completion reassessment paths, so an already exhausted Execution fails
+  terminally instead of pausing for an operator decision.
+- `review_target_move_reassessment_names_newest_superseded_revision` and
+  `review_target_move_reassessment_names_newest_sealed_round_revision`: when a
+  stale completed Review result and a complete moved-target round are both
+  superseded, the admitted decision names the target revision observed latest
+  in the target-branch timeline regardless of which evidence kind is newer and
+  retains the other evidence as history when available; the bound-spent pause
+  names the same old/new revisions, head, and bound without repeating that
+  history.
+- `review_target_move_reassessment_ranks_adopted_work_target_timeline`: a
+  review-arm adopted Work (provenance Adopted, NULL embedded binding column)
+  resolves the target branch from the durable `change_bindings` row and ranks
+  the observed timeline the same way, naming r2 over an older stale r1 Review
+  result in both the admitted decision and the bound-spent pause.
 - `a_review_binds_only_to_the_dispatch_time_target_revision` (`workloop-exec`):
   requires the fresh reassessment Review fact and exactly one sealed round for
   the current `r_b` target, so the superseded-target assertions cannot pass on
