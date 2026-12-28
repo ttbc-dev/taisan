@@ -5990,30 +5990,6 @@ fn admit_queued_role_with_review_credit(
     let operator_authorized = role == InvocationRole::Review
         && execution.state == ExecutionState::Queued
         && review_target_move_operator_authorized(tx, &execution)?;
-    if let Some(context) = reassessment_context.as_ref()
-        && !review_credit_allowed
-        && !operator_authorized
-        && review_target_move_reassessment_count(tx, &work.id)?
-            >= work.policy.max_review_arms_per_change
-    {
-        // An automatic requeue (the moved-target disposition pause's
-        // AutomaticRequeue continuation) reaches admission directly
-        // without the #893 assess_completion branch. Enforce the same
-        // per-change automatic reassessment bound here so external
-        // target movement alone cannot mint credited reassessments past
-        // it; the bound-spent pause asks the operator, whose explicit
-        // resume carries a durable authorization marker that reopens the
-        // credited continuation below.
-        pause_review_target_move_reassessment_bound(
-            tx,
-            config,
-            &execution,
-            context,
-            work.policy.max_review_arms_per_change,
-            now_unix_seconds,
-        )?;
-        return Ok(None);
-    }
     let review_credit = role == InvocationRole::Review
         && execution.review_rounds_used > 0
         && (review_credit_allowed || reassessment_context.is_some());
@@ -6066,14 +6042,16 @@ fn admit_queued_role_with_review_credit(
         return Ok(None);
     }
 
-    // The active-time runtime deadline gates a requeued Execution here:
-    // one resumed inside its budget can cross the deadline while `queued`,
-    // and admission runs phases before the sweep, which leaves `queued` alone.
-    // A first dispatch has no anchor yet, so queue time before it stays free.
+    // The active-time runtime deadline gates a queued or waiting
+    // Execution here: one resumed inside its budget can cross the
+    // deadline while `queued`, and a review-arming/reassessment mint can
+    // be attempted from `waiting`; admission runs phases before the
+    // sweep, which leaves those states to the timed bound. A first
+    // dispatch has no anchor yet, so queue time before it stays free.
     // The spent boundary matches the request builder's refusal: at
     // `now == deadline` nothing remains to grant, so admitting would
     // only mint a request the builder must refuse (#710).
-    if execution.state == ExecutionState::Queued && execution.runtime_spent(now_unix_seconds) {
+    if execution.runtime_spent(now_unix_seconds) {
         let limit = BudgetLimit::Runtime;
         if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
             return Ok(None);
@@ -6121,6 +6099,31 @@ fn admit_queued_role_with_review_credit(
             )?;
             return Ok(None);
         }
+    }
+
+    // The per-change automatic reassessment bound governs only a
+    // non-authorized target-move reassessment, and runs after the
+    // terminal invocation/runtime/automatic-time gates above: an
+    // already budget-exhausted Execution fails terminally instead of
+    // being paused for an operator decision that cannot revive it. The
+    // explicit assess_completion mint and the direct AutomaticRequeue
+    // continuation share this one enforcement point; an operator
+    // resume carries a queueing-scoped authorization marker that
+    // reopens the credited continuation below.
+    if let Some(context) = reassessment_context.as_ref()
+        && !operator_authorized
+        && review_target_move_reassessment_count(tx, &work.id)?
+            >= work.policy.max_review_arms_per_change
+    {
+        pause_review_target_move_reassessment_bound(
+            tx,
+            config,
+            &execution,
+            context,
+            work.policy.max_review_arms_per_change,
+            now_unix_seconds,
+        )?;
+        return Ok(None);
     }
 
     // Source gate: dispatch runs only on approved, matched sources. A
@@ -14989,19 +14992,11 @@ fn assess_completion(
     // and its automatic count is bounded per change, so external target
     // movement alone cannot exhaust `max_review_rounds` or wedge the
     // lane.
-    if let Some(context) = review_target_move_reassessment_context(tx, &work, execution, true)? {
-        let reassessment_bound = work.policy.max_review_arms_per_change;
-        if review_target_move_reassessment_count(tx, &work.id)? >= reassessment_bound {
-            pause_review_target_move_reassessment_bound(
-                tx,
-                config,
-                execution,
-                &context,
-                reassessment_bound,
-                now_unix_seconds,
-            )?;
-            return Ok(());
-        }
+    if review_target_move_reassessment_context(tx, &work, execution, true)?.is_some() {
+        // The admission seam enforces the terminal budget gates before
+        // the per-change automatic reassessment bound and records the
+        // reassessment decision, so the assess-completion mint and the
+        // direct queued continuations share one ordering and one record.
         admit_queued_reassessment(
             tx,
             config,

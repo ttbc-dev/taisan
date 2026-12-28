@@ -92,5 +92,15 @@ keep distinct protocol identities. Counts alone never prove either.
   bound is spent, minting no Review and recording no new admitted decision;
   the operator resume authorization admits once and does not leak into the
   next automatic queueing.
+- `reassessment_bound_pause_does_not_preempt_terminal_invocation_budget` and
+  `reassessment_bound_pause_does_not_preempt_terminal_runtime_budget`: terminal
+  invocation/runtime budget gates run before the reassessment-bound pause on
+  both the queued admission and waiting assess-completion reassessment paths,
+  so an already exhausted Execution fails terminally instead of pausing for an
+  operator decision.
+- `a_review_binds_only_to_the_dispatch_time_target_revision` (`workloop-exec`):
+  requires the fresh reassessment Review fact and exactly one sealed round for
+  the current `r_b` target, so the superseded-target assertions cannot pass on
+  an empty round list.
 - Existing #860 moved-target tests remain green; `bind_review` still returns
   no gate fact for a superseded target.

@@ -14457,6 +14457,216 @@ fn fresh_execution_automatic_requeue_reassessment_respects_work_bound() {
     );
 }
 
+/// #893 finding (bug): the target-move reassessment-bound pause must
+/// not preempt a terminal invocation-budget failure; the terminal gate
+/// runs first and settles `invocation_budget_exhausted` instead of
+/// pausing for an operator decision.
+#[test]
+fn reassessment_bound_pause_does_not_preempt_terminal_invocation_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(1, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-term-inv"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-term-inv-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    // invocations_used == max_invocations (1): the next admission is
+    // terminally budget-exhausted.
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted on the terminally exhausted Execution"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the bound-spent operator pause must not preempt terminal invocation exhaustion: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): the target-move reassessment-bound pause must
+/// not preempt the terminal runtime-budget gate on the Waiting
+/// assess-completion reassessment path.
+#[test]
+fn reassessment_bound_pause_does_not_preempt_terminal_runtime_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            automatic_time_limit_seconds: 24 * 3600,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-term-rt"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-term-rt-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+    let mut over_runtime = read_execution(&store, &e1);
+    over_runtime.started_unix_seconds = Some(NOW - config.budget.runtime_limit_seconds as i64 - 10);
+    over_runtime.started_seq = Some(1);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: over_runtime,
+            expected_state: ExecutionState::Waiting,
+        }],
+    );
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the runtime bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the bound-spent operator pause must not preempt terminal runtime exhaustion: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): the target-move reassessment-bound pause must
+/// not preempt the Work-wide automatic-time terminal gate on the
+/// Waiting assess-completion reassessment path.
+#[test]
+fn reassessment_bound_pause_does_not_preempt_terminal_automatic_time_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            automatic_time_limit_seconds: 4 * 3600,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-term-auto"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-term-auto-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })?;
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.first_dispatch_unix_seconds =
+                Some(NOW - config.policy.automatic_time_limit_seconds as i64 - 10);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the automatic-time bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the bound-spent operator pause must not preempt terminal automatic-time exhaustion: {decisions:?}"
+    );
+}
+
 /// #893 finding (bug): an operator-authorized target-move Review
 /// admission before the automatic bound is spent records its decision
 /// with the OperatorDecision prerequisite, so it never consumes an
