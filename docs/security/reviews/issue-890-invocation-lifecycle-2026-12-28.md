@@ -1,10 +1,10 @@
 # Per-change security review — PR #890 / issue #888 (durable invocation lifecycle evidence)
 
 - **Reviewed head**: base `206f97539b6d4ca924658eb7050b213d5243554c`
-  to head `86afe551adf88d56fa98521af5d3a96f87863b8d`, plus the
-  working-tree fix on `issue-888-agent` (observer-incarnation stamping
-  and this record). Scope is the full PR diff, not only the last
-  commit.
+  to head `8cfb3bbe51df47910f7e7cad392ac413ade65467`, plus the
+  working-tree fix on `issue-888-agent` (chunked collect transfer leg
+  lifecycle persistence, Running termination-evidence reset, and this
+  record update). Scope is the full PR diff, not only the last commit.
 - **Reviewer**: implementation-session self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the
   diff touches. Shadow-review rounds and pi manifest reviews are
@@ -92,6 +92,17 @@ evidence rather than changing operational control flow.
   deadline enforcement preserve `ExecutorRestart` while recording
   timeout evidence; a late collect/observe after acknowledgement or
   retention reclamation cannot downgrade a settled snapshot.
+- **Chunked collect transfer leg evidence is durable.** Fresh and
+  replayed declare/chunk/finalize receipts persist their lifecycle
+  snapshots through the same identity-bound digest-dedupe observation
+  path (`remote_driver.rs:2246`, `remote_driver.rs:2576`), so a failed
+  or unproven leg leaves coordinator-side collection evidence even when
+  the pull never seals.
+- **A Running lifecycle never carries stale start-outcome termination
+  evidence.** Local and endpoint transitions to Running reset
+  non-pending termination evidence to `TerminationEvidence::pending`
+  while retaining the earlier bounded milestone
+  (`supervisor.rs:7550`, `lifecycle.rs:727`).
 - **Worker output and artifact custody stay untrusted-read bounds.**
   `inspect_out_member` (`lifecycle.rs:186`) proves `out` itself is a
   real non-symlink directory before inspecting whitelisted member
@@ -131,6 +142,30 @@ evidence rather than changing operational control flow.
   the required tier and adds a durable file path under endpoint request
   directories without a record under `docs/security/reviews/`.
   **Disposition: resolved in-change** — this record.
+- **FIND-049 — chunked collect transfer leg receipts were not persisted
+  as lifecycle observations** (shadow review on `8cfb3bbe`,
+  `crates/workloop-exec/src/remote_driver.rs:2576`): declare, chunk, and
+  finalize leg receipts carry the bounded lifecycle snapshot but
+  `drive_collect_transfer` emitted no coordinator observation, losing
+  collection-failure evidence outside the final collected path.
+  **Disposition: resolved in-change** — every fresh (`mint_collect_leg`)
+  and replayed drain receipt persists its lifecycle snapshot through the
+  shared identity-bound, digest-dedupe observation path; regression tests
+  `an_over_bound_collection_delivers_by_chunked_pull` and
+  `a_chunked_collect_resume_after_an_unproven_leg` assert distinct leg
+  snapshots persist, including an unproven chunk leg before any
+  collection row.
+- **FIND-050 — local supervisor transition to Running retained stale
+  StartOutcomeUnknown termination evidence** (shadow review on
+  `8cfb3bbe`, `crates/workloop-exec/src/supervisor.rs:7550`): a re-bound
+  invocation from an unproven spawn kept `Unknown` exit/timeout evidence
+  while its lifecycle phase became `Running`. **Disposition: resolved
+  in-change** — both local `note_local_running` and endpoint
+  `note_running` reset non-pending termination evidence to the pending
+  state on transition to Running while retaining the earlier milestone
+  in bounded history; regression tests
+  `local_running_transition_clears_stale_start_unknown_termination` and
+  `endpoint_note_running_clears_stale_start_unknown_termination`.
 - **Prior-round findings (all resolved in prior commits or working
   tree; full detail in the PR findings ledger):** schema bounds
   validation including all optional fields; newest-milestone retention on
@@ -165,8 +200,8 @@ gate authority; its absence is missing evidence, never success.
 ## Verification
 
 `cargo fmt --check`, `cargo build --workspace`,
-`cargo test -p workloop-core`, `cargo test -p workloop-exec`,
-`cargo test -p workloop-executor --test contract` and the focused
-regressions named above were run on the final working tree; the full
-workspace test and clippy commands are recorded in the PR verification
-summary.
+`cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test -p workloop-core -p workloop-store`,
+`cargo test -p workloop-exec`, `cargo test -p workloop-executor`, and
+the touched CLI evidence/interchange tests are run on the final working
+tree; focused regressions named above are included.

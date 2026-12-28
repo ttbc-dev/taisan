@@ -330,8 +330,9 @@ Invocation row exists after dispatch commits consume; pending dispatch
 receipts still bind to the executor binding's recorded invocation identity);
 an identical snapshot replays as a duplicate. Every receipt path that carries a valid worker
 lifecycle snapshot persists it, including dispatch inline and chunked prepare
-receipts (and start receipts before the consume commit), acknowledge receipts,
-and non-adopted different-incarnation observe probes. Dispatch commits the consumed Invocation independently
+receipts (and start receipts before the consume commit), chunked collect
+transfer leg receipts (declare, chunk, and finalize), acknowledge receipts, and
+non-adopted different-incarnation observe probes. Dispatch commits the consumed Invocation independently
 of lifecycle persistence, so a duplicate snapshot already recorded by reconcile
 (or any diagnostic lifecycle persistence failure) never faults the dispatch,
 reconcile receipt handling, stop-proof adoption, collection, or acknowledgement:
@@ -346,7 +347,9 @@ absence and artifact custody open, while a later present handoff repairs a
 prior missing custody state once. Worker-controlled out metadata churn does not
 advance the snapshot or grow receipt-derived observations; a running
 observation landing during stop escalation or after settlement never regresses
-the recorded phase. Deadline enforcement preserves an earlier ExecutorRestart
+the recorded phase, and a transition back to running clears stale
+start-outcome or prior-exit termination evidence to the pending state while
+retaining earlier milestones in bounded history. Deadline enforcement preserves an earlier ExecutorRestart
 interruption class while recording explicit timeout evidence and the
 DeadlineEnforced milestone, so the restart class survives settlement. Lifecycle attachment is omitted if it would push an
 otherwise valid operation result over `MAX_RECEIPT_BYTES`, preserving the

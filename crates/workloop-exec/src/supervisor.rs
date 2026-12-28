@@ -20,7 +20,7 @@ use workloop_core::identity::{ActorRole, HostCapability, RoleBinding};
 use workloop_core::lifecycle_evidence::{
     ArtifactCustodyState, CollectionEvidence, ExitStatusEvidence, InterruptionEvidence,
     InvocationLifecycle, LifecycleMilestoneKind, LifecycleObserver, LifecyclePhase,
-    LifecycleProcess, OutputEvidence, TimeoutStatusEvidence,
+    LifecycleProcess, OutputEvidence, TerminationEvidence, TimeoutStatusEvidence,
 };
 use workloop_core::observation::{
     ArtifactFact, DeliveryId, DeliveryScope, Observation, ObservationFact, ProcessStateFact,
@@ -7546,6 +7546,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
             }
             let phase_changed = phase_before != LifecyclePhase::Running;
             lc.set_phase(LifecyclePhase::Running);
+            // A Running record carries no start-outcome or prior-exit
+            // termination evidence: an invocation re-bound from an
+            // unproven spawn (StartOutcomeUnknown) or resumed to a live
+            // writer must not keep stale Unknown exit/timeout fields.
+            if lc.termination != TerminationEvidence::pending() {
+                lc.termination = TerminationEvidence::pending();
+            }
             local_observe_out(lc, &out_dir, at, false);
             if phase_changed {
                 lc.record_milestone(LifecycleMilestoneKind::RunningObserved, at, None);

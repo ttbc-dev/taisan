@@ -745,12 +745,12 @@ pub fn note_running(
         lifecycle.process = Some(process);
     }
     lifecycle.set_phase(LifecyclePhase::Running);
-    if !matches!(
-        lifecycle.termination.exit_status,
-        ExitStatusEvidence::NotObserved
-    ) {
-        lifecycle.termination.exit_status = ExitStatusEvidence::NotObserved;
-        lifecycle.termination.observed_at_unix_seconds = None;
+    // A Running record carries no start-outcome or prior-exit
+    // termination evidence: an invocation re-bound from an unproven
+    // spawn (StartOutcomeUnknown) must not keep stale Unknown
+    // exit/timeout fields.
+    if lifecycle.termination != TerminationEvidence::pending() {
+        lifecycle.termination = TerminationEvidence::pending();
     }
     observe_out_inventory(lifecycle, out_dir, now_unix_seconds, false);
     if (phase_before != LifecyclePhase::Running || process_before != lifecycle.process)
@@ -1554,6 +1554,36 @@ mod tests {
         note_running(&mut refused, None, &dir, 102);
         assert_eq!(refused, before, "settled Refused evidence is monotonic");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_note_running_clears_stale_start_unknown_termination() {
+        let dir = std::env::temp_dir().join(format!(
+            "lifecycle-running-termination-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut lc = lifecycle_for_collection();
+        note_start_unknown(&mut lc, 101);
+        assert_eq!(lc.phase, LifecyclePhase::Unknown);
+        assert_eq!(
+            lc.termination.exit_status,
+            ExitStatusEvidence::Unknown {
+                reason: "spawn outcome unproven".into(),
+            }
+        );
+        note_running(&mut lc, None, &out_dir, 102);
+        assert_eq!(lc.phase, LifecyclePhase::Running);
+        assert_eq!(lc.termination, TerminationEvidence::pending());
+        assert!(
+            lc.milestones
+                .iter()
+                .any(|m| m.kind == LifecycleMilestoneKind::StartOutcomeUnknown),
+            "the earlier unproven-start milestone remains in bounded history"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

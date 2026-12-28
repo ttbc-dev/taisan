@@ -383,7 +383,8 @@ receipt, request, and recorded executor-binding invocation identity (a pending
 dispatch receipt persists without an Invocation row; dispatch's consume commit
 later dedupes the same snapshot by digest); identical snapshots dedupe by digest.
 Lifecycle snapshots carried by dispatch inline and chunked prepare receipts,
-start receipts before the consume commit, acknowledge receipts, and non-adopted
+start receipts before the consume commit, chunked collect transfer leg receipts
+(declare, chunk, and finalize), acknowledge receipts, and non-adopted
 different-incarnation observe probes are persisted the same way. Coordinator
 lifecycle persistence is diagnostic-only on every receipt path: a failed
 lifecycle observation insert degrades to missing evidence and never aborts
@@ -407,7 +408,9 @@ output member records only its first observed state (presence or unsafe
 class); final exit settles the full inventory, so worker-controlled byte
 growth or file-type churn cannot append lifecycle evidence on every poll. An
 observe landing during stop escalation or after settlement never regresses
-the lifecycle phase back to `running`. Deadline enforcement preserves an
+the lifecycle phase back to `running`, and a transition back to `running`
+clears stale start-outcome or prior-exit termination evidence to the pending
+state while retaining earlier milestones in bounded history. Deadline enforcement preserves an
 existing ExecutorRestart interruption class while recording explicit timeout
 evidence and the DeadlineEnforced milestone, keeping the restart class through
 settlement.

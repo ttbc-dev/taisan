@@ -2247,8 +2247,10 @@ fn mint_collect_leg(
     store: &impl Store,
     transport: &mut dyn RemoteTransport,
     fields: &ExecutorBindingFields,
+    request: &InvocationRequest,
     series: &mut Vec<ExecutorOperation>,
     payload: &Value,
+    now_unix_seconds: i64,
 ) -> Result<Option<ExecutorReceiptV1>, ExecError> {
     let command = mint_command(
         fields,
@@ -2271,7 +2273,18 @@ fn mint_collect_leg(
     let op = ExecutorOperation::new(&command)
         .map_err(|e| ExecError::Fault(format!("collect command cannot seal: {e}")))?;
     series.push(op.clone());
-    record_and_issue(store, transport, op)
+    let receipt = record_and_issue(store, transport, op)?;
+    if let Some(receipt) = &receipt {
+        let remote: &dyn RemoteStore = store;
+        crate::remote_reconcile::record_receipt_lifecycle(
+            remote,
+            request,
+            &fields.invocation_id,
+            receipt,
+            now_unix_seconds,
+        );
+    }
+    Ok(receipt)
 }
 
 /// Seal the durable `invalid{limit_exceeded}` row and resolve the
@@ -2581,6 +2594,16 @@ fn drive_collect_transfer(
                         recorded.request_id, recorded.operation_id
                     ))
                 })?;
+                {
+                    let remote: &dyn RemoteStore = store;
+                    crate::remote_reconcile::record_receipt_lifecycle(
+                        remote,
+                        request,
+                        &fields.invocation_id,
+                        &receipt,
+                        now_unix_seconds,
+                    );
+                }
                 if receipt.result.get("status").and_then(|s| s.as_str()) == Some("unknown") {
                     // A recorded `unknown` proves nothing — the leg's
                     // retry mints fresh once the drain ends.
@@ -2594,7 +2617,17 @@ fn drive_collect_transfer(
                 }
                 issued += 1;
                 match issue_or_replay(store, transport, recorded)? {
-                    Answer::Receipt(receipt) => *receipt,
+                    Answer::Receipt(receipt) => {
+                        let remote: &dyn RemoteStore = store;
+                        crate::remote_reconcile::record_receipt_lifecycle(
+                            remote,
+                            request,
+                            &fields.invocation_id,
+                            &receipt,
+                            now_unix_seconds,
+                        );
+                        *receipt
+                    }
                     Answer::Fault => {
                         faulted(
                             report,
@@ -2803,7 +2836,15 @@ fn drive_collect_transfer(
             payload["stop_proof_receipt"] = json!(terminal.receipt_digest);
             payload["transfer"] = json!({"phase": "declare"});
             issued += 1;
-            let Some(receipt) = mint_collect_leg(store, transport, fields, &mut series, &payload)?
+            let Some(receipt) = mint_collect_leg(
+                store,
+                transport,
+                fields,
+                request,
+                &mut series,
+                &payload,
+                now_unix_seconds,
+            )?
             else {
                 faulted(report, "transport fault issuing collect declare".into())?;
                 return Ok(false);
@@ -2899,7 +2940,15 @@ fn drive_collect_transfer(
                 "bytes": want,
             });
             issued += 1;
-            let Some(receipt) = mint_collect_leg(store, transport, fields, &mut series, &payload)?
+            let Some(receipt) = mint_collect_leg(
+                store,
+                transport,
+                fields,
+                request,
+                &mut series,
+                &payload,
+                now_unix_seconds,
+            )?
             else {
                 faulted(report, "transport fault issuing collect chunk".into())?;
                 return Ok(false);
@@ -3053,7 +3102,16 @@ fn drive_collect_transfer(
         "phase": "finalize",
         "manifest": manifest_json,
     });
-    let Some(receipt) = mint_collect_leg(store, transport, fields, &mut series, &payload)? else {
+    let Some(receipt) = mint_collect_leg(
+        store,
+        transport,
+        fields,
+        request,
+        &mut series,
+        &payload,
+        now_unix_seconds,
+    )?
+    else {
         faulted(report, "transport fault issuing collect finalize".into())?;
         return Ok(false);
     };

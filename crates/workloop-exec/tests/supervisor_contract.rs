@@ -4089,6 +4089,109 @@ fn local_lifecycle_ignores_symlinked_out_directory() {
     ));
 }
 
+/// #888 shadow: a local invocation later observed alive after an
+/// unproven spawn (StartOutcomeUnknown termination) must transition to
+/// Running with pending termination evidence, never a Running record
+/// retaining the earlier unknown exit/timeout fields.
+#[test]
+fn local_running_transition_clears_stale_start_unknown_termination() {
+    use workloop_core::lifecycle_evidence::{
+        ExitStatusEvidence, InvocationLifecycle, LifecycleMilestoneKind, LifecyclePhase,
+        TerminationEvidence, TimeoutStatusEvidence,
+    };
+    let store = SqliteStore::in_memory(1).unwrap();
+    let root = tmp_root("lifecycle-running-termination");
+    let (_w, eid) = submit_and_admit(&store, "k-lifecycle-running-termination");
+    let sup = supervisor("hang", root);
+    sup.run_once(&store, NOW).unwrap();
+    wait_for(
+        || execution(&store, &eid).state == ExecutionState::Running,
+        "running",
+    );
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("invocation spawned");
+    let request = store
+        .transact(|tx| tx.request(&invocation.request_id))
+        .unwrap()
+        .expect("request");
+    let latest_lifecycle = |store: &SqliteStore| -> Option<InvocationLifecycle> {
+        store
+            .transact(|tx| tx.observations_for_execution(&eid))
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find_map(|o| match o.fact {
+                ObservationFact::InvocationLifecycle { evidence } => Some(*evidence),
+                _ => None,
+            })
+    };
+    let mut stale = latest_lifecycle(&store).expect("launch lifecycle");
+    stale.set_phase(LifecyclePhase::Unknown);
+    stale.termination = TerminationEvidence {
+        exit_status: ExitStatusEvidence::Unknown {
+            reason: "spawn outcome unproven".into(),
+        },
+        timeout: TimeoutStatusEvidence::Unknown {
+            reason: "start outcome unproven".into(),
+        },
+        observed_at_unix_seconds: Some(NOW),
+        detail: Some("start outcome unproven".into()),
+    };
+    stale.record_milestone(LifecycleMilestoneKind::StartOutcomeUnknown, NOW, None);
+    stale.revision += 1;
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: Some(DeliveryId {
+                        scope: DeliveryScope::Local,
+                        source: "test".into(),
+                        event_id: "stale-start-unknown".into(),
+                    }),
+                    subject_work_id: Some(request.work_id.clone()),
+                    subject_execution_id: Some(eid.clone()),
+                    fact: ObservationFact::InvocationLifecycle {
+                        evidence: Box::new(stale),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    sup.poll_invocations(&store, NOW + 1).unwrap();
+
+    let latest = latest_lifecycle(&store).expect("lifecycle after poll");
+    assert_eq!(latest.phase, LifecyclePhase::Running);
+    assert_eq!(
+        latest.termination,
+        TerminationEvidence::pending(),
+        "a Running record must not retain earlier StartOutcomeUnknown exit/timeout evidence"
+    );
+    assert!(
+        latest
+            .milestones
+            .iter()
+            .any(|m| m.kind == LifecycleMilestoneKind::StartOutcomeUnknown),
+        "the earlier unproven-start milestone remains in bounded history"
+    );
+
+    let e = execution(&store, &eid);
+    cancel(&store, &e.work_id, "k-lifecycle-running-termination-cancel");
+    for _ in 0..80 {
+        sup.run_once(&store, NOW).unwrap();
+        if execution(&store, &eid).state == ExecutionState::Cancelled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(execution(&store, &eid).state, ExecutionState::Cancelled);
+}
+
 /// #888 shadow: a running worker owns its out files, so repeatedly
 /// appending to runtime.log across polls must not append a new durable
 /// lifecycle observation per poll. The first observed presence is
