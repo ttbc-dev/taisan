@@ -2288,12 +2288,17 @@ impl VerificationRunRecord {
 
     /// Whether a `refused` run's recorded detail proves the remote
     /// run never started — a `bound`/`prepared` deadline miss with no
-    /// start operation ever minted is coordinator-side slowness,
+    /// start operation ever minted, or a prepared deadline refusal
+    /// whose last start attempt received the endpoint's verified
+    /// `refused:limit_exceeded` transient admission answer (admitted
+    /// no writer) — is coordinator-side slowness/backpressure,
     /// transient and retry-eligible: it never consumes the
-    /// `MAX_VERIFY_ATTEMPTS` budget (#726). The durable flag is what
-    /// current mints write; a row minted before the flag existed is
-    /// recognized by the deadline-elapsed note plus a start ordinal
-    /// never spent (`op_counts.start`) — a spent start leaves the
+    /// `MAX_VERIFY_ATTEMPTS` budget (#726, #891). The durable flag is
+    /// what current mints write; durable `start_admission_refused`
+    /// proves the verified limit_exceeded case even on rows minted
+    /// before the flag existed, and a pre-flag row is also recognized
+    /// by the deadline-elapsed note plus a start ordinal never spent
+    /// (`op_counts.start`) — any other spent start leaves the
     /// endpoint's hold unknown, so that refusal keeps its attempt.
     /// Anything unparseable fails closed to attempt-consuming.
     pub fn refused_before_remote_start(&self) -> bool {
@@ -2309,6 +2314,13 @@ impl VerificationRunRecord {
         };
         if detail
             .get("refused_before_remote_start")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if detail
+            .get("start_admission_refused")
             .and_then(|b| b.as_bool())
             .unwrap_or(false)
         {

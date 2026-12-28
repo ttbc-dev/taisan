@@ -8423,3 +8423,187 @@ fn corrupt_non_prepared_detail_resume_persists_stale_terminal_map_for_orphan_sup
     assert_eq!(standing.result, VerificationOutcome::Inconclusive);
     let _ = std::fs::remove_dir_all(&fx.root);
 }
+
+/// Shadow verdict 324c31506218 FIND-043 / INV-027: a prepared orphan
+/// whose decodable detail carries no prepare ordinal (`{}` or
+/// `{"op_counts":{}}`) is still a possibly-live slot holder exactly as
+/// the drive classifies it: orphan recovery takes stop reconciliation
+/// and mints RequestStop instead of settling lost without bound proof,
+/// and capacity reports it as an in_service holder, never a queued
+/// waiter or admittable peer.
+#[test]
+fn prepared_empty_detail_orphan_holds_slot_without_stop_proof() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    for (tag, raw_detail) in [
+        ("empty-object", "{}"),
+        ("empty-opcounts", r#"{"op_counts":{}}"#),
+    ] {
+        // Driveable subject: capacity must classify the unproven ledger
+        // as a fail-closed in_service holder, never a queued waiter.
+        let fx = fixture(&format!("prepared-holder-{tag}"), argv.clone(), vec![]);
+        let aid = fx.handoff.artifact_id.clone();
+        fx.store
+            .transact(|tx| {
+                let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+                row.detail = Some(raw_detail.to_string());
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+        let QueryResult::Found { value: view, .. } = fx
+            .store
+            .transact(|tx| workloop_core::projection::capacity(tx))
+            .unwrap()
+        else {
+            panic!("capacity view");
+        };
+        let entry = view
+            .verification_queue
+            .iter()
+            .find(|e| e.artifact_id == aid)
+            .expect("prepared holder entry");
+        assert!(
+            entry.slot_holder,
+            "{tag}: an unproven prepare ledger is a fail-closed slot holder: {entry:?}"
+        );
+        assert_eq!(
+            entry.wait_class, "in_service",
+            "{tag}: an unproven ledger is never a queued waiter: {entry:?}"
+        );
+        assert_eq!(entry.queue_position, None);
+        let _ = std::fs::remove_dir_all(&fx.root);
+
+        // Orphan subject: recovery must take stop reconciliation and
+        // mint RequestStop instead of settling lost without bound proof.
+        let ofx = multi_fixture(&format!("orphan-{tag}"), &[1], argv.clone());
+        let oaid = ofx.requests[0].artifact_id.clone();
+        ofx.store
+            .transact(|tx| {
+                let mut row = run_row(&oaid, EXECUTOR, INCARNATION, "prepared");
+                row.detail = Some(raw_detail.to_string());
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+        let QueryResult::Found { value: view, .. } = ofx
+            .store
+            .transact(|tx| workloop_core::projection::capacity(tx))
+            .unwrap()
+        else {
+            panic!("capacity view");
+        };
+        let entry = view
+            .verification_queue
+            .iter()
+            .find(|e| e.artifact_id == oaid)
+            .expect("orphan holder entry");
+        assert!(
+            entry.slot_holder,
+            "{tag}: unproven ledger orphan is a fail-closed holder: {entry:?}"
+        );
+        assert_ne!(
+            entry.wait_class, "queued",
+            "{tag}: unproven ledger orphan is never a queued waiter: {entry:?}"
+        );
+        let (driver, factory) = ScriptedFactory::up(Vec::new());
+        let remote = queue_remote(driver);
+        let run = runs_for(&ofx.store, &oaid).pop().unwrap();
+        remote_verify::recover_orphan_run(&ofx.store, &remote, run, NOW + 5).unwrap();
+        let run = runs_for(&ofx.store, &oaid).pop().unwrap();
+        assert_eq!(
+            run.phase, "stopping",
+            "{tag}: unproven prepare ledger takes stop reconciliation, never lost: {run:?}"
+        );
+        assert!(run.stop_intent, "{tag}: stop intent persisted: {run:?}");
+        assert!(
+            workloop_core::capacity::run_holds_execution_slot(&run),
+            "{tag}: the unproven ledger keeps holding the endpoint slot"
+        );
+        assert_eq!(
+            factory.sent().len(),
+            1,
+            "{tag}: the fail-closed path requests stop once"
+        );
+        assert_eq!(factory.sent()[0].operation_kind, OperationKind::RequestStop);
+        let _ = std::fs::remove_dir_all(&ofx.root);
+    }
+}
+
+/// Shadow verdict 324c31506218 FIND-044 / INV-028: prepared deadline
+/// refusals after a verified `refused:limit_exceeded` admission admit no
+/// writer, so they carry the durable never-started proof and never
+/// consume `MAX_VERIFY_ATTEMPTS`; repeated slot-contention refusals
+/// still allow a fresh attempt instead of stranding the requirement.
+#[test]
+fn prepared_limit_exceeded_deadline_refusals_free_the_attempt_bound() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("prepared-limit-exceeded-attempts", argv_set, vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+    let mut now = NOW;
+    for _ in 0..=MAX_VERIFY_ATTEMPTS {
+        factory.feed(vec![
+            prepared(),
+            json!({
+                "status": "refused",
+                "reason": "limit_exceeded",
+                "diagnostic": "the endpoint's single execution slot is occupied"
+            }),
+        ]);
+        drive_at(&fixture, &remote, now);
+        let run = runs(&fixture).pop().expect("a run row exists");
+        assert_eq!(run.phase, "prepared", "{run:?}");
+        let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            detail["start_admission_refused"],
+            json!(true),
+            "the verified transient refusal is recorded: {detail}"
+        );
+        drive_at(&fixture, &remote, run.deadline_unix_seconds);
+        let refused = runs(&fixture).pop().expect("a run row exists");
+        assert_eq!(refused.phase, "refused", "{refused:?}");
+        let refused_detail: Value =
+            serde_json::from_str(refused.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            refused_detail["refused_before_remote_start"],
+            json!(true),
+            "the prepared deadline guard writes durable never-started proof: {refused_detail}"
+        );
+        assert_eq!(
+            refused_detail["note"],
+            json!("verification deadline elapsed before the remote run started"),
+            "the refusal names the never-started deadline: {refused_detail}"
+        );
+        assert!(
+            refused.refused_before_remote_start(),
+            "a limit_exceeded preparation refusal is never-started proof: {refused:?}"
+        );
+        now = refused.deadline_unix_seconds + 1;
+    }
+    // More than MAX_VERIFY_ATTEMPTS freed refusals deep, the drive still
+    // mints a fresh attempt under its own identity instead of stranding
+    // the requirement pending as exhausted.
+    factory.feed(vec![prepared()]);
+    drive_at(&fixture, &remote, now);
+    let all = runs(&fixture);
+    assert_eq!(
+        all.len(),
+        MAX_VERIFY_ATTEMPTS + 2,
+        "freed slot-contention refusals never exhaust the bound: {all:?}"
+    );
+    let fresh = all.last().unwrap();
+    assert_eq!(fresh.phase, "prepared", "{fresh:?}");
+    assert_eq!(
+        fresh.verification_id,
+        format!("verify/{aid}/{}", all.len() - 1),
+        "the identity ordinal still counts every row"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}

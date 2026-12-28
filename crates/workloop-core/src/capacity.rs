@@ -374,17 +374,33 @@ pub fn run_holds_execution_slot(run: &VerificationRunRecord) -> bool {
         },
         "prepared" => match detail {
             Some(Some(detail)) => {
-                // A verified `limit_exceeded` start answer is transient
-                // backpressure — the endpoint admitted no writer — so
-                // it does not hold the endpoint slot (#891). Any other
-                // spent/unreceipted start still fails closed.
-                detail
+                // Mirror the drive's prepared-ledger fail-closed rule
+                // (#891): a detail with no recorded prepare ordinal
+                // cannot prove what the run spent, so an empty `{}` or
+                // `{"op_counts":{}}` shape holds the endpoint slot
+                // regardless of start flags. A proven ledger holds no
+                // slot when no start was spent, or when the last start
+                // received the endpoint's verified `limit_exceeded`
+                // transient backpressure answer (it admitted no
+                // writer). Any other spent/unreceipted start fails
+                // closed.
+                let prepare_proven = detail
                     .op_counts
-                    .get(OperationKind::Start.as_str())
+                    .get(OperationKind::Prepare.as_str())
                     .copied()
                     .unwrap_or(0)
-                    > 0
-                    && !detail.start_admission_refused
+                    > 0;
+                if !prepare_proven {
+                    true
+                } else {
+                    detail
+                        .op_counts
+                        .get(OperationKind::Start.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+                        && !detail.start_admission_refused
+                }
             }
             _ => true,
         },

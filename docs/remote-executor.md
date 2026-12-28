@@ -132,7 +132,9 @@ admission answer, and an `unknown` start answer transitions to
 observation-driven reconciliation instead of a blind start loop. At
 the deadline only a run proven never-started — no start ordinal
 spent, or a verified `refused:limit_exceeded` that admitted no
-writer — refuses outright; a `prepared` run with any spent or
+writer — refuses outright; such a refusal records
+`refused_before_remote_start` and is freed from
+`MAX_VERIFY_ATTEMPTS`; a `prepared` run with any spent or
 unproven start (or an unreadable run detail) joins the same stop
 reconciliation and fence, never a coordinator-side terminal release.
 An `unknown` start proves no writer absent, so it is never released

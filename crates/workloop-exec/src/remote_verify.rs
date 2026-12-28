@@ -2274,7 +2274,7 @@ fn drive_run(
                     persist_run(store, run, &detail)?;
                     continue;
                 }
-                let note = if never_started {
+                let note = if never_started || detail.start_admission_refused {
                     detail.refused_before_remote_start = true;
                     "verification deadline elapsed before the remote run started"
                 } else {
@@ -4462,13 +4462,25 @@ mod slot_hold_tests {
             ),
             ("prepared", None, true),
             ("prepared", Some("not json"), true),
-            ("prepared", Some("{}"), false),
+            ("prepared", Some("{}"), true),
+            ("prepared", Some(r#"{"op_counts":{}}"#), true),
+            ("prepared", Some(r#"{"op_counts":{"prepare":0}}"#), true),
             ("prepared", Some(r#"{"op_counts":{"prepare":1}}"#), false),
             ("prepared", Some(r#"{"op_counts":{"start":1}}"#), true),
             (
                 "prepared",
-                Some(r#"{"op_counts":{"start":1},"start_admission_refused":true}"#),
+                Some(r#"{"op_counts":{"prepare":1,"start":1}}"#),
+                true,
+            ),
+            (
+                "prepared",
+                Some(r#"{"op_counts":{"prepare":1,"start":1},"start_admission_refused":true}"#),
                 false,
+            ),
+            (
+                "prepared",
+                Some(r#"{"op_counts":{"start":1},"start_admission_refused":true}"#),
+                true,
             ),
             (
                 "prepared",
@@ -4477,7 +4489,7 @@ mod slot_hold_tests {
             ),
             (
                 "prepared",
-                Some(r#"{"op_counts":{"start":0},"output_cap":"bad"}"#),
+                Some(r#"{"op_counts":{"prepare":1,"start":0},"output_cap":"bad"}"#),
                 true,
             ),
             ("collected", None, false),
@@ -4571,6 +4583,20 @@ mod slot_hold_tests {
                 "refused",
                 Some(
                     r#"{"note":"verification deadline elapsed before the remote run started","op_counts":{"prepare":37,"start":1}}"#,
+                ),
+                false,
+            ),
+            (
+                "refused",
+                Some(
+                    r#"{"note":"verification deadline elapsed","op_counts":{"prepare":1,"start":1},"start_admission_refused":true}"#,
+                ),
+                true,
+            ),
+            (
+                "refused",
+                Some(
+                    r#"{"note":"verification deadline elapsed","op_counts":{"prepare":1,"start":1},"start_admission_refused":false}"#,
                 ),
                 false,
             ),
