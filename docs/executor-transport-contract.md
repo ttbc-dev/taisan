@@ -347,7 +347,9 @@ absence and artifact custody open, while a later present handoff repairs a
 prior missing custody state once. Worker-controlled out metadata churn does not
 advance the snapshot or grow receipt-derived observations; a running
 observation landing during stop escalation or after settlement never regresses
-the recorded phase, and a transition back to running clears stale
+the recorded phase, an acknowledged collection's recorded identity and digest
+are settled evidence that a late retention reclamation never overwrites, and a
+transition back to running clears stale
 start-outcome or prior-exit termination evidence to the pending state while
 retaining earlier milestones in bounded history. Deadline enforcement preserves an earlier ExecutorRestart
 interruption class while recording explicit timeout evidence and the

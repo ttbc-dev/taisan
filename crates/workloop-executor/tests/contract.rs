@@ -1921,6 +1921,62 @@ fn late_collect_after_acknowledge_never_regresses_lifecycle_evidence() {
     );
 }
 
+/// #888 shadow: a retention sweep over a record left `collected` by a
+/// torn acknowledgement tail (lifecycle already Acknowledged) must not
+/// overwrite acknowledged collection identity/digest with Reclaimed.
+#[test]
+fn late_retention_reclaim_after_torn_ack_keeps_acknowledged_lifecycle_evidence() {
+    let fx = fixture("lifecycle-reclaim-after-ack");
+    let (collected, _proof) = drive_to_collected(&fx, br#"{"stage":"settle"}"#);
+    assert_eq!(collected.result["status"], "collected");
+    let collection_id = collected.result["collection_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let collection_digest = collected.result["collection_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ack = issue(
+        &fx.service,
+        "op-ack",
+        OperationKind::Acknowledge,
+        json!({"collection_id": collection_id, "collection_digest": collection_digest}),
+    )
+    .expect("ack");
+    assert_eq!(ack.result["status"], "acknowledged");
+    let acked = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        acked.collection,
+        workloop_core::lifecycle_evidence::CollectionEvidence::Acknowledged {
+            collection_id,
+            collection_digest,
+        }
+    );
+
+    // Simulate op_acknowledge's best-effort request-state write failing:
+    // the durable record stays `collected` for the retention sweep while
+    // lifecycle evidence has already advanced to Acknowledged.
+    let mut record = fx.state.request(REQUEST_ID).unwrap().unwrap();
+    record.state = "collected".into();
+    fx.state.put_request(&record).unwrap();
+    let mut collection = fx.state.collection(REQUEST_ID).unwrap().unwrap();
+    collection.collected_at_unix_seconds = now_seconds() - 90_000;
+    fx.state.put_collection(REQUEST_ID, &collection).unwrap();
+    let _ = issue(
+        &fx.service,
+        "op-observe-retention",
+        OperationKind::Observe,
+        json!({}),
+    )
+    .expect("retention sweep observe");
+    let after = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after, acked,
+        "a late retention sweep must not overwrite acknowledged collection evidence"
+    );
+}
+
 /// #888 shadow: retention reclamation writes lifecycle evidence once,
 /// and late collect attempts after reclamation/acknowledgement cannot
 /// regress the settled collection outcome.

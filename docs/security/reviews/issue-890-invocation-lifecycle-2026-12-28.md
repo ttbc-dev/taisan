@@ -1,11 +1,10 @@
 # Per-change security review — PR #890 / issue #888 (durable invocation lifecycle evidence)
 
 - **Reviewed head**: base `6aaf7a5910c1c0c734f11dbf87bc85e5b34979b6`
-  to head `1942267ba0881313eaceb1d57c771a94ec427dff`, plus this round's
-  working-tree fix on `issue-888-agent` (terminal Refused phase
-  monotonicity against late collection/acknowledgement/reclamation
-  outcomes and this record update). Scope is the full PR diff, not only
-  the last commit.
+  to head `9b1f522ff9aff010aadee2067334067c906f8b88`, plus this round's
+  working-tree fix on `issue-888-agent` (acknowledged collection
+  evidence monotonic against late retention reclamation and this record
+  update). Scope is the full PR diff, not only the last commit.
 - **Reviewer**: implementation-session self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the
   diff touches. Shadow-review rounds and pi manifest reviews are
@@ -96,7 +95,10 @@ evidence rather than changing operational control flow.
   (`lifecycle.rs:817`), launch refusal (`lifecycle.rs:695`), and
   deadline enforcement preserve `ExecutorRestart` while recording
   timeout evidence; a late collect/observe after acknowledgement or
-  retention reclamation cannot downgrade a settled snapshot.
+  retention reclamation cannot downgrade a settled snapshot. A late
+  retention reclamation is a no-op once the collection evidence is
+  acknowledged or already reclaimed, so the acknowledged collection
+  identity and digest stay recorded (`lifecycle.rs:1027`).
 - **Local finish ordering is crash-safe and diagnostic-only.**
   Lifecycle-only reads happen before the terminal ProcessState commit
   and a read failure omits the snapshot rather than aborting finish;
@@ -204,9 +206,10 @@ evidence rather than changing operational control flow.
   review on `0569af38`,
   `docs/security/reviews/issue-890-invocation-lifecycle-2026-12-28.md:3`):
   the record named an older base/head than the PR snapshot.
-  **Disposition: resolved in-change** — reviewed head updated to PR
-  snapshot base `6aaf7a59…` / head `0569af38…` plus this round's working
-  tree.
+  **Disposition: resolved in `1942267b` for that snapshot; re-pinned
+  again in the current round under FIND-056** — reviewed head updated
+  to the then-current PR snapshot base `6aaf7a59…` / head `0569af38…`
+  plus that round's working tree.
 - **FIND-054 — collection settlement guards omitted terminal Refused
   phase** (shadow review on `1942267b`,
   `crates/workloop-executor/src/lifecycle.rs:915`): a later collection
@@ -220,6 +223,30 @@ evidence rather than changing operational control flow.
   `refused_launch_is_terminal_against_late_collection_and_ack_outcomes`
   and the collect-after-refusal assertion in
   `refused_launch_stays_refused_after_stop_proof`.
+- **FIND-055 — late retention reclamation overwrote acknowledged
+  collection evidence** (shadow review `40b275ab040c` on `9b1f522f`,
+  `crates/workloop-executor/src/lifecycle.rs:1033`):
+  `note_reclaimed` guarded only `Refused`, so a retention sweep over a
+  record left `collected` by a torn acknowledgement tail replaced
+  `Acknowledged { collection_id, collection_digest }` with `Reclaimed`.
+  **Disposition: resolved in-change** — `note_reclaimed` now returns for
+  `Refused`/`Acknowledged` phases and already `Acknowledged`/`Reclaimed`
+  collection evidence, preserving the acknowledged identity and digest;
+  both normative lifecycle sections record the settled guarantee;
+  regression tests
+  `late_retention_reclamation_preserves_acknowledged_collection_evidence`
+  and
+  `late_retention_reclaim_after_torn_ack_keeps_acknowledged_lifecycle_evidence`
+  cover the direct and contract paths.
+- **FIND-056 — security-review record did not pin the actual PR
+  snapshot head** (shadow review `40b275ab040c` on `9b1f522f`,
+  `docs/security/reviews/issue-890-invocation-lifecycle-2026-12-28.md:3`):
+  the header named reviewed head `1942267b` plus a working-tree fix
+  while the snapshot head was `9b1f522f`, and FIND-053 named
+  `0569af38` as the head it updated to. **Disposition: resolved
+  in-change** — the header now pins snapshot head `9b1f522f` plus this
+  round's working-tree fix, and the FIND-053 disposition states which
+  snapshot it resolved.
 - **Prior-round findings (all resolved in prior commits or working
   tree; full detail in the PR findings ledger):** schema bounds
   validation including all optional fields; newest-milestone retention on

@@ -412,7 +412,9 @@ growth or file-type churn cannot append lifecycle evidence on every poll. An
 observe landing during stop escalation or after settlement never regresses
 the lifecycle phase back to `running`; a terminal launch-refused record is
 never mutated by later stop proof, collection, acknowledgement, or reclamation
-outcomes, and a transition back to `running`
+outcomes, an acknowledged collection's recorded identity and digest are
+settled evidence that a late retention reclamation never overwrites, and a
+transition back to `running`
 clears stale start-outcome or prior-exit termination evidence to the pending
 state while retaining earlier milestones in bounded history. Deadline enforcement preserves an
 existing ExecutorRestart interruption class while recording explicit timeout

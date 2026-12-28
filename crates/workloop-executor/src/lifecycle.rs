@@ -1030,7 +1030,17 @@ pub fn note_reclaimed(
     reason: &str,
     _now_unix_seconds: i64,
 ) {
-    if matches!(lifecycle.phase, LifecyclePhase::Refused) {
+    // Terminal launch refusal and acknowledged collection evidence are
+    // settled: a late retention sweep over a torn acknowledgement tail
+    // must never downgrade Acknowledged collection identity/digest to
+    // Reclaimed, and an already-reclaimed outcome stays idempotent.
+    if matches!(
+        lifecycle.phase,
+        LifecyclePhase::Refused | LifecyclePhase::Acknowledged
+    ) || matches!(
+        lifecycle.collection,
+        CollectionEvidence::Acknowledged { .. } | CollectionEvidence::Reclaimed { .. }
+    ) {
         return;
     }
     // The caller advances updated_at/revision only when this assignment
@@ -1706,6 +1716,41 @@ mod tests {
         assert_eq!(
             lc, refused,
             "a late never_started stop proof must not overwrite settled Refused evidence"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_retention_reclamation_preserves_acknowledged_collection_evidence() {
+        let dir =
+            std::env::temp_dir().join(format!("lifecycle-ack-reclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lc = lifecycle_for_collection();
+        note_collection_collected(&mut lc, "col-1", &"d".repeat(64), 0, &dir, &[], 101);
+        note_acknowledged(&mut lc, 102);
+        assert_eq!(lc.phase, LifecyclePhase::Acknowledged);
+        let acked = lc.clone();
+        note_reclaimed(&mut lc, Some("col-1".into()), "retention_expired", 103);
+        assert_eq!(
+            lc, acked,
+            "a late retention sweep must not overwrite acknowledged collection identity and digest"
+        );
+
+        let mut acknowledged_evidence = lifecycle_for_collection();
+        acknowledged_evidence.collection = CollectionEvidence::Acknowledged {
+            collection_id: "col-1".into(),
+            collection_digest: "d".repeat(64),
+        };
+        let settled = acknowledged_evidence.clone();
+        note_reclaimed(
+            &mut acknowledged_evidence,
+            Some("col-1".into()),
+            "retention_expired",
+            104,
+        );
+        assert_eq!(
+            acknowledged_evidence, settled,
+            "acknowledged collection evidence is settled regardless of phase"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
