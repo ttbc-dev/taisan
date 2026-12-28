@@ -5972,17 +5972,24 @@ fn admit_queued_role_with_review_credit(
     // a re-issued dispatch after a pre-spawn refusal): the shared context
     // is the exact obligation the assess-completion mint detects, so a
     // transient retry or a current-target Review still charges normally.
-    let reassessment_context = if role == InvocationRole::Review && execution.review_rounds_used > 0
-    {
+    let reassessment_context = if role == InvocationRole::Review {
         // An explicit resume/requeue that reaches this seam has already
         // passed any disposition gate; only the automatic assessment
-        // mint requires undispositioned findings to stay clear.
+        // mint requires undispositioned findings to stay clear. The
+        // Work-level reassessment bound and decision record apply to a
+        // fresh Execution (review_rounds_used == 0) too: the stale
+        // rounds and prior automatic count live on the Work.
         review_target_move_reassessment_context(tx, &work, &execution, false)?
     } else {
         None
     };
-    let operator_authorized =
-        role == InvocationRole::Review && review_target_move_operator_authorized(tx, &execution)?;
+    // The marker authorizes only the queued admission it was recorded
+    // for; an assess-completion mint on a waiting Execution is automatic
+    // even if an earlier operator resume in this queueing is still later
+    // than `enqueued_seq`.
+    let operator_authorized = role == InvocationRole::Review
+        && execution.state == ExecutionState::Queued
+        && review_target_move_operator_authorized(tx, &execution)?;
     if let Some(context) = reassessment_context.as_ref()
         && !review_credit_allowed
         && !operator_authorized
@@ -6525,6 +6532,7 @@ fn admit_queued_role_with_review_credit(
             context.stale_review.as_ref().map(|(_, old)| old.as_str()),
             &request_id,
             review_credit,
+            operator_authorized,
         )?;
     }
     Ok(Some(next))
@@ -14033,6 +14041,7 @@ fn record_review_target_moved_reassessment(
     stale_target_revision: Option<&str>,
     request_id: &str,
     review_credit: bool,
+    operator_authorized: bool,
 ) -> Result<(), StoreError> {
     let new_revision = target
         .target_revision
@@ -14097,7 +14106,11 @@ fn record_review_target_moved_reassessment(
                 })
                 .to_string(),
             ),
-            prerequisites: vec![],
+            prerequisites: if operator_authorized {
+                vec![RepairPrerequisite::OperatorDecision]
+            } else {
+                vec![]
+            },
             detail,
             usage_after: serde_json::to_value(&usage).unwrap_or_default(),
             seq,

@@ -13911,6 +13911,7 @@ fn operator_resume_after_reassessment_bound_grants_credited_review_at_max_budget
     assert!(
         decisions.iter().any(|d| {
             d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
                 && d.signature.as_deref().is_some_and(|signature| {
                     let value: serde_json::Value = serde_json::from_str(signature).unwrap();
                     value.get("request_id").and_then(|v| v.as_str())
@@ -13918,7 +13919,7 @@ fn operator_resume_after_reassessment_bound_grants_credited_review_at_max_budget
                         && value.get("review_credit").and_then(|v| v.as_bool()) == Some(true)
                 })
         }),
-        "the operator-authorized reassessment records its credit and request id: {decisions:?}"
+        "the operator-authorized reassessment records its credit, prerequisite, and request id: {decisions:?}"
     );
 }
 
@@ -14209,8 +14210,8 @@ fn automatic_requeue_target_move_reassessment_respects_bound_at_admission() {
     assert_eq!(e.review_rounds_used, 1);
     assert_eq!(
         admitted_reassessment_count(&store),
-        2,
-        "the operator-authorized admission records exactly one admitted reassessment decision"
+        1,
+        "the operator-authorized admission records an OperatorDecision decision, not an automatic slot"
     );
     let decisions = store
         .transact(|tx| tx.recovery_decisions(&work_id))
@@ -14278,8 +14279,314 @@ fn automatic_requeue_target_move_reassessment_respects_bound_at_admission() {
     );
     assert_eq!(
         admitted_reassessment_count(&store),
-        2,
+        1,
         "the later bound-spent pause adds no admitted reassessment decision"
+    );
+}
+
+/// #893 finding (bug): a fresh Execution (review_rounds_used == 0)
+/// with Work-level stale rounds must still derive the reassessment
+/// context: the first automatic reassessment records its decision with
+/// review_credit=false and consumes the Work-level automatic bound, so
+/// the next target move pauses instead of minting past it.
+#[test]
+fn fresh_execution_target_move_reassessment_records_decision_and_respects_work_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-fresh-zero"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 0);
+
+    // First move on a fresh zero-review-round Execution: the replacement
+    // has no prior charge to credit, so it charges one round but still
+    // records the target-move reassessment and consumes the Work bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites.is_empty()
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|v| v.as_str())
+                        == Some(pending[0].request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(false)
+                })
+        }),
+        "the fresh-execution reassessment decision is recorded without credit: {decisions:?}"
+    );
+
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 1);
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the Work-level bound spent on the zero-round admission pauses the next move"
+    );
+}
+
+/// #893 finding (bug): an AutomaticRequeue admission on a fresh
+/// zero-review-round Execution must respect a Work-level spent bound
+/// instead of skipping the context derivation; it pauses OperatorDecision
+/// and records no admitted reassessment decision.
+#[test]
+fn fresh_execution_automatic_requeue_reassessment_respects_work_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-fresh-requeue"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    // Seed a Work-level automatic reassessment decision already spent.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-work-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment on the Work".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 0);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused, "{paused:?}");
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(paused.next_role, Some(InvocationRole::Review));
+
+    fire_due_recovery(&store, NOW + 3);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 4)?.is_none(),
+                "a zero-round AutomaticRequeue must still honor the Work-level bound"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    assert_eq!(held.review_rounds_used, 0);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted on the fresh zero-round Execution past the Work bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        1,
+        "the seed is the only automatic reassessment decision: {decisions:?}"
+    );
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("reassessment bound (1) is spent")
+        }),
+        "the bound-spent pause decision is recorded: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): an operator-authorized target-move Review
+/// admission before the automatic bound is spent records its decision
+/// with the OperatorDecision prerequisite, so it never consumes an
+/// automatic reassessment slot; the next automatic target move still
+/// uses its own bounded slot.
+#[test]
+fn operator_authorized_reassessment_does_not_consume_automatic_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 2,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-op-slot"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // First automatic reassessment consumes automatic slot 1 of 2.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+
+    // A moved-target stale round with an unmarked finding pauses at the
+    // #860 human disposition gate (OperatorDecision + Review continuation).
+    seal_review_for_target(
+        &store,
+        &config,
+        &work_id,
+        &moved_target("h1", "r2"),
+        &["undecided"],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let gated = read_execution(&store, &e1);
+    assert_eq!(gated.state, ExecutionState::Paused, "{gated:?}");
+    assert_eq!(
+        gated.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(gated.next_role, Some(InvocationRole::Review));
+
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w893-op-slot-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 4,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_some(),
+                "the operator-authorized Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.review_rounds_used, 1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        1,
+        "operator-authorized admission consumes no automatic slot: {decisions:?}"
+    );
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the operator-authorized admission records its prerequisite: {decisions:?}"
+    );
+
+    // Automatic slot 2 of 2 is still available for the next target move.
+    // The operator marker is still newer than enqueued_seq, but this
+    // assess_completion mint runs from Waiting: only the queued admission
+    // it was recorded for may consult the marker, so this automatic move
+    // must record an automatic decision and consume slot 2.
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r3"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 6);
+    let next = read_execution(&store, &e1);
+    assert_eq!(
+        next.state,
+        ExecutionState::Ready,
+        "the second automatic reassessment still has its slot: {next:?}"
+    );
+    assert_eq!(next.review_rounds_used, 1);
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        2,
+        "the next automatic reassessment consumes slot 2"
     );
 }
 
