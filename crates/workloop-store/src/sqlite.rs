@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `42` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `41`
+//! `PRAGMA user_version` is the format gate: `43` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `42`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -165,8 +165,12 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// that span as human-decision waiting, not automatic usage — and
 /// `work_usage.human_wait_seconds_at_first_dispatch`, the recorded
 /// human-wait baseline at the first-dispatch anchor (#831).
+/// `43` adds `executions.paused_waiting_reason`, the Waiting lane
+/// reason a source-gate repair pause interrupted, which requeue
+/// admission restores instead of minting a default Coding Invocation
+/// (#892).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 42;
+pub(crate) const FORMAT_VERSION: i64 = 43;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -1188,8 +1192,8 @@ impl SqliteStore {
                     .filter(|t| !V40_ADDED_TABLES.contains(t))
                     .all(|t| present.contains(*t))
             } else {
-                // A v40+ file holds the full table set — v41 and v42
-                // add columns, not tables.
+                // A v40+ file holds the full table set — v41 through
+                // v43 add columns, not tables.
                 EXPECTED_TABLES.iter().all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1216,7 +1220,8 @@ impl SqliteStore {
             // work_usage.change_poll_services, work_usage.poll_enqueues,
             // work_usage.human_wait_open_since_unix_seconds,
             // work_usage.human_wait_seconds_at_first_dispatch,
-            // executions.stop_cause, and the
+            // executions.paused_waiting_reason, executions.stop_cause,
+            // and the
             // pin-ledger reconstruction. A crash leaves the old stamp and the
             // migration reruns idempotently (CREATE IF NOT EXISTS; each
             // column check guards a partial ALTER; the ledger insert is
@@ -1495,6 +1500,22 @@ impl SqliteStore {
                 .map_err(internal)?;
             if !has_stop_cause {
                 tx.execute_batch("ALTER TABLE executions ADD COLUMN stop_cause TEXT")
+                    .map_err(internal)?;
+            }
+            // v42 → v43: the source-gate Waiting continuation (#892).
+            // Rows written before the column existed decode to NULL —
+            // no interrupted Waiting lane was recorded, exactly as
+            // before the field existed.
+            let has_paused_waiting_reason: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
+                     WHERE name='paused_waiting_reason')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_paused_waiting_reason {
+                tx.execute_batch("ALTER TABLE executions ADD COLUMN paused_waiting_reason TEXT")
                     .map_err(internal)?;
             }
             let has_placement_binding: bool = tx
@@ -2728,6 +2749,7 @@ fn execution_from_row(row: &rusqlite::Row<'_>) -> Result<Execution, rusqlite::Er
         next_role: opt_untag(row.get::<_, Option<String>>(23)?)?,
         resume_note: row.get(24)?,
         stop_cause: row.get(25)?,
+        paused_waiting_reason: opt_untag(row.get::<_, Option<String>>(26)?)?,
     })
 }
 
@@ -2737,7 +2759,7 @@ const EXECUTION_COLS: &str = "id, work_id, ordinal, state, waiting_reason, \
     review_rounds_used, started_seq, started_unix_seconds, \
     recovery_attempts_used, recovery_deadline_unix_seconds, \
     uncertain_since_unix_seconds, paused_since_unix_seconds, \
-    paused_seconds_total, next_role, resume_note, stop_cause";
+    paused_seconds_total, next_role, resume_note, stop_cause, paused_waiting_reason";
 
 const INVOCATION_COLS: &str = "id, request_id, execution_id, role, state, \
     process_identity, descendants, required_artifacts, evidence_refs";
@@ -3909,8 +3931,8 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
          started_unix_seconds, recovery_attempts_used, \
          recovery_deadline_unix_seconds, uncertain_since_unix_seconds, \
          paused_since_unix_seconds, paused_seconds_total, next_role, \
-         resume_note, stop_cause) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+         resume_note, stop_cause, paused_waiting_reason) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
         params![
             e.id.0,
             e.work_id.0,
@@ -3938,6 +3960,7 @@ fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
             e.next_role.as_ref().map(tag),
             e.resume_note,
             e.stop_cause,
+            e.paused_waiting_reason.as_ref().map(tag),
         ],
     )?;
     Ok(())
@@ -3956,8 +3979,8 @@ fn update_execution(
          started_unix_seconds=?18, recovery_attempts_used=?19, \
          recovery_deadline_unix_seconds=?20, uncertain_since_unix_seconds=?21, \
          paused_since_unix_seconds=?22, paused_seconds_total=?23, next_role=?24, \
-         resume_note=?25, stop_cause=?26 \
-         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?27",
+         resume_note=?25, stop_cause=?26, paused_waiting_reason=?27 \
+         WHERE id=?1 AND work_id=?2 AND ordinal=?3 AND state=?28",
         params![
             e.id.0,
             e.work_id.0,
@@ -3985,6 +4008,7 @@ fn update_execution(
             e.next_role.as_ref().map(tag),
             e.resume_note,
             e.stop_cause,
+            e.paused_waiting_reason.as_ref().map(tag),
             tag(expected),
         ],
     )?;

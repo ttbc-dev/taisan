@@ -150,6 +150,7 @@ fn populate(db: &Path) {
         paused_seconds_total: 0,
         next_role: None,
         resume_note: None,
+        paused_waiting_reason: None,
     };
     let effects = vec![
         Effect::InsertWork {
