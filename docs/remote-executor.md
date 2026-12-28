@@ -182,10 +182,10 @@ evidence under the current sealed environment supersedes a stale
 terminal row whose old declaration or proof binding no longer matches
 (keeping conflicting-terminal contest and valid-binding finality
 intact). A stale terminal row rejected by that reuse check is never
-left as the newest accepted proof: refusal/loss/deferral marker paths
-and attempt exhaustion supersede it through the same guarded write
-transaction while a valid terminal row and a sticky contest stay
-final.
+left as the newest accepted proof: refusal/loss/deferral/orphan marker
+paths, attempt exhaustion, and a replacement run still live or wedged
+all supersede it through the same guarded write transaction while a
+valid terminal row and a sticky contest stay final.
 
 Should endpoint-side contention still answer a start
 `refused:limit_exceeded`, that answer is transient backpressure,

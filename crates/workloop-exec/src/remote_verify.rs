@@ -782,9 +782,11 @@ pub fn drive(
             settled.insert(i);
         } else {
             // The recorded terminal row is stale under this binding:
-            // persist its identity on the run this pass mints/resumes so
-            // orphan recovery can supersede it without clobbering newer
-            // valid terminal evidence (#891).
+            // record its identity so this pass supersedes that exact
+            // digest once the replacement run is live (or before an
+            // early refusal/loss return), and orphan recovery can still
+            // supersede it without clobbering a newer valid or
+            // concurrent terminal/conflict row (#891).
             stale_terminal_results.insert(requirement, row.environment_digest.clone());
         }
     }
@@ -843,6 +845,7 @@ pub fn drive(
             subject,
             spec,
             &produced,
+            &stale_terminal_results,
             "verification attempts exhausted without a bound result under the current verification environment",
         );
     }
@@ -891,6 +894,17 @@ pub fn drive(
             .material,
             Material::Refused { .. }
         ) {
+            if !stale_terminal_results.is_empty() {
+                supersede_stale_terminal_markers(
+                    store,
+                    remote,
+                    subject,
+                    spec,
+                    &produced,
+                    &stale_terminal_results,
+                    "stale terminal verification evidence rejected under the current binding",
+                )?;
+            }
             return Ok(());
         }
     }
@@ -1060,7 +1074,7 @@ pub fn drive(
         }
     }
 
-    drive_run(
+    let outcome = drive_run(
         store,
         remote,
         transport.as_mut(),
@@ -1071,7 +1085,29 @@ pub fn drive(
         recorded,
         &stale_terminal_results,
         now_unix_seconds,
-    )
+    );
+    if !stale_terminal_results.is_empty() {
+        // A fresh result in this pass replaced the stale row with a new
+        // digest (or a conflict marker), so this guarded write is a
+        // no-op for it. If the replacement run stayed live or wedged
+        // without landing evidence (or the pass faulted after mint), the
+        // stale terminal row is still the digest recorded at scan time
+        // and must be superseded before returning — never left as
+        // standing Pass/Fail proof (#891).
+        let superseded = supersede_stale_terminal_markers(
+            store,
+            remote,
+            subject,
+            spec,
+            &produced,
+            &stale_terminal_results,
+            "stale terminal verification evidence rejected under the current binding",
+        );
+        outcome?;
+        superseded?;
+        return Ok(());
+    }
+    outcome
 }
 
 /// Mint the next attempt's durable run row: the verify task, the
@@ -2105,11 +2141,13 @@ fn record_slot_wait(
 }
 
 /// Supersede stale terminal verification rows with the bounded
-/// terminated-unproven marker when the drive can no longer mint a
-/// fresh attempt (#891): the stale row was rejected by the reuse
-/// binding check and must not remain the newest accepted proof.
-/// Pending markers and valid terminal rows are left untouched through
-/// the same guarded write transaction.
+/// terminated-unproven marker as soon as the reuse binding check
+/// rejects them (#891), and again when a terminal path (refusal, loss,
+/// exhaustion, orphan recovery) must name why no fresh attempt landed:
+/// a stale row was rejected under the current binding and must not
+/// remain the newest accepted proof while a replacement run is live or
+/// after it can no longer progress. Pending markers and valid terminal
+/// rows are left untouched through the same guarded write transaction.
 #[allow(clippy::too_many_arguments)]
 fn supersede_stale_terminal_markers(
     store: &impl Store,
@@ -2117,6 +2155,7 @@ fn supersede_stale_terminal_markers(
     subject: &VerifySubject,
     spec: &VerifySpec,
     produced: &str,
+    stale_terminal_results: &BTreeMap<String, String>,
     reason: &str,
 ) -> Result<(), HandoffError> {
     let argv_set = &spec.verification_argv;
@@ -2124,6 +2163,13 @@ fn supersede_stale_terminal_markers(
     let marker = placement_bound_marker(&remote.endpoint.endpoint_id);
     for (i, argv) in argv_set.iter().enumerate() {
         let requirement = format!("verification_argv[{i}]");
+        let Some(expected_digest) = stale_terminal_results.get(&requirement) else {
+            continue;
+        };
+        // Storage upserts one row per (artifact_id, requirement), so this
+        // lookup is the current row rather than a history prefix; the
+        // guarded closure below rechecks the digest inside the write
+        // transaction against a concurrent replacement.
         let current = store.transact(|tx| {
             Ok(tx
                 .verification_results(subject.artifact_id())?
@@ -2133,7 +2179,12 @@ fn supersede_stale_terminal_markers(
         let Some(current) = current else {
             continue;
         };
-        if current.argv != *argv
+        // Only supersede the exact terminal row the scan rejected: a
+        // concurrent writer's newer terminal/conflict row (different
+        // digest) must remain for the guarded fresh-evidence write to
+        // preserve/contest, never be erased by the stale-detection pass.
+        if current.environment_digest != *expected_digest
+            || current.argv != *argv
             || current.produced != produced
             || !current.result.is_terminal()
             || workloop_core::domain::is_bound_marker(&current.environment_digest)
@@ -2160,6 +2211,9 @@ fn supersede_stale_terminal_markers(
             store,
             result,
             |tx, recorded_row| {
+                if recorded_row.environment_digest != *expected_digest {
+                    return Ok(false);
+                }
                 let runs = tx.verification_runs_for_artifact(subject.artifact_id())?;
                 Ok(!evidence_reuse_matches(
                     remote,

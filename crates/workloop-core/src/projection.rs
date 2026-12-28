@@ -354,6 +354,15 @@ pub struct VerificationQueueEntry {
 /// history — queue wait, service time, observation window, derived
 /// slot utilization, and failure reasons (#891). Computed from the
 /// recorded timestamps, never a wall-clock guess.
+///
+/// The queue positions are endpoint-scoped, so the observation window
+/// and utilization are pooled over the same scope: the window is the
+/// sum of each endpoint's recorded timestamp span, and utilization is
+/// `service_seconds_total / observation_window_seconds`. Retained runs
+/// from multiple endpoints (reconfiguration/pin-mismatch history)
+/// therefore contribute one slot-window denominator each instead of
+/// sharing one global timeline, so valid single-slot endpoints cannot
+/// report utilization above 1 (#891).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerificationMetrics {
     pub total_runs: usize,
@@ -2033,8 +2042,13 @@ fn verification_queue_view(
         });
     }
     let mut metrics = VerificationMetrics::default();
-    let mut window_start: Option<i64> = None;
-    let mut window_end: Option<i64> = None;
+    // Per-endpoint timestamp span: queue position and slot ownership are
+    // endpoint-scoped, so the numerator and denominator of
+    // slot_utilization must share that scope. A global min/max span lets
+    // retained overlapping runs from two endpoints count two slots in
+    // the numerator against one timeline in the denominator (#891).
+    let mut windows: std::collections::BTreeMap<String, (Option<i64>, Option<i64>)> =
+        std::collections::BTreeMap::new();
     for run in tx.verification_runs()? {
         metrics.total_runs += 1;
         match run.phase.as_str() {
@@ -2044,12 +2058,15 @@ fn verification_queue_view(
             _ => metrics.live_runs += 1,
         }
         let m = verification_run_metrics(&run);
-        // The observation window spans every recorded queue/slot
-        // timestamp — including a resumed legacy run whose queued
-        // timestamp is absent but whose acquired/released service
+        // Each endpoint's observation window spans every recorded
+        // queue/slot timestamp — including a resumed legacy run whose
+        // queued timestamp is absent but whose acquired/released service
         // interval contributes to `service_seconds_total`. Using only
         // `queued_unix_seconds` for the start let the denominator omit
         // legacy service intervals that the numerator included (#891).
+        let window = windows
+            .entry(run.endpoint_id.clone())
+            .or_insert((None, None));
         for timestamp in [
             m.queued_unix_seconds,
             m.ready_unix_seconds,
@@ -2059,8 +2076,8 @@ fn verification_queue_view(
         .into_iter()
         .flatten()
         {
-            window_start = Some(window_start.map_or(timestamp, |s| s.min(timestamp)));
-            window_end = Some(window_end.map_or(timestamp, |e| e.max(timestamp)));
+            window.0 = Some(window.0.map_or(timestamp, |s| s.min(timestamp)));
+            window.1 = Some(window.1.map_or(timestamp, |e| e.max(timestamp)));
         }
         if let Some(w) = m.queue_wait_unix_seconds {
             metrics.queue_wait_runs += 1;
@@ -2078,12 +2095,16 @@ fn verification_queue_view(
             *metrics.failure_reasons.entry(reason).or_insert(0) += 1;
         }
     }
-    if let (Some(start), Some(end)) = (window_start, window_end) {
-        let span = end.saturating_sub(start);
-        metrics.observation_window_seconds = span.max(0);
-        if span > 0 {
-            metrics.slot_utilization = Some(metrics.service_seconds_total as f64 / span as f64);
+    for (start, end) in windows.values().copied() {
+        if let (Some(start), Some(end)) = (start, end) {
+            metrics.observation_window_seconds = metrics
+                .observation_window_seconds
+                .saturating_add(end.saturating_sub(start).max(0));
         }
+    }
+    if metrics.observation_window_seconds > 0 {
+        metrics.slot_utilization =
+            Some(metrics.service_seconds_total as f64 / metrics.observation_window_seconds as f64);
     }
     Ok((queue, metrics))
 }

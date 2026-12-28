@@ -1,14 +1,14 @@
 # Per-change security review — issue #891 (verification slot scheduling, recovery and metrics)
 
 - **Reviewed head**: current `issue-891-agent` working tree (base `3144fc73`,
-  PR commits through `a81e24e9` plus the shadow-verdict `324c31506218` fixes
+  PR commits through `4a6b2478` plus the shadow-verdict `3660f19ad355` fixes
   in this working tree).
 - **Verdict**: **pass** — self-review against
   `docs/security/audit-checklist.md` found no surviving trust-boundary
   defect. Shadow verdicts `593dae52`, `4f0afda9`, `bca6aa4b`,
   `08d01d93`, `524869e5`, `4ec6ebc6`, `6421f258`, `a0a397eb`, `5bf38343`,
-  `8ab33f24`, `6546b6cd`, `0d77850f`, `324c31506218`, and pi invariants
-  review findings are dispositioned below with regression tests.
+  `8ab33f24`, `6546b6cd`, `0d77850f`, `324c31506218`, `3660f19ad355`, and
+  pi invariants review findings are dispositioned below with regression tests.
 - **Reviewer**: implementer self-review plus independent pi review.
 - **Scope**:
   `crates/workloop-core/src/{capacity,projection,store,work}.rs`,
@@ -26,47 +26,47 @@
 
 Remote verification requests on the single endpoint execution slot gain a
 durable FIFO admission queue keyed by the subject's stable enqueue
-sequence (`crates/workloop-exec/src/remote_verify.rs:1221-1250`,
-`:2035-2065`), so newer arrivals cannot overtake older prepared waiters.
+sequence (`crates/workloop-exec/src/remote_verify.rs:1257-1286`,
+`:2071-2101`), so newer arrivals cannot overtake older prepared waiters.
 `queue_ahead` and the projection waiter positions share the fail-closed
 slot predicate and the shared driveability predicate
 (`crates/workloop-core/src/capacity.rs:305-362`,
-`crates/workloop-core/src/projection.rs:1909-1938`,
-`crates/workloop-exec/src/remote_verify.rs:2035-2065`), so an orphaned
+`crates/workloop-core/src/projection.rs:1918-1947`,
+`crates/workloop-exec/src/remote_verify.rs:2071-2101`), so an orphaned
 non-driveable subject is a capacity wedge rather than a queue head. A
 `prepared` run that already spent a start ordinal is reconciled instead of
 deferring against its own unproven residue
-(`crates/workloop-exec/src/remote_verify.rs:2528-2693`); an `unknown` start
+(`crates/workloop-exec/src/remote_verify.rs:2582-2747`); an `unknown` start
 receipt moves to observation-driven reconciliation in `started`
-(`:2671-2679`), and at the deadline a prepared run with any spent/unproven
+(`:2725-2733`), and at the deadline a prepared run with any spent/unproven
 start or unreadable detail joins the same stop reconciliation rather than
-terminal-refusing (`:2262-2293`); an absent or undecodable prepared detail
+terminal-refusing (`:2316-2347`); an absent or undecodable prepared detail
 before the deadline fails closed the same way immediately, committing stop
 intent/`stopping` and minting RequestStop instead of decoding to an empty
 op ledger and minting an ordinal-0 Start
-(`crates/workloop-exec/src/remote_verify.rs:2514-2535`), with the stale
+(`crates/workloop-exec/src/remote_verify.rs:2568-2589`), with the stale
 terminal-rejection map preserved through that rewrite
-(`:2201-2206`) and never normalized into a decodable default before the
-drive (`:1037-1061`); an `unknown` start proves no writer
+(`:2255-2260`) and never normalized into a decodable default before the
+drive (`:1051-1075`); an `unknown` start proves no writer
 absent, so the run is driven through stop reconciliation and the
 stop-reconcile fence while the slot stays held fail-closed
-(`:2695-2817`, `:4126-4326`), never a coordinator-side terminal release;
+(`:2749-2871`, `:4180-4380`), never a coordinator-side terminal release;
 once proven live (`running`/`exited`) the unproven-start flag clears
-(`:2783-2792`). A verified
+(`:2837-2846`). A verified
 `refused:limit_exceeded` answer is transient backpressure and does not hold
 the slot against peers while parked
-(`crates/workloop-exec/src/remote_verify.rs:2656-2661`,
+(`crates/workloop-exec/src/remote_verify.rs:2710-2715`,
 `crates/workloop-core/src/capacity.rs:375-406`). The
 stop-reconcile fence waits for at least one `request_stop` and a following
-`observe` attempt (`crates/workloop-exec/src/remote_verify.rs:2718-2766`,
-`:4252-4317`), so a run first observed after
+`observe` attempt (`crates/workloop-exec/src/remote_verify.rs:2772-2820`,
+`:4306-4371`), so a run first observed after
 downtime still asks a healthy endpoint to stop, observes for the bound
 proof before any fence, and keeps the slot held fail-closed once fenced;
 its post-stop Observe progress is recorded in the mirrored detail
 (`crates/workloop-exec/src/remote_verify.rs:447`,
 `crates/workloop-core/src/capacity.rs:206-238`). A live run with no driveable
 subject is recovered by `recover_orphan_run`
-(`crates/workloop-exec/src/remote_verify.rs:4126-4326`,
+(`crates/workloop-exec/src/remote_verify.rs:4180-4380`,
 `crates/workloop-exec/src/supervisor.rs:2462-2504`) using
 the fail-closed `run_holds_execution_slot` predicate
 (`crates/workloop-core/src/capacity.rs:365-409`); adopted-head runs are
@@ -74,23 +74,23 @@ skipped by the handoff orphan path
 (`crates/workloop-exec/src/supervisor.rs:2464-2469`). Recorded terminal
 results are reused only when collected `verify-result/1` evidence re-parses
 and binds the same revision, argv, environment declaration, repository,
-endpoint identity and sealed limits (`crates/workloop-exec/src/remote_verify.rs:1356-1462`);
+endpoint identity and sealed limits (`crates/workloop-exec/src/remote_verify.rs:1392-1498`);
 a pin-mismatch deferral to another remote executor still validates the
 request-side binding (artifact, produced commit, repository, command set,
 argv, egress hosts, writable paths, honest enforcement) against collected
 runs recorded under that pinned executor without re-binding the configured
 endpoint's identity/profile/limits, and the foreign-live-run mismatch
-branch validates the configured pin contract (`:706-744`, `:801-817`,
-`crates/workloop-exec/src/remote_verify.rs:1849-1984`);
-unparseable detail fails closed on the limits seal (`:1419-1434`), and
+branch validates the configured pin contract (`:706-744`, `:803-819`,
+`crates/workloop-exec/src/remote_verify.rs:1885-2020`);
+unparseable detail fails closed on the limits seal (`:1455-1470`), and
 fresh evidence superseding a stale terminal row writes only through the
 single guarded transaction that evaluates staleness on the current row
 (`crates/workloop-core/src/work.rs:10371-10485`,
-`crates/workloop-exec/src/remote_verify.rs:3922-3956`). A stale terminal
+`crates/workloop-exec/src/remote_verify.rs:3976-4010`). A stale terminal
 row rejected by that reuse check is never left as accepted proof:
-refusal/loss markers (`crates/workloop-exec/src/remote_verify.rs:3996-4050`),
-deferral markers (`:1887-1987`), and attempt exhaustion (`:834-849`,
-`:2114-2179`) all supersede it through the same guarded transaction while
+refusal/loss markers (`crates/workloop-exec/src/remote_verify.rs:4050-4104`),
+deferral markers (`:1923-2023`), and attempt exhaustion (`:836-852`,
+`:2152-2233`) all supersede it through the same guarded transaction while
 valid terminal rows and sticky contests stay final. Adopted subject
 enqueue sequences are allocated from the same global event sequence as
 handoff rows (`crates/workloop-exec/src/request_v2.rs:387`,
@@ -107,21 +107,21 @@ members and leaving malformed details untouched
 (`crates/workloop-store/src/sqlite.rs:453-530`, `:2296`, test `:9172`),
 and drive/resume/orphan recovery freeze `queue_seq` into a decoded
 legacy detail before any persist can advance `updated_seq`
-(`crates/workloop-exec/src/remote_verify.rs:1037-1061`, `:2198`, `:4136`).
+(`crates/workloop-exec/src/remote_verify.rs:1051-1075`, `:2252`, `:4190`).
 Durable queue-wait, service-time, slot utilization, age, failure-reason
 and stop-fenced fields land in the capacity projection
 (`crates/workloop-core/src/capacity.rs:246-295`,
-`crates/workloop-core/src/projection.rs:1898-2102`); the observation
+`crates/workloop-core/src/projection.rs:1907-2110`); the observation
 window spans every recorded queued/ready/acquired/released timestamp so a
 legacy resumed run without `queued_unix_seconds` still contributes its
 service interval to the utilization denominator
-(`crates/workloop-core/src/projection.rs:2047-2090`). A deterministic
+(`crates/workloop-core/src/projection.rs:2061-2110`). A deterministic
 refusal minted directly in phase `refused` closes its terminal
 queue-wait/release timing with `mark_terminal`
-(`crates/workloop-exec/src/remote_verify.rs:1252-1258`), and a prepared
+(`crates/workloop-exec/src/remote_verify.rs:1288-1294`), and a prepared
 waiter behind a healthy Invocation binding is classified with the same
 fail-closed `remote_slot_busy` admission probe the drive uses
-(`crates/workloop-core/src/projection.rs:1987-2001`). No slot count,
+(`crates/workloop-core/src/projection.rs:1996-2010`). No slot count,
 capacity model or budget-accounting rule is changed
 (`docs/capacity-model-decision.md:15-21`).
 
@@ -133,8 +133,8 @@ capacity model or budget-accounting rule is changed
   (`crates/workloop-core/src/capacity.rs:206-238`); wrong-typed members
   fail the whole decode and the slot probe fails closed holding the slot
   (`crates/workloop-core/src/capacity.rs:365-409`, mirror test
-  `crates/workloop-exec/src/remote_verify.rs:4517-4553`). Reuse
-  (`crates/workloop-exec/src/remote_verify.rs:1356-1462`) re-parses
+  `crates/workloop-exec/src/remote_verify.rs:4571-4607`). Reuse
+  (`crates/workloop-exec/src/remote_verify.rs:1392-1498`) re-parses
   `VerifyResultV1` and requires the collected evidence to bind the same
   verification identity, artifact, produced commit, repository, command-set
   digest, profile, egress set, writable paths, enforcement, recorded
@@ -142,14 +142,14 @@ capacity model or budget-accounting rule is changed
   or drifted environment is history and mints a fresh attempt, and a
   contradicting verdict contests rather than passing.
 - **Single writer and duplicate start.** The FIFO gate only defers a
-  *first* start mint (`crates/workloop-exec/src/remote_verify.rs:2528-2693`);
+  *first* start mint (`crates/workloop-exec/src/remote_verify.rs:2582-2747`);
   a run that already spent a start ordinal re-mints under a fresh ordinal
-  and the endpoint's own admission/replay fence answers (`:2545-2693`).
+  and the endpoint's own admission/replay fence answers (`:2599-2747`).
   `start_admission_refused` is set only from a verified
-  `refused:limit_exceeded` receipt (`:2656-2661`), clears before every fresh
-  start mint (`:2618-2637`), and a crash/fault leaves it false so a
+  `refused:limit_exceeded` receipt (`:2710-2715`), clears before every fresh
+  start mint (`:2672-2691`), and a crash/fault leaves it false so a
   possibly-live start fails closed; `mint_and_issue` persists detail before
-  sending (`:1992-2017`). The endpoint answers `limit_exceeded` only after
+  sending (`:2028-2053`). The endpoint answers `limit_exceeded` only after
   checking live occupancy and before committing start intent
   (`crates/workloop-executor/src/service.rs:1660-1684`).
 - **No release without bound proof.** `started`/`stopping` and
@@ -157,14 +157,14 @@ capacity model or budget-accounting rule is changed
   whose proof binds the recorded incarnation
   (`crates/workloop-core/src/capacity.rs:365-409`); `recover_orphan_run`
   uses the same fail-closed predicate
-  (`crates/workloop-exec/src/remote_verify.rs:4146-4150`), and only
+  (`crates/workloop-exec/src/remote_verify.rs:4200-4204`), and only
   no-writer phases settle `lost`. At the prepared deadline the guard
   routes any spent/unproven start or unreadable detail into stop intent
   and `stopping`, terminal-refusing only runs proven never-started
   (`crates/workloop-core/src/capacity.rs:365-409`); a verified
   `refused:limit_exceeded` prepared deadline refusal records durable
   `refused_before_remote_start` proof and is freed from the attempt bound
-  (`crates/workloop-exec/src/remote_verify.rs:2262-2293`,
+  (`crates/workloop-exec/src/remote_verify.rs:2316-2347`,
   `crates/workloop-core/src/executor.rs:2289-2341`); before the
   deadline a prepared run with absent/undecodable detail also enters
   `stopping` + RequestStop without minting an ordinal-0 Start or
@@ -183,8 +183,8 @@ capacity model or budget-accounting rule is changed
   rejected by the reuse binding check is superseded by the bounded marker
   through `record_verification_result_superseding_stale` inside the write
   transaction on the refusal/loss path
-  (`crates/workloop-exec/src/remote_verify.rs:3996-4050`), the deferral
-  path (`:1887-1987`), and attempt exhaustion (`:834-849`, `:2114-2179`),
+  (`crates/workloop-exec/src/remote_verify.rs:4050-4104`), the deferral
+  path (`:1923-2023`), and attempt exhaustion (`:836-852`, `:2152-2233`),
   while a valid same-binding terminal row or sticky conflict marker is
   preserved (`crates/workloop-core/src/work.rs:10371-10485`); a
   pin-mismatch deferral (configured drive endpoint differs from the
@@ -192,14 +192,14 @@ capacity model or budget-accounting rule is changed
   terminal evidence without re-binding it against the configured endpoint
   while still checking request-side binding against the pinned executor's
   collected runs (`crates/workloop-exec/src/remote_verify.rs:706-744`,
-  `:1356-1462`, `:1863-1987`); a foreign live-run mismatch validates the
-  configured pinned contract (`:801-817`). A drifted declaration row is
+  `:1392-1498`, `:1899-2023`); a foreign live-run mismatch validates the
+  configured pinned contract (`:803-819`). A drifted declaration row is
   superseded by the deferral marker through the guarded stale-supersede
   transaction. A legacy or local-target row without remote collected
-  evidence keeps the preserve-only deferral (`:713-721`, `:1954-1981`). A
+  evidence keeps the preserve-only deferral (`:713-721`, `:1990-2017`). A
   live run minted after rejecting a stale terminal row records its
   requirement -> environment_digest map on the run detail (`:453`,
-  `:747-790`, `:1183`, `:1249`); the drive leaves only prepared detail that fails
+  `:747-792`, `:1219`, `:1285`); the drive leaves only prepared detail that fails
   `prepared_ledger_unproven` (absent/unparseable or no recorded prepare
   ordinal) raw for stop reconciliation while other phases preserve the
   map on resume, and corrupt detail decode salvages just the marker
@@ -207,7 +207,7 @@ capacity model or budget-accounting rule is changed
   stop_fenced=true) so orphan recovery supersedes only those marked stale
   terminal rows through the guarded stale-supersede transaction and
   preserves valid terminal, typed non-verdict and contested rows
-  (`:457-518`, `:1037-1061`, `:4331-4406`).
+  (`:457-518`, `:1051-1075`, `:4385-4460`).
 - **Prepared slot predicate mirrors the drive's fail-closed ledger.** A
   prepared run whose detail is absent, undecodable, or lacks a recorded
   prepare ordinal holds the endpoint slot in the core probe just as the
@@ -224,37 +224,37 @@ capacity model or budget-accounting rule is changed
   predicate still holds as possibly live (a prepared run with spent
   start) is dropped before stop reconciliation rather than inherited as
   proof, and only a bound stopped receipt from the endpoint settles
-  lost (`crates/workloop-exec/src/remote_verify.rs:4126-4326`,
+  lost (`crates/workloop-exec/src/remote_verify.rs:4180-4380`,
   `crates/workloop-core/src/capacity.rs:365-409`).
 - **Bounded fairness and capacity accounting.** Queue order is the durable
   subject enqueue sequence (mint sequence fallback), tie-broken by
-  verification id (`crates/workloop-exec/src/remote_verify.rs:1221-1250`,
-  `:2035-2065`), with legacy run details backfilled/frozen before any
+  verification id (`crates/workloop-exec/src/remote_verify.rs:1257-1286`,
+  `:2071-2101`), with legacy run details backfilled/frozen before any
   mutable `updated_seq` advance (`crates/workloop-store/src/sqlite.rs:453-530`,
-  `crates/workloop-exec/src/remote_verify.rs:2198`, `:4136`), so a waiting
+  `crates/workloop-exec/src/remote_verify.rs:2252`, `:4190`), so a waiting
   run cannot lose its FIFO position across wait persists, and adopted
   provenance sequences allocated from the global
   event sequence domain (`crates/workloop-exec/src/request_v2.rs:387`,
   `crates/workloop-exec/src/supervisor.rs:2826`), and legacy `adopted_artifacts`
   rows once re-anchored at store open through the idempotent `store_meta`
   marker (`crates/workloop-store/src/sqlite.rs:378-447`, `:2296`) so cross-subject FIFO
-  comparison and `queue_age_events` (`crates/workloop-core/src/projection.rs:2019-2021`)
+  comparison and `queue_age_events` (`crates/workloop-core/src/projection.rs:2028-2030`)
   share one durable clock,
   and both `queue_ahead` and projection waiters exclude slot holders and
   non-driveable orphan subjects
-  (`crates/workloop-exec/src/remote_verify.rs:2035-2065`,
-  `crates/workloop-core/src/projection.rs:1919-1938`,
+  (`crates/workloop-exec/src/remote_verify.rs:2071-2101`,
+  `crates/workloop-core/src/projection.rs:1928-1947`,
   `crates/workloop-core/src/capacity.rs:305-362`). A head waiter persists
-  position 1 (`crates/workloop-exec/src/remote_verify.rs:2553-2579`).
+  position 1 (`crates/workloop-exec/src/remote_verify.rs:2607-2633`).
   Positions and wait/service times use recorded timestamps with saturating
   subtraction (`:552-627`), deterministic refusals close their
-  queue-wait/release timing at mint (`:1252-1258`), and the projection's
+  queue-wait/release timing at mint (`:1288-1294`), and the projection's
   `normal_slot_wait`/`queued` split asks the same fail-closed
   `remote_slot_busy` probe for healthy Invocation bindings as for live
-  verification holders (`crates/workloop-core/src/projection.rs:1987-2001`).
+  verification holders (`crates/workloop-core/src/projection.rs:1996-2010`).
   No global capacity slot is claimed, no priority
   lane or pool is added, and the read-only projection derives queue metrics
-  from durable rows (`crates/workloop-core/src/projection.rs:1898-2102`;
+  from durable rows (`crates/workloop-core/src/projection.rs:1907-2110`;
   corrupt run rows still error in `crates/workloop-store/src/sqlite.rs:5141-5236`).
 - **Orphan/wedge classification matches driveability.** The shared
   `verification_subject_orphan_reason` predicate mirrors `handoff_seed`'s
@@ -272,9 +272,9 @@ capacity model or budget-accounting rule is changed
   recovered orphan or FIFO waiter.
 - **Observability reasons are bounded and fail-closed.** Queue wait reasons
   are the transient `slot_busy` deferral class plus a stable queue-head note
-  (`crates/workloop-exec/src/remote_verify.rs:2542-2605`); failure reasons
+  (`crates/workloop-exec/src/remote_verify.rs:2596-2659`); failure reasons
   come from bounded `note`/`wait_reason` and orphan classification
-  (`crates/workloop-core/src/projection.rs:1974-2033`). No credential or raw
+  (`crates/workloop-core/src/projection.rs:1983-2042`). No credential or raw
   wire body enters the new metrics
   (`crates/workloop-core/src/capacity.rs:246-295`).
 - **Orphan marker writes are binding-scoped.** Orphan recovery writes a
@@ -284,11 +284,11 @@ capacity model or budget-accounting rule is changed
   the orphan run's recorded `subject_produced` and requirement argv digest;
   unmarked terminal, resolved typed non-verdict/verdict/contested rows and
   rows for another revision/argv are preserved, and a legacy run without
-  recorded binding writes nothing (`crates/workloop-exec/src/remote_verify.rs:4331-4406`,
-  `:1221-1250`).
+  recorded binding writes nothing (`crates/workloop-exec/src/remote_verify.rs:4385-4460`,
+  `:1257-1286`).
 - **Guarded verification result write.** `record_evidence` writes every
   result through `record_verification_result_superseding_stale`
-  (`crates/workloop-exec/src/remote_verify.rs:3782-3956`,
+  (`crates/workloop-exec/src/remote_verify.rs:3836-4010`,
   `crates/workloop-core/src/work.rs:10371-10485`): the read of the current
   row and the stale-binding evaluation run inside the write transaction,
   a sticky conflict marker is preserved, a contradicting terminal contests,
@@ -297,55 +297,55 @@ capacity model or budget-accounting rule is changed
 - **Orphan collected acknowledge is bounded.** The orphan collected arm
   applies the same `deadline + VERIFY_ACKNOWLEDGE_BOUND_SECONDS` settlement
   as the driven collected path
-  (`crates/workloop-exec/src/remote_verify.rs:4151-4179`, `:2957-2992`)
+  (`crates/workloop-exec/src/remote_verify.rs:4205-4233`, `:3011-3046`)
   and writes bounded markers on `lost`.
 
 ## Shadow verdict 593dae52 disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-001 projection queue position excludes `refused:limit_exceeded` waiters | fixed: waiter filter aligns with slot/queue predicates (`crates/workloop-core/src/projection.rs:1919-1938`, `crates/workloop-exec/src/remote_verify.rs:2035-2065`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5447` |
+| FIND-001 projection queue position excludes `refused:limit_exceeded` waiters | fixed: waiter filter aligns with slot/queue predicates (`crates/workloop-core/src/projection.rs:1928-1947`, `crates/workloop-exec/src/remote_verify.rs:2071-2101`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5447` |
 | FIND-002 wedge classification misses execution/Work/request/spec driveability | fixed: shared predicate (`crates/workloop-core/src/capacity.rs:305-362`); adopted runs excluded from handoff orphan recovery (`crates/workloop-exec/src/supervisor.rs:2464-2469`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5519`, `:6273` |
-| FIND-003 unknown start / stopping branch unbounded Observe past deadline | fixed and corrected by FIND-019/FIND-023: unproven start follows stop reconciliation and fences mints past deadline+reconcile bound only after a stop and following Observe attempt while holding the slot fail-closed, never a terminal release (`crates/workloop-exec/src/remote_verify.rs:2695-2817`); unproven stop fenced after those attempts past bound (`:2718-2766`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5649`, `:5757` |
-| FIND-004 orphan collected ack has no bound | fixed: shares `VERIFY_ACKNOWLEDGE_BOUND_SECONDS` (`crates/workloop-exec/src/remote_verify.rs:4151-4179`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5854` |
-| FIND-005 orphan marker overwrites unbound/newer rows | fixed: marker write binding-scoped (`crates/workloop-exec/src/remote_verify.rs:4331-4406`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5955` |
+| FIND-003 unknown start / stopping branch unbounded Observe past deadline | fixed and corrected by FIND-019/FIND-023: unproven start follows stop reconciliation and fences mints past deadline+reconcile bound only after a stop and following Observe attempt while holding the slot fail-closed, never a terminal release (`crates/workloop-exec/src/remote_verify.rs:2749-2871`); unproven stop fenced after those attempts past bound (`:2772-2820`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5649`, `:5757` |
+| FIND-004 orphan collected ack has no bound | fixed: shares `VERIFY_ACKNOWLEDGE_BOUND_SECONDS` (`crates/workloop-exec/src/remote_verify.rs:4205-4233`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5854` |
+| FIND-005 orphan marker overwrites unbound/newer rows | fixed: marker write binding-scoped (`crates/workloop-exec/src/remote_verify.rs:4385-4460`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5955` |
 | FIND-006 review record lacks file:line citations | fixed: this record cites real `file:line` claims at current revision (`docs/security/review-policy.md:126-131`) | static citation check (`invariants.json` INV-007) |
 
 ## Shadow verdict 4f0afda9 disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-013 non-driveable orphan stays queue head and blocks later waiters | fixed: shared core driveability predicate excludes orphaned prepared subjects from both `queue_ahead` and projection positions (`crates/workloop-core/src/capacity.rs:305-362`, `crates/workloop-exec/src/remote_verify.rs:2035-2071`, `crates/workloop-core/src/projection.rs:1919-1938`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6579` |
-| FIND-014 clock-only stop fence fires before any stop attempt | fixed: fence requires `request_stop` and a following Observe attempt in driven and orphan-recovery paths (`crates/workloop-exec/src/remote_verify.rs:2718-2766`, `:4252-4317`); first encounter past bound mints RequestStop and adopts bound proof | `crates/workloop-exec/tests/remote_verify_driver.rs:6697` |
+| FIND-013 non-driveable orphan stays queue head and blocks later waiters | fixed: shared core driveability predicate excludes orphaned prepared subjects from both `queue_ahead` and projection positions (`crates/workloop-core/src/capacity.rs:305-362`, `crates/workloop-exec/src/remote_verify.rs:2071-2107`, `crates/workloop-core/src/projection.rs:1928-1947`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6579` |
+| FIND-014 clock-only stop fence fires before any stop attempt | fixed: fence requires `request_stop` and a following Observe attempt in driven and orphan-recovery paths (`crates/workloop-exec/src/remote_verify.rs:2772-2820`, `:4306-4371`); first encounter past bound mints RequestStop and adopts bound proof | `crates/workloop-exec/tests/remote_verify_driver.rs:6697` |
 
 ## Shadow verdict bca6aa4b disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-015 fresh evidence under drifted environment could not replace stale terminal row (same verdict/typed non-verdict), looping attempts | fixed via the guarded transaction (corrected by FIND-020): `record_evidence` evaluates staleness inside the write transaction (`crates/workloop-exec/src/remote_verify.rs:3922-3956`, `crates/workloop-core/src/work.rs:10371-10485`), preserving conflicting-terminal contest and valid-binding finality | `crates/workloop-exec/tests/remote_verify_driver.rs:6803`, `:6904` |
-| FIND-016 orphan recovery omitted driven unknown-start deadline settlement, permanently fenced slot | superseded by FIND-019/FIND-023: orphan recovery now matches the driven fail-closed stop reconciliation/fence while keeping the slot held (`crates/workloop-exec/src/remote_verify.rs:4249-4328`, `:2695-2817`); coordinator-side terminal release is rejected by FIND-019 | `crates/workloop-exec/tests/remote_verify_driver.rs:6989` |
+| FIND-015 fresh evidence under drifted environment could not replace stale terminal row (same verdict/typed non-verdict), looping attempts | fixed via the guarded transaction (corrected by FIND-020): `record_evidence` evaluates staleness inside the write transaction (`crates/workloop-exec/src/remote_verify.rs:3976-4010`, `crates/workloop-core/src/work.rs:10371-10485`), preserving conflicting-terminal contest and valid-binding finality | `crates/workloop-exec/tests/remote_verify_driver.rs:6803`, `:6904` |
+| FIND-016 orphan recovery omitted driven unknown-start deadline settlement, permanently fenced slot | superseded by FIND-019/FIND-023: orphan recovery now matches the driven fail-closed stop reconciliation/fence while keeping the slot held (`crates/workloop-exec/src/remote_verify.rs:4303-4382`, `:2749-2871`); coordinator-side terminal release is rejected by FIND-019 | `crates/workloop-exec/tests/remote_verify_driver.rs:6989` |
 
 ## Shadow verdict 08d01d93 disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-018 data: adopted `recorded_seq` allocated from isolated `adopted_artifact` id counter, not the global event sequence domain shared with handoff rows | fixed: both adopted mint sites allocate `recorded_seq` via `tx.alloc_seq()` (`crates/workloop-exec/src/request_v2.rs:387`, `crates/workloop-exec/src/supervisor.rs:2826`), matching handoff allocation (`crates/workloop-exec/src/handoff.rs:389`, `:1394-1404`); FIFO key and age share one durable domain (`crates/workloop-exec/src/remote_verify.rs:1245`, `:2035`, `crates/workloop-core/src/projection.rs:2019-2021`) | `crates/workloop-exec/tests/request_v2_dispatch.rs:6292`, `crates/workloop-exec/src/supervisor.rs:7877` |
-| FIND-019 security: unknown-start deadline shortcut released the slot terminal refused without a bound stop proof | fixed: removed the terminal-refusal shortcut in driven, prepared-spent-start, and orphan paths; unproven start commits stop intent, mints RequestStop at deadline, and fences past deadline+reconcile bound only after a following Observe while the slot stays held fail-closed (`crates/workloop-exec/src/remote_verify.rs:2262-2293`, `:2695-2817`, `:4249-4328`, `crates/workloop-core/src/capacity.rs:365-409`, `docs/remote-executor.md:145-186`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5649`, `:6989`, `::stop_requested_answer_observes_bound_proof_before_fencing` |
-| FIND-020 concurrency: `record_fresh_verification_result` raw `InsertVerificationResult` outside the guarded write transaction | fixed: removed raw write; single guarded transaction evaluates stale binding against the current row/runs inside the write and preserves terminal/contest rules (`crates/workloop-core/src/work.rs:10371-10485`, `crates/workloop-exec/src/remote_verify.rs:3922-3956`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7083` |
+| FIND-018 data: adopted `recorded_seq` allocated from isolated `adopted_artifact` id counter, not the global event sequence domain shared with handoff rows | fixed: both adopted mint sites allocate `recorded_seq` via `tx.alloc_seq()` (`crates/workloop-exec/src/request_v2.rs:387`, `crates/workloop-exec/src/supervisor.rs:2826`), matching handoff allocation (`crates/workloop-exec/src/handoff.rs:389`, `:1394-1404`); FIFO key and age share one durable domain (`crates/workloop-exec/src/remote_verify.rs:1281`, `:2071`, `crates/workloop-core/src/projection.rs:2028-2030`) | `crates/workloop-exec/tests/request_v2_dispatch.rs:6292`, `crates/workloop-exec/src/supervisor.rs:7877` |
+| FIND-019 security: unknown-start deadline shortcut released the slot terminal refused without a bound stop proof | fixed: removed the terminal-refusal shortcut in driven, prepared-spent-start, and orphan paths; unproven start commits stop intent, mints RequestStop at deadline, and fences past deadline+reconcile bound only after a following Observe while the slot stays held fail-closed (`crates/workloop-exec/src/remote_verify.rs:2316-2347`, `:2749-2871`, `:4303-4382`, `crates/workloop-core/src/capacity.rs:365-409`, `docs/remote-executor.md:145-186`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5649`, `:6989`, `::stop_requested_answer_observes_bound_proof_before_fencing` |
+| FIND-020 concurrency: `record_fresh_verification_result` raw `InsertVerificationResult` outside the guarded write transaction | fixed: removed raw write; single guarded transaction evaluates stale binding against the current row/runs inside the write and preserves terminal/contest rules (`crates/workloop-core/src/work.rs:10371-10485`, `crates/workloop-exec/src/remote_verify.rs:3976-4010`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7083` |
 
 ## Shadow verdict 524869e5 disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-021 security: `prepared` run with spent non-`limit_exceeded` start ordinal terminal-refused at deadline, releasing slot without bound stop proof | fixed: prepared deadline guard routes spent/unproven starts (and unreadable detail) to durable stop intent + `stopping` + RequestStop and the existing fence while holding the slot fail-closed; only never-started or verified `limit_exceeded` prepared runs refuse (`crates/workloop-exec/src/remote_verify.rs:2262-2293`) | `crates/workloop-exec/tests/remote_verify_driver.rs:3182` (`prepared_spent_start_deadline_reconciles_and_fences_while_holding_slot`), `:3341` (`prepared_unreadable_detail_deadline_fails_closed_without_release`), `:3130` (`a_deadline_with_a_spent_start_reconciles_stop_without_release`) |
-| FIND-022 docs: review record overstated the prepared-with-spent-start slot guarantee while the deadline guard still terminal-refused | fixed: guard now holds the claimed guarantee and this record's claims cite the current settling lines (`crates/workloop-exec/src/remote_verify.rs:2262-2293`, `:2695-2817`) | `crates/workloop-exec/tests/remote_verify_driver.rs:3182` (`prepared_spent_start_deadline_reconciles_and_fences_while_holding_slot`); INV-007 citation check |
+| FIND-021 security: `prepared` run with spent non-`limit_exceeded` start ordinal terminal-refused at deadline, releasing slot without bound stop proof | fixed: prepared deadline guard routes spent/unproven starts (and unreadable detail) to durable stop intent + `stopping` + RequestStop and the existing fence while holding the slot fail-closed; only never-started or verified `limit_exceeded` prepared runs refuse (`crates/workloop-exec/src/remote_verify.rs:2316-2347`) | `crates/workloop-exec/tests/remote_verify_driver.rs:3182` (`prepared_spent_start_deadline_reconciles_and_fences_while_holding_slot`), `:3341` (`prepared_unreadable_detail_deadline_fails_closed_without_release`), `:3130` (`a_deadline_with_a_spent_start_reconciles_stop_without_release`) |
+| FIND-022 docs: review record overstated the prepared-with-spent-start slot guarantee while the deadline guard still terminal-refused | fixed: guard now holds the claimed guarantee and this record's claims cite the current settling lines (`crates/workloop-exec/src/remote_verify.rs:2316-2347`, `:2749-2871`) | `crates/workloop-exec/tests/remote_verify_driver.rs:3182` (`prepared_spent_start_deadline_reconciles_and_fences_while_holding_slot`); INV-007 citation check |
 
 ## Shadow verdict 4ec6ebc6 disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-023 concurrency: stop-reconcile fence fires after one RequestStop past the bound without ever issuing Observe to collect a bound stop proof | fixed: `RunDetail.stop_observe_attempted` records a post-RequestStop Observe attempt (`crates/workloop-exec/src/remote_verify.rs:447`, `:2765`, `:4293`), and the fence now requires both a RequestStop and that Observe attempt in driven and orphan paths (`:2718-2747`, `:4252-4288`), so a `stop_requested`/`unknown` stop answer gets an Observe that can adopt the bound stopped proof before any fence | `crates/workloop-exec/tests/remote_verify_driver.rs:7435` (`stop_requested_answer_observes_bound_proof_before_fencing`), `:7497` (`orphan_stop_requested_answer_observes_bound_proof_before_fencing`), `:5649`, `:6141`, `:6989` |
-| FIND-024 security: stale terminal row rejected by evidence-reuse check was still treated as final by refusal/loss marker path and after MAX_VERIFY_ATTEMPTS exhaustion | fixed: `record_terminal_inconclusive` writes through the guarded stale-supersede transaction (`crates/workloop-exec/src/remote_verify.rs:3996-4050`), attempt exhaustion supersedes only stale terminal rows via the bounded marker (`:834-849`, `:2114-2179`), and the same-class deferral path uses the same guarded supersede (`:1887-1987`); valid terminal rows and sticky contests stay final (`crates/workloop-core/src/work.rs:10371-10485`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7260` (`stale_terminal_result_is_superseded_by_refusal_marker_not_left_as_proof`), `:7306` (`stale_terminal_result_is_superseded_when_attempt_bound_is_exhausted`), `:7365` (`stale_terminal_result_is_superseded_by_session_deferral_marker`) |
+| FIND-023 concurrency: stop-reconcile fence fires after one RequestStop past the bound without ever issuing Observe to collect a bound stop proof | fixed: `RunDetail.stop_observe_attempted` records a post-RequestStop Observe attempt (`crates/workloop-exec/src/remote_verify.rs:447`, `:2819`, `:4347`), and the fence now requires both a RequestStop and that Observe attempt in driven and orphan paths (`:2772-2801`, `:4306-4342`), so a `stop_requested`/`unknown` stop answer gets an Observe that can adopt the bound stopped proof before any fence | `crates/workloop-exec/tests/remote_verify_driver.rs:7435` (`stop_requested_answer_observes_bound_proof_before_fencing`), `:7497` (`orphan_stop_requested_answer_observes_bound_proof_before_fencing`), `:5649`, `:6141`, `:6989` |
+| FIND-024 security: stale terminal row rejected by evidence-reuse check was still treated as final by refusal/loss marker path and after MAX_VERIFY_ATTEMPTS exhaustion | fixed: `record_terminal_inconclusive` writes through the guarded stale-supersede transaction (`crates/workloop-exec/src/remote_verify.rs:4050-4104`), attempt exhaustion supersedes only stale terminal rows via the bounded marker (`:836-852`, `:2152-2233`), and the same-class deferral path uses the same guarded supersede (`:1923-2023`); valid terminal rows and sticky contests stay final (`crates/workloop-core/src/work.rs:10371-10485`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7260` (`stale_terminal_result_is_superseded_by_refusal_marker_not_left_as_proof`), `:7306` (`stale_terminal_result_is_superseded_when_attempt_bound_is_exhausted`), `:7365` (`stale_terminal_result_is_superseded_by_session_deferral_marker`) |
 
 ## Shadow verdict 6421f258 disposition
 
@@ -358,73 +358,73 @@ capacity model or budget-accounting rule is changed
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-027 security: orphan recovery settled a run carrying any stop_receipt even when `run_holds_execution_slot` still held a prepared spent-start run possibly live, releasing a possibly-live writer without validated stop proof | fixed: `recover_orphan_run` now settles only when `!run_holds_execution_slot` and drops an unvalidated stop_receipt carried by a still-held prepared spent-start run before stop reconciliation/fencing (`crates/workloop-exec/src/remote_verify.rs:4126-4326`, `crates/workloop-core/src/capacity.rs:365-409`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7564` (`orphan_prepared_spent_start_with_stop_receipt_still_holds_slot`) |
-| FIND-028 security: orphan recovery preserved existing terminal Pass/Fail rows even when drive rejected them as stale under the current binding at live-run mint, leaving stale proof accepted after the orphan settled lost | fixed: the drive records requirement -> stale environment_digest on the live run detail (`crates/workloop-exec/src/remote_verify.rs:453`, `:747-790`, `:1183`, `:1249`, merged `:1037-1061`), and `record_orphan_inconclusive` supersedes only marked stale terminal rows through the guarded stale-supersede transaction while preserving valid terminal/typed/contested rows and binding scope (`:4331-4406`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7651` (`orphan_recovery_supersedes_stale_terminal_rejected_at_live_run_mint`), `:5955` (`orphan_recovery_preserves_typed_non_verdicts_and_newer_revision_rows`) |
+| FIND-027 security: orphan recovery settled a run carrying any stop_receipt even when `run_holds_execution_slot` still held a prepared spent-start run possibly live, releasing a possibly-live writer without validated stop proof | fixed: `recover_orphan_run` now settles only when `!run_holds_execution_slot` and drops an unvalidated stop_receipt carried by a still-held prepared spent-start run before stop reconciliation/fencing (`crates/workloop-exec/src/remote_verify.rs:4180-4380`, `crates/workloop-core/src/capacity.rs:365-409`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7564` (`orphan_prepared_spent_start_with_stop_receipt_still_holds_slot`) |
+| FIND-028 security: orphan recovery preserved existing terminal Pass/Fail rows even when drive rejected them as stale under the current binding at live-run mint, leaving stale proof accepted after the orphan settled lost | fixed: the drive records requirement -> stale environment_digest on the live run detail (`crates/workloop-exec/src/remote_verify.rs:453`, `:747-792`, `:1219`, `:1285`, merged `:1051-1075`), and `record_orphan_inconclusive` supersedes only marked stale terminal rows through the guarded stale-supersede transaction while preserving valid terminal/typed/contested rows and binding scope (`:4385-4460`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7651` (`orphan_recovery_supersedes_stale_terminal_rejected_at_live_run_mint`), `:5955` (`orphan_recovery_preserves_typed_non_verdicts_and_newer_revision_rows`) |
 
 ## Shadow verdict 5bf38343 disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-029 data: pin-mismatch deferral evaluated evidence reuse against the configured drive endpoint instead of the subject's pinned executor, superseding otherwise valid recorded terminal results with an Inconclusive deferral marker on a configuration mismatch | fixed (corrected by FIND-031): the pinned-executor mismatch path validates request-side binding against the pinned executor's collected runs and the foreign-live-run mismatch path validates the configured pin contract, so the configured endpoint's identity/profile/limits never re-bind the pinned executor's valid evidence (`crates/workloop-exec/src/remote_verify.rs:706-744`, `:801-817`, `:1356-1462`, `:1849-1984`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7707` (`pin_mismatch_deferral_preserves_valid_pinned_executor_terminal_evidence`), `:2003` (`a_reloaded_endpoint_never_retargets_the_pin`), `:7748` (`::live_run_pin_mismatch_defers_without_superseding_terminal_evidence`) |
+| FIND-029 data: pin-mismatch deferral evaluated evidence reuse against the configured drive endpoint instead of the subject's pinned executor, superseding otherwise valid recorded terminal results with an Inconclusive deferral marker on a configuration mismatch | fixed (corrected by FIND-031): the pinned-executor mismatch path validates request-side binding against the pinned executor's collected runs and the foreign-live-run mismatch path validates the configured pin contract, so the configured endpoint's identity/profile/limits never re-bind the pinned executor's valid evidence (`crates/workloop-exec/src/remote_verify.rs:706-744`, `:803-819`, `:1392-1498`, `:1885-2020`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7707` (`pin_mismatch_deferral_preserves_valid_pinned_executor_terminal_evidence`), `:2003` (`a_reloaded_endpoint_never_retargets_the_pin`), `:7748` (`::live_run_pin_mismatch_defers_without_superseding_terminal_evidence`) |
 
 ## Shadow verdict 8ab33f24 disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-030 bug: legacy live verification runs never had queue_seq backfilled after upgrade, so queue_key fell back to mutable updated_seq and every record_slot_wait persist could reorder FIFO/projection positions | fixed: one-time idempotent store-open backfill writes `queue_seq = updated_seq` into legacy `verification_runs.detail` JSON (missing/null only; malformed detail untouched) through the `verification_run_queue_seq_backfilled` marker (`crates/workloop-store/src/sqlite.rs:453-530`, `:2296`), and drive merge, drive_run, and orphan recovery freeze `queue_seq` before any persist can advance `updated_seq` (`crates/workloop-exec/src/remote_verify.rs:1037-1061`, `:2198`, `:4136`) | `crates/workloop-store/src/sqlite.rs:9172` (`legacy_verification_runs_backfill_a_stable_queue_seq_at_open`), `crates/workloop-exec/tests/remote_verify_driver.rs:7947` (`legacy_prepared_run_freezes_queue_seq_across_wait_persists`) |
+| FIND-030 bug: legacy live verification runs never had queue_seq backfilled after upgrade, so queue_key fell back to mutable updated_seq and every record_slot_wait persist could reorder FIFO/projection positions | fixed: one-time idempotent store-open backfill writes `queue_seq = updated_seq` into legacy `verification_runs.detail` JSON (missing/null only; malformed detail untouched) through the `verification_run_queue_seq_backfilled` marker (`crates/workloop-store/src/sqlite.rs:453-530`, `:2296`), and drive merge, drive_run, and orphan recovery freeze `queue_seq` before any persist can advance `updated_seq` (`crates/workloop-exec/src/remote_verify.rs:1051-1075`, `:2252`, `:4190`) | `crates/workloop-store/src/sqlite.rs:9172` (`legacy_verification_runs_backfill_a_stable_queue_seq_at_open`), `crates/workloop-exec/tests/remote_verify_driver.rs:7947` (`legacy_prepared_run_freezes_queue_seq_across_wait_persists`) |
 
 ## Shadow verdict 6546b6cd disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-031 security: pin-mismatch deferral bypassed the #891 evidence-reuse binding check, preserving terminal rows under a drifted declaration | fixed: both mismatch paths evaluate the guarded stale-supersede binding instead of passing no context; the pinned-executor mismatch checks request-side declarations against collected runs on the pinned executor (`crates/workloop-exec/src/remote_verify.rs:706-744`, `:1356-1462`, `:1863-1917`), the foreign-live-run mismatch checks the configured pinned contract (`:801-817`), and a stale terminal row is superseded by the bounded deferral marker through the guarded transaction (`:1934-1951`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7793` (`pin_mismatch_deferral_supersedes_terminal_evidence_under_drifted_environment`), `:7833` (`live_run_pin_mismatch_supersedes_terminal_evidence_under_drifted_environment`); valid preserve `:7707`, `:7748` |
-| FIND-032 data: `slot_utilization` could exceed 1 for upgraded stores with legacy live runs because `window_start` used only `queued_unix_seconds` while `service_seconds_total` summed every run | fixed: the projection observation window takes the min/max across every recorded queued/ready/acquired/released timestamp, so legacy resumed service intervals without queued timestamps stay inside the denominator (`crates/workloop-core/src/projection.rs:2047-2090`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7880` (`legacy_service_without_queued_timestamp_is_in_utilization_window`) |
+| FIND-031 security: pin-mismatch deferral bypassed the #891 evidence-reuse binding check, preserving terminal rows under a drifted declaration | fixed: both mismatch paths evaluate the guarded stale-supersede binding instead of passing no context; the pinned-executor mismatch checks request-side declarations against collected runs on the pinned executor (`crates/workloop-exec/src/remote_verify.rs:706-744`, `:1392-1498`, `:1899-1953`), the foreign-live-run mismatch checks the configured pinned contract (`:803-819`), and a stale terminal row is superseded by the bounded deferral marker through the guarded transaction (`:1970-1987`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7793` (`pin_mismatch_deferral_supersedes_terminal_evidence_under_drifted_environment`), `:7833` (`live_run_pin_mismatch_supersedes_terminal_evidence_under_drifted_environment`); valid preserve `:7707`, `:7748` |
+| FIND-032 data: `slot_utilization` could exceed 1 for upgraded stores with legacy live runs because `window_start` used only `queued_unix_seconds` while `service_seconds_total` summed every run | fixed: the projection observation window takes the min/max across every recorded queued/ready/acquired/released timestamp, so legacy resumed service intervals without queued timestamps stay inside the denominator (`crates/workloop-core/src/projection.rs:2061-2110`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7880` (`legacy_service_without_queued_timestamp_is_in_utilization_window`) |
 
 ## Shadow verdict 0d77850f disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-033 bug: capacity projection computed `held_endpoints` only from live verification runs, marking a prepared waiter `queued` instead of `normal_slot_wait` while a healthy Invocation binding held the endpoint slot | fixed: the prepared wait-class branch asks `remote_slot_busy(tx, endpoint, excluding_verification_id)`, the same fail-closed admission probe the drive uses over both healthy Invocation bindings and other verification runs (`crates/workloop-core/src/projection.rs:1987-2001`), so a healthy binding holder reports `normal_slot_wait` and a free slot still reports `queued` | `crates/workloop-exec/tests/remote_verify_driver.rs:8030` (`prepared_waiter_wait_class_reflects_healthy_invocation_binding_holder`) |
-| FIND-034 data: deterministic refusal minted directly in phase `refused` never called `mark_terminal`, leaving queued timing without release/queue-wait and omitting it from `queue_wait_runs` | fixed: `mint_run` calls `detail.mark_terminal(now_unix_seconds)` when `refusal.is_some()` before sealing the row (`crates/workloop-exec/src/remote_verify.rs:1252-1258`), closing `slot_released_unix_seconds` and `queue_wait_unix_seconds` so projection metrics account never-started terminal refusals | `crates/workloop-exec/tests/remote_verify_driver.rs:8164` (`deterministic_refusal_marks_terminal_timing_and_queue_wait_metric`) |
-| FIND-035 security: prepared run with absent or undecodable detail was decoded to `RunDetail::default` before its deadline, treated as zero start ordinals and minted an ordinal-0 Start, allowing a conflicting/refused answer to terminal-release the endpoint slot without bound stop proof | fixed: `drive_run`'s prepared arm detects `prepared_ledger_unproven` (absent/undecodable or no recorded prepare ordinal), commits stop intent + `stopping`, preserves the stale-terminal map through the rewrite, and mints RequestStop without any Start mint (`crates/workloop-exec/src/remote_verify.rs:2514-2535`, `:2201-2206`); the pre-drive resume block refuses to normalize that prepared detail into a decodable default (`:1037-1061`) | `crates/workloop-exec/tests/remote_verify_driver.rs:8199` (`prepared_unreadable_detail_before_deadline_fails_closed_without_start_mint`) |
+| FIND-033 bug: capacity projection computed `held_endpoints` only from live verification runs, marking a prepared waiter `queued` instead of `normal_slot_wait` while a healthy Invocation binding held the endpoint slot | fixed: the prepared wait-class branch asks `remote_slot_busy(tx, endpoint, excluding_verification_id)`, the same fail-closed admission probe the drive uses over both healthy Invocation bindings and other verification runs (`crates/workloop-core/src/projection.rs:1996-2010`), so a healthy binding holder reports `normal_slot_wait` and a free slot still reports `queued` | `crates/workloop-exec/tests/remote_verify_driver.rs:8030` (`prepared_waiter_wait_class_reflects_healthy_invocation_binding_holder`) |
+| FIND-034 data: deterministic refusal minted directly in phase `refused` never called `mark_terminal`, leaving queued timing without release/queue-wait and omitting it from `queue_wait_runs` | fixed: `mint_run` calls `detail.mark_terminal(now_unix_seconds)` when `refusal.is_some()` before sealing the row (`crates/workloop-exec/src/remote_verify.rs:1288-1294`), closing `slot_released_unix_seconds` and `queue_wait_unix_seconds` so projection metrics account never-started terminal refusals | `crates/workloop-exec/tests/remote_verify_driver.rs:8164` (`deterministic_refusal_marks_terminal_timing_and_queue_wait_metric`) |
+| FIND-035 security: prepared run with absent or undecodable detail was decoded to `RunDetail::default` before its deadline, treated as zero start ordinals and minted an ordinal-0 Start, allowing a conflicting/refused answer to terminal-release the endpoint slot without bound stop proof | fixed: `drive_run`'s prepared arm detects `prepared_ledger_unproven` (absent/undecodable or no recorded prepare ordinal), commits stop intent + `stopping`, preserves the stale-terminal map through the rewrite, and mints RequestStop without any Start mint (`crates/workloop-exec/src/remote_verify.rs:2568-2589`, `:2255-2260`); the pre-drive resume block refuses to normalize that prepared detail into a decodable default (`:1051-1075`) | `crates/workloop-exec/tests/remote_verify_driver.rs:8199` (`prepared_unreadable_detail_before_deadline_fails_closed_without_start_mint`) |
 
 ## Shadow verdict 324c31506218 disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-043 security: `run_holds_execution_slot` did not mirror the prepared-ledger fail-closed rule, so a decodable `prepared` detail without a `prepare` ordinal (`{}` / `{"op_counts":{}}`) was treated as not holding the endpoint slot, letting orphan recovery settle `lost` without bound stop proof and peer admission/projection treat it as no-writer/queued | fixed: the core prepared branch requires a recorded prepare ordinal before considering start counts, else holds the slot fail-closed exactly like `RunDetail::prepared_ledger_unproven`; only a proven ledger with no spent start or verified `start_admission_refused` releases (`crates/workloop-core/src/capacity.rs:365-409`, drive predicate `crates/workloop-exec/src/remote_verify.rs:526-541`); capacity/projection/orphan recovery share the predicate | `crates/workloop-exec/tests/remote_verify_driver.rs:8435` (`prepared_empty_detail_orphan_holds_slot_without_stop_proof`), `:8292` (`prepared_corrupt_detail_holder_is_not_classified_queued`), unit matrix `crates/workloop-exec/src/remote_verify.rs:4440` (`slot_hold_is_fail_closed_and_released_by_stop_proof`) |
-| FIND-044 bug: a prepared deadline refusal after a verified `refused:limit_exceeded` start admission was not marked `refused_before_remote_start`, so `refused_before_remote_start()` returned false and each slot-contention refusal consumed `MAX_VERIFY_ATTEMPTS`, stranding the requirement pending | fixed: the prepared deadline guard marks both `never_started` and verified `start_admission_refused` refusals with `refused_before_remote_start=true` and the never-started deadline note (`crates/workloop-exec/src/remote_verify.rs:2262-2293`); the core predicate also recognizes durable `start_admission_refused` proof for pre-fix rows (`crates/workloop-core/src/executor.rs:2289-2341`) while spent/unproven starts and other refusals remain attempt-consuming | `crates/workloop-exec/tests/remote_verify_driver.rs:8544` (`prepared_limit_exceeded_deadline_refusals_free_the_attempt_bound`), `crates/workloop-exec/src/remote_verify.rs:4561` (`pre_launch_refusal_recognition`) |
+| FIND-043 security: `run_holds_execution_slot` did not mirror the prepared-ledger fail-closed rule, so a decodable `prepared` detail without a `prepare` ordinal (`{}` / `{"op_counts":{}}`) was treated as not holding the endpoint slot, letting orphan recovery settle `lost` without bound stop proof and peer admission/projection treat it as no-writer/queued | fixed: the core prepared branch requires a recorded prepare ordinal before considering start counts, else holds the slot fail-closed exactly like `RunDetail::prepared_ledger_unproven`; only a proven ledger with no spent start or verified `start_admission_refused` releases (`crates/workloop-core/src/capacity.rs:365-409`, drive predicate `crates/workloop-exec/src/remote_verify.rs:526-541`); capacity/projection/orphan recovery share the predicate | `crates/workloop-exec/tests/remote_verify_driver.rs:8435` (`prepared_empty_detail_orphan_holds_slot_without_stop_proof`), `:8292` (`prepared_corrupt_detail_holder_is_not_classified_queued`), unit matrix `crates/workloop-exec/src/remote_verify.rs:4494` (`slot_hold_is_fail_closed_and_released_by_stop_proof`) |
+| FIND-044 bug: a prepared deadline refusal after a verified `refused:limit_exceeded` start admission was not marked `refused_before_remote_start`, so `refused_before_remote_start()` returned false and each slot-contention refusal consumed `MAX_VERIFY_ATTEMPTS`, stranding the requirement pending | fixed: the prepared deadline guard marks both `never_started` and verified `start_admission_refused` refusals with `refused_before_remote_start=true` and the never-started deadline note (`crates/workloop-exec/src/remote_verify.rs:2316-2347`); the core predicate also recognizes durable `start_admission_refused` proof for pre-fix rows (`crates/workloop-core/src/executor.rs:2289-2341`) while spent/unproven starts and other refusals remain attempt-consuming | `crates/workloop-exec/tests/remote_verify_driver.rs:8544` (`prepared_limit_exceeded_deadline_refusals_free_the_attempt_bound`), `crates/workloop-exec/src/remote_verify.rs:4615` (`pre_launch_refusal_recognition`) |
 
 ## Pi invariants review disposition
 
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
-| FIND-007 high: proven-live unknown-start terminal shortcut released slot without stop proof | fixed: clear unproven flag on proven live and require `slot_acquired_unix_seconds.is_none()` (`crates/workloop-exec/src/remote_verify.rs:2783-2792`, `:2671-2679`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6141` |
-| FIND-008 medium: adopted driveability branches untested | fixed: adopted/non-adopted/spec/prefix/supervisor skip regression (`crates/workloop-core/src/projection.rs:1898-2102`, `crates/workloop-exec/src/supervisor.rs:2464-2469`); manifest unknowns records adopted wedge hold | `crates/workloop-exec/tests/remote_verify_driver.rs:6273` |
-| FIND-009 low: head waiter persisted later-waiter count+1 | fixed: head fallback is position 1 (`crates/workloop-exec/src/remote_verify.rs:2553-2579`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6206` |
-| FIND-010 high: corrupt prepared orphan released slot without proof | fixed: `recover_orphan_run` uses `run_holds_execution_slot` fail-closed predicate (`crates/workloop-exec/src/remote_verify.rs:4146-4150`, `crates/workloop-core/src/capacity.rs:365-409`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6462` |
+| FIND-007 high: proven-live unknown-start terminal shortcut released slot without stop proof | fixed: clear unproven flag on proven live and require `slot_acquired_unix_seconds.is_none()` (`crates/workloop-exec/src/remote_verify.rs:2837-2846`, `:2725-2733`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6141` |
+| FIND-008 medium: adopted driveability branches untested | fixed: adopted/non-adopted/spec/prefix/supervisor skip regression (`crates/workloop-core/src/projection.rs:1907-2110`, `crates/workloop-exec/src/supervisor.rs:2464-2469`); manifest unknowns records adopted wedge hold | `crates/workloop-exec/tests/remote_verify_driver.rs:6273` |
+| FIND-009 low: head waiter persisted later-waiter count+1 | fixed: head fallback is position 1 (`crates/workloop-exec/src/remote_verify.rs:2607-2633`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6206` |
+| FIND-010 high: corrupt prepared orphan released slot without proof | fixed: `recover_orphan_run` uses `run_holds_execution_slot` fail-closed predicate (`crates/workloop-exec/src/remote_verify.rs:4200-4204`, `crates/workloop-core/src/capacity.rs:365-409`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6462` |
 | FIND-011 medium: limit_exceeded prepared orphan stop-fenced slot wedge | fixed: same predicate treats it as no-writer and settles lost without stop ops (`crates/workloop-core/src/capacity.rs:375-406`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6505` |
 | FIND-012 low: manifest omitted tests/behavior | fixed: manifest lists all added/changed tests and limit_exceeded slot behavior; `check-manifest.py --findings --require-findings` passed | manifest check |
-| FIND-036 medium: pre-drive reject-map gate applied phase-independently to corrupt non-prepared detail, dropping the stale-terminal map on resumed started/collected runs | fixed: the pre-persist skip is scoped to prepared detail only (`crates/workloop-exec/src/remote_verify.rs:1037-1061`), non-prepared corruption keeps guarded normalization, and `RunDetail::decode` salvages only the marker binding scope (produced, argv digests, stale-terminal map, queue_seq, stop_fenced=true) from a corrupt JSON object (`:457-518`) so orphan recovery still supersedes marked stale rows | `crates/workloop-exec/tests/remote_verify_driver.rs:8328` (`corrupt_non_prepared_detail_resume_persists_stale_terminal_map_for_orphan_supersede`) |
-| FIND-037 low: review record's stale-terminal bullet retained pre-delta line citations | fixed: all citations in that bullet synchronized to current lines (`crates/workloop-exec/src/remote_verify.rs:706-744`, `:1356-1462`, `:1863-1987`, `:801-817`, `:713-721`, `:1954-1981`, `:453`, `:747-790`, `:1183`, `:1249`, `:4331-4406`) | INV-007 static citation check |
-| FIND-038 low: prepared corrupt-detail run held fail-closed by run_holds_execution_slot was classified queued instead of a holder | fixed: prepared queued/normal split is gated by `!slot_holder` so a prepared run the fail-closed predicate holds falls through to `in_service` (`crates/workloop-core/src/projection.rs:1987-2002`) | `crates/workloop-exec/tests/remote_verify_driver.rs:8287` (`prepared_corrupt_detail_holder_is_not_classified_queued`); `:8030` (`prepared_waiter_wait_class_reflects_healthy_invocation_binding_holder`) |
-| FIND-039 low: stale-terminal bullet and FIND-028 row cited conflicting line ranges for the stale-map construction | fixed: both cite the current `stale_terminal_results` construction and persistence block (`crates/workloop-exec/src/remote_verify.rs:747-790`, `:1183`, `:1249`) | INV-007 static citation check |
+| FIND-036 medium: pre-drive reject-map gate applied phase-independently to corrupt non-prepared detail, dropping the stale-terminal map on resumed started/collected runs | fixed: the pre-persist skip is scoped to prepared detail only (`crates/workloop-exec/src/remote_verify.rs:1051-1075`), non-prepared corruption keeps guarded normalization, and `RunDetail::decode` salvages only the marker binding scope (produced, argv digests, stale-terminal map, queue_seq, stop_fenced=true) from a corrupt JSON object (`:457-518`) so orphan recovery still supersedes marked stale rows | `crates/workloop-exec/tests/remote_verify_driver.rs:8328` (`corrupt_non_prepared_detail_resume_persists_stale_terminal_map_for_orphan_supersede`) |
+| FIND-037 low: review record's stale-terminal bullet retained pre-delta line citations | fixed: all citations in that bullet synchronized to current lines (`crates/workloop-exec/src/remote_verify.rs:706-744`, `:1392-1498`, `:1899-2023`, `:803-819`, `:713-721`, `:1990-2017`, `:453`, `:747-792`, `:1219`, `:1285`, `:4385-4460`) | INV-007 static citation check |
+| FIND-038 low: prepared corrupt-detail run held fail-closed by run_holds_execution_slot was classified queued instead of a holder | fixed: prepared queued/normal split is gated by `!slot_holder` so a prepared run the fail-closed predicate holds falls through to `in_service` (`crates/workloop-core/src/projection.rs:1996-2011`) | `crates/workloop-exec/tests/remote_verify_driver.rs:8287` (`prepared_corrupt_detail_holder_is_not_classified_queued`); `:8030` (`prepared_waiter_wait_class_reflects_healthy_invocation_binding_holder`) |
+| FIND-039 low: stale-terminal bullet and FIND-028 row cited conflicting line ranges for the stale-map construction | fixed: both cite the current `stale_terminal_results` construction and persistence block (`crates/workloop-exec/src/remote_verify.rs:747-792`, `:1219`, `:1285`) | INV-007 static citation check |
 | FIND-040 low: manifest `tests.executed` omitted cumulative changed workloop-store tests | fixed: ran and recorded `cargo test -p workloop-store` passed alongside core/exec suites and fmt/build/clippy in `tests.executed` | manifest check (`check-manifest.py --findings --require-findings`) |
-| Pi residual R-1 medium: a decodable prepared detail with no prepare ordinal (`{}` / `{"op_counts":{}}`) was treated as proven never-started and could mint ordinal-0 Start then terminal-release on refused/conflicting_replay | fixed: `RunDetail::prepared_ledger_unproven` rejects absent/unparseable detail and decodable detail without a prepare op count (`crates/workloop-exec/src/remote_verify.rs:520-541`), applied in the pre-drive skip (`:1037-1061`), drive_run prologue (`:2201-2206`), deadline guard (`:2262-2275`), and prepared fail-closed arm (`:2522-2527`); empty-object/empty-op_counts cases added to the regression test | `crates/workloop-exec/tests/remote_verify_driver.rs:8199` (`prepared_unreadable_detail_before_deadline_fails_closed_without_start_mint`) |
+| Pi residual R-1 medium: a decodable prepared detail with no prepare ordinal (`{}` / `{"op_counts":{}}`) was treated as proven never-started and could mint ordinal-0 Start then terminal-release on refused/conflicting_replay | fixed: `RunDetail::prepared_ledger_unproven` rejects absent/unparseable detail and decodable detail without a prepare op count (`crates/workloop-exec/src/remote_verify.rs:520-541`), applied in the pre-drive skip (`:1051-1075`), drive_run prologue (`:2255-2260`), deadline guard (`:2316-2329`), and prepared fail-closed arm (`:2576-2581`); empty-object/empty-op_counts cases added to the regression test | `crates/workloop-exec/tests/remote_verify_driver.rs:8199` (`prepared_unreadable_detail_before_deadline_fails_closed_without_start_mint`) |
 | Pi residual R-2 low: corrupt detail salvage dropped `queue_seq` and `stop_fenced=true` | fixed: `salvage_binding` preserves the durable FIFO `queue_seq` and only `stop_fenced == true` (fail-closed, never fail-open) (`crates/workloop-exec/src/remote_verify.rs:511-516`), with corrupt-resume FIFO key assertion | `crates/workloop-exec/tests/remote_verify_driver.rs:8328` (`corrupt_non_prepared_detail_resume_persists_stale_terminal_map_for_orphan_supersede`) |
 
 Pi context checks resolved: `mint_and_issue` persists before send
-(`crates/workloop-exec/src/remote_verify.rs:1992-2017`); `handoff_seed`
+(`crates/workloop-exec/src/remote_verify.rs:2028-2053`); `handoff_seed`
 gates match the shared predicate (`crates/workloop-exec/src/supervisor.rs:2947-2968`);
 unparseable run detail fails closed on reuse limits
-(`crates/workloop-exec/src/remote_verify.rs:1419-1434`); scoped `--work`
+(`crates/workloop-exec/src/remote_verify.rs:1455-1470`); scoped `--work`
 passes skip orphan recovery by design
 (`crates/workloop-exec/src/supervisor.rs:2494-2496`) and the unscoped sweep
 owns it; cited diff-out lines checked
 (`docs/security/review-policy.md:33-45`, `:126-131`).
 
 | FIND-045 low: review record FIND-026 row self-citation pointed at shifted lines, not the accepted design note | fixed: updated to the current accepted-note range (`docs/security/reviews/issue-891-verification-scheduling-2026-12-27.md:433-439`) | INV-007 citation check |
-| FIND-046 low: review record mirror-test citation retained pre-delta `remote_verify.rs:4505-4548` range | fixed: updated to the current mirror-test range (`crates/workloop-exec/src/remote_verify.rs:4517-4553`) | INV-007 citation check |
+| FIND-046 low: review record mirror-test citation retained pre-delta `remote_verify.rs:4505-4548` range | fixed: updated to the current mirror-test range (`crates/workloop-exec/src/remote_verify.rs:4571-4607`) | INV-007 citation check |
 
 ## Findings and disposition
 
@@ -432,27 +432,47 @@ No surviving trust-boundary findings. Accepted design notes:
 
 - A stop-fenced verification run keeps the endpoint slot held fail-closed
   until dead-incarnation settlement or operator recovery
-  (`crates/workloop-exec/src/remote_verify.rs:2711-2747`,
+  (`crates/workloop-exec/src/remote_verify.rs:2765-2801`,
   `crates/workloop-core/src/capacity.rs:371-374`); no verification fence
   command exists in this change. An adopted live run with missing
   driveability keeps its slot and is classified `wedge_orphaned_subject`
   awaiting operator disposition.
-- `verification_metrics.slot_utilization` is an aggregate over recorded run
-  timestamps (`crates/workloop-core/src/projection.rs:2047-2086`); the
-  observation window spans all recorded queue/slot timestamps, including
-  legacy resumed service intervals, and the current single-endpoint model
-  keeps it within one slot; any future multi-endpoint slot pool would need
-  per-endpoint denominators (no such pool is authorized by
+- `verification_metrics.slot_utilization` pools recorded service time over
+  per-endpoint observation windows (`crates/workloop-core/src/projection.rs:353-365`,
+  `:2045-2110`); each endpoint's window spans its recorded queue/slot
+  timestamps, including legacy resumed service intervals, so numerator
+  and denominator share endpoint-slot scope and retained multi-endpoint
+  runs cannot exceed 1 (no multi-endpoint slot pool is authorized by
   `docs/capacity-model-decision.md:15-21`).
 - During a pin mismatch to another remote executor the configured drive
   does not hold that executor's endpoint identity/profile/sealed limits,
   so only the request-side declaration binding (artifact, produced,
   repository, command set, argv, egress, writable paths, enforcement) is
   re-bound against collected runs under the pinned executor
-  (`crates/workloop-exec/src/remote_verify.rs:706-744`, `:1356-1462`);
+  (`crates/workloop-exec/src/remote_verify.rs:706-744`, `:1392-1498`);
   endpoint-side contract checks resume when the configured endpoint owns
   the pin, and the configured endpoint can never re-bind the pinned
   executor's evidence against its own identity/limits. Local-target pin
   mismatches and unwired drives preserve existing rows because no remote
   collected evidence contract exists to judge them (`:713-721`,
-  `:1954-1981`).
+  `:1990-2017`).
+
+## Shadow verdict 3660f19ad355 disposition
+
+| Finding | Disposition | Regression test |
+| --- | --- | --- |
+| FIND-047 data: `slot_utilization` summed service intervals across every stored run regardless of `endpoint_id` and divided by one global timestamp span, while queue positions are per endpoint; overlapping retained runs from different endpoints could report utilization above 1 | fixed: observation windows are tracked per endpoint and summed as the pooled slot-time denominator (`crates/workloop-core/src/projection.rs:353-365`, `:2045-2110`), so numerator and denominator share endpoint-slot scope and valid single-slot endpoints stay within `[0, 1]` | `crates/workloop-exec/tests/remote_verify_driver.rs:8616` (`slot_utilization_uses_per_endpoint_observation_windows`) |
+| FIND-048 security: a terminal verdict rejected as stale under the current binding was only recorded in the run's `stale_terminal_results` map, leaving the old Pass/Fail row standing as proof while the replacement run was live or wedged | fixed: the drive supersedes only the exact rejected digest through the guarded stale-supersede transaction on early deterministic refusal and again before returning whenever no fresh result replaced it — including a still-live/wedged replacement run (`crates/workloop-exec/src/remote_verify.rs:747-792`, `:897-909`, `:1077-1111`, `:2143-2233`); a concurrent newer terminal/conflict row with a different digest is preserved/contested, fresh same-verdict/typed evidence replaces the stale row, and refusal/loss/exhaustion/orphan paths keep naming their reason | `crates/workloop-exec/tests/remote_verify_driver.rs:8666` (`stale_terminal_result_is_superseded_while_replacement_run_is_live`), `:8717` (`stale_terminal_result_is_superseded_on_early_deterministic_refusal`), updated `:7651`, `:8199`; concurrency/contest regressions `:7083`, `:5339` |
+
+## Pi invariants review round-6 disposition
+
+| Finding | Disposition | Regression test |
+| --- | --- | --- |
+| FIND-049 low: review record disposition rows kept pre-delta `remote_verify.rs` / `projection.rs` line numbers alongside updated Scope lines | fixed: all code citations in the record were re-mapped positionally from the disposition line's preceding file context to current working-tree lines (`crates/workloop-exec/src/remote_verify.rs:2152-2233`, `:1051-1075`, `:4385-4460`, `:2749-2871`, `:2772-2820`, `crates/workloop-core/src/projection.rs:1907-2110`); positional mapping avoids the prior last-path-in-line context bug | INV-007 static citation check; `crates/workloop-exec/tests/remote_verify_driver.rs:8717` covers the early refusal path flagged as unverified context |
+
+## Pi invariants review round-7 disposition
+
+| Finding | Disposition | Regression test |
+| --- | --- | --- |
+| FIND-050 medium: stale supersede pre-check ran outside the write transaction and the guarded closure did not re-check the expected digest; concurrent different-digest terminal row could be replaced and code assumed a history prefix | fixed: storage enforces one row per `(artifact_id, requirement)` via upsert (`crates/workloop-store/src/sqlite.rs:8762-8785`), so the lookup is the unique current row; the guarded closure now re-checks `recorded_row.environment_digest == expected_digest` inside the write transaction before the reuse-binding check (`crates/workloop-exec/src/remote_verify.rs:2210-2230`) | `crates/workloop-exec/tests/remote_verify_driver.rs:8788` (`stale_terminal_result_supersede_preserves_concurrent_different_digest`), existing concurrency/contest `:7083`, `:5339`; early refusal `:8717` |
+| FIND-051 low: accepted `slot_utilization` bullet was concatenated with the pin-mismatch bullet without a newline | fixed: restored the bullet line break after `docs/capacity-model-decision.md:15-21` | INV-007 formatting/citation check |

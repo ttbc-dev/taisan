@@ -7678,7 +7678,7 @@ fn orphan_recovery_supersedes_stale_terminal_rejected_at_live_run_mint() {
         "the rejected stale Pass is recorded on the live run: {detail}"
     );
     let stale_pass = result_for(&fixture, "verification_argv[0]").unwrap();
-    assert_eq!(stale_pass.result, VerificationOutcome::Pass);
+    assert_eq!(stale_pass.result, VerificationOutcome::Inconclusive);
 
     factory.feed(vec![stopped(INCARNATION)]);
     remote_verify::recover_orphan_run(&fixture.store, &remote, run, NOW + 1).unwrap();
@@ -8278,8 +8278,8 @@ fn prepared_unreadable_detail_before_deadline_fails_closed_without_start_mint() 
         let standing = result_for(&fx, "verification_argv[0]").expect("standing row");
         assert_eq!(
             standing.result,
-            VerificationOutcome::Pass,
-            "{tag}: no terminal refusal marker without bound stop proof: {standing:?}"
+            VerificationOutcome::Inconclusive,
+            "{tag}: stale Pass superseded while replacement run is live: {standing:?}"
         );
         let _ = std::fs::remove_dir_all(&fx.root);
     }
@@ -8604,6 +8604,245 @@ fn prepared_limit_exceeded_deadline_refusals_free_the_attempt_bound() {
         fresh.verification_id,
         format!("verify/{aid}/{}", all.len() - 1),
         "the identity ordinal still counts every row"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 3660f19ad355 FIND-047 / INV-029: slot_utilization is
+/// pooled over per-endpoint observation windows, the same endpoint scope
+/// queue positions use, so retained overlapping service intervals from
+/// different endpoints never report utilization above 1.
+#[test]
+fn slot_utilization_uses_per_endpoint_observation_windows() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("util-multi-endpoint", &[2], argv);
+    fx.store
+        .transact(|tx| {
+            for (req, endpoint) in fx.requests.iter().zip(["executor-a", "executor-b"]) {
+                let mut row = run_row(&req.artifact_id, endpoint, INCARNATION, "acknowledged");
+                row.detail = Some(
+                    json!({
+                        "slot_acquired_unix_seconds": 1000,
+                        "slot_released_unix_seconds": 1060,
+                        "service_unix_seconds": 60,
+                    })
+                    .to_string(),
+                );
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })?;
+            }
+            Ok::<_, workloop_core::store::StoreError>(())
+        })
+        .unwrap();
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let metrics = &view.verification_metrics;
+    assert_eq!(metrics.service_seconds_total, 120);
+    assert_eq!(
+        metrics.observation_window_seconds, 120,
+        "each endpoint contributes its own slot observation window: {metrics:?}"
+    );
+    let utilization = metrics.slot_utilization.expect("utilization measured");
+    assert!(
+        (utilization - 1.0).abs() < 1e-9,
+        "overlapping endpoints pool their own slot-time denominator: {utilization}"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Shadow verdict 3660f19ad355 FIND-048 / INV-030: a stale terminal
+/// verdict rejected under the current binding is superseded immediately,
+/// before the replacement run remains live, so it can never settle a Work
+/// as proof while the fresh attempt is still in flight or wedged.
+#[test]
+fn stale_terminal_result_is_superseded_while_replacement_run_is_live() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stale-superseded-live", argv_set.clone(), vec![]);
+    seed_passing_result(&fixture, &argv_set);
+
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared()]);
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    let run = runs(&fixture).pop().expect("replacement run");
+    assert_eq!(
+        run.phase, "prepared",
+        "the replacement run is live: {run:?}"
+    );
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.result,
+        VerificationOutcome::Inconclusive,
+        "the stale Pass is no longer accepted proof while the retry is live: {standing:?}"
+    );
+    assert_eq!(
+        standing.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR),
+        "the stale Pass is superseded by the bounded marker: {standing:?}"
+    );
+    assert!(workloop_core::domain::is_bound_marker(
+        &standing.environment_digest
+    ));
+    assert!(
+        standing.output.contains("terminated unproven"),
+        "the marker names the stale rejection: {standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 3660f19ad355 FIND-048 / INV-030 (early refusal path):
+/// the deterministic-refusal probe returning Material::Refused mints no
+/// replacement run, so the drive must still supersede the exact stale
+/// terminal digest before returning instead of leaving the old Pass as
+/// standing proof.
+#[test]
+fn stale_terminal_result_is_superseded_on_early_deterministic_refusal() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stale-early-deterministic", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    seed_passing_result(&fixture, &argv_set);
+    fixture
+        .store
+        .transact(|tx| {
+            let mut refused = run_row(&aid, EXECUTOR, INCARNATION, "refused");
+            refused.verification_id = format!("verify/{aid}/1");
+            refused.detail = Some(
+                json!({
+                    "deterministic_refusal": true,
+                    "note": "prior deterministic refusal",
+                    "op_counts": {"prepare": 1},
+                })
+                .to_string(),
+            );
+            refused.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: refused,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    drifted.verification_writable_paths = vec!["out".into()];
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        factory.sent().is_empty(),
+        "the early deterministic refusal mints no wire operation"
+    );
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.result,
+        VerificationOutcome::Inconclusive,
+        "the stale Pass is superseded even when the refusal probe mints no replacement run: {standing:?}"
+    );
+    assert_eq!(
+        standing.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR),
+        "the early refusal path writes the bounded stale marker: {standing:?}"
+    );
+    assert!(
+        standing
+            .output
+            .contains("stale terminal verification evidence"),
+        "the marker names the stale rejection: {standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Pi round-7 FIND-050 / INV-030: the post-drive stale supersede must
+/// target only the exact digest rejected at scan time. A concurrent
+/// writer's different-digest terminal row stays untouched for the
+/// guarded fresh-evidence transaction instead of being erased by the
+/// still-live replacement run's stale marker.
+#[test]
+fn stale_terminal_result_supersede_preserves_concurrent_different_digest() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("stale-concurrent-digest", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    seed_passing_result(&fixture, &argv_set);
+
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    // The pass scans a stale Pass snapshot, while the current store row
+    // is a different-digest terminal Fail committed concurrently.
+    let snapshot = recorded(&fixture);
+    let concurrent_digest = "c".repeat(64);
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv_set[0].clone(),
+                    produced: fixture.produced.clone(),
+                    environment_digest: concurrent_digest.clone(),
+                    result: VerificationOutcome::Fail,
+                    output: "concurrent fail".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared()]);
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &snapshot,
+        NOW,
+    )
+    .unwrap();
+    let run = runs(&fixture).pop().expect("replacement run");
+    assert_eq!(
+        run.phase, "prepared",
+        "the replacement run stays live: {run:?}"
+    );
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.result,
+        VerificationOutcome::Fail,
+        "the concurrent different-digest terminal row is not overwritten: {standing:?}"
+    );
+    assert_eq!(
+        standing.environment_digest, concurrent_digest,
+        "only the exact rejected digest is eligible for stale supersede: {standing:?}"
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
