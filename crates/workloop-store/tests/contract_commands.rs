@@ -14134,6 +14134,378 @@ fn dispatch_refused_after_credited_reassessment_keeps_the_stale_round_charge() {
     );
 }
 
+/// #893 finding (bug): a Review request already proven `DispatchRefused`
+/// but left unconsumed is not attached to the review obligation. A stale
+/// moved-target round with undispositioned findings must still reach the
+/// moved-target disposition pause instead of wedging the Waiting Execution
+/// (the #893 reassessment context ignores refused requests while the
+/// disposition gate and #860 fallback treated them as pending).
+#[test]
+fn refused_pending_review_request_does_not_skip_moved_target_disposition_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-refused-gate"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("stale-finding", None)],
+    );
+
+    let refused_request = "refused-review-request".to_string();
+    apply_effects(
+        &store,
+        &[Effect::InsertRequest {
+            request: InvocationRequest {
+                request_id: refused_request.clone(),
+                work_id: work_id.clone(),
+                execution_id: e1.clone(),
+                role: InvocationRole::Review,
+                spec_revision: 1,
+                payload: serde_json::json!({"required_artifacts": []}),
+                adapter_binding: None,
+                placement: None,
+                resume_note: None,
+            },
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_request.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
+
+    // The target branch moves while the refused request row remains
+    // unconsumed and the stale round still owes an undispositioned finding.
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(
+        held.state,
+        ExecutionState::Paused,
+        "the moved-target disposition gate must pause instead of wedging Waiting: {held:?}"
+    );
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "no fresh Review is minted past undispositioned findings and the refused request stays recorded: {pending:?}"
+    );
+    assert_eq!(pending[0].request_id, refused_request);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("undispositioned findings")
+        }),
+        "the moved-target disposition pause is recorded: {decisions:?}"
+    );
+}
+
+/// #893 finding sibling: an Abandoned (launch-refused) Review invocation
+/// bound to the current target is not a fresh attempt owning the lane and
+/// must not skip the moved-target disposition gate. The #893 context
+/// already ignores Abandoned invocations; the gate and #860 bound-owner
+/// checks now match, so the undispositioned stale round still pauses
+/// instead of leaving the Waiting execution wedged.
+#[test]
+fn abandoned_review_invocation_does_not_skip_moved_target_disposition_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-abandoned-gate"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("stale-finding", None)],
+    );
+    let abandoned_request = "abandoned-review-request".to_string();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: abandoned_request.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("abandoned-review".into()),
+                    request_id: abandoned_request.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Abandoned,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &abandoned_request,
+        "abandoned-review",
+        "h1",
+        "r2",
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let held = read_execution(&store, &e1);
+    assert_eq!(
+        held.state,
+        ExecutionState::Paused,
+        "an abandoned invocation bound to the current target must not skip the moved-target disposition gate: {held:?}"
+    );
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].request_id, abandoned_request);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("undispositioned findings")
+        }),
+        "the moved-target disposition pause is recorded: {decisions:?}"
+    );
+}
+
+/// #893 finding (pi CONSIDER): an unconsumed `DispatchRefused` Review
+/// request must not suppress the #893 fresh credited Review mint when the
+/// moved-target round has no undispositioned findings. The refused row
+/// stays recorded history alongside the newly minted Review request.
+#[test]
+fn refused_pending_review_request_does_not_suppress_fresh_reassessment_mint() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-refused-mint"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    let refused_request = "refused-disposition-clear-request".to_string();
+    apply_effects(
+        &store,
+        &[Effect::InsertRequest {
+            request: InvocationRequest {
+                request_id: refused_request.clone(),
+                work_id: work_id.clone(),
+                execution_id: e1.clone(),
+                role: InvocationRole::Review,
+                spec_revision: 1,
+                payload: serde_json::json!({"required_artifacts": []}),
+                adapter_binding: None,
+                placement: None,
+                resume_note: None,
+            },
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_request.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(
+        admitted.state,
+        ExecutionState::Ready,
+        "the refused pending row must not suppress the fresh credited Review mint: {admitted:?}"
+    );
+    assert_eq!(admitted.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        2,
+        "the refused request stays recorded alongside the fresh Review request: {pending:?}"
+    );
+    assert!(pending.iter().any(|r| r.request_id == refused_request));
+    let fresh = pending
+        .iter()
+        .find(|r| r.request_id != refused_request)
+        .expect("fresh Review request minted");
+    assert_eq!(fresh.role, InvocationRole::Review);
+    assert_eq!(fresh.execution_id, e1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|id| id.as_str())
+                        == Some(fresh.request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(true)
+                })
+        }),
+        "the fresh reassessment decision binds the new request with credit: {decisions:?}"
+    );
+}
+
+/// #893 finding (pi CONSIDER): a refusal observation must not override a
+/// non-Abandoned invocation for the same request id. Request ids are one
+/// attempt each, so the live/completed pending request still owns the
+/// obligation and suppresses a duplicate Review mint.
+#[test]
+fn live_review_invocation_keeps_pending_request_owned_despite_refusal_observation() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-live-wins"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    let request_id = "live-review-request".to_string();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("live-review".into()),
+                    request_id: request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &request_id,
+        "live-review",
+        "h1",
+        "r1",
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: request_id.clone(),
+                code: "request.body_missing".into(),
+                detail: "stale refusal observation for the same request id".into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(
+        held.state,
+        ExecutionState::Waiting,
+        "a live/completed invocation keeps the pending request owned despite refusal evidence: {held:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "no duplicate Review is minted: {pending:?}"
+    );
+    assert_eq!(pending[0].request_id, request_id);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "review_target_moved_reassessment"),
+        "no reassessment mint decision for the still-owned pending request: {decisions:?}"
+    );
+}
+
 /// #893 finding (bug): when the per-change reassessment bound is spent
 /// at `review_rounds_used == max_review_rounds`, the operator decision
 /// releasing the Review continuation must admit a fresh Review for the

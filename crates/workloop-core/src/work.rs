@@ -14151,23 +14151,64 @@ struct ReviewTargetMoveReassessment {
 }
 
 fn review_request_refused(
-    tx: &dyn ReadView,
-    execution_id: &ExecutionId,
+    invocations: &[Invocation],
+    observations: &[Observation],
     request_id: &str,
-) -> Result<bool, StoreError> {
-    let observed_refusal = tx.observations_for_execution(execution_id)?.iter().any(|o| {
+) -> bool {
+    // Request ids are one attempt each (`<execution>:inv:<invocations_used>`),
+    // and the invocation-attempt counter never reuses an id. A non-Abandoned
+    // invocation for the same request therefore proves a live/completed
+    // attempt that a stale refusal observation cannot override.
+    if invocations
+        .iter()
+        .any(|inv| inv.request_id == request_id && inv.state != InvocationState::Abandoned)
+    {
+        return false;
+    }
+    let observed_refusal = observations.iter().any(|o| {
         matches!(
             &o.fact,
             ObservationFact::DispatchRefused { request_id: refused, .. } if refused == request_id
         )
     });
     if observed_refusal {
+        return true;
+    }
+    invocations
+        .iter()
+        .any(|inv| inv.request_id == request_id && inv.state == InvocationState::Abandoned)
+}
+
+/// Whether the Execution has a pending Review request that still owns the
+/// review obligation. An unconsumed request already proven refused
+/// (`DispatchRefused` or an abandoned invocation) is recorded history, not
+/// an attached attempt, at every ownership check: the #893 reassessment
+/// context, the moved-target disposition gate, and the #860 waiting
+/// fallback share this predicate so a refused row can never skip one gate
+/// while another ignores it. Invocations and observations are read once per
+/// call rather than once per pending request.
+fn live_pending_review_request(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    invocations: &[Invocation],
+) -> Result<bool, StoreError> {
+    let mut review_requests = tx
+        .pending_requests()?
+        .into_iter()
+        .filter(|r| r.execution_id == *execution_id && r.role == InvocationRole::Review);
+    let Some(first) = review_requests.next() else {
+        return Ok(false);
+    };
+    let observations = tx.observations_for_execution(execution_id)?;
+    if !review_request_refused(invocations, &observations, &first.request_id) {
         return Ok(true);
     }
-    Ok(tx
-        .invocations_for_execution(execution_id)?
-        .iter()
-        .any(|inv| inv.request_id == request_id && inv.state == InvocationState::Abandoned))
+    for request in review_requests {
+        if !review_request_refused(invocations, &observations, &request.request_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn review_target_move_reassessment_context(
@@ -14188,20 +14229,10 @@ fn review_target_move_reassessment_context(
     if latest_round_for_target(tx, &work.id, &target)?.is_some() {
         return Ok(None);
     }
-    let mut pending_review = false;
-    for request in tx.pending_requests()? {
-        if request.execution_id == execution.id
-            && request.role == InvocationRole::Review
-            && !review_request_refused(tx, &execution.id, &request.request_id)?
-        {
-            pending_review = true;
-            break;
-        }
-    }
-    if pending_review {
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    if live_pending_review_request(tx, &execution.id, &invocations)? {
         return Ok(None);
     }
-    let invocations = tx.invocations_for_execution(&execution.id)?;
     let mut review_in_flight = false;
     let mut bound_current = false;
     for invocation in &invocations {
@@ -15192,15 +15223,14 @@ fn pause_for_undispositioned_findings(
     // gate on every waiting pass would preempt the fresh review's own
     // failure/limit settlement and auto-requeue loops (#860 review).
     if moved_target {
-        let attached = tx
-            .pending_requests()?
-            .iter()
-            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
+        let invocations = tx.invocations_for_execution(&execution.id)?;
+        let attached = live_pending_review_request(tx, &execution.id, &invocations)?;
         let mut bound = false;
         if !attached {
-            for invocation in tx.invocations_for_execution(&execution.id)? {
+            for invocation in &invocations {
                 if invocation.role == InvocationRole::Review
-                    && review_binds_target(tx, &invocation, &target)?
+                    && invocation.state != InvocationState::Abandoned
+                    && review_binds_target(tx, invocation, &target)?
                 {
                     bound = true;
                     break;
@@ -15473,8 +15503,8 @@ fn assess_completion(
     // undispositioned findings held the gate above, re-enter the review
     // lane for the current target through the ordinary admission seam
     // instead of holding the waiting Execution forever. A Review already
-    // bound to the current target (or a pending Review request) owns the
-    // obligation — never mint a duplicate. The #893 block above owns the
+    // bound to the current target (or a live, non-refused pending Review
+    // request) owns the obligation — never mint a duplicate. The #893 block above owns the
     // unowned target-move reassessment; this branch keeps the transient
     // current-target retry path.
     if let Some(target) = current_target(tx, &work.id)?
@@ -15484,14 +15514,14 @@ fn assess_completion(
         && latest_round_for_target(tx, &work.id, &target)?.is_none()
         && let Some(moved_round) = latest_complete_round_for_moved_target(tx, &work.id, &target)?
     {
-        let pending_review = tx
-            .pending_requests()?
-            .iter()
-            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
+        let pending_review = live_pending_review_request(tx, &execution.id, &invocations)?;
         let mut bound_current = false;
         if !pending_review {
             for i in &invocations {
-                if i.role == InvocationRole::Review && review_binds_target(tx, i, &target)? {
+                if i.role == InvocationRole::Review
+                    && i.state != InvocationState::Abandoned
+                    && review_binds_target(tx, i, &target)?
+                {
                     bound_current = true;
                     break;
                 }

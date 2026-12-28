@@ -61,7 +61,7 @@ keep distinct protocol identities. Counts alone never prove either.
 | State | Action | Bound / refusal |
 | --- | --- | --- |
 | Current target has a complete round | Keep it; no reassessment mint | Identical-target duplicate suppressed (#773/#784) |
-| Pending or in-flight Review owns the obligation | Wait for that result | No duplicate Review minted |
+| Pending or in-flight Review owns the obligation | Wait for that result | No duplicate Review minted; an unconsumed pending Review request already proven refused for that request id (`DispatchRefused` or an Abandoned invocation) does not own the obligation, while a non-Abandoned invocation for the same unique request id takes precedence over stale refusal evidence |
 | Current-bound Review with transient failure | Existing bounded retry path | `recovery.unavailable_retries` |
 | No current-target round; a completed stale same-head Review result or a sealed complete same-head round on an old target revision exists | Record `review_target_moved_reassessment` with old/new revision (the old revision observed latest in the target-branch timeline among stale evidence), stale round/protocol digest, and finding identity digest; admit one fresh Review for the current target | Reassessment replaces the stale round's charge (`max_review_rounds` unchanged); automatic count per change bounded by `recovery.max_review_arms_per_change` |
 | Reassessment bound spent | Pause `review_target_moved_reassessment` with `operator_decision` and a Review continuation; resuming it admits one fresh Review replacing the stale charge, including at `max_review_rounds` | No silent wedge and no budget-exhaustion failure caused solely by target movement |
@@ -129,6 +129,18 @@ observations for adopted review-only Works.
   resolves the target branch from the durable `change_bindings` row and ranks
   the observed timeline the same way, naming r2 over an older stale r1 Review
   result in both the admitted decision and the bound-spent pause.
+- `refused_pending_review_request_does_not_skip_moved_target_disposition_gate`
+  and `abandoned_review_invocation_does_not_skip_moved_target_disposition_gate`:
+  an unconsumed `DispatchRefused` Review request or an Abandoned invocation
+  bound to the current target no longer skips the moved-target disposition
+  pause; a stale moved-target round with an undispositioned finding pauses
+  `review_target_moved` with `OperatorDecision` and mints no fresh Review.
+- `refused_pending_review_request_does_not_suppress_fresh_reassessment_mint`
+  and `live_review_invocation_keeps_pending_request_owned_despite_refusal_observation`:
+  a disposition-clear refused pending request still admits one fresh credited
+  Review beside the retained refused row, while a non-Abandoned invocation for
+  the same unique request id takes precedence over stale refusal evidence and
+  keeps the pending request owned (no duplicate mint).
 - `a_review_binds_only_to_the_dispatch_time_target_revision` (`workloop-exec`):
   requires the fresh reassessment Review fact and exactly one sealed round for
   the current `r_b` target, so the superseded-target assertions cannot pass on
