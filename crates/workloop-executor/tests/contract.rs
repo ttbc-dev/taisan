@@ -2121,6 +2121,28 @@ fn refused_launch_stays_refused_after_stop_proof() {
     assert!(!after.milestones.iter().any(|m| {
         m.kind == workloop_core::lifecycle_evidence::LifecycleMilestoneKind::StopProofCommitted
     }));
+    let before_collect = after.clone();
+    let collect = issue_v2(
+        &fx.service,
+        &body,
+        "op-collect-after-refused",
+        OperationKind::Collect,
+        json!({"stop_proof_receipt": stop.receipt_digest}),
+    )
+    .expect("collect after refused");
+    let collect_status = collect.result["status"].as_str().unwrap_or("unknown");
+    assert!(
+        matches!(
+            collect_status,
+            "collected" | "incomplete" | "invalid" | "unknown" | "refused"
+        ),
+        "collect answers its closed status vocabulary: {collect_status}"
+    );
+    let after_collect = fx.state.lifecycle(REQUEST_ID).unwrap().unwrap();
+    assert_eq!(
+        after_collect, before_collect,
+        "late collection outcomes never mutate a launch-refused lifecycle record"
+    );
 }
 
 // ---------------------------------------------------------------------

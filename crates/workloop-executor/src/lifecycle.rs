@@ -915,7 +915,7 @@ pub fn note_collection_collected(
 fn collection_evidence_settled(lifecycle: &InvocationLifecycle) -> bool {
     matches!(
         lifecycle.phase,
-        LifecyclePhase::Collected | LifecyclePhase::Acknowledged
+        LifecyclePhase::Refused | LifecyclePhase::Collected | LifecyclePhase::Acknowledged
     ) || matches!(
         lifecycle.collection,
         CollectionEvidence::Collected { .. }
@@ -994,7 +994,12 @@ pub fn note_collection_unknown(
 }
 
 pub fn note_acknowledged(lifecycle: &mut InvocationLifecycle, now_unix_seconds: i64) {
-    if lifecycle.phase == LifecyclePhase::Acknowledged {
+    // Refused is terminal evidence and never becomes an acknowledged
+    // collection; a duplicate acknowledgement stays idempotent.
+    if matches!(
+        lifecycle.phase,
+        LifecyclePhase::Refused | LifecyclePhase::Acknowledged
+    ) {
         return;
     }
     let (collection_id, collection_digest) = match &lifecycle.collection {
@@ -1025,6 +1030,9 @@ pub fn note_reclaimed(
     reason: &str,
     _now_unix_seconds: i64,
 ) {
+    if matches!(lifecycle.phase, LifecyclePhase::Refused) {
+        return;
+    }
     // The caller advances updated_at/revision only when this assignment
     // changes the durable record; a repeated retention sweep over the
     // same reclaimed state must not rewrite lifecycle.json forever.
@@ -1698,6 +1706,31 @@ mod tests {
         assert_eq!(
             lc, refused,
             "a late never_started stop proof must not overwrite settled Refused evidence"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_launch_is_terminal_against_late_collection_and_ack_outcomes() {
+        let dir = std::env::temp_dir().join(format!(
+            "lifecycle-refused-collection-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut lc = lifecycle_for_collection();
+        note_launch_refused(&mut lc, 101, Some("no capacity"));
+        let refused = lc.clone();
+        note_collection_failure(&mut lc, &out_dir, true, "late", 102);
+        note_collection_failure(&mut lc, &out_dir, false, "late", 103);
+        note_collection_unknown(&mut lc, "late", 104);
+        note_collection_collected(&mut lc, "col-1", &"d".repeat(64), 0, &dir, &[], 105);
+        note_acknowledged(&mut lc, 106);
+        note_reclaimed(&mut lc, Some("col-1".into()), "late", 107);
+        assert_eq!(
+            lc, refused,
+            "a terminal Refused record is never mutated by late collection, acknowledgement, or reclamation outcomes"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
