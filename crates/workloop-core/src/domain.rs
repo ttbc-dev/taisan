@@ -337,7 +337,11 @@ pub struct InvocationInput {
 pub struct ExecutionBudget {
     /// All Invocation creation attempts count, including `not_started`.
     pub max_invocations: u32,
-    /// Every review Invocation consumes one round, including head-driven re-reviews.
+    /// Every ordinary review Invocation consumes one round, including head-driven
+    /// re-reviews. A target-branch-only move's credited reassessment (automatic
+    /// reassessment or operator-authorized credited admission) replaces the
+    /// superseded round's charge instead of adding a round, while the first
+    /// review on a zero-round Execution still charges normally (#893).
     pub max_review_rounds: u32,
     /// From first dispatch (ready), not acceptance.
     pub runtime_limit_seconds: u64,
