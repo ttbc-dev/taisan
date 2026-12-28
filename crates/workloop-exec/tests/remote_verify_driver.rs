@@ -19,16 +19,16 @@ use serde_json::{Value, json};
 use workloop_core::command::{CommandBody, CommandDecision, CommandEffect, CommandRequest};
 use workloop_core::domain::*;
 use workloop_core::executor::{
-    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorChunkV1, ExecutorCommandV1, ExecutorIdentity,
-    ExecutorLimits, ExecutorReceiptV1, ExecutorTransferV1, HandoffRepository, MAX_VERIFY_ATTEMPTS,
-    OperationKind, TransferItemV1, VERIFY_RESULT_V1_FORMAT, VerificationRunRecord,
-    VerifyCommandEvidence, VerifyEnvironmentReport, VerifyResultV1, VerifyTaskV1,
-    collection_digest, input_transfer_id, item_content_digest, output_transfer_id,
-    request_collection_id, verify_argv_digest, verify_command_set_digest,
+    CollectionEntry, EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields, ExecutorChunkV1,
+    ExecutorCommandV1, ExecutorIdentity, ExecutorLimits, ExecutorOperation, ExecutorReceiptV1,
+    ExecutorTransferV1, HandoffRepository, MAX_VERIFY_ATTEMPTS, OperationKind, TransferItemV1,
+    VERIFY_RESULT_V1_FORMAT, VerificationRunRecord, VerifyCommandEvidence, VerifyEnvironmentReport,
+    VerifyResultV1, VerifyTaskV1, collection_digest, input_transfer_id, item_content_digest,
+    output_transfer_id, request_collection_id, verify_argv_digest, verify_command_set_digest,
     verify_environment_digest, verify_result_set_digest,
 };
 use workloop_core::identity::*;
-use workloop_core::placement::{BoundEndpoint, PlacementTarget};
+use workloop_core::placement::{BoundEndpoint, PlacementBinding, PlacementTarget};
 use workloop_core::projection::QueryResult;
 use workloop_core::store::{Effect, Store};
 use workloop_core::work::{HostTemplate, WorkloopConfig, admit_queued, handle_command};
@@ -2744,9 +2744,20 @@ fn a_pre_split_run_row_keeps_the_sealed_deadline_guard() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
     let fixture = fixture("pre-split", argv_set.clone(), vec![]);
     let aid = &fixture.handoff.artifact_id;
-    // A `prepared` row minted under the pre-split build: no detail,
-    // the row deadline covering every phase.
-    let run = run_row(aid, EXECUTOR, INCARNATION, "prepared");
+    // A `prepared` row minted under the pre-split build: a valid
+    // detail without the staging-bound member, the row deadline
+    // covering every phase (an absent or unreadable detail is the
+    // fail-closed stop-reconciliation shape, not a resumable row).
+    let mut run = run_row(aid, EXECUTOR, INCARNATION, "prepared");
+    run.detail = Some(
+        json!({
+            "limits": limits(),
+            "queued_unix_seconds": NOW,
+            "ready_unix_seconds": NOW,
+            "op_counts": {"prepare": 1},
+        })
+        .to_string(),
+    );
     fixture
         .store
         .transact(|tx| {
@@ -8008,5 +8019,407 @@ fn legacy_prepared_run_freezes_queue_seq_across_wait_persists() {
         Some(waiter_initial_seq),
         "the frozen queue key survives later passes: {detail_again}"
     );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Shadow verdict 0d77850f FIND-033 / INV-024: a prepared verification
+/// waiter behind a healthy Invocation binding on the same endpoint is
+/// an ordinary single-slot wait, not `queued` — the projection now asks
+/// the same fail-closed remote_slot_busy probe the drive uses.
+#[test]
+fn prepared_waiter_wait_class_reflects_healthy_invocation_binding_holder() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = fixture("wait-class-invocation-holder", argv_set, vec![]);
+    let aid = fx.handoff.artifact_id.clone();
+    fx.store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+            row.deadline_unix_seconds = NOW + 3600;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": fx.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let entry = || {
+        let QueryResult::Found { value: view, .. } = fx
+            .store
+            .transact(|tx| workloop_core::projection::capacity(tx))
+            .unwrap()
+        else {
+            panic!("capacity view");
+        };
+        view.verification_queue
+            .into_iter()
+            .find(|e| e.artifact_id == aid)
+            .expect("prepared waiter entry")
+    };
+    let before = entry();
+    assert_eq!(before.wait_class, "queued");
+    assert_eq!(before.queue_position, Some(1));
+
+    let peer_request = "peer-request:inv:holder".to_string();
+    let fields = ExecutorBindingFields {
+        installation_id: "install-a".into(),
+        endpoint_id: EXECUTOR.into(),
+        endpoint_identity_digest: "e".repeat(64),
+        bound_incarnation_id: INCARNATION.into(),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "c".repeat(64),
+        launch_config_digest: "d".repeat(64),
+        request_id: peer_request.clone(),
+        invocation_id: "inv-peer".into(),
+        request_digest: "f".repeat(64),
+        deadline_unix_ms: (NOW + 3600) * 1000,
+        limits: limits(),
+    };
+    let identity = ExecutorIdentity {
+        installation_id: fields.installation_id.clone(),
+        endpoint_id: fields.endpoint_id.clone(),
+        endpoint_identity_digest: fields.endpoint_identity_digest.clone(),
+        bound_incarnation_id: fields.bound_incarnation_id.clone(),
+        request_id: peer_request.clone(),
+        invocation_id: fields.invocation_id.clone(),
+        request_digest: fields.request_digest.clone(),
+    };
+    let start = ExecutorCommandV1::new(
+        identity.clone(),
+        format!("{peer_request}:start:1"),
+        OperationKind::Start,
+        json!({}),
+    )
+    .unwrap();
+    let started_receipt = ExecutorReceiptV1::new(
+        identity,
+        INCARNATION,
+        start.operation_id.clone(),
+        OperationKind::Start,
+        start.payload_digest.clone(),
+        start.command_digest.clone(),
+        started(),
+    )
+    .unwrap()
+    .to_canonical_bytes()
+    .unwrap();
+    fx.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    request_id: peer_request.clone(),
+                    work_id: fx.handoff.work_id.clone(),
+                    execution_id: fx.handoff.execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: json!({}),
+                    adapter_binding: None,
+                    placement: Some(PlacementBinding {
+                        executor: EXECUTOR.into(),
+                        target: PlacementTarget::Local,
+                        endpoint: None,
+                        schema_version: 1,
+                        config_digest: "0".repeat(64),
+                    }),
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: ExecutorBinding::new(fields).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&start).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorReceipt {
+                request_id: peer_request.clone(),
+                operation_id: start.operation_id.clone(),
+                receipt_body: started_receipt,
+            })
+        })
+        .unwrap();
+
+    let after = entry();
+    assert_eq!(
+        after.wait_class, "normal_slot_wait",
+        "a healthy Invocation binding holding the endpoint slot is an ordinary wait: {after:?}"
+    );
+    assert_eq!(after.queue_position, Some(1));
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Shadow verdict 0d77850f FIND-034 / INV-025: a deterministic
+/// refusal minted directly in phase `refused` closes its terminal
+/// timing with mark_terminal, so the capacity metrics count its queue
+/// wait and release timestamp instead of omitting it.
+#[test]
+fn deterministic_refusal_marks_terminal_timing_and_queue_wait_metric() {
+    let argv_set = vec![vec!["x".repeat(4097)]];
+    let fixture = fixture("det-refusal-timing", argv_set, vec![]);
+    let (driver, _factory) = ScriptedFactory::up(vec![]);
+    drive(&fixture, &drive_with(&fixture, driver));
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(detail["queued_unix_seconds"].is_i64(), "{detail}");
+    assert!(detail["slot_released_unix_seconds"].is_i64(), "{detail}");
+    assert!(detail["queue_wait_unix_seconds"].is_i64(), "{detail}");
+    let QueryResult::Found { value: view, .. } = fixture
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let metrics = &view.verification_metrics;
+    assert_eq!(metrics.refused_runs, 1);
+    assert_eq!(metrics.live_runs, 0);
+    assert_eq!(
+        metrics.queue_wait_runs, 1,
+        "a never-prepared deterministic refusal still carries completed queue wait: {metrics:?}"
+    );
+    assert_eq!(metrics.service_runs, 0);
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 0d77850f FIND-035 / INV-026: a prepared run with
+/// absent or undecodable detail before its deadline must fail closed
+/// into stop reconciliation rather than decode to an empty op ledger,
+/// mint an ordinal-0 Start, and terminal-release the slot on a
+/// conflicting/refused answer.
+#[test]
+fn prepared_unreadable_detail_before_deadline_fails_closed_without_start_mint() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    for (tag, raw_detail) in [
+        ("prepared-absent-detail-live", None),
+        ("prepared-corrupt-detail-live", Some("not json")),
+        ("prepared-empty-object-detail-live", Some("{}")),
+        (
+            "prepared-empty-opcounts-detail-live",
+            Some(r#"{"op_counts":{}}"#),
+        ),
+    ] {
+        let fx = fixture(tag, argv_set.clone(), vec![]);
+        let aid = fx.handoff.artifact_id.clone();
+        fx.store
+            .transact(|tx| {
+                let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+                row.deadline_unix_seconds = NOW + 60;
+                row.detail = raw_detail.map(str::to_string);
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })?;
+                let seq = tx.alloc_seq()?;
+                let id = tx.alloc_id("verify")?;
+                tx.apply(&Effect::InsertVerificationResult {
+                    result: VerificationResult {
+                        id,
+                        artifact_id: aid.clone(),
+                        requirement: "verification_argv[0]".into(),
+                        argv: argv_set[0].clone(),
+                        produced: fx.produced.clone(),
+                        environment_digest: "stale-old-env".into(),
+                        result: VerificationOutcome::Pass,
+                        output: "stale pass".into(),
+                        recorded_seq: seq,
+                    },
+                })
+            })
+            .unwrap();
+        let (driver, factory) = ScriptedFactory::up(vec![json!({
+            "status": "refused",
+            "reason": "conflicting_replay",
+        })]);
+        let remote = drive_with(&fx, driver);
+        drive_at(&fx, &remote, NOW);
+        let run = runs(&fx).pop().expect("a run row exists");
+        assert_eq!(
+            run.phase, "stopping",
+            "{tag}: unreadable prepared detail takes stop reconciliation: {run:?}"
+        );
+        assert!(
+            run.stop_intent,
+            "{tag}: durable stop intent persisted: {run:?}"
+        );
+        assert!(
+            workloop_core::capacity::run_holds_execution_slot(&run),
+            "{tag}: the unreadable detail keeps the slot held fail-closed: {run:?}"
+        );
+        let sent = factory.sent();
+        assert_eq!(
+            sent.len(),
+            1,
+            "{tag}: only the RequestStop reaches the wire: {:?}",
+            sent.iter().map(|c| c.operation_kind).collect::<Vec<_>>()
+        );
+        assert_eq!(sent[0].operation_kind, OperationKind::RequestStop);
+        assert!(
+            !sent
+                .iter()
+                .any(|c| c.operation_kind == OperationKind::Start),
+            "{tag}: no ordinal-0 Start mint over an unreadable detail"
+        );
+        let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            detail["stale_terminal_results"]["verification_argv[0]"],
+            json!("stale-old-env"),
+            "{tag}: the fail-closed rewrite preserves the stale-terminal map: {detail}"
+        );
+        let standing = result_for(&fx, "verification_argv[0]").expect("standing row");
+        assert_eq!(
+            standing.result,
+            VerificationOutcome::Pass,
+            "{tag}: no terminal refusal marker without bound stop proof: {standing:?}"
+        );
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+}
+
+/// Pi review FIND-038 / INV-024: a prepared run whose absent/corrupt
+/// detail is held as possibly live by run_holds_execution_slot is a
+/// slot holder (`in_service`), never a `queued` waiter with no position.
+#[test]
+fn prepared_corrupt_detail_holder_is_not_classified_queued() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    for (tag, raw_detail) in [
+        ("prepared-corrupt-holder-class", Some("not json")),
+        ("prepared-absent-holder-class", None),
+    ] {
+        let fx = fixture(tag, argv_set.clone(), vec![]);
+        let aid = fx.handoff.artifact_id.clone();
+        fx.store
+            .transact(|tx| {
+                let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+                row.detail = raw_detail.map(str::to_string);
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+        let QueryResult::Found { value: view, .. } = fx
+            .store
+            .transact(|tx| workloop_core::projection::capacity(tx))
+            .unwrap()
+        else {
+            panic!("capacity view");
+        };
+        let entry = view
+            .verification_queue
+            .into_iter()
+            .find(|e| e.artifact_id == aid)
+            .expect("prepared holder entry");
+        assert!(entry.slot_holder, "{tag}: {entry:?}");
+        assert_eq!(
+            entry.wait_class, "in_service",
+            "{tag}: a fail-closed prepared holder stays in_service: {entry:?}"
+        );
+        assert_eq!(entry.queue_position, None);
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+}
+
+/// Pi review FIND-036 / INV-019: a non-prepared live run with corrupt
+/// detail still persists this pass's stale-terminal rejection map on
+/// resume, and when orphan recovery later settles it lost with a bound
+/// stop proof the rejected stale Pass is superseded rather than kept.
+#[test]
+fn corrupt_non_prepared_detail_resume_persists_stale_terminal_map_for_orphan_supersede() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = fixture("corrupt-nonprepared-stale-map", argv_set.clone(), vec![]);
+    let aid = fx.handoff.artifact_id.clone();
+    let digest = workloop_core::executor::verify_argv_digest(&argv_set[0]).unwrap();
+    fx.store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "started");
+            row.deadline_unix_seconds = NOW + 3600;
+            // Parseable JSON object that fails RunDetail decode because
+            // of a wrong-typed member, while preserving subject binding.
+            row.detail = Some(
+                json!({
+                    "queue_seq": 424242,
+                    "queued_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1, "start": 1},
+                    "subject_produced": fx.produced,
+                    "subject_argv_digests": [digest],
+                    "timeout_ms": "corrupt",
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv_set[0].clone(),
+                    produced: fx.produced.clone(),
+                    environment_digest: "stale-old-env".into(),
+                    result: VerificationOutcome::Pass,
+                    output: "stale pass".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fx, driver);
+    drive_at(&fx, &remote, NOW);
+    let run = runs(&fx).pop().expect("resumed run row");
+    assert_eq!(run.phase, "started", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["stale_terminal_results"]["verification_argv[0]"],
+        json!("stale-old-env"),
+        "non-prepared corrupt detail keeps the rejected stale map: {detail}"
+    );
+    assert_eq!(detail["subject_produced"], json!(fx.produced), "{detail}");
+    assert_eq!(
+        detail["queue_seq"],
+        json!(424242),
+        "corrupt detail resume preserves the durable FIFO queue_seq: {detail}"
+    );
+    assert_eq!(
+        detail["subject_argv_digests"][0],
+        json!(workloop_core::executor::verify_argv_digest(&argv_set[0]).unwrap()),
+        "{detail}"
+    );
+
+    let (driver2, factory2) = ScriptedFactory::up(vec![stopped(INCARNATION)]);
+    let remote2 = drive_with(&fx, driver2);
+    remote_verify::recover_orphan_run(&fx.store, &remote2, run, NOW + 1).unwrap();
+    let run = runs(&fx).pop().expect("settled orphan run");
+    assert_eq!(run.phase, "lost", "{run:?}");
+    assert!(
+        factory2
+            .sent()
+            .iter()
+            .any(|c| c.operation_kind == OperationKind::RequestStop),
+        "orphan recovery asked the endpoint to stop"
+    );
+    let standing = result_for(&fx, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR),
+        "orphan recovery superseded the marked stale Pass: {standing:?}"
+    );
+    assert_eq!(standing.result, VerificationOutcome::Inconclusive);
     let _ = std::fs::remove_dir_all(&fx.root);
 }

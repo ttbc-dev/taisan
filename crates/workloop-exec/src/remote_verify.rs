@@ -455,8 +455,89 @@ struct RunDetail {
 
 impl RunDetail {
     fn decode(raw: Option<&str>) -> Self {
-        raw.and_then(|d| serde_json::from_str(d).ok())
-            .unwrap_or_default()
+        let Some(raw) = raw else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Self>(raw) {
+            Ok(detail) => detail,
+            Err(_) => Self::salvage_binding(raw),
+        }
+    }
+
+    /// A corrupt detail fails closed for execution state (op counts,
+    /// receipts, collection identity all read as empty), but the
+    /// orphan-marker binding scope — sealed subject revision, argv
+    /// digests and the stale-terminal rejection map — can still be
+    /// recovered when those members alone parse, so orphan recovery
+    /// never preserves a stale terminal row that the drive already
+    /// rejected (#891).
+    fn salvage_binding(raw: &str) -> Self {
+        let Ok(serde_json::Value::Object(object)) = serde_json::from_str::<serde_json::Value>(raw)
+        else {
+            return Self::default();
+        };
+        let mut detail = Self::default();
+        if let Some(produced) = object.get("subject_produced").and_then(|v| v.as_str()) {
+            detail.subject_produced = Some(produced.to_string());
+        }
+        if let Some(values) = object
+            .get("subject_argv_digests")
+            .and_then(|v| v.as_array())
+        {
+            let digests: Option<Vec<String>> = values
+                .iter()
+                .map(|v| v.as_str().map(str::to_string))
+                .collect();
+            if let Some(digests) = digests {
+                detail.subject_argv_digests = digests;
+            }
+        }
+        if let Some(values) = object
+            .get("stale_terminal_results")
+            .and_then(|v| v.as_object())
+        {
+            let rejected: Option<BTreeMap<String, String>> = values
+                .iter()
+                .map(|(requirement, digest)| {
+                    digest
+                        .as_str()
+                        .map(|digest| (requirement.clone(), digest.to_string()))
+                })
+                .collect();
+            if let Some(rejected) = rejected {
+                detail.stale_terminal_results = rejected;
+            }
+        }
+        if let Some(queue_seq) = object.get("queue_seq").and_then(|v| v.as_i64()) {
+            detail.queue_seq = Some(queue_seq);
+        }
+        if object.get("stop_fenced").and_then(|v| v.as_bool()) == Some(true) {
+            detail.stop_fenced = true;
+        }
+        detail
+    }
+
+    /// Whether a raw prepared detail cannot prove the run reached the
+    /// prepared phase: absent/unparseable detail, or a decodable detail
+    /// whose op ledger records no prepare ordinal (an empty `{}` or
+    /// `{"op_counts":{}}` shape must fail closed like an unproven start,
+    /// never mint an ordinal-0 Start or terminal-release a possibly-live
+    /// slot, #891).
+    fn prepared_ledger_unproven(raw: Option<&str>) -> bool {
+        let Some(raw) = raw else {
+            return true;
+        };
+        match serde_json::from_str::<Self>(raw) {
+            Err(_) => true,
+            Ok(detail) => {
+                detail
+                    .op_counts
+                    .get(OperationKind::Prepare.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
+            }
+        }
     }
 
     /// The limits this run's commands and material re-derive under —
@@ -956,14 +1037,26 @@ pub fn drive(
     {
         // This pass's rejection set is authoritative for the resumed run:
         // update stale digests and clear entries whose stale row is gone,
-        // without touching the row until it actually differs.
-        let mut detail = RunDetail::decode(run.detail.as_deref());
-        if detail.queue_seq.is_none() {
-            detail.queue_seq = Some(run.updated_seq);
-        }
-        if detail.stale_terminal_results != stale_terminal_results {
-            detail.stale_terminal_results = stale_terminal_results.clone();
-            persist_run(store, &mut run, &detail)?;
+        // without touching the row until it actually differs. Never
+        // normalize an absent/undecodable prepared detail into a
+        // decodable default here: that would erase the fail-closed
+        // proof gap the prepared drive path must diagnose (#891).
+        // Only a prepared row's absent/undecodable detail is left raw
+        // for fail-closed stop reconciliation. Other phases keep the
+        // previous guarded normalization so this pass's stale-terminal
+        // rejection map still lands on the row for later orphan
+        // recovery (#891).
+        let prepared_detail_unreadable =
+            run.phase == "prepared" && RunDetail::prepared_ledger_unproven(run.detail.as_deref());
+        if !prepared_detail_unreadable {
+            let mut detail = RunDetail::decode(run.detail.as_deref());
+            if detail.queue_seq.is_none() {
+                detail.queue_seq = Some(run.updated_seq);
+            }
+            if detail.stale_terminal_results != stale_terminal_results {
+                detail.stale_terminal_results = stale_terminal_results.clone();
+                persist_run(store, &mut run, &detail)?;
+            }
         }
     }
 
@@ -976,6 +1069,7 @@ pub fn drive(
         spec,
         &mut run,
         recorded,
+        &stale_terminal_results,
         now_unix_seconds,
     )
 }
@@ -1155,6 +1249,13 @@ fn mint_run(
         stale_terminal_results: stale_terminal_results.clone(),
         ..RunDetail::default()
     };
+    if refusal.is_some() {
+        // A deterministic refusal mints terminal without ever
+        // preparing or acquiring a slot: close its queue-wait/release
+        // timing on the row so the capacity metrics account it as a
+        // never-started terminal refusal (#891).
+        detail.mark_terminal(now_unix_seconds);
+    }
     let mut run = VerificationRunRecord {
         verification_id,
         artifact_id: subject.artifact_id().to_string(),
@@ -2090,11 +2191,18 @@ fn drive_run(
     spec: &VerifySpec,
     run: &mut VerificationRunRecord,
     recorded: &HashMap<String, VerificationResult>,
+    stale_terminal_results: &BTreeMap<String, String>,
     now_unix_seconds: i64,
 ) -> Result<(), HandoffError> {
     let mut detail = RunDetail::decode(run.detail.as_deref());
     if detail.queue_seq.is_none() {
         detail.queue_seq = Some(run.updated_seq);
+    }
+    if run.phase == "prepared" && RunDetail::prepared_ledger_unproven(run.detail.as_deref()) {
+        // Preserve this pass's stale-terminal rejection map through the
+        // fail-closed stop reconciliation rewrite so orphan recovery
+        // can still supersede only those marked stale rows (#891).
+        detail.stale_terminal_results = stale_terminal_results.clone();
     }
     let fields = fields_for(run, &remote.endpoint, &detail.sealed_limits());
     let produced = subject.produced().unwrap_or_default().to_string();
@@ -2159,10 +2267,7 @@ fn drive_run(
                     .unwrap_or(0)
                     == 0;
                 let unproven_start = !never_started && !detail.start_admission_refused;
-                let detail_unreadable = run
-                    .detail
-                    .as_deref()
-                    .is_none_or(|raw| serde_json::from_str::<RunDetail>(raw).is_err());
+                let detail_unreadable = RunDetail::prepared_ledger_unproven(run.detail.as_deref());
                 if unproven_start || detail_unreadable {
                     run.stop_intent = true;
                     run.phase = "stopping".into();
@@ -2407,6 +2512,20 @@ fn drive_run(
                 }
             }
             "prepared" => {
+                // A prepared run whose detail is absent or undecodable
+                // cannot prove whether a start ordinal was spent: fail
+                // closed exactly like an unproven start. Never decode it
+                // to an empty op ledger (which would mint a fresh
+                // ordinal-0 Start and let a conflicting/refused answer
+                // terminal-release the slot without a bound stop proof,
+                // #891).
+                let detail_unreadable = RunDetail::prepared_ledger_unproven(run.detail.as_deref());
+                if detail_unreadable {
+                    run.stop_intent = true;
+                    run.phase = "stopping".into();
+                    persist_run(store, run, &detail)?;
+                    continue;
+                }
                 // A run that already spent a start ordinal may have a
                 // live verifier or an unproven endpoint-side start.
                 // The coordinator-side deferral binds only a *first*

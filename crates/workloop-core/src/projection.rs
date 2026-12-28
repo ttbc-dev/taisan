@@ -1900,7 +1900,8 @@ fn verification_queue_view(
     as_of: i64,
 ) -> Result<(Vec<VerificationQueueEntry>, VerificationMetrics), StoreError> {
     use crate::capacity::{
-        run_holds_execution_slot, verification_run_metrics, verification_subject_orphan_reason,
+        remote_slot_busy, run_holds_execution_slot, verification_run_metrics,
+        verification_subject_orphan_reason,
     };
     type QueueKey = (i64, String);
     type EndpointWaiters = std::collections::BTreeMap<String, Vec<(String, QueueKey)>>;
@@ -1913,13 +1914,6 @@ fn verification_queue_view(
             verification_subject_orphan_reason(tx, &run.artifact_id)?,
         );
     }
-    // Endpoint slot-holder endpoints: a prepared waiter behind a live
-    // holder is an ordinary wait, not a structural wedge.
-    let held_endpoints: std::collections::HashSet<String> = live
-        .iter()
-        .filter(|run| run_holds_execution_slot(run))
-        .map(|run| run.endpoint_id.clone())
-        .collect();
     // FIFO queue positions among same-endpoint prepared first-start
     // waiters, ordered by the durable queue sequence.
     let waiters: Vec<(String, QueueKey)> = live
@@ -1990,8 +1984,17 @@ fn verification_queue_view(
             } else {
                 "recovering_start"
             }
-        } else if run.phase == "prepared" {
-            if held_endpoints.contains(&run.endpoint_id) {
+        } else if run.phase == "prepared" && !slot_holder {
+            // A prepared waiter behind any live endpoint holder —
+            // either another slot-holding verification run or a
+            // healthy Invocation binding whose start/observe record
+            // still admits a writer — is an ordinary single-slot
+            // wait. Use the same fail-closed admission probe the
+            // drive runs so the reported wait class cannot disagree
+            // with the slot it waits on (#891). A prepared run the
+            // fail-closed predicate itself holds as possibly live
+            // (corrupt/absent detail) is a slot holder, not a waiter.
+            if remote_slot_busy(tx, &run.endpoint_id, &run.verification_id) {
                 "normal_slot_wait"
             } else {
                 "queued"
