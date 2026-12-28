@@ -7732,33 +7732,26 @@ fn pin_mismatch_deferral_preserves_valid_pinned_executor_terminal_evidence() {
 
 /// FIND-029 sibling branch: a live run bound to a different endpoint
 /// than the configured drive also defers on pin mismatch without
-/// superseding existing terminal evidence.
+/// superseding the pinned executor's valid collected terminal evidence.
 #[test]
 fn live_run_pin_mismatch_defers_without_superseding_terminal_evidence() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
     let fixture = fixture("live-pin-mismatch-preserve", argv_set.clone(), vec![]);
     let aid = fixture.handoff.artifact_id.clone();
+    seed_passing_result(&fixture, &argv_set);
+    let valid =
+        result_for(&fixture, "verification_argv[0]").expect("the pinned executor's Pass row");
+    assert_eq!(valid.result, VerificationOutcome::Pass);
+    let valid_digest = valid.environment_digest.clone();
     fixture
         .store
         .transact(|tx| {
+            let mut live = run_row(&aid, "executor-b", "boot-9", "started");
+            live.verification_id = format!("verify/{aid}/1");
+            live.updated_seq = tx.alloc_seq()?;
             tx.apply(&Effect::UpsertVerificationRun {
-                run: run_row(&aid, "executor-b", "boot-9", "started"),
+                run: live,
                 expected_seq: 0,
-            })?;
-            let seq = tx.alloc_seq()?;
-            let id = tx.alloc_id("verify")?;
-            tx.apply(&Effect::InsertVerificationResult {
-                result: VerificationResult {
-                    id,
-                    artifact_id: aid.clone(),
-                    requirement: "verification_argv[0]".into(),
-                    argv: argv_set[0].clone(),
-                    produced: fixture.produced.clone(),
-                    environment_digest: "pinned-executor-env-digest".into(),
-                    result: VerificationOutcome::Pass,
-                    output: "pass output".into(),
-                    recorded_seq: seq,
-                },
             })
         })
         .unwrap();
@@ -7772,13 +7765,168 @@ fn live_run_pin_mismatch_defers_without_superseding_terminal_evidence() {
     assert_eq!(
         standing.result,
         VerificationOutcome::Pass,
-        "live-run pin mismatch preserves terminal evidence: {standing:?}"
+        "live-run pin mismatch preserves pinned terminal evidence: {standing:?}"
     );
     assert_eq!(
-        standing.environment_digest, "pinned-executor-env-digest",
+        standing.environment_digest, valid_digest,
         "the configured endpoint does not re-bind the pinned run's evidence: {standing:?}"
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 6546b6cd FIND-031 / INV-022: a pin-mismatch
+/// deferral must still reject terminal evidence whose collected
+/// declaration drifted from the current spec, superseding it with the
+/// bounded deferral marker instead of preserving stale proof.
+#[test]
+fn pin_mismatch_deferral_supersedes_terminal_evidence_under_drifted_environment() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("pin-mismatch-drifted", argv_set.clone(), vec![]);
+    seed_passing_result(&fixture, &argv_set);
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let (driver_b, factory_b) = ScriptedFactory::down();
+    let remote_b = drive_with_endpoint(&fixture, driver_b, "executor-b");
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote_b,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    assert!(factory_b.sent().is_empty(), "no wire op on pin mismatch");
+    assert_eq!(runs(&fixture).len(), 1, "no attempt mints on mismatch");
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(standing.result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        standing.environment_digest,
+        workloop_core::domain::deferred_bound_marker("pin_mismatch", EXECUTOR),
+        "the stale Pass is superseded by the pinned executor's deferral marker: {standing:?}"
+    );
+    assert!(
+        standing.output.contains("pin_mismatch")
+            || standing.output.contains("deferred (pin_mismatch)"),
+        "the marker names the pin mismatch: {standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 6546b6cd FIND-031 / INV-022 (second mismatch path):
+/// a live run bound to a foreign endpoint defers against the pinned
+/// executor's contract, so drifted declaration evidence is superseded
+/// rather than kept as accepted proof.
+#[test]
+fn live_run_pin_mismatch_supersedes_terminal_evidence_under_drifted_environment() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("live-pin-mismatch-drifted", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    seed_passing_result(&fixture, &argv_set);
+    fixture
+        .store
+        .transact(|tx| {
+            let mut live = run_row(&aid, "executor-b", "boot-9", "started");
+            live.verification_id = format!("verify/{aid}/1");
+            live.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: live,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let (driver, factory) = ScriptedFactory::down();
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    assert!(factory.sent().is_empty());
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(standing.result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        standing.environment_digest,
+        workloop_core::domain::deferred_bound_marker("pin_mismatch", EXECUTOR),
+        "the foreign live run's stale Pass is superseded by the pinned deferral marker: {standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 6546b6cd FIND-032 / INV-023: a legacy resumed run
+/// carrying a service interval but no queued timestamp still contributes
+/// its acquired/released timestamps to the observation window, so the
+/// utilization denominator cannot omit intervals the numerator sums.
+#[test]
+fn legacy_service_without_queued_timestamp_is_in_utilization_window() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("legacy-util-window", &[2], argv_set);
+    let legacy_aid = fx.requests[0].artifact_id.clone();
+    let current_aid = fx.requests[1].artifact_id.clone();
+    fx.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut legacy = run_row(&legacy_aid, EXECUTOR, INCARNATION, "acknowledged");
+            legacy.detail = Some(
+                json!({
+                    "slot_acquired_unix_seconds": 1000,
+                    "slot_released_unix_seconds": 1050,
+                    "service_unix_seconds": 50,
+                })
+                .to_string(),
+            );
+            legacy.updated_seq = seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: legacy,
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            let mut current = run_row(&current_aid, EXECUTOR, INCARNATION, "acknowledged");
+            current.detail = Some(
+                json!({
+                    "queued_unix_seconds": 1040,
+                    "ready_unix_seconds": 1040,
+                    "slot_acquired_unix_seconds": 1050,
+                    "slot_released_unix_seconds": 1060,
+                    "queue_wait_unix_seconds": 10,
+                    "service_unix_seconds": 10,
+                })
+                .to_string(),
+            );
+            current.updated_seq = seq;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: current,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let metrics = &view.verification_metrics;
+    assert_eq!(metrics.service_seconds_total, 60);
+    assert_eq!(
+        metrics.observation_window_seconds, 60,
+        "the window spans legacy acquired 1000 through current release 1060: {metrics:?}"
+    );
+    let utilization = metrics.slot_utilization.expect("utilization measured");
+    assert!(
+        utilization > 0.0 && utilization <= 1.0,
+        "legacy service intervals stay inside the denominator: {utilization}"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
 }
 
 /// Shadow verdict 8ab33f24 FIND-030 / INV-021: a legacy prepared run

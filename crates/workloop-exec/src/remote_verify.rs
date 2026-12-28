@@ -622,17 +622,29 @@ pub fn drive(
     if subject.placement().is_some_and(|pin| {
         pin.target != PlacementTarget::Remote || pin.executor != remote.endpoint.endpoint_id
     }) {
+        // Pin mismatch answers to the pinned executor's contract, not
+        // the configured drive's: endpoint identity/profile/limits from
+        // the configured drive cannot validate the pinned executor's
+        // evidence. The request-side declarations (current argv/spec
+        // environment/revision/repository) still bind through the
+        // pinned executor's collected runs, so drifted declaration
+        // history is superseded rather than preserved as proof (#891).
+        // A local-target pin carries non-remote evidence that has no
+        // collected verify-result to re-bind here; it keeps the
+        // preserve-only deferral.
+        let reuse = match subject.placement() {
+            Some(pin) if pin.target == PlacementTarget::Remote => {
+                DeferralReuseContext::PinnedExecutor(&pin.executor)
+            }
+            _ => DeferralReuseContext::Unbound,
+        };
         return record_deferral(
             store,
             subject,
             spec,
             &produced,
             recorded,
-            // Pin mismatch answers to the pinned executor's contract,
-            // not the configured drive's: no live remote context can
-            // validate that evidence here, so existing terminal rows are
-            // preserved rather than re-bound against the wrong endpoint.
-            None,
+            reuse,
             "pin_mismatch",
             "the subject's recorded verification placement names a \
              different executor than the configured verification drive",
@@ -711,10 +723,11 @@ pub fn drive(
             spec,
             &produced,
             recorded,
-            // Same pinned-executor mismatch: the configured remote is not
-            // the bound endpoint's contract, so this deferral cannot
-            // supersede terminal evidence as stale against it.
-            None,
+            // The subject pin passed the gate above, so the pinned
+            // executor is the configured drive's endpoint: evidence
+            // must still bind that contract, not the foreign live
+            // run's recorded endpoint (#891).
+            DeferralReuseContext::Drive(remote),
             "pin_mismatch",
             "the live run is bound to a different endpoint than the \
              configured verification drive — the recorded identity \
@@ -815,7 +828,7 @@ pub fn drive(
                     spec,
                     &produced,
                     recorded,
-                    Some(remote),
+                    DeferralReuseContext::Drive(remote),
                     "artifact_unavailable",
                     &format!("ref {reference} resolves {resolved}, not {produced}"),
                 );
@@ -827,7 +840,7 @@ pub fn drive(
                     spec,
                     &produced,
                     recorded,
-                    Some(remote),
+                    DeferralReuseContext::Drive(remote),
                     "artifact_unavailable",
                     &format!("ref {reference} unresolvable: {e}"),
                 );
@@ -858,7 +871,7 @@ pub fn drive(
                 spec,
                 &produced,
                 recorded,
-                Some(remote),
+                DeferralReuseContext::Drive(remote),
                 "session_unavailable",
                 &format!("remote verification session: {detail}"),
             );
@@ -1194,6 +1207,42 @@ fn mint_run(
     }
 }
 
+/// The endpoint-side contract a reused terminal row must answer to.
+/// A configured drive pins identity, protocol, profile and sealed
+/// limits; a pinned executor whose configuration is not the configured
+/// drive can only be matched by executor name, leaving the
+/// request-side declaration binding as the reusable evidence proof.
+#[derive(Clone, Copy)]
+struct EvidenceReuseExpectation<'a> {
+    endpoint_id: &'a str,
+    endpoint_identity_digest: Option<&'a str>,
+    allowed_protocols: Option<&'a [String]>,
+    profile_id: Option<&'a str>,
+    limits: Option<&'a ExecutorLimits>,
+}
+
+impl<'a> EvidenceReuseExpectation<'a> {
+    fn configured(remote: &'a RemoteVerifyDrive) -> Self {
+        Self {
+            endpoint_id: &remote.endpoint.endpoint_id,
+            endpoint_identity_digest: Some(&remote.endpoint.expected_identity_digest),
+            allowed_protocols: Some(&remote.endpoint.allowed_protocols),
+            profile_id: Some(&remote.profile_id),
+            limits: Some(&remote.limits),
+        }
+    }
+
+    fn pinned_executor(executor: &'a str) -> Self {
+        Self {
+            endpoint_id: executor,
+            endpoint_identity_digest: None,
+            allowed_protocols: None,
+            profile_id: None,
+            limits: None,
+        }
+    }
+}
+
 /// Whether one recorded terminal verification row is reusable under
 /// the current request binding (#891): the acknowledged run's
 /// collected evidence must re-parse, bind the same artifact, produced
@@ -1205,6 +1254,31 @@ fn mint_run(
 #[allow(clippy::too_many_arguments)]
 fn evidence_reuse_matches(
     remote: &RemoteVerifyDrive,
+    spec: &VerifySpec,
+    argv_set: &[Vec<String>],
+    artifact_id: &str,
+    produced: &str,
+    repository: &HandoffRepository,
+    index: usize,
+    row: &VerificationResult,
+    runs: &[VerificationRunRecord],
+) -> bool {
+    evidence_reuse_matches_expectation(
+        EvidenceReuseExpectation::configured(remote),
+        spec,
+        argv_set,
+        artifact_id,
+        produced,
+        repository,
+        index,
+        row,
+        runs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evidence_reuse_matches_expectation(
+    expectation: EvidenceReuseExpectation<'_>,
     spec: &VerifySpec,
     argv_set: &[Vec<String>],
     artifact_id: &str,
@@ -1230,21 +1304,29 @@ fn evidence_reuse_matches(
     runs.iter()
         .filter(|run| run.collection_body.is_some())
         .filter(|run| {
-            run.endpoint_id == remote.endpoint.endpoint_id
-                && run.endpoint_identity_digest == remote.endpoint.expected_identity_digest
-                && remote
-                    .endpoint
+            run.endpoint_id == expectation.endpoint_id
+                && expectation
+                    .endpoint_identity_digest
+                    .is_none_or(|digest| run.endpoint_identity_digest == digest)
+                && expectation
                     .allowed_protocols
-                    .iter()
-                    .any(|p| p == &run.protocol_version)
+                    .is_none_or(|protocols| protocols.iter().any(|p| p == &run.protocol_version))
                 && match run.detail.as_deref() {
                     // A pre-limits legacy row resolves the documented
                     // fixed default; an unparseable detail fails closed
                     // instead of silently passing a default-limits match.
-                    None => ExecutorLimits::default() == remote.limits,
-                    Some(raw) => serde_json::from_str::<RunDetail>(raw)
-                        .ok()
-                        .is_some_and(|detail| detail.sealed_limits() == remote.limits),
+                    None => expectation
+                        .limits
+                        .is_none_or(|limits| ExecutorLimits::default() == *limits),
+                    Some(raw) => {
+                        serde_json::from_str::<RunDetail>(raw)
+                            .ok()
+                            .is_some_and(|detail| {
+                                expectation
+                                    .limits
+                                    .is_none_or(|limits| detail.sealed_limits() == *limits)
+                            })
+                    }
                 }
         })
         .any(|run| {
@@ -1262,7 +1344,10 @@ fn evidence_reuse_matches(
                 && parsed.repository == *repository
                 && parsed.produced_commit == produced
                 && parsed.command_set_digest == command_set
-                && parsed.environment.profile_id == remote.profile_id
+                && !parsed.environment.profile_id.is_empty()
+                && expectation
+                    .profile_id
+                    .is_none_or(|profile| parsed.environment.profile_id == profile)
                 && parsed.environment.egress_hosts == egress
                 && parsed.environment.writable_paths == spec.verification_writable_paths
                 && matches!(
@@ -1660,6 +1745,26 @@ fn persist_run(
     Ok(())
 }
 
+/// Which endpoint contract may validate recorded terminal evidence
+/// when a deferral pass runs (#891).
+///
+/// The configured drive owns the full endpoint identity, profile and
+/// sealed-limit contract. A subject pinned to a different remote
+/// executor cannot be re-bound against the configured drive's contract
+/// (that endpoint is not the pinned one), but its request-side binding
+/// — current argv, produced commit, repository, command set, egress
+/// hosts, writable-path declaration and honest enforcement — still
+/// binds through collected runs recorded under the pinned executor.
+/// Without a wired drive or a remote pin no endpoint context exists,
+/// so a settled row is preserved rather than judged against a contract
+/// the pass cannot see.
+#[derive(Clone, Copy)]
+pub enum DeferralReuseContext<'a> {
+    Drive(&'a RemoteVerifyDrive),
+    PinnedExecutor(&'a str),
+    Unbound,
+}
+
 /// Persist the typed deferral rows (#602 Stage C, M05): when the
 /// drive cannot progress — the pinned executor no longer matches the
 /// configured endpoint, the produced ref cannot be staged, the
@@ -1671,6 +1776,12 @@ fn persist_run(
 /// repair-owed unavailable); it is a bound-marker row, so it never
 /// satisfies proof, and real evidence supersedes it the pass the
 /// drive recovers.
+///
+/// A terminal row accepted by the deferral's reuse context stays
+/// final; a stale one (drifted declaration or foreign endpoint
+/// evidence) is superseded by the deferral marker through the guarded
+/// stale-supersede transaction so it cannot remain accepted proof
+/// (#891).
 #[allow(clippy::too_many_arguments)]
 pub fn record_deferral(
     store: &impl Store,
@@ -1678,7 +1789,7 @@ pub fn record_deferral(
     spec: &VerifySpec,
     produced: &str,
     recorded: &HashMap<String, VerificationResult>,
-    remote: Option<&RemoteVerifyDrive>,
+    reuse: DeferralReuseContext<'_>,
     class: &str,
     note: &str,
 ) -> Result<(), HandoffError> {
@@ -1688,13 +1799,22 @@ pub fn record_deferral(
         .map(|p| p.executor.as_str())
         .unwrap_or_default();
     let marker = workloop_core::domain::deferred_bound_marker(class, executor);
-    let reuse_context = remote.map(|remote| (remote, evidence_repository(store, subject)));
+    let repository = evidence_repository(store, subject);
     for (i, argv) in argv_set.iter().enumerate() {
         let requirement = format!("verification_argv[{i}]");
         let output = format!(
             "remote verification deferred ({class}) on pinned executor '{executor}': {note}"
         );
-        if let Some((remote, repository)) = reuse_context.as_ref() {
+        let reuse_expectation = match reuse {
+            DeferralReuseContext::Drive(remote) => {
+                Some(EvidenceReuseExpectation::configured(remote))
+            }
+            DeferralReuseContext::PinnedExecutor(executor) => {
+                Some(EvidenceReuseExpectation::pinned_executor(executor))
+            }
+            DeferralReuseContext::Unbound => None,
+        };
+        if let Some(expectation) = reuse_expectation {
             let result = VerificationResult {
                 id: String::new(),
                 artifact_id: subject.artifact_id().to_string(),
@@ -1715,13 +1835,13 @@ pub fn record_deferral(
                 result,
                 |tx, recorded_row| {
                     let runs = tx.verification_runs_for_artifact(subject.artifact_id())?;
-                    Ok(!evidence_reuse_matches(
-                        remote,
+                    Ok(!evidence_reuse_matches_expectation(
+                        expectation,
                         spec,
                         argv_set,
                         subject.artifact_id(),
                         produced,
-                        repository,
+                        &repository,
                         i,
                         recorded_row,
                         &runs,
@@ -1877,7 +1997,7 @@ fn record_slot_wait(
         spec,
         produced,
         recorded,
-        Some(remote),
+        DeferralReuseContext::Drive(remote),
         class,
         note,
     )

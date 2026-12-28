@@ -2041,8 +2041,23 @@ fn verification_queue_view(
             _ => metrics.live_runs += 1,
         }
         let m = verification_run_metrics(&run);
-        if let Some(q) = m.queued_unix_seconds {
-            window_start = Some(window_start.map_or(q, |s| s.min(q)));
+        // The observation window spans every recorded queue/slot
+        // timestamp — including a resumed legacy run whose queued
+        // timestamp is absent but whose acquired/released service
+        // interval contributes to `service_seconds_total`. Using only
+        // `queued_unix_seconds` for the start let the denominator omit
+        // legacy service intervals that the numerator included (#891).
+        for timestamp in [
+            m.queued_unix_seconds,
+            m.ready_unix_seconds,
+            m.slot_acquired_unix_seconds,
+            m.slot_released_unix_seconds,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            window_start = Some(window_start.map_or(timestamp, |s| s.min(timestamp)));
+            window_end = Some(window_end.map_or(timestamp, |e| e.max(timestamp)));
         }
         if let Some(w) = m.queue_wait_unix_seconds {
             metrics.queue_wait_runs += 1;
@@ -2053,12 +2068,6 @@ fn verification_queue_view(
             metrics.service_runs += 1;
             metrics.service_seconds_total += s;
             metrics.service_seconds_max = metrics.service_seconds_max.max(s);
-        }
-        if let Some(r) = m
-            .slot_released_unix_seconds
-            .or(m.slot_acquired_unix_seconds)
-        {
-            window_end = Some(window_end.map_or(r, |e| e.max(r)));
         }
         if let Some(reason) = m.failure_reason.or(m.wait_reason)
             && matches!(run.phase.as_str(), "refused" | "lost" | "prepared")
