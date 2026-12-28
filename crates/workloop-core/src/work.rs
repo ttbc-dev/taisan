@@ -6227,10 +6227,11 @@ fn admit_queued_role_with_review_credit(
     let reassessment_context = if role == InvocationRole::Review {
         // An explicit resume/requeue that reaches this seam has already
         // passed any disposition gate; only the automatic assessment
-        // mint requires undispositioned findings to stay clear. The
-        // Work-level reassessment bound and decision record apply to a
-        // fresh Execution (review_rounds_used == 0) too: the stale
-        // rounds and prior automatic count live on the Work.
+        // mint requires undispositioned findings to stay clear. The current
+        // change's automatic reassessment bound and decision record apply
+        // to a fresh Execution (review_rounds_used == 0) too: stale rounds
+        // live in the Work's rounds, and the prior automatic reassessment
+        // count for that change lives in the Work's recovery_decisions.
         review_target_move_reassessment_context(tx, &work, &execution, false)?
     } else {
         None
@@ -6364,7 +6365,7 @@ fn admit_queued_role_with_review_credit(
     // reopens the credited continuation below.
     if let Some(context) = reassessment_context.as_ref()
         && !operator_authorized
-        && review_target_move_reassessment_count(tx, &work.id)?
+        && review_target_move_reassessment_count(tx, &work.id, &context.target.change)?
             >= work.policy.max_review_arms_per_change
     {
         pause_review_target_move_reassessment_bound(
@@ -14381,9 +14382,36 @@ fn review_finding_identity_digest(
     Ok((digest, occurrences.len()))
 }
 
+#[derive(Deserialize)]
+struct ReviewReassessmentChange {
+    repository: RepositoryRef,
+    change_request: ChangeRequestId,
+}
+
+/// The target change recorded on an automatic reassessment decision.
+/// Missing or malformed identity matches no change: a Work shared across
+/// multiple changes must not charge one change's budget to another.
+fn review_target_move_reassessment_change(decision: &RecoveryDecision) -> Option<ChangeRequestRef> {
+    let value: serde_json::Value = serde_json::from_str(decision.signature.as_deref()?).ok()?;
+    let change: ReviewReassessmentChange =
+        serde_json::from_value(value.get("change")?.clone()).ok()?;
+    Some(ChangeRequestRef {
+        repository: change.repository,
+        change_request: change.change_request,
+        display_number: None,
+    })
+}
+
+/// The automatic target-move reassessments recorded for one exact
+/// `(repository, change_request)` change on this Work. The bound is per
+/// change request, matching the review-arm bound `max_review_arms_per_change`
+/// already applies; operator-authorized decisions consume no automatic
+/// slot, and decisions recorded for another change a Work was bound to
+/// over its life do not consume this change's slot.
 fn review_target_move_reassessment_count(
     tx: &dyn ReadView,
     work_id: &WorkId,
+    change: &ChangeRequestRef,
 ) -> Result<u32, StoreError> {
     Ok(tx
         .recovery_decisions(work_id)?
@@ -14394,6 +14422,8 @@ fn review_target_move_reassessment_count(
                     .prerequisites
                     .iter()
                     .any(|p| matches!(p, RepairPrerequisite::OperatorDecision))
+                && review_target_move_reassessment_change(d)
+                    .is_some_and(|recorded| recorded == *change)
         })
         .count() as u32)
 }
@@ -14532,6 +14562,10 @@ fn record_review_target_moved_reassessment(
                 serde_json::json!({
                     "request_id": request_id,
                     "review_credit": review_credit,
+                    "change": {
+                        "repository": &target.change.repository,
+                        "change_request": &target.change.change_request,
+                    },
                 })
                 .to_string(),
             ),

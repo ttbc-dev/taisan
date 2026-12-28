@@ -67,7 +67,7 @@ keep distinct protocol identities. Counts alone never prove either.
 | Reassessment bound spent | Pause `review_target_moved_reassessment` with `operator_decision` and a Review continuation; resuming it admits one fresh Review replacing the stale charge, including at `max_review_rounds` | No silent wedge and no budget-exhaustion failure caused solely by target movement |
 | Head/change superseded rather than target-only | Do not fabricate a review for an unaccepted head | Normal handoff/produce path owns the new head |
 | Explicit operator decision releases a target-move Review hold (bound-spent pause, #860 moved-target disposition gate, post-refusal Review resume) | Record a queueing-scoped operator authorization; admit one credited fresh Review for the current target | No automatic requeue path carries this authorization; automatic continuations remain bound by `recovery.max_review_arms_per_change`, and the operator-authorized decision records `OperatorDecision` so it consumes no automatic reassessment slot |
-| Fresh Execution (`review_rounds_used == 0`) with Work-level stale rounds | Derive the reassessment context from the Work's rounds and evaluated target; record the reassessment decision (credit false, first round charged normally) and enforce the Work-level automatic bound; an operator-authorized admission records `OperatorDecision` and consumes no automatic slot | No bypass of `max_review_arms_per_change` or missing reassessment decision on a zero-round Execution |
+| Fresh Execution (`review_rounds_used == 0`) with Work-level stale rounds | Derive the reassessment context from the Work's rounds and evaluated target; record the reassessment decision (credit false, first round charged normally) and enforce the current change's automatic bound; an operator-authorized admission records `OperatorDecision` and consumes no automatic slot | No bypass of `max_review_arms_per_change` or missing reassessment decision on a zero-round Execution |
 
 Old-revision ranking across stale evidence shares `current_target`'s target
 branch and timeline observation resolution: the applied open receipt and
@@ -92,6 +92,17 @@ observations for adopted review-only Works.
 - `operator_resume_after_reassessment_bound_grants_credited_review_at_max_budget`:
   resuming the bound-spent pause at `max_review_rounds` admits the fresh Review
   for the current target without a `review_budget_exhausted` terminal failure.
+- `target_move_reassessment_bound_is_per_change_not_per_work`: a Work that spent
+  its automatic reassessment slot on an earlier change still has the full
+  automatic budget when its current target is a different change; the same
+  native `change_request` id in another repository or host instance does not
+  consume that change's bound, the new decision records the current change
+  identity, and only that change's next move pauses at its spent bound.
+- `target_move_reassessment_bound_ignores_missing_or_malformed_change_identity`:
+  automatic reassessment decisions with an absent, missing-`change`, or
+  malformed-change signature consume no change's automatic bound; the current
+  change still admits its own automatic reassessment and records a valid
+  change identity.
 - `automatic_requeue_target_move_reassessment_respects_bound_at_admission`:
   an `AutomaticRequeue` continuation from the moved-target disposition pause
   reaches queued admission and still pauses when the per-change reassessment

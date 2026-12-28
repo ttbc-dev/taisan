@@ -401,9 +401,9 @@ pub struct WorkPolicy {
     /// armed review passes the deferred-arm gate may record for one
     /// `(repository, change_request)` pair, and the maximum number of
     /// automatic target-move reassessments (#893) the review lane may
-    /// record for the Work. `recovery.max_review_arms_per_change` in the
-    /// recovery policy; rows written before the bound existed decode to
-    /// the documented default.
+    /// record for that same change. `recovery.max_review_arms_per_change`
+    /// in the recovery policy; rows written before the bound existed
+    /// decode to the documented default.
     #[serde(default = "default_max_review_arms_per_change")]
     pub max_review_arms_per_change: u32,
     /// Bounded `unavailable`-class re-issues of the invariant check:
