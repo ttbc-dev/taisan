@@ -628,7 +628,11 @@ pub fn drive(
             spec,
             &produced,
             recorded,
-            Some(remote),
+            // Pin mismatch answers to the pinned executor's contract,
+            // not the configured drive's: no live remote context can
+            // validate that evidence here, so existing terminal rows are
+            // preserved rather than re-bound against the wrong endpoint.
+            None,
             "pin_mismatch",
             "the subject's recorded verification placement names a \
              different executor than the configured verification drive",
@@ -707,7 +711,10 @@ pub fn drive(
             spec,
             &produced,
             recorded,
-            Some(remote),
+            // Same pinned-executor mismatch: the configured remote is not
+            // the bound endpoint's contract, so this deferral cannot
+            // supersede terminal evidence as stale against it.
+            None,
             "pin_mismatch",
             "the live run is bound to a different endpoint than the \
              configured verification drive — the recorded identity \

@@ -7686,3 +7686,97 @@ fn orphan_recovery_supersedes_stale_terminal_rejected_at_live_run_mint() {
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
+
+/// Shadow verdict 5bf38343 FIND-029 / INV-020: a pin-mismatch deferral
+/// answers to the subject's pinned executor, not the configured drive —
+/// valid terminal evidence recorded on the pinned executor must be
+/// preserved rather than re-bound against the configured endpoint and
+/// superseded with a deferral marker.
+#[test]
+fn pin_mismatch_deferral_preserves_valid_pinned_executor_terminal_evidence() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("pin-mismatch-preserve", argv_set.clone(), vec![]);
+    seed_passing_result(&fixture, &argv_set);
+    let valid =
+        result_for(&fixture, "verification_argv[0]").expect("the pinned executor's Pass row");
+    assert_eq!(valid.result, VerificationOutcome::Pass);
+    let valid_digest = valid.environment_digest.clone();
+
+    let (driver_b, factory_b) = ScriptedFactory::down();
+    drive(
+        &fixture,
+        &drive_with_endpoint(&fixture, driver_b, "executor-b"),
+    );
+    assert!(factory_b.sent().is_empty(), "no wire op on pin mismatch");
+    assert_eq!(
+        runs(&fixture).len(),
+        1,
+        "no attempt mints under the reloaded endpoint"
+    );
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.result,
+        VerificationOutcome::Pass,
+        "the pinned executor's valid terminal evidence is preserved: {standing:?}"
+    );
+    assert_eq!(
+        standing.environment_digest, valid_digest,
+        "the terminal row is not re-bound against the configured endpoint: {standing:?}"
+    );
+    assert!(
+        !workloop_core::domain::is_bound_marker(&standing.environment_digest),
+        "pin mismatch must not replace valid evidence with a deferral marker: {standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// FIND-029 sibling branch: a live run bound to a different endpoint
+/// than the configured drive also defers on pin mismatch without
+/// superseding existing terminal evidence.
+#[test]
+fn live_run_pin_mismatch_defers_without_superseding_terminal_evidence() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("live-pin-mismatch-preserve", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    fixture
+        .store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: run_row(&aid, "executor-b", "boot-9", "started"),
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv_set[0].clone(),
+                    produced: fixture.produced.clone(),
+                    environment_digest: "pinned-executor-env-digest".into(),
+                    result: VerificationOutcome::Pass,
+                    output: "pass output".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::down();
+    drive(&fixture, &drive_with(&fixture, driver));
+    assert!(factory.sent().is_empty());
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.endpoint_id, "executor-b");
+    assert_eq!(run.phase, "started");
+    let standing = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(
+        standing.result,
+        VerificationOutcome::Pass,
+        "live-run pin mismatch preserves terminal evidence: {standing:?}"
+    );
+    assert_eq!(
+        standing.environment_digest, "pinned-executor-env-digest",
+        "the configured endpoint does not re-bind the pinned run's evidence: {standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
