@@ -2767,22 +2767,23 @@ fn a_pre_split_run_row_keeps_the_sealed_deadline_guard() {
     let run = runs(&fixture).pop().unwrap();
     assert_eq!(run.phase, "prepared", "{run:?}");
 
-    // At the sealed deadline the run refuses — the bound is the row's
-    // own deadline, unchanged. The first pass spent a start ordinal
-    // on a faulted send, so the refusal cannot claim the remote never
-    // started: the note names the deadline alone and the row stays
-    // attempt-consuming (#726).
+    // At the sealed deadline the first pass spent a start ordinal on
+    // a faulted send, so the row keeps its own deadline as the bound
+    // through fail-closed stop reconciliation instead of a terminal
+    // refusal that would release the possibly-live slot (#891).
     drive_at(&fixture, &remote, NOW + 3600);
     let run = runs(&fixture).pop().unwrap();
-    assert_eq!(run.phase, "refused", "{run:?}");
-    let detail = run.detail.clone().unwrap();
-    assert!(
-        detail.contains("verification deadline elapsed"),
-        "the pre-split row keeps its sealed deadline refusal: {detail}"
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    assert!(run.stop_intent, "the deadline commits stop intent: {run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["op_counts"]["request_stop"].as_u64(),
+        Some(1),
+        "the pre-split row mints ask-stop at its sealed deadline: {detail}"
     );
     assert!(
-        !run.refused_before_remote_start(),
-        "a spent start keeps the refusal attempt-consuming: {detail}"
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the spent start keeps the pre-split slot held fail-closed: {run:?}"
     );
 }
 
@@ -3109,12 +3110,13 @@ fn pre_launch_deadline_refusals_free_the_attempt_bound() {
     assert_eq!(fresh.phase, "bound", "{fresh:?}");
 }
 
-/// #726 (bound honesty): a `prepared` run whose start operation was
-/// already minted when its send faulted may have started remotely —
-/// its deadline refusal drops the never-started claim and stays
-/// attempt-consuming.
+/// #726 + #891 (bound honesty): a `prepared` run whose start
+/// operation was already minted when its send faulted may have started
+/// remotely — its deadline never terminal-releases the endpoint slot.
+/// It commits stop intent, mints RequestStop, and stays attempt-
+/// consuming through the fail-closed stop-reconcile path.
 #[test]
-fn a_deadline_refusal_after_a_spent_start_stays_attempt_consuming() {
+fn a_deadline_with_a_spent_start_reconciles_stop_without_release() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
     let fixture = fixture("spent-start", argv_set.clone(), vec![]);
     // The prepare answers, then the wire faults the start leg — the
@@ -3132,22 +3134,223 @@ fn a_deadline_refusal_after_a_spent_start_stays_attempt_consuming() {
         "the start ordinal spent before send: {detail}"
     );
 
-    // At the run deadline the refusal cannot claim the remote never
-    // started — the note names the deadline alone and the attempt is
-    // consumed.
+    // At the run deadline the spent start cannot prove no writer
+    // exists, so the run commits stop intent and asks the endpoint to
+    // stop instead of terminal-refusing and releasing the slot.
     drive_at(&fixture, &remote, run.deadline_unix_seconds);
     let run = runs(&fixture).pop().expect("a run row exists");
-    assert_eq!(run.phase, "refused", "{run:?}");
-    assert!(
-        !run.refused_before_remote_start(),
-        "a spent start keeps the refusal attempt-consuming: {run:?}"
-    );
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    assert!(run.stop_intent, "durable stop intent: {run:?}");
     let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
     assert_eq!(
-        detail["note"].as_str(),
-        Some("verification deadline elapsed"),
-        "the note drops the never-started claim: {detail}"
+        detail["op_counts"]["request_stop"].as_u64(),
+        Some(1),
+        "one RequestStop minted at the deadline: {detail}"
     );
+    assert_ne!(
+        detail["stop_fenced"],
+        json!(true),
+        "not fenced before the deadline plus reconcile bound: {detail}"
+    );
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the possibly-live start keeps the endpoint slot held fail-closed: {run:?}"
+    );
+    assert!(
+        result_for(&fixture, "verification_argv[0]").is_none(),
+        "no terminal refusal marker without a bound stop proof"
+    );
+}
+
+/// Shadow verdict 524869e5 FIND-021 / INV-014: a prepared run that
+/// spent a non-`limit_exceeded` start ordinal is driven through stop
+/// reconciliation/fencing at its deadline, never terminal-refused by
+/// the top-of-loop deadline guard; a verified `limit_exceeded` start
+/// proves no writer and still refuses outright.
+#[test]
+fn prepared_spent_start_deadline_reconciles_and_fences_while_holding_slot() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = fixture("prepared-spent-start-deadline", argv_set.clone(), vec![]);
+    let aid = fx.handoff.artifact_id.clone();
+    let deadline = NOW + 60;
+    fx.store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+            row.deadline_unix_seconds = deadline;
+            row.detail = Some(
+                json!({
+                    "prepared_id": "prep-1",
+                    "limits": limits(),
+                    "queue_seq": fx.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 10,
+                    "ready_unix_seconds": NOW - 10,
+                    "op_counts": {"prepare": 1, "start": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(vec![json!({
+        "status": "unknown",
+        "reason": "unknown",
+        "diagnostic": "no process record to stop",
+    })]);
+    let remote = drive_with(&fx, driver);
+
+    drive_at(&fx, &remote, deadline);
+    let run = runs(&fx).pop().expect("a run row exists");
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    assert!(run.stop_intent, "the deadline commits stop intent: {run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["op_counts"]["request_stop"].as_u64(),
+        Some(1),
+        "the deadline mints one RequestStop: {detail}"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        1,
+        "only the RequestStop reached the wire"
+    );
+    assert_eq!(factory.sent()[0].operation_kind, OperationKind::RequestStop);
+    assert_ne!(
+        detail["stop_fenced"],
+        json!(true),
+        "not fenced before the deadline plus reconcile bound: {detail}"
+    );
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the unproven start keeps the endpoint slot held fail-closed: {run:?}"
+    );
+    assert!(
+        result_for(&fx, "verification_argv[0]").is_none(),
+        "no terminal refusal marker without bound stop proof"
+    );
+
+    let fence_at = deadline + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS;
+    drive_at(&fx, &remote, fence_at);
+    let run = runs(&fx).pop().expect("a run row exists");
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["stop_fenced"],
+        json!(true),
+        "past deadline + reconcile bound the mints are fenced: {detail}"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        1,
+        "no stop/observe mint past the fence"
+    );
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the fenced run still holds the slot fail-closed: {run:?}"
+    );
+
+    // The verified transient `refused:limit_exceeded` start proves the
+    // endpoint admitted no writer, so the prepared deadline guard may
+    // still refuse such a run outright.
+    let refused_fx = fixture("prepared-limit-exceeded-deadline", argv_set, vec![]);
+    let refused_aid = refused_fx.handoff.artifact_id.clone();
+    refused_fx
+        .store
+        .transact(|tx| {
+            let mut row = run_row(&refused_aid, EXECUTOR, INCARNATION, "prepared");
+            row.deadline_unix_seconds = deadline;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": refused_fx.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 10,
+                    "ready_unix_seconds": NOW - 10,
+                    "op_counts": {"prepare": 1, "start": 1},
+                    "start_admission_refused": true,
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (refused_driver, refused_factory) = ScriptedFactory::up(vec![]);
+    let refused_remote = drive_with(&refused_fx, refused_driver);
+    drive_at(&refused_fx, &refused_remote, deadline);
+    let run = runs(&refused_fx).pop().expect("a run row exists");
+    assert_eq!(run.phase, "refused", "{run:?}");
+    assert!(
+        !workloop_core::capacity::run_holds_execution_slot(&run),
+        "a proven transient refusal admits no writer: {run:?}"
+    );
+    assert!(
+        refused_factory.sent().is_empty(),
+        "no stop op for a proven no-writer refusal"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+    let _ = std::fs::remove_dir_all(&refused_fx.root);
+}
+
+/// INV-014: a prepared run whose detail cannot prove what start
+/// ordinals were spent fails closed at the deadline exactly like a
+/// spent unproven start: it enters stop reconciliation and holds the
+/// endpoint slot without a terminal refusal.
+#[test]
+fn prepared_unreadable_detail_deadline_fails_closed_without_release() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    for (tag, raw_detail) in [
+        ("prepared-corrupt-detail-deadline", Some("not json")),
+        ("prepared-absent-detail-deadline", None),
+    ] {
+        let fx = fixture(tag, argv_set.clone(), vec![]);
+        let aid = fx.handoff.artifact_id.clone();
+        fx.store
+            .transact(|tx| {
+                let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+                row.deadline_unix_seconds = NOW;
+                row.detail = raw_detail.map(str::to_string);
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+        let (driver, factory) = ScriptedFactory::up(vec![json!({
+            "status": "unknown",
+            "reason": "unknown",
+            "diagnostic": "no process record to stop",
+        })]);
+        let remote = drive_with(&fx, driver);
+        drive_at(&fx, &remote, NOW);
+        let run = runs(&fx).pop().expect("a run row exists");
+        assert_eq!(run.phase, "stopping", "{tag}: {run:?}");
+        assert!(
+            run.stop_intent,
+            "{tag}: the fail-closed guard commits stop intent: {run:?}"
+        );
+        assert_eq!(
+            factory.sent().len(),
+            1,
+            "{tag}: the unreadable-detail run asks the endpoint to stop once"
+        );
+        assert_eq!(factory.sent()[0].operation_kind, OperationKind::RequestStop);
+        assert!(
+            workloop_core::capacity::run_holds_execution_slot(&run),
+            "{tag}: the unreadable detail keeps the slot held fail-closed: {run:?}"
+        );
+        assert!(
+            result_for(&fx, "verification_argv[0]").is_none(),
+            "{tag}: no terminal refusal marker without bound stop proof"
+        );
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
 }
 
 #[test]

@@ -129,8 +129,13 @@ fairness). A run that already spent a start ordinal is reconciled
 rather than deferred against its own unproven residue: the drive
 re-mints the start under a fresh ordinal and lets the endpoint's own
 admission answer, and an `unknown` start answer transitions to
-observation-driven reconciliation instead of a blind start loop. An
-`unknown` start proves no writer absent, so it is never released
+observation-driven reconciliation instead of a blind start loop. At
+the deadline only a run proven never-started — no start ordinal
+spent, or a verified `refused:limit_exceeded` that admitted no
+writer — refuses outright; a `prepared` run with any spent or
+unproven start (or an unreadable run detail) joins the same stop
+reconciliation and fence, never a coordinator-side terminal release.
+An `unknown` start proves no writer absent, so it is never released
 without a bound stop proof: the sealed deadline turns it into stop
 reconciliation, and past the deadline plus the reconcile bound the
 coordinator fences further stop/observe mints while keeping the slot

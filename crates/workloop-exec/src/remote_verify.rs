@@ -1824,11 +1824,15 @@ fn drive_run(
             // endpoint's execution slot under the run deadline alone —
             // slot backpressure must not spend the staging-priced
             // window, which can sit inside the verify window a live
-            // peer is entitled to hold. The refusal is transient only
-            // while no start operation was ever spent: a minted start
-            // ordinal means the endpoint may already hold the run, so
-            // that refusal drops the never-started claim and keeps
-            // the attempt (#726).
+            // peer is entitled to hold. At the deadline only a run
+            // proven never-started (no start ordinal spent, or a
+            // verified `refused:limit_exceeded` that admitted no
+            // writer) refuses outright: any spent/unproven start — or
+            // a detail that cannot prove what the run spent — may
+            // already hold a live writer, so it joins the same stop
+            // reconciliation and fence while the slot stays held
+            // fail-closed (#726, #891). A coordinator-side deadline
+            // never expires a possibly-live writer.
             "prepared" if now_unix_seconds >= run.deadline_unix_seconds => {
                 let never_started = detail
                     .op_counts
@@ -1836,6 +1840,17 @@ fn drive_run(
                     .copied()
                     .unwrap_or(0)
                     == 0;
+                let unproven_start = !never_started && !detail.start_admission_refused;
+                let detail_unreadable = run
+                    .detail
+                    .as_deref()
+                    .is_none_or(|raw| serde_json::from_str::<RunDetail>(raw).is_err());
+                if unproven_start || detail_unreadable {
+                    run.stop_intent = true;
+                    run.phase = "stopping".into();
+                    persist_run(store, run, &detail)?;
+                    continue;
+                }
                 let note = if never_started {
                     detail.refused_before_remote_start = true;
                     "verification deadline elapsed before the remote run started"
