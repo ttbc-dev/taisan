@@ -234,6 +234,7 @@ struct RunSlotDetail {
     subject_argv_digests: Vec<String>,
     stop_fenced: bool,
     stop_observe_attempted: bool,
+    stale_terminal_results: std::collections::BTreeMap<String, String>,
 }
 
 /// The verification queue / slot timing the run detail carries, read

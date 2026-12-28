@@ -7544,3 +7544,145 @@ fn orphan_stop_requested_answer_observes_bound_proof_before_fencing() {
     assert_eq!(factory.sent()[1].operation_kind, OperationKind::Observe);
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
+
+/// Shadow verdict a0a397eb FIND-027 / INV-018: a prepared orphan with a
+/// spent start ordinal is still possibly live even when its detail
+/// carries a stop_receipt; orphan recovery must not trust that receipt
+/// or settle lost, and must drop it before stop reconciliation.
+#[test]
+fn orphan_prepared_spent_start_with_stop_receipt_still_holds_slot() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture(
+        "orphan-prepared-stale-stop-receipt",
+        argv_set.clone(),
+        vec![],
+    );
+    let aid = fixture.handoff.artifact_id.clone();
+    fixture
+        .store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+            row.deadline_unix_seconds = NOW + 60;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": fixture.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 10,
+                    "ready_unix_seconds": NOW - 10,
+                    "op_counts": {"prepare": 1, "start": 1},
+                    "stop_receipt": "stale".repeat(8).chars().take(64).collect::<String>(),
+                    "subject_produced": fixture.produced,
+                    "subject_argv_digests": [
+                        workloop_core::executor::verify_argv_digest(&argv_set[0]).unwrap()
+                    ],
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(vec![json!({
+        "status": "unknown",
+        "reason": "unknown",
+        "diagnostic": "no process record to stop",
+    })]);
+    let remote = drive_with(&fixture, driver);
+    let run = runs(&fixture).pop().unwrap();
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run, NOW).unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    assert!(run.stop_intent, "stop intent persisted: {run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail["stop_receipt"].is_null(),
+        "the unvalidated stop receipt is dropped rather than inherited: {detail}"
+    );
+    assert_eq!(
+        factory.sent().len(),
+        1,
+        "a RequestStop is still owed for the possibly-live writer"
+    );
+    assert_eq!(factory.sent()[0].operation_kind, OperationKind::RequestStop);
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the prepared spent-start orphan keeps holding its endpoint slot: {run:?}"
+    );
+    assert!(
+        result_for(&fixture, "verification_argv[0]").is_none(),
+        "no terminal marker without a validated stopped proof"
+    );
+
+    factory.feed(vec![stopped(INCARNATION)]);
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run, NOW + 1).unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "lost", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail["stop_receipt"].is_string(),
+        "bound proof recorded: {detail}"
+    );
+    assert!(
+        !workloop_core::capacity::run_holds_execution_slot(&run),
+        "the validated stopped proof releases the lost run: {run:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict a0a397eb FIND-028 / INV-019: when the drive rejected a
+/// terminal Pass/Fail as stale under the current binding and minted a
+/// live run, orphan recovery must supersede that stale terminal row
+/// with the bounded marker instead of preserving it as accepted proof.
+#[test]
+fn orphan_recovery_supersedes_stale_terminal_rejected_at_live_run_mint() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("orphan-stale-terminal", argv_set.clone(), vec![]);
+    seed_passing_result(&fixture, &argv_set);
+
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let (driver, factory) = ScriptedFactory::up(vec![prepared()]);
+    let remote = drive_with(&fixture, driver);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    let run = runs(&fixture).pop().expect("the live retry run");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    let stale = detail["stale_terminal_results"]
+        .as_object()
+        .expect("the mint records the stale terminal row it rejected");
+    assert!(
+        !stale.is_empty(),
+        "the rejected stale Pass is recorded on the live run: {detail}"
+    );
+    let stale_pass = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(stale_pass.result, VerificationOutcome::Pass);
+
+    factory.feed(vec![stopped(INCARNATION)]);
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run, NOW + 1).unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "lost", "{run:?}");
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR),
+        "the stale Pass is superseded by the orphan marker: {standing:?}"
+    );
+    assert_eq!(standing.result, VerificationOutcome::Inconclusive);
+    assert!(
+        standing.output.contains("orphaned verification run"),
+        "{standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}

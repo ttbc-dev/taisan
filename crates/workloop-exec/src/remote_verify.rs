@@ -445,6 +445,12 @@ struct RunDetail {
     /// are fenced past `deadline + VERIFY_STOP_RECONCILE_BOUND_SECONDS`.
     #[serde(default)]
     stop_observe_attempted: bool,
+    /// Requirement -> environment_digest of terminal result rows that
+    /// the drive rejected as stale under this run's mint binding (#891).
+    /// Orphan recovery may supersede only those stale terminal rows;
+    /// terminal evidence accepted under the current binding stays final.
+    #[serde(default)]
+    stale_terminal_results: BTreeMap<String, String>,
 }
 
 impl RunDetail {
@@ -641,6 +647,7 @@ pub fn drive(
     // (conflict-marker row) stays settled under the same argv and
     // produced binding — nothing may rewrite it (#602 Stage C, M11).
     let mut settled: BTreeSet<usize> = BTreeSet::new();
+    let mut stale_terminal_results: BTreeMap<String, String> = BTreeMap::new();
     let mut anchor: Option<HandoffRepository> = None;
     for i in 0..argv_set.len() {
         let requirement = format!("verification_argv[{i}]");
@@ -676,6 +683,12 @@ pub fn drive(
             )
         {
             settled.insert(i);
+        } else {
+            // The recorded terminal row is stale under this binding:
+            // persist its identity on the run this pass mints/resumes so
+            // orphan recovery can supersede it without clobbering newer
+            // valid terminal evidence (#891).
+            stale_terminal_results.insert(requirement, row.environment_digest.clone());
         }
     }
     let unsettled: Vec<usize> = (0..argv_set.len())
@@ -877,6 +890,7 @@ pub fn drive(
                 spec,
                 argv_set,
                 &produced,
+                &stale_terminal_results,
                 attempts.len(),
                 transport.as_mut(),
                 now_unix_seconds,
@@ -894,6 +908,7 @@ pub fn drive(
             spec,
             argv_set,
             &produced,
+            &stale_terminal_results,
             attempts.len(),
             transport.as_mut(),
             now_unix_seconds,
@@ -917,6 +932,16 @@ pub fn drive(
             detail.note.as_deref().unwrap_or("remote run refused"),
         )?;
         return Ok(());
+    }
+    {
+        // This pass's rejection set is authoritative for the resumed run:
+        // update stale digests and clear entries whose stale row is gone,
+        // without touching the row until it actually differs.
+        let mut detail = RunDetail::decode(run.detail.as_deref());
+        if detail.stale_terminal_results != stale_terminal_results {
+            detail.stale_terminal_results = stale_terminal_results.clone();
+            persist_run(store, &mut run, &detail)?;
+        }
     }
 
     drive_run(
@@ -1038,6 +1063,7 @@ fn mint_run(
     spec: &VerifySpec,
     argv_set: &[Vec<String>],
     produced: &str,
+    stale_terminal_results: &BTreeMap<String, String>,
     attempt: usize,
     transport: &mut dyn RemoteTransport,
     now_unix_seconds: i64,
@@ -1103,6 +1129,7 @@ fn mint_run(
         queued_unix_seconds: Some(now_unix_seconds),
         subject_produced: subject.produced().map(str::to_string),
         subject_argv_digests: argv_digests,
+        stale_terminal_results: stale_terminal_results.clone(),
         ..RunDetail::default()
     };
     let mut run = VerificationRunRecord {
@@ -3835,9 +3862,10 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, ()> {
 /// execution slot forever, nor stay as an unexplained queue head.
 ///
 /// The recovery preserves the same safety rules as the driven path:
-/// a run with no possibly-live writer (`bound`, `prepared` with no
-/// start spent, or a run already holding a bound stop proof) settles
-/// `lost` without fabricating stop evidence; a possibly-live writer is
+/// a run the fail-closed slot predicate does not hold as possibly live
+/// (`bound`, `prepared` with no start spent, or a `started`/`stopping`
+/// run already holding a bound stop proof) settles `lost` without
+/// fabricating stop evidence; a possibly-live writer is
 /// never released without a `stopped` receipt whose proof binds the
 /// recorded incarnation — the endpoint answers the request stop or
 /// the run stays held fail-closed. Every still-open recorded
@@ -3853,17 +3881,18 @@ pub fn recover_orphan_run(
         return Ok(());
     }
     let mut detail = RunDetail::decode(run.detail.as_deref());
-    let has_bound_proof = detail.stop_receipt.is_some();
     // Fail closed on the same durable predicate the endpoint slot probe
     // uses: a corrupt/missing detail holds a `prepared` run as possibly
     // live, while a verified `limit_exceeded` preparation admits no
-    // writer and settles without a stop wedge (#891).
+    // writer and settles without a stop wedge (#891). A stop_receipt
+    // recorded on a run the predicate still holds as possibly live (a
+    // prepared run with a spent start ordinal) is not proof for this
+    // predicate and never short-circuits settlement.
     let possibly_live = workloop_core::capacity::run_holds_execution_slot(&run);
-    if !possibly_live || has_bound_proof {
+    if !possibly_live {
         // `collected` still owes the acknowledge tombstone to release
         // the endpoint's staged collection set before settling; every
-        // other no-writer phase (or an already-proven stop) settles
-        // without another proof.
+        // other no-writer phase settles without another proof.
         if run.phase == "collected" {
             // The acknowledge leg shares the driven collected path's
             // bound (#667): a permanently undeliverable acknowledgement
@@ -3930,6 +3959,13 @@ pub fn recover_orphan_run(
             &detail,
             reason,
         );
+    }
+    // A receipt on a still-held run is not validated proof: drop it
+    // and any release timestamps so reconciliation cannot inherit one.
+    if detail.stop_receipt.take().is_some() {
+        detail.slot_released_unix_seconds = None;
+        detail.service_unix_seconds = None;
+        persist_run(store, &mut run, &detail)?;
     }
     let mut transport = match remote
         .port
@@ -4048,10 +4084,11 @@ fn record_orphan_inconclusive(
     // revision and declared argv set (#891). A legacy row with no
     // recorded binding cannot prove which revision/argv it owns — it
     // writes nothing rather than clobbering a newer row. A resolved
-    // (non-bound-marker) row is concrete verifier evidence (verdict or
-    // typed non-verdict) and is preserved in every case; only a
-    // pending/deferred or other bound-marker row for the same
-    // revision and argv is replaced by the terminal orphan marker.
+    // bound-marker row (pending/deferred) for the same revision and argv
+    // is replaced by the terminal orphan marker; resolved concrete
+    // evidence (typed non-verdict, valid terminal verdict, or contested
+    // slot) is preserved unless the terminal row was specifically
+    // rejected as stale under the binding this live run minted under.
     let Some(produced) = detail.subject_produced.as_deref() else {
         return Ok(());
     };
@@ -4063,18 +4100,6 @@ fn record_orphan_inconclusive(
     let output =
         format!("remote verification on executor '{endpoint_id}' terminated unproven: {reason}");
     for mut row in rows {
-        if row.result.is_terminal()
-            || workloop_core::domain::is_conflict_bound_marker(&row.environment_digest)
-            || !workloop_core::domain::is_bound_marker(&row.environment_digest)
-            || (row.environment_digest == marker
-                && row.result == VerificationOutcome::Inconclusive
-                && row.output == output)
-        {
-            continue;
-        }
-        if row.produced != produced {
-            continue;
-        }
         let Some(index) = workloop_core::domain::verification_requirement_index(&row.requirement)
         else {
             continue;
@@ -4082,15 +4107,45 @@ fn record_orphan_inconclusive(
         let Some(expected_digest) = detail.subject_argv_digests.get(index) else {
             continue;
         };
-        if verify_argv_digest(&row.argv).ok().as_deref() != Some(expected_digest.as_str()) {
+        if row.produced != produced
+            || verify_argv_digest(&row.argv).ok().as_deref() != Some(expected_digest.as_str())
+        {
             continue;
         }
+        if workloop_core::domain::is_conflict_bound_marker(&row.environment_digest) {
+            continue;
+        }
+        let stale_marked = row.result.is_terminal()
+            && detail
+                .stale_terminal_results
+                .get(&row.requirement)
+                .is_some_and(|digest| digest == &row.environment_digest);
+        if !workloop_core::domain::is_bound_marker(&row.environment_digest) && !stale_marked {
+            continue;
+        }
+        if row.environment_digest == marker
+            && row.result == VerificationOutcome::Inconclusive
+            && row.output == output
+        {
+            continue;
+        }
+        let requirement = row.requirement.clone();
         row.id = String::new();
         row.environment_digest = marker.clone();
         row.result = VerificationOutcome::Inconclusive;
         row.output = output.clone();
         row.recorded_seq = 0;
-        workloop_core::work::record_verification_result(store, row)?;
+        let _ = workloop_core::work::record_verification_result_superseding_stale(
+            store,
+            row,
+            |_tx, recorded_row| {
+                Ok(recorded_row.result.is_terminal()
+                    && detail
+                        .stale_terminal_results
+                        .get(&requirement)
+                        .is_some_and(|digest| digest == &recorded_row.environment_digest))
+            },
+        )?;
     }
     Ok(())
 }
