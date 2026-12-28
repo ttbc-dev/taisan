@@ -1704,23 +1704,34 @@ fn queue_ahead(
     run: &VerificationRunRecord,
     detail: &RunDetail,
 ) -> Result<Option<(String, u64)>, HandoffError> {
-    let live = store.transact(|tx| tx.live_verification_runs())?;
     let current = detail.queue_key(run);
-    let mut earlier: Vec<(i64, String)> = Vec::new();
-    for other in live {
-        if other.verification_id == run.verification_id
-            || other.endpoint_id != run.endpoint_id
-            || other.phase != "prepared"
-            || workloop_core::capacity::run_holds_execution_slot(&other)
-        {
-            continue;
+    let mut earlier: Vec<(i64, String)> = store.transact(|tx| {
+        let live = tx.live_verification_runs()?;
+        let mut earlier = Vec::new();
+        for other in live {
+            if other.verification_id == run.verification_id
+                || other.endpoint_id != run.endpoint_id
+                || other.phase != "prepared"
+                || workloop_core::capacity::run_holds_execution_slot(&other)
+            {
+                continue;
+            }
+            // A non-driveable/orphaned subject is a wedge classified by
+            // capacity, never a valid FIFO waiter that blocks driveable
+            // later waiters (#891).
+            if workloop_core::capacity::verification_subject_orphan_reason(tx, &other.artifact_id)?
+                .is_some()
+            {
+                continue;
+            }
+            let other_detail = RunDetail::decode(other.detail.as_deref());
+            let key = other_detail.queue_key(&other);
+            if key < current {
+                earlier.push(key);
+            }
         }
-        let other_detail = RunDetail::decode(other.detail.as_deref());
-        let key = other_detail.queue_key(&other);
-        if key < current {
-            earlier.push(key);
-        }
-    }
+        Ok::<_, StoreError>(earlier)
+    })?;
     earlier.sort();
     Ok(earlier
         .first()
@@ -2264,25 +2275,33 @@ fn drive_run(
                     // stays held fail-closed (no stopped receipt is
                     // fabricated); a dead incarnation still settles
                     // through the driven foreign-incarnation path.
-                    if now_unix_seconds
-                        >= run
-                            .deadline_unix_seconds
-                            .saturating_add(VERIFY_STOP_RECONCILE_BOUND_SECONDS)
-                    {
-                        if !detail.stop_fenced {
-                            run.stop_intent = true;
-                            run.phase = "stopping".into();
-                            detail.stop_fenced = true;
-                            detail.wait_reason = Some("stop_unproven_fenced".into());
-                            detail.note = Some(
-                                "verification stop proof could not be obtained within the bound"
-                                    .into(),
-                            );
-                            persist_run(store, run, &detail)?;
-                        }
+                    if detail.stop_fenced {
                         return Ok(());
                     }
-                    if detail.stop_fenced {
+                    // The clock-only bound never fences a run before a
+                    // stop was actually attempted: a run first observed
+                    // after coordinator downtime must still ask the
+                    // healthy endpoint to stop at least once (#891).
+                    let stop_attempted = detail
+                        .op_counts
+                        .get(OperationKind::RequestStop.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        > 0;
+                    if stop_attempted
+                        && now_unix_seconds
+                            >= run
+                                .deadline_unix_seconds
+                                .saturating_add(VERIFY_STOP_RECONCILE_BOUND_SECONDS)
+                    {
+                        run.stop_intent = true;
+                        run.phase = "stopping".into();
+                        detail.stop_fenced = true;
+                        detail.wait_reason = Some("stop_unproven_fenced".into());
+                        detail.note = Some(
+                            "verification stop proof could not be obtained within the bound".into(),
+                        );
+                        persist_run(store, run, &detail)?;
                         return Ok(());
                     }
                     // A spent deadline commits a durable stop intent —
@@ -3773,10 +3792,17 @@ pub fn recover_orphan_run(
     if detail.stop_fenced {
         return Ok(());
     }
-    if now_unix_seconds
-        >= run
-            .deadline_unix_seconds
-            .saturating_add(VERIFY_STOP_RECONCILE_BOUND_SECONDS)
+    let stop_attempted = detail
+        .op_counts
+        .get(OperationKind::RequestStop.as_str())
+        .copied()
+        .unwrap_or(0)
+        > 0;
+    if stop_attempted
+        && now_unix_seconds
+            >= run
+                .deadline_unix_seconds
+                .saturating_add(VERIFY_STOP_RECONCILE_BOUND_SECONDS)
     {
         let reason = "orphaned verification run stop proof could not be obtained within the bound";
         run.stop_intent = true;

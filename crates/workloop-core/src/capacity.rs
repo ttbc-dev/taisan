@@ -24,6 +24,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::{ADOPTED_ARTIFACT_PREFIX, WorkProvenance};
 use crate::executor::{
     ExecutorLimits, ExecutorOperation, ExecutorReceiptV1, OperationKind, VerificationRunRecord,
 };
@@ -288,6 +289,62 @@ pub fn verification_run_metrics(run: &VerificationRunRecord) -> VerificationRunM
             failure_reason: detail.note.clone(),
         },
         None => VerificationRunMetrics::default(),
+    }
+}
+
+/// Why a live verification run's artifact subject cannot be driven —
+/// the single read-only driveability predicate shared by the capacity
+/// projection's wedge classification and the remote-verify FIFO queue
+/// audit. A driveable handoff needs the handoff row, invocation,
+/// execution, Work, request and the request's bound spec; a driveable
+/// adopted head needs an adopted provenance row under an
+/// adopted/change-bound Work with its approved spec and matching
+/// artifact prefix. `None` means the subject is driveable.
+pub fn verification_subject_orphan_reason(
+    tx: &dyn ReadView,
+    artifact_id: &str,
+) -> Result<Option<&'static str>, crate::store::StoreError> {
+    match tx.artifact_handoff(artifact_id)? {
+        Some(handoff) => match tx.invocation_for_request(&handoff.request_id)? {
+            None => Ok(Some("missing_invocation_subject")),
+            Some(invocation) => match tx.execution(&invocation.execution_id)? {
+                None => Ok(Some("missing_execution_subject")),
+                Some(execution) => match tx.work(&execution.work_id)? {
+                    None => Ok(Some("missing_work_subject")),
+                    Some(work) => match tx.request(&invocation.request_id)? {
+                        None => Ok(Some("missing_request_subject")),
+                        Some(request) => {
+                            if tx.spec(&work.id, Some(request.spec_revision))?.is_some() {
+                                Ok(None)
+                            } else {
+                                Ok(Some("missing_spec_subject"))
+                            }
+                        }
+                    },
+                },
+            },
+        },
+        None => match tx.adopted_artifact(artifact_id)? {
+            Some(adopted) => match tx.work(&adopted.work_id)? {
+                None => Ok(Some("missing_adopted_work_subject")),
+                Some(work) => {
+                    if work.provenance != WorkProvenance::Adopted && work.change_binding.is_none() {
+                        Ok(Some("non_adopted_work_subject"))
+                    } else if artifact_id
+                        .starts_with(&format!("{ADOPTED_ARTIFACT_PREFIX}{}/", work.id.0))
+                    {
+                        if tx.spec(&work.id, Some(work.approved_spec))?.is_some() {
+                            Ok(None)
+                        } else {
+                            Ok(Some("missing_adopted_spec"))
+                        }
+                    } else {
+                        Ok(Some("adopted_work_mismatch"))
+                    }
+                }
+            },
+            None => Ok(Some("missing_artifact_subject")),
+        },
     }
 }
 

@@ -6253,3 +6253,226 @@ fn orphaned_limit_exceeded_prepared_run_settles_without_slot_wedge() {
     assert!(result.output.contains("orphaned verification run"));
     let _ = std::fs::remove_dir_all(&fx.root);
 }
+
+/// Shadow verdict 4f0afda9 FIND-013 / INV-008: an orphaned prepared
+/// subject is a capacity wedge, not a FIFO waiter/head; it must not
+/// block a later driveable prepared waiter on the endpoint.
+#[test]
+fn orphaned_prepared_queue_head_does_not_block_driveable_waiter() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("queue-orphan-head", &[2], argv.clone());
+    let work_id = fx.requests[0].handoff.work_id.clone();
+    let orphan_aid = format!("adopted/{}/{}", work_id.0, fx.requests[0].produced);
+    let driveable = &fx.requests[1];
+    let driveable_aid = driveable.artifact_id.clone();
+    let driveable_vid = format!("verify/{driveable_aid}");
+    fx.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: AdoptedArtifact {
+                    artifact_id: orphan_aid.clone(),
+                    work_id: work_id.clone(),
+                    produced: fx.requests[0].produced.clone(),
+                    base: fx.requests[0].handoff.base.clone(),
+                    verification_placement: Some(VerificationPlacement {
+                        target: PlacementTarget::Remote,
+                        executor: EXECUTOR.into(),
+                    }),
+                    manifest_digest: "cd".repeat(32),
+                    recorded_seq: seq,
+                },
+            })?;
+            // Orphaned prepared run at a lower queue sequence than the
+            // driveable waiter: if it counted as a waiter it would head
+            // the queue and defer every later request forever.
+            let mut row = run_row(&orphan_aid, EXECUTOR, INCARNATION, "prepared");
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": 0,
+                    "queued_unix_seconds": NOW - 50,
+                    "ready_unix_seconds": NOW - 50,
+                    "op_counts": {"prepare": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })?;
+            let mut row = run_row(&driveable_aid, EXECUTOR, INCARNATION, "prepared");
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": driveable.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW,
+                    "ready_unix_seconds": NOW,
+                    "op_counts": {"prepare": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let QueryResult::Found { value: view, .. } = fx
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let orphan_entry = view
+        .verification_queue
+        .iter()
+        .find(|e| e.artifact_id == orphan_aid)
+        .unwrap();
+    assert_eq!(orphan_entry.wait_class, "wedge_orphaned_subject");
+    assert_eq!(orphan_entry.queue_position, None);
+    let waiter_entry = view
+        .verification_queue
+        .iter()
+        .find(|e| e.artifact_id == driveable_aid)
+        .unwrap();
+    assert_eq!(
+        waiter_entry.queue_position,
+        Some(1),
+        "the driveable waiter is FIFO position 1, not offset by the orphan: {waiter_entry:?}"
+    );
+
+    let (driver, endpoint) = QueueFactory::new();
+    endpoint.register(
+        &driveable_vid,
+        QueueInfo {
+            artifact_id: driveable_aid.clone(),
+            produced: driveable.produced.clone(),
+            argv: driveable.argv.clone(),
+            outcome: "pass".into(),
+        },
+    );
+    let remote = queue_remote(driver);
+    drive_multi(&remote, &fx, 1, NOW);
+    let run = runs_for(&fx.store, &driveable_aid).pop().unwrap();
+    assert_eq!(
+        run.phase, "started",
+        "the driveable waiter is not blocked by the orphaned queue head: {run:?}"
+    );
+    assert_eq!(
+        endpoint.spawns(&driveable_vid),
+        1,
+        "the driveable waiter acquired the slot and spawned"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Shadow verdict 4f0afda9 FIND-014 / INV-009: the stop-reconcile
+/// fence requires an attempted RequestStop. A healthy run first
+/// encountered past deadline + reconcile bound (coordinator downtime
+/// / orphan discovery) still asks the endpoint to stop and adopts the
+/// bound stopped proof in both the driven and orphan-recovery paths.
+#[test]
+fn fence_waits_for_a_stop_attempt_before_fencing_after_downtime() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    // Driven path: started run with deadline in the past, no request_stop
+    // op yet, first pass happens beyond deadline + reconcile bound.
+    let f1 = fixture("fence-attempt-driven", argv_set.clone(), vec![]);
+    let aid = f1.handoff.artifact_id.clone();
+    f1.store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "started");
+            row.deadline_unix_seconds = NOW;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": f1.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 20,
+                    "ready_unix_seconds": NOW - 20,
+                    "slot_acquired_unix_seconds": NOW - 10,
+                    "op_counts": {"prepare": 1, "start": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(vec![stopped(INCARNATION)]);
+    let remote = drive_with(&f1, driver);
+    let after_bound = NOW + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS + 100;
+    drive_at(&f1, &remote, after_bound);
+    let run = runs(&f1).pop().unwrap();
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["stop_fenced"],
+        json!(false),
+        "no fence before an attempted stop: {detail}"
+    );
+    assert!(
+        detail["stop_receipt"].is_string(),
+        "the healthy endpoint answered the first RequestStop: {detail}"
+    );
+    let kinds: Vec<OperationKind> = factory.sent().iter().map(|c| c.operation_kind).collect();
+    assert!(
+        kinds.contains(&OperationKind::RequestStop),
+        "a RequestStop was minted on first encounter past the bound: {kinds:?}"
+    );
+    assert_eq!(run.phase, "refused", "{run:?}");
+
+    // Orphan recovery path: same past-bound first encounter with no
+    // attempted stop; it must mint RequestStop and adopt the proof.
+    let f2 = fixture("fence-attempt-orphan", argv_set.clone(), vec![]);
+    let aid2 = f2.handoff.artifact_id.clone();
+    f2.store
+        .transact(|tx| {
+            let mut row = run_row(&aid2, EXECUTOR, INCARNATION, "started");
+            row.deadline_unix_seconds = NOW;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": f2.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 20,
+                    "ready_unix_seconds": NOW - 20,
+                    "slot_acquired_unix_seconds": NOW - 10,
+                    "op_counts": {"prepare": 1, "start": 1},
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver2, factory2) = ScriptedFactory::up(vec![stopped(INCARNATION)]);
+    let remote2 = drive_with(&f2, driver2);
+    let run2 = runs(&f2).pop().unwrap();
+    remote_verify::recover_orphan_run(&f2.store, &remote2, run2, after_bound).unwrap();
+    let run2 = runs(&f2).pop().unwrap();
+    let detail2: Value = serde_json::from_str(run2.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(run2.phase, "lost", "{run2:?}");
+    assert_eq!(
+        detail2["stop_fenced"],
+        json!(false),
+        "orphan recovery does not fence before attempting stop: {detail2}"
+    );
+    assert!(
+        detail2["stop_receipt"].is_string(),
+        "orphan recovery adopted the stopped proof: {detail2}"
+    );
+    let kinds2: Vec<OperationKind> = factory2.sent().iter().map(|c| c.operation_kind).collect();
+    assert!(
+        kinds2.contains(&OperationKind::RequestStop),
+        "orphan recovery minted RequestStop on first encounter past the bound: {kinds2:?}"
+    );
+    let _ = std::fs::remove_dir_all(&f1.root);
+    let _ = std::fs::remove_dir_all(&f2.root);
+}

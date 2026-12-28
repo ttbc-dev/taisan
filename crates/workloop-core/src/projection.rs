@@ -1899,10 +1899,20 @@ fn verification_queue_view(
     tx: &dyn ReadView,
     as_of: i64,
 ) -> Result<(Vec<VerificationQueueEntry>, VerificationMetrics), StoreError> {
-    use crate::capacity::{run_holds_execution_slot, verification_run_metrics};
+    use crate::capacity::{
+        run_holds_execution_slot, verification_run_metrics, verification_subject_orphan_reason,
+    };
     type QueueKey = (i64, String);
     type EndpointWaiters = std::collections::BTreeMap<String, Vec<(String, QueueKey)>>;
     let live = tx.live_verification_runs()?;
+    let mut orphan_reasons: std::collections::HashMap<String, Option<&'static str>> =
+        std::collections::HashMap::new();
+    for run in &live {
+        orphan_reasons.insert(
+            run.verification_id.clone(),
+            verification_subject_orphan_reason(tx, &run.artifact_id)?,
+        );
+    }
     // Endpoint slot-holder endpoints: a prepared waiter behind a live
     // holder is an ordinary wait, not a structural wedge.
     let held_endpoints: std::collections::HashSet<String> = live
@@ -1916,6 +1926,11 @@ fn verification_queue_view(
         .iter()
         .filter(|run| run.phase == "prepared")
         .filter(|run| !run_holds_execution_slot(run))
+        .filter(|run| {
+            orphan_reasons
+                .get(&run.verification_id)
+                .is_some_and(|reason| reason.is_none())
+        })
         .map(|run| {
             let metrics = verification_run_metrics(run);
             (
@@ -1959,51 +1974,7 @@ fn verification_queue_view(
         // request and the request's bound spec; the adopted path needs
         // an adopted provenance row under an adopted/change-bound Work
         // with its approved spec and a matching artifact prefix.
-        let orphan_reason = match tx.artifact_handoff(&run.artifact_id)? {
-            Some(handoff) => match tx.invocation_for_request(&handoff.request_id)? {
-                None => Some("missing_invocation_subject"),
-                Some(invocation) => match tx.execution(&invocation.execution_id)? {
-                    None => Some("missing_execution_subject"),
-                    Some(execution) => match tx.work(&execution.work_id)? {
-                        None => Some("missing_work_subject"),
-                        Some(work) => match tx.request(&invocation.request_id)? {
-                            None => Some("missing_request_subject"),
-                            Some(request) => {
-                                if tx.spec(&work.id, Some(request.spec_revision))?.is_some() {
-                                    None
-                                } else {
-                                    Some("missing_spec_subject")
-                                }
-                            }
-                        },
-                    },
-                },
-            },
-            None => match tx.adopted_artifact(&run.artifact_id)? {
-                Some(adopted) => match tx.work(&adopted.work_id)? {
-                    None => Some("missing_adopted_work_subject"),
-                    Some(work) => {
-                        if work.provenance != WorkProvenance::Adopted
-                            && work.change_binding.is_none()
-                        {
-                            Some("non_adopted_work_subject")
-                        } else if run
-                            .artifact_id
-                            .starts_with(&format!("{ADOPTED_ARTIFACT_PREFIX}{}/", work.id.0))
-                        {
-                            if tx.spec(&work.id, Some(work.approved_spec))?.is_some() {
-                                None
-                            } else {
-                                Some("missing_adopted_spec")
-                            }
-                        } else {
-                            Some("adopted_work_mismatch")
-                        }
-                    }
-                },
-                None => Some("missing_artifact_subject"),
-            },
-        };
+        let orphan_reason = orphan_reasons.get(&run.verification_id).copied().flatten();
         let wait_class = if orphan_reason.is_some() {
             "wedge_orphaned_subject"
         } else if metrics.stop_fenced {

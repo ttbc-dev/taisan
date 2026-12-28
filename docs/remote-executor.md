@@ -146,9 +146,15 @@ The capacity surface reports each live request's phase, FIFO queue
 position, queue wait, service time, failure reason and the ordinary
 `normal_slot_wait` / `wedge_orphaned_subject` distinction, with
 durable aggregate queue-wait, service-time and slot-utilization
-measurements. A recorded terminal result is reused only when its
-collected evidence binds the same revision, verification argv,
-environment declaration and proof contract.
+measurements. A non-driveable/orphaned subject is classified as a
+wedge, never a FIFO waiter or queue head, so it cannot block later
+driveable waiters. The stop-reconcile fence applies only after at least
+one `request_stop` operation was attempted: a live run first observed
+after the bound (downtime or orphan discovery) still asks a healthy
+endpoint to stop once and adopts the bound proof before any fence. A
+recorded terminal result is reused only when its collected evidence
+binds the same revision, verification argv, environment declaration and
+proof contract.
 
 Should endpoint-side contention still answer a start
 `refused:limit_exceeded`, that answer is transient backpressure,
