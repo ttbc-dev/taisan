@@ -3874,6 +3874,155 @@ fn local_supervisor_persists_bounded_lifecycle_evidence() {
     assert_eq!(before, after);
 }
 
+/// #888 shadow: terminal lifecycle evidence emits before the terminal
+/// ProcessState commit, is idempotent across a finish retry after that
+/// commit fails, and the child is still reaped once the process fact
+/// lands. Without that ordering, a Done Invocation could never re-enter
+/// finish_invocation and would keep both a zombie and nonterminal
+/// lifecycle evidence forever.
+#[test]
+fn finish_retry_after_terminal_process_failure_keeps_single_terminal_lifecycle_and_reaps() {
+    use workloop_core::lifecycle_evidence::{
+        InvocationLifecycle, LifecycleMilestoneKind, LifecyclePhase,
+    };
+    let root = tmp_root("finish-retry-lifecycle");
+    let db_path = root.join("store.db");
+    let store = SqliteStore::open(&db_path, 1).unwrap();
+    let (_w, eid) = submit_and_admit(&store, "k-finish-retry-lifecycle");
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_terminal_process BEFORE INSERT ON observations \
+             WHEN json_extract(NEW.fact,'$.kind')='process_state' \
+              AND json_extract(NEW.fact,'$.state')='exited' \
+             BEGIN SELECT RAISE(ABORT, 'injected terminal process failure'); END",
+        )
+        .unwrap();
+    let sup = supervisor("clean-exit", root);
+    sup.consume_requests(&store, NOW).unwrap();
+    wait_for(
+        || execution(&store, &eid).state == ExecutionState::Running,
+        "running",
+    );
+    let invocation = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .remove(0);
+    let leader = invocation.process_identity.clone().unwrap();
+    let terminal_lifecycles = |store: &SqliteStore| -> Vec<InvocationLifecycle> {
+        store
+            .transact(|tx| tx.observations_for_execution(&eid))
+            .unwrap()
+            .into_iter()
+            .filter_map(|o| match o.fact {
+                ObservationFact::InvocationLifecycle { evidence }
+                    if evidence.phase == LifecyclePhase::Stopped =>
+                {
+                    Some(*evidence)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut failed = false;
+    for _ in 0..200 {
+        match sup.poll_invocations(&store, NOW) {
+            Ok(()) => {}
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        failed,
+        "the injected terminal ProcessState failure aborts the first finish"
+    );
+    let inv = store
+        .transact(|tx| tx.invocations_for_execution(&eid))
+        .unwrap()
+        .remove(0);
+    assert_ne!(
+        inv.state,
+        InvocationState::Done,
+        "the failed terminal process commit leaves the Invocation retryable"
+    );
+    let before_retry = terminal_lifecycles(&store);
+    assert_eq!(
+        before_retry.len(),
+        1,
+        "terminal lifecycle evidence persisted before the terminal process commit"
+    );
+    assert_eq!(before_retry[0].phase, LifecyclePhase::Stopped);
+    assert_eq!(
+        before_retry[0]
+            .milestones
+            .iter()
+            .filter(|m| m.kind == LifecycleMilestoneKind::ProcessExited)
+            .count(),
+        1
+    );
+    assert_eq!(
+        before_retry[0]
+            .milestones
+            .iter()
+            .filter(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted)
+            .count(),
+        1
+    );
+
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_terminal_process;")
+        .unwrap();
+    let mut done = false;
+    for _ in 0..200 {
+        sup.poll_invocations(&store, NOW + 1).unwrap();
+        let state = store
+            .transact(|tx| tx.invocations_for_execution(&eid))
+            .unwrap()
+            .remove(0)
+            .state;
+        if state == InvocationState::Done {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(done, "the retried finish commits the terminal process fact");
+    let after_retry = terminal_lifecycles(&store);
+    assert_eq!(
+        after_retry.len(),
+        1,
+        "retrying finish never appends a duplicate terminal lifecycle snapshot"
+    );
+    assert_eq!(
+        after_retry[0]
+            .milestones
+            .iter()
+            .filter(|m| m.kind == LifecycleMilestoneKind::ProcessExited)
+            .count(),
+        1
+    );
+    assert_eq!(
+        after_retry[0]
+            .milestones
+            .iter()
+            .filter(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted)
+            .count(),
+        1
+    );
+    wait_for(
+        || {
+            let rc = unsafe { libc::kill(leader.pid, 0) };
+            rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        },
+        "reaped child after retried finish",
+    );
+}
+
 /// #888 shadow: a partially present required-artifact set is Missing (or
 /// Invalid when corrupt), never Produced because one member happened to be
 /// present.

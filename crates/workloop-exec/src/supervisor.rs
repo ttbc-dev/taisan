@@ -6588,39 +6588,21 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 now_unix_seconds,
             )?;
         }
-        // The process tree is proven stopped before this runs. Commit
-        // the terminal process observation first: bounded report
-        // collection may begin only after the launch acceptance and
-        // this terminal fact for the same process are both recorded.
-        // The collection itself is idempotent and is retried by the
-        // pending-report sweep if this pass fails between the two
-        // commits. v1 requests collect nothing.
-        self.report(
-            store,
-            &request,
-            ObservationFact::ProcessState {
-                invocation_id: invocation.id.clone(),
-                process_identity: invocation
-                    .process_identity
-                    .as_ref()
-                    .map(|i| format!("{}@{}", i.pid, i.started_at))
-                    .unwrap_or_default(),
-                state: ProcessStateFact::Exited,
-                exit_code,
-            },
-            now_unix_seconds,
-        )?;
-        // Durable lifecycle evidence commits before the final report
-        // collection can fail: exit/signal/timeout, report/log/handoff
-        // presence, and artifact custody are already settled facts.
-        let stop_intent_present =
-            store.transact(|tx| Ok::<_, StoreError>(tx.stop_intent(&invocation.id)?.is_some()))?;
-        let stop_cause = store.transact(|tx| {
-            Ok::<_, StoreError>(
-                tx.execution(&invocation.execution_id)?
-                    .and_then(|e| e.stop_cause),
-            )
-        })?;
+        // Lifecycle-only reads happen before the terminal process
+        // commit and degrade to missing evidence on failure: the
+        // diagnostic snapshot must never abort finish after the
+        // Invocation is already `Done` (which would skip both terminal
+        // lifecycle evidence and the reap). The process tree is already
+        // proven stopped, so a read failure only omits the snapshot.
+        let lifecycle_facts = store
+            .transact(|tx| {
+                Ok::<_, StoreError>((
+                    tx.stop_intent(&invocation.id)?.is_some(),
+                    tx.execution(&invocation.execution_id)?
+                        .and_then(|e| e.stop_cause),
+                ))
+            })
+            .ok();
         let artifact_state = if artifact_checked == 0 {
             ArtifactCustodyState::NotRequired
         } else if artifact_present_count == artifact_checked {
@@ -6639,50 +6621,103 @@ impl<P: ProcessControlPort> Supervisor<P> {
             .process_identity
             .as_ref()
             .map(|identity| local_process_identity(identity, invocation.descendants.len()));
-        self.emit_lifecycle(store, &request, invocation, now_unix_seconds, |lc, at| {
-            if let Some(process_identity) = process_identity {
-                lc.process = Some(process_identity);
-            }
-            lc.set_phase(LifecyclePhase::Stopped);
-            lc.termination.exit_status = match exit_code {
-                Some(code) => ExitStatusEvidence::Exited { code },
-                None => ExitStatusEvidence::Unknown {
-                    reason: "exit status unavailable (signal or unproven)".into(),
-                },
-            };
-            lc.termination.timeout = if stop_intent_present {
-                match stop_cause.as_deref() {
-                    Some("runtime_budget_exhausted") | Some("automatic_time_exhausted") => {
-                        TimeoutStatusEvidence::TimedOut {
-                            at_unix_seconds: at,
-                            local_deadline_unix_ms: None,
-                        }
-                    }
-                    Some(_) => TimeoutStatusEvidence::NotTimedOut,
-                    None => TimeoutStatusEvidence::Unknown {
-                        reason: "stop intent recorded without a typed timeout cause".into(),
-                    },
+        // Durable lifecycle evidence commits before the terminal process
+        // commit and before final report collection can fail: the
+        // snapshot's exit/signal/timeout, report/log/handoff presence,
+        // and artifact custody are already settled facts. Emitting it
+        // first removes the crash window where `ProcessState(Exited)`
+        // marks the Invocation `Done` but the terminal lifecycle
+        // snapshot can never be re-emitted. A retry after a failed
+        // terminal process commit sees the already-Stopped snapshot and
+        // leaves it byte-identical.
+        if let Some((stop_intent_present, stop_cause)) = lifecycle_facts {
+            self.emit_lifecycle(store, &request, invocation, now_unix_seconds, |lc, at| {
+                if lc.phase == LifecyclePhase::Stopped
+                    && lc
+                        .milestones
+                        .iter()
+                        .any(|m| m.kind == LifecycleMilestoneKind::ProcessExited)
+                    && lc
+                        .milestones
+                        .iter()
+                        .any(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted)
+                {
+                    return;
                 }
-            } else {
-                TimeoutStatusEvidence::NotTimedOut
-            };
-            lc.termination.observed_at_unix_seconds = Some(at);
-            if stop_intent_present
-                && matches!(
-                    lc.interruption,
-                    InterruptionEvidence::None | InterruptionEvidence::StopRequested { .. }
-                )
-            {
-                lc.interruption = InterruptionEvidence::StopProven {
-                    at_unix_seconds: at,
-                    manner: "supervisor_inspected".into(),
+                if let Some(process_identity) = process_identity {
+                    lc.process = Some(process_identity);
+                }
+                lc.set_phase(LifecyclePhase::Stopped);
+                lc.termination.exit_status = match exit_code {
+                    Some(code) => ExitStatusEvidence::Exited { code },
+                    None => ExitStatusEvidence::Unknown {
+                        reason: "exit status unavailable (signal or unproven)".into(),
+                    },
                 };
-            }
-            local_observe_out(lc, &out_dir, at, true);
-            lc.artifact.state = artifact_state;
-            lc.record_milestone(LifecycleMilestoneKind::ProcessExited, at, None);
-            lc.record_milestone(LifecycleMilestoneKind::StopProofCommitted, at, None);
-        });
+                lc.termination.timeout = if stop_intent_present {
+                    match stop_cause.as_deref() {
+                        Some("runtime_budget_exhausted") | Some("automatic_time_exhausted") => {
+                            TimeoutStatusEvidence::TimedOut {
+                                at_unix_seconds: at,
+                                local_deadline_unix_ms: None,
+                            }
+                        }
+                        Some(_) => TimeoutStatusEvidence::NotTimedOut,
+                        None => TimeoutStatusEvidence::Unknown {
+                            reason: "stop intent recorded without a typed timeout cause".into(),
+                        },
+                    }
+                } else {
+                    TimeoutStatusEvidence::NotTimedOut
+                };
+                lc.termination.observed_at_unix_seconds = Some(at);
+                if stop_intent_present
+                    && matches!(
+                        lc.interruption,
+                        InterruptionEvidence::None | InterruptionEvidence::StopRequested { .. }
+                    )
+                {
+                    lc.interruption = InterruptionEvidence::StopProven {
+                        at_unix_seconds: at,
+                        manner: "supervisor_inspected".into(),
+                    };
+                }
+                local_observe_out(lc, &out_dir, at, true);
+                lc.artifact.state = artifact_state;
+                lc.record_milestone(LifecycleMilestoneKind::ProcessExited, at, None);
+                lc.record_milestone(LifecycleMilestoneKind::StopProofCommitted, at, None);
+            });
+        }
+        // The process tree is proven stopped before this runs. Commit
+        // the terminal process observation: bounded report collection
+        // may begin only after the launch acceptance and this terminal
+        // fact for the same process are both recorded. The collection
+        // itself is idempotent and is retried by the pending-report
+        // sweep if this pass fails between the two commits. v1 requests
+        // collect nothing.
+        self.report(
+            store,
+            &request,
+            ObservationFact::ProcessState {
+                invocation_id: invocation.id.clone(),
+                process_identity: invocation
+                    .process_identity
+                    .as_ref()
+                    .map(|i| format!("{}@{}", i.pid, i.started_at))
+                    .unwrap_or_default(),
+                state: ProcessStateFact::Exited,
+                exit_code,
+            },
+            now_unix_seconds,
+        )?;
+        // The terminal fact is durable, so the child's exit status has
+        // been consumed: reap immediately even if collection fails. The
+        // Invocation is already `Done`, so no later pass re-enters
+        // finish; a stranded collector error is retried by the
+        // deferred-report sweep, not by keeping the zombie.
+        if let Some(identity) = &invocation.process_identity {
+            let _ = self.port.reap(identity.pid);
+        }
         let collected = crate::report_v2::collect(
             store,
             self.body_store
@@ -6693,14 +6728,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
             &request,
             now_unix_seconds,
         );
-        // The terminal fact is durable, so the child's exit status has
-        // been consumed: reap now even if collection fails. The
-        // Invocation is already `Done`, so no later pass re-enters
-        // finish; a stranded collector error is retried by the
-        // deferred-report sweep, not by keeping the zombie.
-        if let Some(identity) = &invocation.process_identity {
-            let _ = self.port.reap(identity.pid);
-        }
         if let Some(fact) = collected? {
             self.report(store, &request, fact, now_unix_seconds)?;
         }

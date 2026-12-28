@@ -403,7 +403,9 @@ actual collection item set is observed. The local supervisor writes the same
 snapshot shape directly to the observation log and aggregates artifact
 custody across the complete required-artifact set; a lifecycle read or write
 failure degrades to missing evidence and never aborts launch, stop, or finish
-processing. While a worker runs, each
+processing. Terminal local lifecycle evidence commits before the terminal
+process observation, is idempotent across a finish retry, and the child is
+reaped immediately once the terminal process observation commits. While a worker runs, each
 output member records only its first observed state (presence or unsafe
 class); final exit settles the full inventory, so worker-controlled byte
 growth or file-type churn cannot append lifecycle evidence on every poll. An

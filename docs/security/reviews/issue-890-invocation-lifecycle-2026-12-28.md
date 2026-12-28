@@ -1,10 +1,11 @@
 # Per-change security review — PR #890 / issue #888 (durable invocation lifecycle evidence)
 
-- **Reviewed head**: base `206f97539b6d4ca924658eb7050b213d5243554c`
-  to head `8cfb3bbe51df47910f7e7cad392ac413ade65467`, plus the
-  working-tree fix on `issue-888-agent` (chunked collect transfer leg
-  lifecycle persistence, Running termination-evidence reset, and this
-  record update). Scope is the full PR diff, not only the last commit.
+- **Reviewed head**: base `6aaf7a5910c1c0c734f11dbf87bc85e5b34979b6`
+  to head `0569af38036366fcb42123808666c94feb2b9475`, plus this round's
+  working-tree fix on `issue-888-agent` (`finish_invocation` terminal
+  lifecycle ordering and best-effort reads, `record_milestone`
+  revision-documentation correction, and this record update). Scope is
+  the full PR diff, not only the last commit.
 - **Reviewer**: implementation-session self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the
   diff touches. Shadow-review rounds and pi manifest reviews are
@@ -92,6 +93,13 @@ evidence rather than changing operational control flow.
   deadline enforcement preserve `ExecutorRestart` while recording
   timeout evidence; a late collect/observe after acknowledgement or
   retention reclamation cannot downgrade a settled snapshot.
+- **Local finish ordering is crash-safe and diagnostic-only.**
+  Lifecycle-only reads happen before the terminal ProcessState commit
+  and a read failure omits the snapshot rather than aborting finish;
+  terminal lifecycle evidence emits before `ProcessState(Exited)` so a
+  retried finish cannot be stranded `Done` with nonterminal lifecycle
+  evidence, and the child is reaped immediately after the terminal
+  commit (`supervisor.rs:6538-6710`).
 - **Chunked collect transfer leg evidence is durable.** Fresh and
   replayed declare/chunk/finalize receipts persist their lifecycle
   snapshots through the same identity-bound digest-dedupe observation
@@ -166,6 +174,35 @@ evidence rather than changing operational control flow.
   in bounded history; regression tests
   `local_running_transition_clears_stale_start_unknown_termination` and
   `endpoint_note_running_clears_stale_start_unknown_termination`.
+- **FIND-051 — `record_milestone` documentation overstated revision
+  advancement** (shadow review on `0569af38`,
+  `crates/workloop-core/src/lifecycle_evidence.rs:131`): the doc
+  claimed `record_milestone` advances `revision`, while revision
+  advancement belongs to the persistence layer per changed write.
+  **Disposition: resolved in-change** — corrected the `revision` and
+  `record_milestone` docs; regression test
+  `record_milestone_updates_progress_without_claiming_persisted_revision`.
+- **FIND-052 — `finish_invocation` fallible lifecycle reads after the
+  terminal ProcessState commit and the crash window before terminal
+  lifecycle/reap** (shadow review on `0569af38`,
+  `crates/workloop-exec/src/supervisor.rs:6616`): fallible
+  `stop_intent`/`execution` reads ran after `ProcessState(Exited)` marked
+  the Invocation `Done`, and a crash/failure between that commit and
+  `emit_lifecycle` skipped both terminal lifecycle evidence and the
+  child reap forever. **Disposition: resolved in-change** — the
+  lifecycle-only reads move before the terminal process commit and
+  degrade to missing evidence instead of aborting finish; terminal
+  lifecycle evidence emits before the terminal ProcessState commit and
+  is idempotent on retry; the child is reaped immediately after the
+  terminal process commit; regression test
+  `finish_retry_after_terminal_process_failure_keeps_single_terminal_lifecycle_and_reaps`.
+- **FIND-053 — security-review record pinned stale base/head** (shadow
+  review on `0569af38`,
+  `docs/security/reviews/issue-890-invocation-lifecycle-2026-12-28.md:3`):
+  the record named an older base/head than the PR snapshot.
+  **Disposition: resolved in-change** — reviewed head updated to PR
+  snapshot base `6aaf7a59…` / head `0569af38…` plus this round's working
+  tree.
 - **Prior-round findings (all resolved in prior commits or working
   tree; full detail in the PR findings ledger):** schema bounds
   validation including all optional fields; newest-milestone retention on
@@ -199,9 +236,11 @@ gate authority; its absence is missing evidence, never success.
 
 ## Verification
 
-`cargo fmt --check`, `cargo build --workspace`,
+On the final working tree: `cargo fmt --check`,
+`cargo build --workspace`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test -p workloop-core -p workloop-store`,
-`cargo test -p workloop-exec`, `cargo test -p workloop-executor`, and
-the touched CLI evidence/interchange tests are run on the final working
-tree; focused regressions named above are included.
+`cargo test -p workloop-core`, `cargo test -p workloop-exec`, and
+`cargo test -p workloop-executor` all pass (including the focused
+regressions named above). Earlier PR rounds also ran
+`cargo test -p workloop-core -p workloop-store` and the touched CLI
+evidence/interchange tests on the then-current tree.

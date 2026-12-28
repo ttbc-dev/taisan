@@ -51,7 +51,8 @@ pub struct InvocationLifecycle {
     #[serde(default)]
     pub started_at_unix_seconds: Option<i64>,
     pub updated_at_unix_seconds: i64,
-    /// Monotonic revision of this record; every changed write advances it.
+    /// Monotonic revision of this record; the persistence layer advances
+    /// it once per changed persisted write.
     pub revision: u64,
     /// The latest meaningful progress milestone.
     pub last_progress: LifecycleMilestone,
@@ -127,7 +128,9 @@ impl InvocationLifecycle {
         record
     }
 
-    /// Record one meaningful progress milestone and advance the revision.
+    /// Record one meaningful progress milestone and update `last_progress`,
+    /// the bounded milestone history, and `updated_at`. The persistence layer
+    /// advances `revision` when the changed snapshot is written.
     pub fn record_milestone(
         &mut self,
         kind: LifecycleMilestoneKind,
@@ -780,6 +783,24 @@ mod tests {
         let value = serde_json::to_value(&unknown).unwrap();
         assert_eq!(value["termination"]["exit_status"]["state"], "unknown");
         assert_eq!(value["termination"]["timeout"]["state"], "unknown");
+    }
+
+    #[test]
+    fn record_milestone_updates_progress_without_claiming_persisted_revision() {
+        let mut record = sample();
+        let revision = record.revision;
+        let before = record.last_progress.clone();
+        record.record_milestone(LifecycleMilestoneKind::RunningObserved, 150, None);
+        assert_eq!(
+            record.revision, revision,
+            "record_milestone mutates the snapshot in memory; the persistence layer owns revision advancement"
+        );
+        assert_ne!(record.last_progress, before);
+        assert_eq!(
+            record.last_progress.kind,
+            LifecycleMilestoneKind::RunningObserved
+        );
+        assert_eq!(record.validate(), Ok(()));
     }
 
     #[test]
