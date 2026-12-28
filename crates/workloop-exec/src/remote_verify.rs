@@ -3337,6 +3337,25 @@ enum EvidenceRead {
     Refuse { terminal: Option<String> },
 }
 
+/// Write a fresh remote verification result over a stale terminal row
+/// whose old environment/proof binding no longer matches the current
+/// request (#891). The caller establishes staleness through
+/// `evidence_reuse_matches`; the ordinary `record_verification_result`
+/// remains finality-preserving for a valid same-binding row.
+fn record_fresh_verification_result(
+    store: &impl Store,
+    mut result: VerificationResult,
+) -> Result<VerificationResult, StoreError> {
+    store.transact(|tx| {
+        result.recorded_seq = tx.alloc_seq()?;
+        result.id = tx.alloc_id("verify")?;
+        tx.apply(&Effect::InsertVerificationResult {
+            result: result.clone(),
+        })?;
+        Ok(result)
+    })
+}
+
 /// Derive the `VerificationResult` rows a `collected` run owes:
 /// re-parse the recorded evidence, re-bind it to the sealed run, and
 /// upsert one row per finished command whose requirement slot is not
@@ -3417,6 +3436,7 @@ fn record_evidence(
             terminal: Some(reason),
         });
     }
+    let runs = store.transact(|tx| tx.verification_runs_for_artifact(&run.artifact_id))?;
     let mut contested: Vec<String> = Vec::new();
     for (i, evidence) in parsed.results.iter().enumerate() {
         let requirement = format!("verification_argv[{i}]");
@@ -3473,25 +3493,6 @@ fn record_evidence(
         // terminal must reach the guarded write: that is the
         // contest path, never a dedup case (#602 Stage C, M11).
         let incoming_terminal = outcome.is_terminal();
-        if let Some(r) = recorded.get(&requirement)
-            && r.argv == argv_set[i]
-            && r.produced == produced
-        {
-            if workloop_core::domain::is_conflict_bound_marker(&r.environment_digest) {
-                contested.push(format!(
-                    "{requirement}: contested slot (recorded {:?}), incoming {outcome:?}",
-                    r.result
-                ));
-                continue;
-            }
-            if (r.environment_digest == environment_digest
-                && r.result == outcome
-                && r.output == output)
-                || (r.result.is_terminal() && !(incoming_terminal && r.result != outcome))
-            {
-                continue;
-            }
-        }
         let result = VerificationResult {
             id: String::new(),
             artifact_id: run.artifact_id.clone(),
@@ -3503,6 +3504,49 @@ fn record_evidence(
             output,
             recorded_seq: 0,
         };
+        if let Some(r) = recorded.get(&requirement)
+            && r.argv == argv_set[i]
+            && r.produced == produced
+        {
+            if workloop_core::domain::is_conflict_bound_marker(&r.environment_digest) {
+                contested.push(format!(
+                    "{requirement}: contested slot (recorded {:?}), incoming {outcome:?}",
+                    r.result
+                ));
+                continue;
+            }
+            let recorded_terminal = r.result.is_terminal()
+                && !workloop_core::domain::is_bound_marker(&r.environment_digest);
+            let stale_binding = recorded_terminal
+                && !evidence_reuse_matches(
+                    remote,
+                    spec,
+                    argv_set,
+                    &run.artifact_id,
+                    &produced,
+                    &repository,
+                    i,
+                    r,
+                    &runs,
+                );
+            if stale_binding && (!incoming_terminal || outcome == r.result) {
+                // Fresh evidence under the current sealed environment
+                // supersedes a stale terminal row whose old declaration/
+                // proof binding no longer matches this request (#891),
+                // so the drive settles instead of re-minting to the
+                // attempt bound. A contradicting terminal still reaches
+                // the guarded conflict path below.
+                record_fresh_verification_result(store, result)?;
+                continue;
+            }
+            if (r.environment_digest == result.environment_digest
+                && r.result == result.result
+                && r.output == result.output)
+                || (r.result.is_terminal() && !(incoming_terminal && r.result != result.result))
+            {
+                continue;
+            }
+        }
         let recorded_verdict = recorded.get(&requirement).map(|r| r.result.clone());
         if let (workloop_core::work::VerificationRecordOutcome::Contested, _) =
             workloop_core::work::record_verification_result(store, result)?
@@ -3687,6 +3731,28 @@ pub fn recover_orphan_run(
         return Ok(());
     }
     let mut detail = RunDetail::decode(run.detail.as_deref());
+    // Orphan recovery shares the driven path's unknown-start deadline
+    // settlement: a run with no proven process slot at the sealed
+    // deadline settles terminal instead of entering an unbounded
+    // stop/observe fence (#891).
+    if detail.stop_receipt.is_none()
+        && detail.start_outcome_unproven
+        && detail.slot_acquired_unix_seconds.is_none()
+        && now_unix_seconds >= run.deadline_unix_seconds
+    {
+        let reason = "verification deadline elapsed";
+        detail.note = Some(reason.into());
+        detail.mark_terminal(now_unix_seconds);
+        run.phase = "refused".into();
+        persist_run(store, &mut run, &detail)?;
+        return record_orphan_inconclusive(
+            store,
+            &run.endpoint_id,
+            &run.artifact_id,
+            &detail,
+            reason,
+        );
+    }
     let has_bound_proof = detail.stop_receipt.is_some();
     // Fail closed on the same durable predicate the endpoint slot probe
     // uses: a corrupt/missing detail holds a `prepared` run as possibly

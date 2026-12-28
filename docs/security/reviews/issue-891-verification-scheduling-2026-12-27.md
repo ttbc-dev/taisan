@@ -1,11 +1,11 @@
 # Per-change security review — issue #891 (verification slot scheduling, recovery and metrics)
 
 - **Reviewed head**: current `issue-891-agent` working tree (base `3144fc73`,
-  PR commits through `97942277` plus the shadow-verdict `4f0afda9` fixes
+  PR commits through `fe07d900` plus the shadow-verdict `bca6aa4b` fixes
   in this working tree).
 - **Verdict**: **pass** — self-review against
   `docs/security/audit-checklist.md` found no surviving trust-boundary
-  defect. Shadow verdicts `593dae52`, `4f0afda9`, and pi invariants review
+  defect. Shadow verdicts `593dae52`, `4f0afda9`, `bca6aa4b`, and pi invariants review
   findings are dispositioned below with regression tests.
 - **Reviewer**: implementer self-review plus independent pi review.
 - **Scope**:
@@ -41,11 +41,11 @@ the unproven-start flag clears (`:2334-2350`). A verified
 the slot against peers while parked
 (`:2208-2215`, `crates/workloop-core/src/capacity.rs:373-390`). The
 stop-reconcile fence applies only after a `request_stop` operation was
-attempted (`:2278-2306`, `:3792-3823`), so a run first observed after
+attempted (`:2278-2306`, `:3858-3889`), so a run first observed after
 downtime still asks a healthy endpoint to stop and adopts the bound proof;
 a fenced run keeps the slot held fail-closed. A live run with no driveable
 subject is recovered by `recover_orphan_run`
-(`:3680-3866`, `crates/workloop-exec/src/supervisor.rs:2462-2504`) using
+(`:3724-3931`, `crates/workloop-exec/src/supervisor.rs:2462-2504`) using
 the fail-closed `run_holds_execution_slot` predicate
 (`crates/workloop-core/src/capacity.rs:363-391`); adopted-head runs are
 skipped by the handoff orphan path
@@ -69,7 +69,7 @@ capacity model or budget-accounting rule is changed
   (`crates/workloop-core/src/capacity.rs:205-235`); wrong-typed members
   fail the whole decode and the slot probe fails closed holding the slot
   (`crates/workloop-core/src/capacity.rs:363-391`, mirror test
-  `crates/workloop-exec/src/remote_verify.rs:3929-4030`). Reuse
+  `crates/workloop-exec/src/remote_verify.rs:3995-4194`). Reuse
   (`crates/workloop-exec/src/remote_verify.rs:1148-1218`) re-parses
   `VerifyResultV1` and requires the collected evidence to bind the same
   verification identity, artifact, produced commit, repository, command-set
@@ -93,13 +93,13 @@ capacity model or budget-accounting rule is changed
   whose proof binds the recorded incarnation
   (`crates/workloop-core/src/capacity.rs:368-390`); `recover_orphan_run`
   uses the same fail-closed predicate (`crates/workloop-core/src/capacity.rs:363-391`,
-  `crates/workloop-exec/src/remote_verify.rs:3676-3685`), and only
+  `crates/workloop-exec/src/remote_verify.rs:3761-3766`), and only
   no-writer phases settle `lost`. The stop-fenced state mints no further
   stop/observe operations and never fabricates a stopped receipt
-  (`:2278-2306`, `:3792-3823`), and it only fires after a stop attempt
-  (`:2285-2306`, `:3795-3823`). A foreign serving incarnation loses the run
+  (`:2278-2306`, `:3858-3889`), and it only fires after a stop attempt
+  (`:2285-2306`, `:3861-3889`). A foreign serving incarnation loses the run
   without adopting evidence or sending a stop under the dead incarnation
-  (`:3756-3771`).
+  (`:3841-3856`).
 - **Bounded fairness and capacity accounting.** Queue order is the durable
   subject enqueue sequence (mint sequence fallback), tie-broken by
   verification id (`crates/workloop-exec/src/remote_verify.rs:1694-1740`),
@@ -134,12 +134,12 @@ capacity model or budget-accounting rule is changed
   orphan run's recorded `subject_produced` and requirement argv digest;
   resolved typed non-verdict/verdict/contested rows and rows for another
   revision/argv are preserved, and a legacy run without recorded binding
-  writes nothing (`crates/workloop-exec/src/remote_verify.rs:3870-3925`,
+  writes nothing (`crates/workloop-exec/src/remote_verify.rs:3936-3992`,
   `:1076-1085`).
 - **Orphan collected acknowledge is bounded.** The orphan collected arm
   applies the same `deadline + VERIFY_ACKNOWLEDGE_BOUND_SECONDS` settlement
   as the driven collected path
-  (`crates/workloop-exec/src/remote_verify.rs:3706-3725`, `:2548-2575`)
+  (`crates/workloop-exec/src/remote_verify.rs:3767-3791`, `:2548-2575`)
   and writes bounded markers on `lost`.
 
 ## Shadow verdict 593dae52 disposition
@@ -149,8 +149,8 @@ capacity model or budget-accounting rule is changed
 | FIND-001 projection queue position excludes `refused:limit_exceeded` waiters | fixed: waiter filter aligns with slot/queue predicates (`crates/workloop-core/src/projection.rs:1925-1944`, `crates/workloop-exec/src/remote_verify.rs:1710-1735`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5208` |
 | FIND-002 wedge classification misses execution/Work/request/spec driveability | fixed: shared predicate (`crates/workloop-core/src/capacity.rs:303-359`); adopted runs excluded from handoff orphan recovery (`crates/workloop-exec/src/supervisor.rs:2464-2469`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5280`, `:5955` |
 | FIND-003 unknown start / stopping branch unbounded Observe past deadline | fixed: unproven-start settles terminal at deadline (`crates/workloop-exec/src/remote_verify.rs:2253-2270`); unproven stop fenced after attempt past bound (`:2278-2306`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5408`, `:5455` |
-| FIND-004 orphan collected ack has no bound | fixed: shares `VERIFY_ACKNOWLEDGE_BOUND_SECONDS` (`crates/workloop-exec/src/remote_verify.rs:3706-3725`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5552` |
-| FIND-005 orphan marker overwrites unbound/newer rows | fixed: marker write binding-scoped (`crates/workloop-exec/src/remote_verify.rs:3870-3925`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5653` |
+| FIND-004 orphan collected ack has no bound | fixed: shares `VERIFY_ACKNOWLEDGE_BOUND_SECONDS` (`crates/workloop-exec/src/remote_verify.rs:3767-3791`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5552` |
+| FIND-005 orphan marker overwrites unbound/newer rows | fixed: marker write binding-scoped (`crates/workloop-exec/src/remote_verify.rs:3936-3992`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5653` |
 | FIND-006 review record lacks file:line citations | fixed: this record cites real `file:line` claims at current revision (`docs/security/review-policy.md:126-131`) | static citation check (`invariants.json` INV-007) |
 
 ## Shadow verdict 4f0afda9 disposition
@@ -158,7 +158,14 @@ capacity model or budget-accounting rule is changed
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
 | FIND-013 non-driveable orphan stays queue head and blocks later waiters | fixed: shared core driveability predicate excludes orphaned prepared subjects from both `queue_ahead` and projection positions (`crates/workloop-core/src/capacity.rs:303-359`, `crates/workloop-exec/src/remote_verify.rs:1722-1730`, `crates/workloop-core/src/projection.rs:1925-1944`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6261` |
-| FIND-014 clock-only stop fence fires before any stop attempt | fixed: fence requires `request_stop` op count > 0 in driven and orphan-recovery paths (`crates/workloop-exec/src/remote_verify.rs:2285-2306`, `:3795-3823`); first encounter past bound mints RequestStop and adopts bound proof | `crates/workloop-exec/tests/remote_verify_driver.rs:6379` |
+| FIND-014 clock-only stop fence fires before any stop attempt | fixed: fence requires `request_stop` op count > 0 in driven and orphan-recovery paths (`crates/workloop-exec/src/remote_verify.rs:2285-2306`, `:3861-3889`); first encounter past bound mints RequestStop and adopts bound proof | `crates/workloop-exec/tests/remote_verify_driver.rs:6379` |
+
+## Shadow verdict bca6aa4b disposition
+
+| Finding | Disposition | Regression test |
+| --- | --- | --- |
+| FIND-015 fresh evidence under drifted environment could not replace stale terminal row (same verdict/typed non-verdict), looping attempts | fixed: `record_evidence` detects stale terminal rows via `evidence_reuse_matches` and replaces with fresh self-sealed evidence (`crates/workloop-exec/src/remote_verify.rs:3520-3543`, `:3345-3357`), preserving conflicting-terminal contest and valid-binding finality | `crates/workloop-exec/tests/remote_verify_driver.rs:6485`, `:6586` |
+| FIND-016 orphan recovery omitted driven unknown-start deadline settlement, permanently fenced slot | fixed: `recover_orphan_run` applies the same stop-receipt-free/unproven-start/no-slot deadline terminal refusal with bounded marker (`crates/workloop-exec/src/remote_verify.rs:3738-3759`; driven parity `:2249-2269`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6669` |
 
 ## Pi invariants review disposition
 
@@ -167,7 +174,7 @@ capacity model or budget-accounting rule is changed
 | FIND-007 high: proven-live unknown-start terminal shortcut released slot without stop proof | fixed: clear unproven flag on proven live and require `slot_acquired_unix_seconds.is_none()` (`crates/workloop-exec/src/remote_verify.rs:2334-2350`, `:2245-2260`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5839` |
 | FIND-008 medium: adopted driveability branches untested | fixed: adopted/non-adopted/spec/prefix/supervisor skip regression (`crates/workloop-core/src/projection.rs:1898-2090`, `crates/workloop-exec/src/supervisor.rs:2464-2469`); manifest unknowns records adopted wedge hold | `crates/workloop-exec/tests/remote_verify_driver.rs:5955` |
 | FIND-009 low: head waiter persisted later-waiter count+1 | fixed: head fallback is position 1 (`crates/workloop-exec/src/remote_verify.rs:2129-2145`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5888` |
-| FIND-010 high: corrupt prepared orphan released slot without proof | fixed: `recover_orphan_run` uses `run_holds_execution_slot` fail-closed predicate (`crates/workloop-exec/src/remote_verify.rs:3676-3685`, `crates/workloop-core/src/capacity.rs:363-391`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6144` |
+| FIND-010 high: corrupt prepared orphan released slot without proof | fixed: `recover_orphan_run` uses `run_holds_execution_slot` fail-closed predicate (`crates/workloop-exec/src/remote_verify.rs:3761-3766`, `crates/workloop-core/src/capacity.rs:363-391`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6144` |
 | FIND-011 medium: limit_exceeded prepared orphan stop-fenced slot wedge | fixed: same predicate treats it as no-writer and settles lost without stop ops (`crates/workloop-core/src/capacity.rs:373-390`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6187` |
 | FIND-012 low: manifest omitted tests/behavior | fixed: manifest lists all added/changed tests and limit_exceeded slot behavior; `check-manifest.py --findings --require-findings` passed | manifest check |
 

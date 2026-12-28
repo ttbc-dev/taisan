@@ -141,7 +141,10 @@ driveable subject is recovered: a possibly-live writer is stopped only
 under a bound stop proof, a no-writer phase settles `lost`, and every
 still-open requirement keeps a bounded executor-bound `Inconclusive`
 marker. Orphan recovery of a `collected` run shares the driven
-acknowledge bound and settles `lost` past it.
+acknowledge bound and settles `lost` past it; it also shares the
+driven unknown-start deadline settlement (a start with no proven
+process slot settles refused at the sealed deadline instead of entering
+a permanent stop fence).
 The capacity surface reports each live request's phase, FIFO queue
 position, queue wait, service time, failure reason and the ordinary
 `normal_slot_wait` / `wedge_orphaned_subject` distinction, with
@@ -154,7 +157,10 @@ after the bound (downtime or orphan discovery) still asks a healthy
 endpoint to stop once and adopts the bound proof before any fence. A
 recorded terminal result is reused only when its collected evidence
 binds the same revision, verification argv, environment declaration and
-proof contract.
+proof contract; fresh evidence under the current sealed environment
+supersedes a stale terminal row whose old declaration or proof binding
+no longer matches (keeping conflicting-terminal contest and valid-binding
+finality intact).
 
 Should endpoint-side contention still answer a start
 `refused:limit_exceeded`, that answer is transient backpressure,

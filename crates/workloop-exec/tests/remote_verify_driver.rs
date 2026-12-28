@@ -6476,3 +6476,250 @@ fn fence_waits_for_a_stop_attempt_before_fencing_after_downtime() {
     let _ = std::fs::remove_dir_all(&f1.root);
     let _ = std::fs::remove_dir_all(&f2.root);
 }
+
+/// Shadow verdict bca6aa4b FIND-015 / INV-010: fresh evidence under a
+/// drifted environment replaces a stale terminal row with the same
+/// verdict (updating the bound environment digest) so the drive
+/// settles instead of re-minting to MAX_VERIFY_ATTEMPTS.
+#[test]
+fn fresh_same_verdict_under_drifted_environment_replaces_stale_terminal_and_settles() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("fresh-env-same-pass", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    let first_id = format!("verify/{aid}");
+    let first_evidence = verify_result(&first_id, &aid, &fixture.produced, &argv_set, "pass");
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &first_evidence),
+        acknowledged(),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    let old = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(old.result, VerificationOutcome::Pass);
+    let old_env = old.environment_digest.clone();
+
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let second_id = format!("verify/{aid}/1");
+    let environment = VerifyEnvironmentReport {
+        profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+        enforcement: "hygiene".into(),
+        egress_hosts: vec!["api.example.com".into()],
+        toolchain_digest: None,
+        cache_digests: vec![],
+        writable_paths: vec![],
+        dependency_mounts: vec![],
+    };
+    let second_evidence = verify_result_with_env(
+        &second_id,
+        &aid,
+        &fixture.produced,
+        &argv_set,
+        "pass",
+        environment,
+        HandoffRepository {
+            host: "local".into(),
+            repository: aid.clone(),
+        },
+    );
+    factory.feed(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-2", &second_evidence),
+        acknowledged(),
+    ]);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    let all = runs(&fixture);
+    assert_eq!(
+        all.len(),
+        2,
+        "the drifted environment mints one fresh attempt"
+    );
+    assert_eq!(all[1].phase, "acknowledged");
+    let fresh = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(fresh.result, VerificationOutcome::Pass);
+    let parsed = VerifyResultV1::parse(&second_evidence, 64).unwrap();
+    assert_eq!(
+        fresh.environment_digest, parsed.environment_digest,
+        "the fresh same-verdict result replaces the stale environment digest: {fresh:?}"
+    );
+    assert_ne!(fresh.environment_digest, old_env);
+
+    // The next drive settles from the freshly bound row: no new attempt.
+    let sent_before = factory.sent().len();
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        runs(&fixture).len(),
+        2,
+        "no attempt loop after fresh binding"
+    );
+    assert_eq!(factory.sent().len(), sent_before, "no new wire operation");
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict bca6aa4b FIND-015 / INV-010: a fresh typed
+/// non-verdict under the current drifted environment supersedes the
+/// stale terminal verdict instead of preserving stale success.
+#[test]
+fn fresh_typed_non_verdict_under_drifted_environment_supersedes_stale_terminal() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("fresh-env-typed", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    let first_id = format!("verify/{aid}");
+    let first_evidence = verify_result(&first_id, &aid, &fixture.produced, &argv_set, "pass");
+    let (driver, factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-1", &first_evidence),
+        acknowledged(),
+    ]);
+    let remote = drive_with(&fixture, driver);
+    drive(&fixture, &remote);
+    assert_eq!(
+        result_for(&fixture, "verification_argv[0]").unwrap().result,
+        VerificationOutcome::Pass
+    );
+
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let second_id = format!("verify/{aid}/1");
+    let environment = VerifyEnvironmentReport {
+        profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+        enforcement: "hygiene".into(),
+        egress_hosts: vec!["api.example.com".into()],
+        toolchain_digest: None,
+        cache_digests: vec![],
+        writable_paths: vec![],
+        dependency_mounts: vec![],
+    };
+    let raw = verify_result_with_env(
+        &second_id,
+        &aid,
+        &fixture.produced,
+        &argv_set,
+        "pass",
+        environment,
+        HandoffRepository {
+            host: "local".into(),
+            repository: aid.clone(),
+        },
+    );
+    let mut proof = VerifyResultV1::parse(&raw, 64).unwrap();
+    proof.results[0].outcome = "insufficient".into();
+    proof.results[0].exit_code = Some(2);
+    proof.result_set_digest =
+        workloop_core::executor::verify_result_set_digest(&proof.results).unwrap();
+    let second_evidence = proof.to_canonical_bytes().unwrap();
+    factory.feed(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-2", &second_evidence),
+        acknowledged(),
+    ]);
+    remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .unwrap();
+    let fresh = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert_eq!(
+        fresh.result,
+        VerificationOutcome::Insufficient,
+        "fresh typed non-verdict replaces stale Pass: {fresh:?}"
+    );
+    let parsed = VerifyResultV1::parse(&second_evidence, 64).unwrap();
+    assert_eq!(fresh.environment_digest, parsed.environment_digest);
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict bca6aa4b FIND-016 / INV-011: orphan recovery shares
+/// the driven unknown-start deadline settlement so an unproven-start
+/// orphan with no acquired process slot settles refused at the deadline
+/// instead of entering a permanent stop fence.
+#[test]
+fn orphaned_unknown_start_settles_terminal_at_deadline_without_fence() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("orphan-unknown-start-deadline", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    fixture
+        .store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "started");
+            row.deadline_unix_seconds = NOW;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": fixture.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 20,
+                    "ready_unix_seconds": NOW - 20,
+                    "op_counts": {"prepare": 1, "start": 1},
+                    "start_outcome_unproven": true,
+                    "subject_produced": fixture.produced,
+                    "subject_argv_digests": [workloop_core::executor::verify_argv_digest(&argv_set[0]).unwrap()],
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, factory) = ScriptedFactory::up(vec![json!({
+        "status": "unknown",
+        "reason": "unknown",
+        "diagnostic": "no process record exists",
+    })]);
+    let remote = drive_with(&fixture, driver);
+    let run = runs(&fixture).pop().unwrap();
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run, NOW).unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "refused", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert!(
+        detail["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("verification deadline elapsed")),
+        "{detail}"
+    );
+    assert_ne!(detail["stop_fenced"], json!(true), "{detail}");
+    assert!(
+        factory.sent().is_empty(),
+        "no stop/observe operation minted before the deadline settlement"
+    );
+    assert!(
+        !workloop_core::capacity::run_holds_execution_slot(&run),
+        "the terminal refusal releases the endpoint slot as the driven path does"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
