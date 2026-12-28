@@ -370,6 +370,82 @@ const V39_ADDED_TABLES: &[&str] = &["review_publication_decisions", "review_publ
 /// `docs/review-signals.md`). Installed by the same `SCHEMA` batch on
 /// upgrade.
 const V40_ADDED_TABLES: &[&str] = &["review_signal_decisions", "review_signals"];
+/// Store-meta marker for the one-time legacy adopted-artifact sequence
+/// migration: older builds allocated `adopted_artifacts.recorded_seq`
+/// from the isolated `adopted_artifact` id counter, while the FIFO
+/// verification queue now compares adopted and handoff subjects in the
+/// single global event-sequence domain (#891).
+const ADOPTED_SEQ_DOMAIN_KEY: &str = "adopted_artifact_recorded_seq_global";
+
+/// Re-anchor every legacy adopted-artifact row to a fresh global event
+/// sequence in its stable recorded order, once per store, and record the
+/// migration in `store_meta`. Runs after bootstrap/upgrade (no schema
+/// change, so `FORMAT_VERSION` stays unchanged) and is idempotent: a
+/// store that completed it skips in one read. Newly minted adopted rows
+/// already allocate from `alloc_seq` and are never touched after the
+/// marker lands.
+fn migrate_adopted_artifact_sequences(conn: &Connection) -> Result<(), StoreError> {
+    // Completed stores pay one read only — no OPEN transaction on the
+    // common path. Only when the marker is absent does this open an
+    // immediate transaction and re-check inside it, so concurrent
+    // first-openers serialize and migrate exactly once.
+    let done: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM store_meta WHERE key=?1)",
+            params![ADOPTED_SEQ_DOMAIN_KEY],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if done {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(internal)?;
+    let done: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM store_meta WHERE key=?1)",
+            params![ADOPTED_SEQ_DOMAIN_KEY],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if !done {
+        let ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT artifact_id FROM adopted_artifacts \
+                     ORDER BY recorded_seq, artifact_id",
+                )
+                .map_err(internal)?;
+            let rows = stmt.query_map([], |r| r.get(0)).map_err(internal)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row.map_err(internal)?);
+            }
+            ids
+        };
+        for artifact_id in ids {
+            tx.execute(
+                "INSERT INTO event_log (kind, payload) VALUES ('tick', '{}')",
+                [],
+            )
+            .map_err(internal)?;
+            let seq = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE adopted_artifacts SET recorded_seq=?2 WHERE artifact_id=?1",
+                params![artifact_id, seq],
+            )
+            .map_err(internal)?;
+        }
+        tx.execute(
+            "INSERT INTO store_meta (key, value) VALUES (?1, '1')",
+            params![ADOPTED_SEQ_DOMAIN_KEY],
+        )
+        .map_err(internal)?;
+    }
+    tx.commit().map_err(internal)?;
+    Ok(())
+}
+
 /// How long a writer waits on the file lock before `SQLITE_BUSY` surfaces.
 /// Connection-local (applies inside `transact` and during `init` itself) and
 /// set explicitly so the guarantee does not depend on the binding's default.
@@ -2133,6 +2209,7 @@ impl SqliteStore {
             .map_err(internal)?;
             tx.commit().map_err(internal)?;
         }
+        migrate_adopted_artifact_sequences(&conn)?;
         // The evidence epoch is a durable per-file identity: minted
         // once, never touched by additive migrations, and carried by
         // the file itself so tokens from another store generation
@@ -8917,6 +8994,94 @@ mod tests {
         let root = managed_body_root_for(std::path::Path::new("workloop.db"));
         assert!(root.is_absolute(), "{root:?}");
         assert_eq!(root, std::env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn legacy_adopted_rows_are_reanchored_to_the_global_event_sequence_domain() {
+        let dir =
+            std::env::temp_dir().join(format!("workloop-store-adopted-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        let before;
+        {
+            let store = SqliteStore::open(&db, 1).unwrap();
+            let conn = store.conn.lock().unwrap();
+            // Reconstruct a pre-fix store: the migration marker absent,
+            // the legacy id counter present, and two adopted rows carrying
+            // the isolated counter's small recorded_seq values.
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF; \
+                 DELETE FROM store_meta WHERE key='adopted_artifact_recorded_seq_global'; \
+                 INSERT OR REPLACE INTO id_counters (prefix, next) VALUES ('adopted_artifact', 2); \
+                 INSERT INTO adopted_artifacts \
+                     (artifact_id, work_id, produced, base, manifest_digest, \
+                      verification_placement, recorded_seq) \
+                     VALUES ('adopted/w/old1', 'w', 'p1', 'b1', 'm1', NULL, 1), \
+                            ('adopted/w/old2', 'w', 'p2', 'b2', 'm2', NULL, 2);",
+            )
+            .unwrap();
+            before = conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM event_log", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap();
+        }
+        let reopened = SqliteStore::open(&db, 1).unwrap();
+        let first = reopened
+            .transact(|tx| tx.adopted_artifact("adopted/w/old1"))
+            .unwrap()
+            .unwrap();
+        let second = reopened
+            .transact(|tx| tx.adopted_artifact("adopted/w/old2"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            first.recorded_seq > before && second.recorded_seq > before,
+            "legacy adopted rows are re-anchored past the prior event tail: \
+             before={before}, first={first:?}, second={second:?}"
+        );
+        assert!(
+            first.recorded_seq < second.recorded_seq,
+            "the legacy relative order is preserved in the global domain: {first:?} {second:?}"
+        );
+        let marker: bool = reopened
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM store_meta \
+                 WHERE key='adopted_artifact_recorded_seq_global')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            marker,
+            "the migration records its one-time completion marker"
+        );
+        drop(reopened);
+
+        // Reopening again is idempotent: the already-global sequences stay.
+        let again = SqliteStore::open(&db, 1).unwrap();
+        let first_again = again
+            .transact(|tx| tx.adopted_artifact("adopted/w/old1"))
+            .unwrap()
+            .unwrap();
+        let second_again = again
+            .transact(|tx| tx.adopted_artifact("adopted/w/old2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_again.recorded_seq, first.recorded_seq);
+        assert_eq!(second_again.recorded_seq, second.recorded_seq);
+        let next_seq = again.transact(|tx| tx.alloc_seq()).unwrap();
+        assert!(
+            next_seq > second.recorded_seq,
+            "a fresh alloc_seq after migration continues past the re-anchored rows: \
+             next={next_seq}, second={}",
+            second.recorded_seq
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

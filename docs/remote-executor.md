@@ -142,23 +142,33 @@ coordinator fences further stop/observe mints while keeping the slot
 held fail-closed (the settle paths remain a bound stop proof or
 operator fencing, never coordinator-side expiry). A verified `refused:limit_exceeded` answer
 is transient backpressure and does not hold the slot against peers
-while the run waits its next turn. A live verification run with no
-driveable subject is recovered: a possibly-live writer is stopped only
-under a bound stop proof, a no-writer phase settles `lost`, and every
-still-open requirement keeps a bounded executor-bound `Inconclusive`
-marker. Orphan recovery of a `collected` run shares the driven
-acknowledge bound and settles `lost` past it; it also shares the
-driven unknown-start reconciliation: an unproven start is driven
-through the same stop/observe fence while keeping the slot held
-fail-closed until a bound stop proof or operator fencing, never a
-coordinator-side terminal release.
+while the run waits its next turn. A handoff-backed live verification
+run with no driveable subject is recovered by orphan recovery: a
+possibly-live writer is stopped only under a bound stop proof, a
+no-writer phase settles `lost`, and every still-open requirement keeps
+a bounded executor-bound `Inconclusive` marker. Adopted-prefix live
+runs are driven by adopted-head verification only while their Work and
+approved spec exist; handoff orphan recovery skips them by design, so
+an adopted live run whose Work or approved spec is missing is neither
+automatically recovered nor fenceable — it stays classified
+`wedge_orphaned_subject` and holds its endpoint slot fail-closed until
+dead-incarnation settlement or operator disposition. Orphan recovery
+of a `collected` run shares the driven acknowledge bound and settles
+`lost` past it; it also shares the driven unknown-start
+reconciliation: an unproven start is driven through the same
+stop/observe fence while keeping the slot held fail-closed until a
+bound stop proof or operator fencing, never a coordinator-side terminal
+release.
 The capacity surface reports each live request's phase, FIFO queue
 position, queue wait, service time, failure reason and the ordinary
 `normal_slot_wait` / `wedge_orphaned_subject` distinction, with
 durable aggregate queue-wait, service-time and slot-utilization
 measurements. A non-driveable/orphaned subject is classified as a
-wedge, never a FIFO waiter or queue head, so it cannot block later
-driveable waiters. The stop-reconcile fence applies only after at least
+wedge, never a FIFO waiter or queue head. A slot-holding wedge still
+occupies the endpoint slot fail-closed until settled or
+operator-dispositioned — its report class is `wedge_orphaned_subject`
+rather than a `normal_slot_wait`, and later driveable waiters still see
+the endpoint slot held fail-closed by it. The stop-reconcile fence applies only after at least
 one `request_stop` operation and a following `observe` attempt were
 minted: a live run first observed after the bound (downtime or orphan
 discovery) still asks a healthy endpoint to stop once, and if that

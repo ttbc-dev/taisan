@@ -1,13 +1,13 @@
 # Per-change security review — issue #891 (verification slot scheduling, recovery and metrics)
 
 - **Reviewed head**: current `issue-891-agent` working tree (base `3144fc73`,
-  PR commits through `39ee69ad` plus the shadow-verdict `4ec6ebc6` fixes
+  PR commits through `2073d9f8` plus the shadow-verdict `6421f258` fixes
   in this working tree).
 - **Verdict**: **pass** — self-review against
   `docs/security/audit-checklist.md` found no surviving trust-boundary
   defect. Shadow verdicts `593dae52`, `4f0afda9`, `bca6aa4b`,
-  `08d01d93`, `524869e5`, `4ec6ebc6`, and pi invariants review findings
-  are dispositioned below with regression tests.
+  `08d01d93`, `524869e5`, `4ec6ebc6`, `6421f258`, and pi invariants review
+  findings are dispositioned below with regression tests.
 - **Reviewer**: implementer self-review plus independent pi review.
 - **Scope**:
   `crates/workloop-core/src/{capacity,projection,store,work}.rs`,
@@ -79,7 +79,11 @@ valid terminal rows and sticky contests stay final. Adopted subject
 enqueue sequences are allocated from the same global event sequence as
 handoff rows (`crates/workloop-exec/src/request_v2.rs:387`,
 `crates/workloop-exec/src/supervisor.rs:2826`,
-`crates/workloop-exec/src/handoff.rs:389`, `:1322`, `:1394-1404`). Durable
+`crates/workloop-exec/src/handoff.rs:389`, `:1322`, `:1394-1404`), and
+legacy adopted rows minted from the isolated `adopted_artifact` counter
+before that fix are re-anchored once at store open to fresh global event
+sequences in stable recorded order (`crates/workloop-store/src/sqlite.rs:378-447`,
+`:2212`, test `:9000-9085`). Durable
 queue-wait, service-time, slot utilization, age, failure-reason and
 stop-fenced fields land in the capacity projection
 (`crates/workloop-core/src/capacity.rs:245-294`,
@@ -146,7 +150,9 @@ capacity model or budget-accounting rule is changed
   verification id (`crates/workloop-exec/src/remote_verify.rs:1078-1103`,
   `:1777-1814`), with adopted provenance sequences allocated from the global
   event sequence domain (`crates/workloop-exec/src/request_v2.rs:387`,
-  `crates/workloop-exec/src/supervisor.rs:2826`) so cross-subject FIFO
+  `crates/workloop-exec/src/supervisor.rs:2826`), and legacy `adopted_artifacts`
+  rows once re-anchored at store open through the idempotent `store_meta`
+  marker (`crates/workloop-store/src/sqlite.rs:378-447`, `:2212`) so cross-subject FIFO
   comparison and `queue_age_events` (`crates/workloop-core/src/projection.rs:2016-2018`)
   share one durable clock,
   and both `queue_ahead` and projection waiters exclude slot holders and
@@ -159,7 +165,7 @@ capacity model or budget-accounting rule is changed
   subtraction (`:465-540`). No global capacity slot is claimed, no priority
   lane or pool is added, and the read-only projection derives queue metrics
   from durable rows (`crates/workloop-core/src/projection.rs:1898-2090`;
-  corrupt run rows still error in `crates/workloop-store/src/sqlite.rs:5020-5058`).
+  corrupt run rows still error in `crates/workloop-store/src/sqlite.rs:5045-5140`).
 - **Orphan/wedge classification matches driveability.** The shared
   `verification_subject_orphan_reason` predicate mirrors `handoff_seed`'s
   handoff/invocation/execution/Work/request/spec gates and adopted-work
@@ -167,7 +173,13 @@ capacity model or budget-accounting rule is changed
   `crates/workloop-exec/src/supervisor.rs:2947-2968`,
   `crates/workloop-exec/src/supervisor.rs:2598-2675`), and adopted live
   runs are skipped by handoff orphan recovery
-  (`crates/workloop-exec/src/supervisor.rs:2462-2469`).
+  (`crates/workloop-exec/src/supervisor.rs:2462-2469`). The contract
+  (`docs/remote-executor.md:145-186`) states that scope explicitly: a
+  handoff-backed live run with no driveable subject is recovered, while an
+  adopted-prefix live run whose Work or approved spec is missing is a
+  `wedge_orphaned_subject` holding its slot fail-closed until
+  dead-incarnation settlement or operator disposition, not an automatically
+  recovered orphan or FIFO waiter.
 - **Observability reasons are bounded and fail-closed.** Queue wait reasons
   are the transient `slot_busy` deferral class plus a stable queue-head note
   (`crates/workloop-exec/src/remote_verify.rs:2263-2326`); failure reasons
@@ -226,7 +238,7 @@ capacity model or budget-accounting rule is changed
 | Finding | Disposition | Regression test |
 | --- | --- | --- |
 | FIND-018 data: adopted `recorded_seq` allocated from isolated `adopted_artifact` id counter, not the global event sequence domain shared with handoff rows | fixed: both adopted mint sites allocate `recorded_seq` via `tx.alloc_seq()` (`crates/workloop-exec/src/request_v2.rs:387`, `crates/workloop-exec/src/supervisor.rs:2826`), matching handoff allocation (`crates/workloop-exec/src/handoff.rs:389`, `:1394-1404`); FIFO key and age share one durable domain (`crates/workloop-exec/src/remote_verify.rs:1081`, `:1780`, `crates/workloop-core/src/projection.rs:2016-2018`) | `crates/workloop-exec/tests/request_v2_dispatch.rs:6292`, `crates/workloop-exec/src/supervisor.rs:7877` |
-| FIND-019 security: unknown-start deadline shortcut released the slot terminal refused without a bound stop proof | fixed: removed the terminal-refusal shortcut in driven, prepared-spent-start, and orphan paths; unproven start commits stop intent, mints RequestStop at deadline, and fences past deadline+reconcile bound only after a following Observe while the slot stays held fail-closed (`crates/workloop-exec/src/remote_verify.rs:1994-2029`, `:2416-2538`, `:3958-4035`, `crates/workloop-core/src/capacity.rs:364-393`, `docs/remote-executor.md:133-172`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5638`, `:6978`, `::stop_requested_answer_observes_bound_proof_before_fencing` |
+| FIND-019 security: unknown-start deadline shortcut released the slot terminal refused without a bound stop proof | fixed: removed the terminal-refusal shortcut in driven, prepared-spent-start, and orphan paths; unproven start commits stop intent, mints RequestStop at deadline, and fences past deadline+reconcile bound only after a following Observe while the slot stays held fail-closed (`crates/workloop-exec/src/remote_verify.rs:1994-2029`, `:2416-2538`, `:3958-4035`, `crates/workloop-core/src/capacity.rs:364-393`, `docs/remote-executor.md:145-186`) | `crates/workloop-exec/tests/remote_verify_driver.rs:5638`, `:6978`, `::stop_requested_answer_observes_bound_proof_before_fencing` |
 | FIND-020 concurrency: `record_fresh_verification_result` raw `InsertVerificationResult` outside the guarded write transaction | fixed: removed raw write; single guarded transaction evaluates stale binding against the current row/runs inside the write and preserves terminal/contest rules (`crates/workloop-core/src/work.rs:10371-10485`, `crates/workloop-exec/src/remote_verify.rs:3643-3677`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7072` |
 
 ## Shadow verdict 524869e5 disposition
@@ -242,6 +254,13 @@ capacity model or budget-accounting rule is changed
 | --- | --- | --- |
 | FIND-023 concurrency: stop-reconcile fence fires after one RequestStop past the bound without ever issuing Observe to collect a bound stop proof | fixed: `RunDetail.stop_observe_attempted` records a post-RequestStop Observe attempt (`crates/workloop-exec/src/remote_verify.rs:447`, `:2486`, `:4002`), and the fence now requires both a RequestStop and that Observe attempt in driven and orphan paths (`:2439-2468`, `:3961-3990`), so a `stop_requested`/`unknown` stop answer gets an Observe that can adopt the bound stopped proof before any fence | `crates/workloop-exec/tests/remote_verify_driver.rs:7424` (`stop_requested_answer_observes_bound_proof_before_fencing`), `:7486` (`orphan_stop_requested_answer_observes_bound_proof_before_fencing`), `:5638`, `:6130`, `:6978` |
 | FIND-024 security: stale terminal row rejected by evidence-reuse check was still treated as final by refusal/loss marker path and after MAX_VERIFY_ATTEMPTS exhaustion | fixed: `record_terminal_inconclusive` writes through the guarded stale-supersede transaction (`crates/workloop-exec/src/remote_verify.rs:3717-3771`), attempt exhaustion supersedes only stale terminal rows via the bounded marker (`:720-735`, `:1856-1921`), and the same-class deferral path uses the same guarded supersede (`:1638-1729`); valid terminal rows and sticky contests stay final (`crates/workloop-core/src/work.rs:10371-10485`) | `crates/workloop-exec/tests/remote_verify_driver.rs:7249` (`stale_terminal_result_is_superseded_by_refusal_marker_not_left_as_proof`), `:7295` (`stale_terminal_result_is_superseded_when_attempt_bound_is_exhausted`), `:7354` (`stale_terminal_result_is_superseded_by_session_deferral_marker`) |
+
+## Shadow verdict 6421f258 disposition
+
+| Finding | Disposition | Regression test |
+| --- | --- | --- |
+| FIND-025 data: legacy `adopted_artifacts` rows retain isolated `adopted_artifact` counter `recorded_seq` after upgrade, so new verification runs take spurious small FIFO keys and distort queue order/age | fixed: `SqliteStore::init` runs a one-time idempotent `migrate_adopted_artifact_sequences` data migration (no schema/format bump), re-anchoring every existing adopted row in stable recorded order to fresh global event sequences and recording the marker in `store_meta`; newly minted rows continue allocating with `alloc_seq` (`crates/workloop-store/src/sqlite.rs:378-447`, `:2212`, `crates/workloop-exec/src/request_v2.rs:387`, `crates/workloop-exec/src/supervisor.rs:2826`) | `crates/workloop-store/src/sqlite.rs:9000` (`legacy_adopted_rows_are_reanchored_to_the_global_event_sequence_domain`), `crates/workloop-exec/tests/request_v2_dispatch.rs:6292` |
+| FIND-026 docs: contract claimed every live run with no driveable subject is recovered and an orphan wedge cannot block later driveable waiters, while adopted-prefix runs missing Work/approved spec are skipped by handoff orphan recovery and still hold the endpoint slot | fixed: `docs/remote-executor.md:145-186` now scopes automatic recovery to handoff-backed subjects, states the adopted-prefix operator-dispositioned wedge exception, and qualifies that a slot-holding wedge occupies the slot fail-closed rather than appearing as a queued waiter; the accepted design note in this record matches (`docs/security/reviews/issue-891-verification-scheduling-2026-12-27.md:294-297`) | `crates/workloop-exec/tests/remote_verify_driver.rs:6262` (`adopted_live_run_wedge_classification_and_no_handoff_recovery`); INV-007 citation check |
 
 ## Pi invariants review disposition
 
