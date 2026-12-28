@@ -381,7 +381,10 @@ fn mint_adopted_artifact(
     let mut artifact = pending.clone();
     artifact.manifest_digest = digest;
     store.transact(|tx| {
-        artifact.recorded_seq = tx.next_counter("adopted_artifact")?;
+        // The adopted row's sequence lives in the same durable event
+        // sequence domain as handoff `recorded_seq`: the verification
+        // FIFO queue keys waiters across both subject kinds by it (#891).
+        artifact.recorded_seq = tx.alloc_seq()?;
         tx.apply(&Effect::InsertAdoptedArtifact {
             artifact: artifact.clone(),
         })

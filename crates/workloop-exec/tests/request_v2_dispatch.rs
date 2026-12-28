@@ -6282,6 +6282,74 @@ fn a_review_on_an_adopted_work_launches_in_a_populated_checkout() {
     );
 }
 
+/// Shadow verdict 08d01d93 FIND-018 / INV-012: the adopted-artifact
+/// provenance mint records its `recorded_seq` from the global durable
+/// event sequence, the same sequence domain handoff rows use for the
+/// verification FIFO queue — never the isolated `adopted_artifact` id
+/// counter (whose small values would overtake older handoff waiters
+/// and corrupt `queue_age_events`).
+#[test]
+fn adopted_artifact_mint_records_global_enqueue_sequence() {
+    let root = tmp_root("adopted-mint-seq");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, head) = git_source(&root);
+    let w = adopt_bound_work(&store, "cr-adopt-mint-seq", 41, &head, &base);
+    observe_branch_state(
+        &store,
+        &w,
+        &CommitRevision::new(repo(), head.clone()).unwrap(),
+    );
+    let sup = supervisor_v2_argv(&root, &state_root, &src, v2_argv("clean-exit", &[]));
+    let e = store
+        .transact(|tx| tx.executions_for_work(&w))
+        .unwrap()
+        .into_iter()
+        .next()
+        .map(|e| e.id)
+        .expect("adopt minted the Execution");
+    store
+        .transact(|tx| {
+            let exec = tx.execution(&e)?.expect("execution exists");
+            let mut next = exec.clone();
+            next.state = ExecutionState::Ready;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: exec.state.clone(),
+            })
+        })
+        .unwrap();
+    let rid = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    let before = store.transact(|tx| tx.alloc_seq()).unwrap();
+    sup.consume_requests(&store, NOW).unwrap();
+    let after = store.transact(|tx| tx.alloc_seq()).unwrap();
+
+    let artifact_id = format!("adopted/{}/{}", w.0, head);
+    let artifact = store
+        .transact(|tx| tx.adopted_artifact(&artifact_id))
+        .unwrap()
+        .expect("dispatch minted the adopted provenance row");
+    assert!(
+        artifact.recorded_seq > before && artifact.recorded_seq < after,
+        "the adopted row's queue sequence {} must sit in the global event sequence \
+         domain ({}, {}), not the isolated id counter: {artifact:?}",
+        artifact.recorded_seq,
+        before,
+        after
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// #764: the bound fork point need not be reachable from the adopted
 /// head — a rebased change's `base` is a sibling commit the head's
 /// history never names. The snapshot still carries it: the bound

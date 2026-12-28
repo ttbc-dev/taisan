@@ -5399,13 +5399,15 @@ fn capacity_wedge_classification_mirrors_handoff_driveability() {
     let _ = std::fs::remove_dir_all(&fx.root);
 }
 
-/// FIND-003 / INV-003: a start receipt answered `unknown` moves to
-/// observation reconciliation, but an endpoint that keeps answering
-/// `unknown` (torn live_unknown, no process record) must not drive
-/// Observe forever past the sealed deadline — the run settles terminal
-/// at the deadline with bounded marker evidence.
+/// Shadow verdict 08d01d93 FIND-019 / INV-003: an `unknown` start
+/// receipt moves to observation reconciliation, and a possibly-live
+/// writer is never released without a bound stop proof. At the sealed
+/// deadline the run commits stop intent and asks the endpoint to stop;
+/// past deadline + reconcile bound further mints are fenced while the
+/// endpoint slot stays held fail-closed (never a coordinator-side
+/// terminal refusal that releases a live_unknown slot).
 #[test]
-fn unknown_start_without_stop_proof_settles_terminally_at_the_deadline() {
+fn unknown_start_without_stop_proof_fences_after_stop_attempt_while_holding_slot() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
     let fixture = fixture("unknown-start-deadline", argv_set.clone(), vec![]);
     let (driver, factory) = ScriptedFactory::up(vec![
@@ -5422,28 +5424,63 @@ fn unknown_start_without_stop_proof_settles_terminally_at_the_deadline() {
     let sent_before = factory.sent().len();
     assert_eq!(sent_before, 3, "prepare, start(unknown), one observe");
 
-    // Past the sealed deadline the unknown-start run settles terminal
-    // refused; no further Observe operation mints.
+    // At the sealed deadline the unproven start commits stop intent
+    // and mints RequestStop — an unknown start receipt never proves no
+    // writer exists, so the run cannot settle terminal released.
     let deadline = run.deadline_unix_seconds;
+    factory.feed(vec![json!({"status": "unknown", "reason": "unknown", "diagnostic": "no process record to stop"})]);
     drive_at(&fixture, &remote, deadline);
     let run = runs(&fixture).pop().expect("a run row exists");
-    assert_eq!(run.phase, "refused", "{run:?}");
-    let detail = run.detail.as_deref().unwrap();
-    assert!(
-        detail.contains("verification deadline elapsed"),
-        "the deadline refusal names its bound: {detail}"
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    assert!(run.stop_intent, "the deadline commits durable stop intent");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_ne!(detail["stop_fenced"], json!(true), "{detail}");
+    let after_stop = factory.sent().len();
+    assert_eq!(
+        after_stop,
+        sent_before + 1,
+        "one RequestStop minted at the deadline"
     );
+    assert_eq!(
+        factory.sent().last().unwrap().operation_kind,
+        OperationKind::RequestStop
+    );
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the unproven start keeps the endpoint slot held fail-closed"
+    );
+
+    // Past deadline + reconcile bound: fenced, no further mints, slot
+    // still held, never a terminal release.
+    let fence_at = deadline + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS;
+    drive_at(&fixture, &remote, fence_at);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["stop_fenced"], json!(true), "{detail}");
     assert_eq!(
         factory.sent().len(),
-        sent_before,
-        "no Observe operation mints past the deadline settlement"
+        after_stop,
+        "no stop/observe mint past the fence"
     );
-    let result = result_for(&fixture, "verification_argv[0]").unwrap();
-    assert_eq!(result.result, VerificationOutcome::Inconclusive);
-    assert_eq!(
-        result.environment_digest,
-        handoff::placement_bound_marker(EXECUTOR)
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the fenced run still holds the slot fail-closed"
     );
+    let QueryResult::Found { value: view, .. } = fixture
+        .store
+        .transact(|tx| workloop_core::projection::capacity(tx))
+        .unwrap()
+    else {
+        panic!("capacity view");
+    };
+    let entry = view
+        .verification_queue
+        .iter()
+        .find(|e| e.artifact_id == fixture.handoff.artifact_id)
+        .unwrap();
+    assert!(entry.slot_holder, "{entry:?}");
+    assert_eq!(entry.wait_class, "fenced_stop_unproven");
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
 
@@ -6661,12 +6698,14 @@ fn fresh_typed_non_verdict_under_drifted_environment_supersedes_stale_terminal()
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
 
-/// Shadow verdict bca6aa4b FIND-016 / INV-011: orphan recovery shares
-/// the driven unknown-start deadline settlement so an unproven-start
-/// orphan with no acquired process slot settles refused at the deadline
-/// instead of entering a permanent stop fence.
+/// Shadow verdict 08d01d93 FIND-019 / INV-011: orphan recovery shares
+/// the driven unknown-start fail-closed reconciliation. An unproven
+/// start with no acquired process slot is not settled terminal
+/// released at the deadline: it commits stop intent, asks the endpoint
+/// to stop, and past deadline + reconcile bound fences further mints
+/// while keeping the endpoint slot held.
 #[test]
-fn orphaned_unknown_start_settles_terminal_at_deadline_without_fence() {
+fn orphaned_unknown_start_reconciles_with_stop_attempt_and_fences_without_release() {
     let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
     let fixture = fixture("orphan-unknown-start-deadline", argv_set.clone(), vec![]);
     let aid = fixture.handoff.artifact_id.clone();
@@ -6698,28 +6737,191 @@ fn orphaned_unknown_start_settles_terminal_at_deadline_without_fence() {
     let (driver, factory) = ScriptedFactory::up(vec![json!({
         "status": "unknown",
         "reason": "unknown",
-        "diagnostic": "no process record exists",
+        "diagnostic": "no process record to stop",
     })]);
     let remote = drive_with(&fixture, driver);
     let run = runs(&fixture).pop().unwrap();
     remote_verify::recover_orphan_run(&fixture.store, &remote, run, NOW).unwrap();
     let run = runs(&fixture).pop().unwrap();
-    assert_eq!(run.phase, "refused", "{run:?}");
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    assert!(run.stop_intent, "{run:?}");
     let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
-    assert!(
-        detail["note"]
-            .as_str()
-            .is_some_and(|n| n.contains("verification deadline elapsed")),
-        "{detail}"
-    );
     assert_ne!(detail["stop_fenced"], json!(true), "{detail}");
+    let sent = factory.sent();
+    assert_eq!(sent.len(), 1, "one RequestStop minted");
+    assert_eq!(sent[0].operation_kind, OperationKind::RequestStop);
     assert!(
-        factory.sent().is_empty(),
-        "no stop/observe operation minted before the deadline settlement"
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the unproven start keeps the endpoint slot held fail-closed"
     );
+
+    // At deadline + reconcile bound: fenced with no further operation
+    // and the slot still held (never a terminal release).
+    let bound = NOW + remote_verify::VERIFY_STOP_RECONCILE_BOUND_SECONDS;
+    remote_verify::recover_orphan_run(&fixture.store, &remote, run, bound).unwrap();
+    let run = runs(&fixture).pop().unwrap();
+    assert_eq!(run.phase, "stopping", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["stop_fenced"], json!(true), "{detail}");
+    assert_eq!(factory.sent().len(), 1, "no further stop/observe mint");
     assert!(
-        !workloop_core::capacity::run_holds_execution_slot(&run),
-        "the terminal refusal releases the endpoint slot as the driven path does"
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the fenced orphan still holds the slot fail-closed"
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 08d01d93 FIND-020 / INV-013: fresh evidence over a
+/// stale terminal row is written only through the guarded transaction
+/// path. A terminal verdict or sticky conflict-marker row committed
+/// concurrently after the snapshot is preserved/contested, never
+/// overwritten by the stale-evidence shortcut.
+#[test]
+fn concurrent_terminal_or_conflict_row_is_not_overwritten_by_stale_fresh_evidence() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    for (label, conflict_marker) in [("conflict", true), ("terminal-fail", false)] {
+        let fixture = fixture(&format!("race-{label}"), argv_set.clone(), vec![]);
+        let aid = fixture.handoff.artifact_id.clone();
+        let first_id = format!("verify/{aid}");
+        let first_evidence = verify_result(&first_id, &aid, &fixture.produced, &argv_set, "pass");
+        let (driver, factory) = ScriptedFactory::up(vec![
+            prepared(),
+            started(),
+            stopped(INCARNATION),
+            collected("col-1", &first_evidence),
+            acknowledged(),
+        ]);
+        let remote = drive_with(&fixture, driver);
+        drive(&fixture, &remote);
+        assert_eq!(
+            result_for(&fixture, "verification_argv[0]").unwrap().result,
+            VerificationOutcome::Pass
+        );
+        // The stale snapshot the drive pass started from: old Pass
+        // bound to the old environment/drifted declaration.
+        let snapshot = recorded(&fixture);
+
+        let mut drifted = fixture.seed.clone();
+        drifted.verification_egress_hosts = vec!["api.example.com".into()];
+        let second_id = format!("verify/{aid}/1");
+        let environment = VerifyEnvironmentReport {
+            profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
+            enforcement: "hygiene".into(),
+            egress_hosts: vec!["api.example.com".into()],
+            toolchain_digest: None,
+            cache_digests: vec![],
+            writable_paths: vec![],
+            dependency_mounts: vec![],
+        };
+        let second_evidence = verify_result_with_env(
+            &second_id,
+            &aid,
+            &fixture.produced,
+            &argv_set,
+            "pass",
+            environment,
+            HandoffRepository {
+                host: "local".into(),
+                repository: aid.clone(),
+            },
+        );
+        // Interleave: after the snapshot, a concurrent writer commits
+        // the current slot row (sticky conflict marker or a terminal
+        // Fail under the same argv/produced binding), and the live
+        // collected run is ready to record its fresh Pass.
+        fixture
+            .store
+            .transact(|tx| {
+                let concurrent = VerificationResult {
+                    id: String::new(),
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv_set[0].clone(),
+                    produced: fixture.produced.clone(),
+                    environment_digest: if conflict_marker {
+                        workloop_core::domain::conflict_bound_marker()
+                    } else {
+                        "c".repeat(64)
+                    },
+                    result: if conflict_marker {
+                        VerificationOutcome::Inconclusive
+                    } else {
+                        VerificationOutcome::Fail
+                    },
+                    output: "concurrent writer row".into(),
+                    recorded_seq: 0,
+                };
+                let mut concurrent = concurrent;
+                concurrent.recorded_seq = tx.alloc_seq()?;
+                concurrent.id = tx.alloc_id("verify")?;
+                tx.apply(&Effect::InsertVerificationResult { result: concurrent })?;
+
+                let mut row = run_row(&aid, EXECUTOR, INCARNATION, "collected");
+                row.verification_id = second_id.clone();
+                row.collection_body = Some(second_evidence.clone());
+                row.collection_digest = Some("d".repeat(64));
+                row.deadline_unix_seconds = NOW + 3600;
+                row.detail = Some(
+                    json!({
+                        "limits": limits(),
+                        "queue_seq": fixture.handoff.recorded_seq,
+                        "queued_unix_seconds": NOW - 10,
+                        "ready_unix_seconds": NOW - 10,
+                        "slot_acquired_unix_seconds": NOW - 10,
+                        "slot_released_unix_seconds": NOW - 5,
+                        "op_counts": {"prepare": 1, "start": 1, "collect": 1},
+                        "stop_receipt": "d".repeat(64),
+                        "collection_id": "col-2",
+                        "subject_produced": fixture.produced,
+                        "subject_argv_digests": [
+                            workloop_core::executor::verify_argv_digest(&argv_set[0]).unwrap()
+                        ],
+                    })
+                    .to_string(),
+                );
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+
+        factory.feed(vec![acknowledged()]);
+        remote_verify::drive(
+            &fixture.store,
+            &fixture.layout,
+            &remote,
+            &VerifySubject::Handoff(fixture.handoff.clone()),
+            &VerifySpec::from(&drifted),
+            &snapshot,
+            NOW,
+        )
+        .unwrap();
+        let standing = result_for(&fixture, "verification_argv[0]").unwrap();
+        assert!(
+            workloop_core::domain::is_conflict_bound_marker(&standing.environment_digest),
+            "{label}: concurrent row must stay contested/preserved, not be overwritten by stale fresh Pass: {standing:?}"
+        );
+        assert_eq!(
+            standing.result,
+            VerificationOutcome::Inconclusive,
+            "{label}: {standing:?}"
+        );
+        if conflict_marker {
+            assert_eq!(
+                standing.output, "concurrent writer row",
+                "{label}: the sticky conflict marker is preserved verbatim"
+            );
+        }
+        let run = runs(&fixture)
+            .last()
+            .expect("the collected run row")
+            .clone();
+        assert_eq!(
+            run.phase, "refused",
+            "{label}: contested collected evidence refuses the run: {run:?}"
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
 }

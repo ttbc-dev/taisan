@@ -129,12 +129,13 @@ fairness). A run that already spent a start ordinal is reconciled
 rather than deferred against its own unproven residue: the drive
 re-mints the start under a fresh ordinal and lets the endpoint's own
 admission answer, and an `unknown` start answer transitions to
-observation-driven reconciliation instead of a blind start loop,
-bounded by the run's sealed deadline: an unproven start without a
-process record settles terminal refused at the deadline, and a stopped
-run whose bound stop proof still does not land past the deadline plus
-the reconcile bound fences further stop/observe mints while keeping
-the slot held fail-closed. A verified `refused:limit_exceeded` answer
+observation-driven reconciliation instead of a blind start loop. An
+`unknown` start proves no writer absent, so it is never released
+without a bound stop proof: the sealed deadline turns it into stop
+reconciliation, and past the deadline plus the reconcile bound the
+coordinator fences further stop/observe mints while keeping the slot
+held fail-closed (the settle paths remain a bound stop proof or
+operator fencing, never coordinator-side expiry). A verified `refused:limit_exceeded` answer
 is transient backpressure and does not hold the slot against peers
 while the run waits its next turn. A live verification run with no
 driveable subject is recovered: a possibly-live writer is stopped only
@@ -142,9 +143,10 @@ under a bound stop proof, a no-writer phase settles `lost`, and every
 still-open requirement keeps a bounded executor-bound `Inconclusive`
 marker. Orphan recovery of a `collected` run shares the driven
 acknowledge bound and settles `lost` past it; it also shares the
-driven unknown-start deadline settlement (a start with no proven
-process slot settles refused at the sealed deadline instead of entering
-a permanent stop fence).
+driven unknown-start reconciliation: an unproven start is driven
+through the same stop/observe fence while keeping the slot held
+fail-closed until a bound stop proof or operator fencing, never a
+coordinator-side terminal release.
 The capacity surface reports each live request's phase, FIFO queue
 position, queue wait, service time, failure reason and the ordinary
 `normal_slot_wait` / `wedge_orphaned_subject` distinction, with

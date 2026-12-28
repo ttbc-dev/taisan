@@ -2820,7 +2820,10 @@ impl<P: ProcessControlPort> Supervisor<P> {
             recorded_seq: 0,
         };
         store.transact(|tx| {
-            artifact.recorded_seq = tx.next_counter("adopted_artifact")?;
+            // The adopted row's sequence lives in the same durable event
+            // sequence domain as handoff `recorded_seq`: the verification
+            // FIFO queue keys waiters across both subject kinds by it (#891).
+            artifact.recorded_seq = tx.alloc_seq()?;
             tx.apply(&Effect::InsertAdoptedArtifact {
                 artifact: artifact.clone(),
             })
@@ -7863,6 +7866,220 @@ mod tests {
         let (retained, truncated) = drained.join().expect("abandon released the drain");
         assert!(retained.is_empty());
         assert!(truncated);
+    }
+
+    /// Shadow verdict 08d01d93 FIND-018 / INV-012: the supervisor-side
+    /// adopted provenance mint records `recorded_seq` from the global
+    /// durable event sequence — the same domain as handoff
+    /// `recorded_seq` used by the verification FIFO queue — never the
+    /// isolated `adopted_artifact` id counter.
+    #[test]
+    fn supervisor_adopted_row_mint_records_global_enqueue_sequence() {
+        use crate::request_v2::{V2BudgetBounds, V2Dispatch};
+        use crate::workspace::RepositorySource;
+        use std::collections::BTreeSet;
+        use std::process::Command;
+        use workloop_core::domain::{
+            Actor, ActorKind, AllowedEffects, ChangeBinding, ExecutionBudget, LanePolicy, Work,
+            WorkId, WorkPolicy, WorkProvenance,
+        };
+        use workloop_core::identity::{
+            ActorRole, AdapterId, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef,
+            HostActorId, HostActorRef, HostBinding, HostCapability, HostInstanceId, RepositoryId,
+            RepositoryRef, RoleBinding, SourceGate,
+        };
+        use workloop_core::stage::Reviewer;
+        use workloop_core::work::{HostTemplate, WorkloopConfig};
+        use workloop_store::sqlite::SqliteStore;
+
+        let root = std::env::temp_dir().join(format!(
+            "taisan-adopted-mint-seq-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo_dir = root.join("src");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "fixture@example"]);
+        git(&["config", "user.name", "fixture"]);
+        std::fs::write(repo_dir.join("seed.txt"), "base").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo_dir.join("seed.txt"), "produced").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "produced"]);
+        let produced = git(&["rev-parse", "HEAD"]);
+
+        let repository = RepositoryRef {
+            host: HostInstanceId::trusted("fixture"),
+            repository: RepositoryId::trusted("repo"),
+        };
+        let actor = HostActorRef {
+            host: HostInstanceId::trusted("fixture"),
+            actor: HostActorId::trusted("pub"),
+        };
+        let binding = HostBinding::new(
+            AdapterId::trusted("fixture"),
+            repository.clone(),
+            1,
+            [HostCapability::RepositoryRead],
+            vec![RoleBinding {
+                role: ActorRole::Publication,
+                actor,
+                credential_ref: CredentialRef::trusted("cred"),
+            }],
+        )
+        .unwrap();
+        let work_id = WorkId("w-adopted-seq".into());
+        let work = Work {
+            id: work_id.clone(),
+            version: 1,
+            binding,
+            spec: 1,
+            approved_spec: 1,
+            source_gate: SourceGate::NotApplicable,
+            policy: WorkPolicy::default(),
+            provenance: WorkProvenance::Adopted,
+            created_seq: 1,
+            change_binding: Some(Box::new(ChangeBinding {
+                change: ChangeRequestRef {
+                    repository: repository.clone(),
+                    change_request: ChangeRequestId::trusted("cr-1"),
+                    display_number: None,
+                },
+                source_branch: "feat".into(),
+                target_branch: "main".into(),
+                head: CommitRevision::new(repository.clone(), produced.clone()).unwrap(),
+                base: CommitRevision::new(repository.clone(), base.clone()).unwrap(),
+                adopted_by: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                adopted_seq: 1,
+            })),
+        };
+        let config = WorkloopConfig {
+            placement: Ok(workloop_core::placement::PlacementPolicy::default()),
+            host: HostTemplate {
+                adapter: AdapterId::trusted("fixture"),
+                repository: repository.clone(),
+                contract_version: 1,
+                actors: vec![RoleBinding {
+                    role: ActorRole::Publication,
+                    actor: HostActorRef {
+                        host: HostInstanceId::trusted("fixture"),
+                        actor: HostActorId::trusted("pub"),
+                    },
+                    credential_ref: CredentialRef::trusted("cred"),
+                }],
+            },
+            declared_capabilities: BTreeSet::from([HostCapability::RepositoryRead]),
+            lanes: LanePolicy::default(),
+            required_checks: vec![],
+            invariant_set: None,
+            invariant_sets: vec![],
+            invariant_set_error: None,
+            allowed_effects: AllowedEffects {
+                workspace_write: true,
+                host_write: false,
+                network: false,
+            },
+            budget: ExecutionBudget::default(),
+            policy: WorkPolicy::default(),
+            reviewer: Reviewer::Both,
+            review_arm_revisit_seconds: 3600,
+            review_arm_debounce_seconds: 300,
+        };
+        let sup = Supervisor::new(PosixProcessControl, root.join("ws"), vec![], config)
+            .with_v2_dispatch(V2Dispatch {
+                workspace_root: None,
+                bodies: BodyStore::new(root.join("bodies")),
+                sources: vec![RepositorySource {
+                    repository: repository.clone(),
+                    path: repo_dir,
+                }],
+                invariant_set: None,
+                budget: V2BudgetBounds {
+                    max_turns: 8,
+                    max_report_bytes: 1 << 20,
+                    max_log_bytes: 1 << 25,
+                    max_verification_commands: 4,
+                    max_continuation_refs: 4,
+                },
+                capabilities: vec![],
+                verification_egress_hosts: vec![],
+            });
+
+        let store = SqliteStore::in_memory(1).unwrap();
+        let spec = SpecSnapshot {
+            work_id: work_id.clone(),
+            revision: 1,
+            payload: SpecPayload {
+                intent: "adopted work".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: None,
+                required_checks: vec![],
+                lanes: LanePolicy::default(),
+                invariant_set: None,
+            },
+            digest: "d".repeat(64),
+            approved_by: Actor {
+                kind: ActorKind::Human,
+                external_id: "op".into(),
+            },
+            recorded_seq: 1,
+        };
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertWork {
+                    work: work.clone(),
+                    spec,
+                    issue_refs: vec![],
+                    claims: vec![],
+                    usage: WorkUsage::new(&work_id),
+                })
+            })
+            .unwrap();
+        let before = store.transact(|tx| tx.alloc_seq()).unwrap();
+        let artifact_id = format!("adopted/{}/{}", work_id.0, produced);
+        let artifact = sup.mint_adopted_row(&store, &work, &artifact_id).unwrap();
+        let after = store.transact(|tx| tx.alloc_seq()).unwrap();
+        assert!(
+            artifact.recorded_seq > before && artifact.recorded_seq < after,
+            "the supervisor-minted adopted row's queue sequence {} must sit in the \
+             global event sequence domain ({}, {}): {artifact:?}",
+            artifact.recorded_seq,
+            before,
+            after
+        );
+        let row = store
+            .transact(|tx| tx.adopted_artifact(&artifact_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.recorded_seq, artifact.recorded_seq);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
