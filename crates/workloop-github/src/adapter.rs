@@ -47,8 +47,8 @@ use workloop_core::domain::{
 };
 use workloop_core::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget,
-    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef, SourceSnapshot,
-    canonical_host_instance,
+    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef, RoleBinding,
+    SourceSnapshot, canonical_host_instance,
 };
 use workloop_core::mergeability::{
     MAX_CONFLICT_RECHECKS_PER_PASS, MAX_MERGE_CHECKS_PER_PASS, MAX_MERGE_RECHECKS_PER_PASS,
@@ -1653,6 +1653,58 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         }
     }
 
+    /// Resolve one role binding's credential at the probe boundary,
+    /// prove it authenticates as the bound actor, and read the
+    /// repository permissions under it. `None` means unproven —
+    /// unresolved slot, failed attestation, or a failed permission
+    /// read — never a guessed grant. The credential is cleared before
+    /// returning so no probe credential leaks into the rest of the pass.
+    fn probe_role_permissions(
+        &mut self,
+        repository: &RepositoryRef,
+        binding: Option<&RoleBinding>,
+    ) -> Option<RepositoryPermissions> {
+        let bound_actor = binding.map(|binding| binding.actor.clone());
+        let permissions = match self
+            .capability_probe_credential(binding.map(|binding| &binding.credential_ref))
+        {
+            ProbeCredential::Resolved(credential) => {
+                let proven = self.client.authenticate(&credential).ok();
+                match (bound_actor, proven) {
+                    (Some(bound), Some(actor)) if actor == bound => {
+                        self.client.set_credential(Some(credential));
+                        self.client.read_permissions(repository).ok()
+                    }
+                    _ => {
+                        self.client.set_credential(None);
+                        None
+                    }
+                }
+            }
+            ProbeCredential::Ambient => {
+                self.client.set_credential(None);
+                let proven = self.client.viewer().ok().flatten().and_then(|login| {
+                    HostActorId::new(login).ok().map(|actor| HostActorRef {
+                        host: self.client.configured_host_instance(),
+                        actor,
+                    })
+                });
+                match (bound_actor, proven) {
+                    (Some(bound), Some(actor)) if actor == bound => {
+                        self.client.read_permissions(repository).ok()
+                    }
+                    _ => None,
+                }
+            }
+            ProbeCredential::Unresolvable => {
+                self.client.set_credential(None);
+                None
+            }
+        };
+        self.client.set_credential(None);
+        permissions
+    }
+
     /// The capability report this adapter can honestly emit, refreshed
     /// once per source pass. `support` is the adapter's own declared
     /// operation surface — the same names `attempt` gates on, mapped
@@ -1722,6 +1774,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 .actors
                                 .iter()
                                 .find(|binding| binding.role == ActorRole::Publication)
+                        && work
+                            .binding
+                            .actors
+                            .iter()
+                            .find(|binding| binding.role == ActorRole::Review)
+                            == config
+                                .host
+                                .actors
+                                .iter()
+                                .find(|binding| binding.role == ActorRole::Review)
                 });
                 if !served {
                     return Ok(());
@@ -1730,7 +1792,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             }
             None => None,
         };
-        let (host, repository, publication) = match &scoped_work {
+        let (host, repository, publication, review) = match &scoped_work {
             Some(work) => (
                 work.binding.repository.host.clone(),
                 work.binding.repository.clone(),
@@ -1738,6 +1800,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .actors
                     .iter()
                     .find(|binding| binding.role == ActorRole::Publication),
+                work.binding
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Review),
             ),
             None => (
                 config.host.repository.host.clone(),
@@ -1747,65 +1813,31 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .actors
                     .iter()
                     .find(|binding| binding.role == ActorRole::Publication),
+                config
+                    .host
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Review),
             ),
         };
         // Authorization is probed under the credential that owns the
-        // publish path — the publication role's bound slot — never the
-        // ambient login or a credential a previous intent left bound.
-        // `default` is the ambient slot; an unresolvable slot reports
-        // `unknown` for every entry: unconfirmed is never granted.
-        let bound_actor = publication.map(|binding| binding.actor.clone());
-        let permissions = match self
-            .capability_probe_credential(publication.map(|binding| &binding.credential_ref))
-        {
-            ProbeCredential::Resolved(credential) => {
-                // The authorization axis is the bound publication
-                // actor's rights: the resolved credential must
-                // authenticate as that actor or its permission bits
-                // are a foreign account's — reported `unknown`, never
-                // granted.
-                let proven = self.client.authenticate(&credential).ok();
-                match (bound_actor, proven) {
-                    (Some(bound), Some(actor)) if actor == bound => {
-                        self.client.set_credential(Some(credential));
-                        self.client.read_permissions(&repository).ok()
-                    }
-                    _ => None,
-                }
-            }
-            ProbeCredential::Ambient => {
-                // `default` is the shared ambient slot: the
-                // permission bits belong to the publication actor
-                // only when the ambient login proves to be that
-                // actor — the same attestation
-                // `bind_intent_credential` requires before a
-                // default-slot write. An unprovable or foreign
-                // ambient identity reports `unknown`, never a
-                // guessed grant.
-                self.client.set_credential(None);
-                // The proven host is the transport's configured
-                // instance — `viewer()` only ever answers for the host
-                // the transport serves; a repository pinned elsewhere
-                // fabricates nothing.
-                let proven = self.client.viewer().ok().flatten().and_then(|login| {
-                    HostActorId::new(login).ok().map(|actor| HostActorRef {
-                        host: self.client.configured_host_instance(),
-                        actor,
-                    })
-                });
-                match (bound_actor, proven) {
-                    (Some(bound), Some(actor)) if actor == bound => {
-                        self.client.read_permissions(&repository).ok()
-                    }
-                    _ => None,
-                }
-            }
-            ProbeCredential::Unresolvable => None,
+        // operation's role: publication-class capabilities under the
+        // publication role's bound slot (as before), and review-lane
+        // capabilities (ReviewFeedback/ThreadReply/ThreadResolve,
+        // performed under the review binding) under the review role's
+        // bound slot. When no review binding is configured the
+        // single-token legacy configuration falls back to the
+        // publication probe. Never the ambient login or a credential a
+        // previous intent left bound. `default` is the ambient slot; an
+        // unresolvable slot reports `unknown`, never a guessed grant.
+        let publication_permissions = self.probe_role_permissions(&repository, publication);
+        let review_permissions = if review.is_some() {
+            self.probe_role_permissions(&repository, review)
+        } else {
+            publication_permissions.clone()
         };
-        // The probe's credential must not leak into the rest of the
-        // pass: source and issue reads after the report run under the
-        // ambient identity, exactly as before the probe.
-        self.client.set_credential(None);
+        let permissions_proven =
+            publication_permissions.is_some() && (review.is_none() || review_permissions.is_some());
         let latest = latest_capability_entries(store, &host)?;
         // A scoped pass whose probe could not prove the bound
         // credential is a no-op over an existing report: every merged
@@ -1817,7 +1849,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // `unknown` synthesis the unscoped failure path records; a
         // partial ledger (a capability first declared after the last
         // report) defers that synthesis to the next proving pass.
-        if scoped_work.is_some() && permissions.is_none() && latest.is_some() {
+        if scoped_work.is_some() && !permissions_proven && latest.is_some() {
             return Ok(());
         }
         let mut capabilities: Vec<CapabilityEntry> = config
@@ -1841,8 +1873,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 let scoped_refresh = scoped_work
                     .as_ref()
                     .is_none_or(|work| work.binding.required_capabilities.contains(capability));
+                let capability_permissions = if capability_requires_review_role(capability) {
+                    review_permissions.as_ref()
+                } else {
+                    publication_permissions.as_ref()
+                };
                 let carries_previous =
-                    !scoped_refresh || (scoped_work.is_some() && permissions.is_none());
+                    !scoped_refresh || (scoped_work.is_some() && capability_permissions.is_none());
                 if carries_previous
                     && let Some(previous) = latest
                         .as_ref()
@@ -1857,8 +1894,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     } else {
                         CapabilityState::Denied
                     },
-                    authorization: if permissions.is_some() && scoped_refresh {
-                        capability_authorization(*capability, permissions.as_ref())
+                    authorization: if capability_permissions.is_some() && scoped_refresh {
+                        capability_authorization(*capability, capability_permissions)
                     } else if scoped_work.is_some() {
                         latest
                             .as_ref()
@@ -1868,7 +1905,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             .map(|entry| entry.authorization)
                             .unwrap_or(CapabilityState::Unknown)
                     } else {
-                        capability_authorization(*capability, permissions.as_ref())
+                        capability_authorization(*capability, capability_permissions)
                     },
                 }
             })
@@ -1889,7 +1926,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // a bounded pass, host-wide for an unscoped one. A pass
             // that proved nothing re-drives nothing: the released rows
             // are always ones this pass freshly confirmed.
-            if permissions.is_some() {
+            if permissions_proven {
                 workloop_core::work::reassess_capability_waiters(
                     store,
                     config,
@@ -6957,6 +6994,19 @@ pub(crate) fn capability_grant(
             Some(domains.get(domain).is_some_and(|held| *held >= level))
         }
     }
+}
+
+/// Whether a capability's operation is performed under the dedicated
+/// review role binding (review-lane effects: verdict feedback and
+/// thread reply/resolve) and must therefore be probed with the review
+/// role's credential rather than the publication role's.
+fn capability_requires_review_role(capability: &HostCapability) -> bool {
+    matches!(
+        capability,
+        HostCapability::ReviewFeedback
+            | HostCapability::ThreadReply
+            | HostCapability::ThreadResolve
+    )
 }
 
 /// One entry's authorization state: `unknown` when the permission

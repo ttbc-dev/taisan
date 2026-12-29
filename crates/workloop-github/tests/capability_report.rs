@@ -39,6 +39,26 @@ fn publisher() -> HostActorRef {
     }
 }
 
+fn publisher_bot() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("pub-agent[bot]"),
+    }
+}
+
+fn reviewer_bot() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("review-agent[bot]"),
+    }
+}
+
+fn installation_envelope(token: &str, actor: &str, permissions: &str) -> String {
+    format!(
+        r#"{{"kind":"github_app_installation","token":"{token}","actor":"{actor}","permissions":{permissions}}}"#
+    )
+}
+
 type Adapter = GitHubAdapter<InMemoryGitHub>;
 
 fn config() -> WorkloopConfig {
@@ -320,6 +340,115 @@ fn a_resolved_probe_reports_the_bound_actor_permissions() {
         entry(entries, HostCapability::IssueRead).authorization,
         CapabilityState::Authorized
     );
+}
+
+/// #903/FIND-006: review-lane capabilities (ReviewFeedback,
+/// ThreadReply, ThreadResolve) are probed under the review role's
+/// credential and actor, not the publication role's. A pull-only
+/// publication token does not deny a valid review App grant, and a
+/// write-capable publication token does not authorize an unverified
+/// review credential.
+#[test]
+fn review_lane_capabilities_are_probed_with_the_review_role_credential() {
+    let pub_permissions =
+        r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    let review_permissions =
+        r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+    let config = {
+        let mut config = config();
+        config.host.actors[0].actor = publisher_bot();
+        config.host.actors[0].credential_ref = CredentialRef::trusted("env:PUB_TOKEN");
+        config.host.actors.push(RoleBinding {
+            role: ActorRole::Review,
+            actor: reviewer_bot(),
+            credential_ref: CredentialRef::trusted("env:REVIEW_TOKEN"),
+        });
+        config
+    };
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "PUB_TOKEN",
+        &installation_envelope("ghs_pub", "pub-agent[bot]", pub_permissions),
+    );
+    book.seat_env(
+        "REVIEW_TOKEN",
+        &installation_envelope("ghs_review", "review-agent[bot]", review_permissions),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_pub", publisher_bot());
+    gh.seat_credential("ghs_review", reviewer_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW, None, None)
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 1);
+    let entries = &reports[0];
+    assert_eq!(
+        entry(entries, HostCapability::PushRef).authorization,
+        CapabilityState::Denied,
+        "publication token's pull-only grant denies publication writes"
+    );
+    for capability in [
+        HostCapability::ReviewFeedback,
+        HostCapability::ThreadReply,
+        HostCapability::ThreadResolve,
+    ] {
+        assert_eq!(
+            entry(entries, capability).authorization,
+            CapabilityState::Authorized,
+            "review App credential grants {capability:?} despite pull-only publication token"
+        );
+    }
+
+    // Reverse the grants: a write-capable publication token must not
+    // authorize review-lane capabilities when the review credential
+    // itself lacks write.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let review_read_only =
+        r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    let publication_write =
+        r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "PUB_TOKEN",
+        &installation_envelope("ghs_pub2", "pub-agent[bot]", publication_write),
+    );
+    book.seat_env(
+        "REVIEW_TOKEN",
+        &installation_envelope("ghs_review2", "review-agent[bot]", review_read_only),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_pub2", publisher_bot());
+    gh.seat_credential("ghs_review2", reviewer_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &config, &mut || NOW + 1, None, None)
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 1);
+    let entries = &reports[0];
+    assert_eq!(
+        entry(entries, HostCapability::PushRef).authorization,
+        CapabilityState::Authorized,
+        "publication token's write grant authorizes publication writes"
+    );
+    for capability in [
+        HostCapability::ReviewFeedback,
+        HostCapability::ThreadReply,
+        HostCapability::ThreadResolve,
+    ] {
+        assert_eq!(
+            entry(entries, capability).authorization,
+            CapabilityState::Denied,
+            "review credential's read-only grant denies {capability:?} despite write-capable publication token"
+        );
+    }
 }
 
 /// A publication credential that authenticates as a foreign account

@@ -343,7 +343,7 @@ path).
 
 The vehicle is minted through `record_intent` under `ActorRole::Review`,
 gated by the binding's review actor and the capability report's
-`ReviewFeedback` grant, and head-guarded by the review's `head`
+`ReviewFeedback` grant (the capability report probes `ReviewFeedback` under the review role's credential, not the publication role's), and head-guarded by the review's `head`
 (`PublishReviewFeedback` binds `commit_id` to it and aborts before
 writing when the head moved). A Work binding with no review actor, or a
 capability report without `ReviewFeedback`, mints no vehicle at all —
