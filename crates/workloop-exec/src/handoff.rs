@@ -710,9 +710,10 @@ pub(crate) fn run_verifications(
             crate::remote_verify::record_deferral(
                 store,
                 subject,
-                &spec.verification_argv,
+                spec,
                 subject.produced().unwrap_or_default(),
                 &recorded,
+                crate::remote_verify::DeferralReuseContext::Unbound,
                 "drive_unwired",
                 "verification is remote-placed but no remote \
                  verification drive is configured",
@@ -1312,6 +1313,16 @@ impl VerifySubject {
         match self {
             Self::Handoff(h) => h.verification_placement.as_ref(),
             Self::Adopted(a) => a.verification_placement.as_ref(),
+        }
+    }
+
+    /// The durable enqueue sequence of the verification subject —
+    /// the handoff/adopted row's recording sequence, stable across
+    /// every verification drive pass. The slot queue's FIFO key.
+    pub(crate) fn enqueued_seq(&self) -> i64 {
+        match self {
+            Self::Handoff(h) => h.recorded_seq,
+            Self::Adopted(a) => a.recorded_seq,
         }
     }
 

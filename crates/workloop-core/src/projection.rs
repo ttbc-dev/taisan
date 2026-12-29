@@ -318,6 +318,69 @@ pub enum SlotHold {
     Leak { detail: String },
 }
 
+/// One live remote-verification request on the endpoint's single
+/// execution slot, with its durable queue state and timing (#891).
+/// Queue wait is measured from `ready_unix_seconds` (the prepared
+/// appointment) to `slot_acquired_unix_seconds`; service time from
+/// acquisition to the bound stop proof's release. `wait_class`
+/// separates an ordinary single-slot wait from a wedge: a prepared
+/// request behind a healthy holder is `normal_slot_wait`; a live run
+/// with no driveable subject is `wedge_orphaned_subject`, never a
+/// silent wait.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationQueueEntry {
+    pub verification_id: String,
+    pub artifact_id: String,
+    pub endpoint_id: String,
+    pub phase: String,
+    pub slot_holder: bool,
+    pub queue_seq: Option<i64>,
+    pub queue_position: Option<u64>,
+    pub queue_age_events: Option<i64>,
+    pub queued_unix_seconds: Option<i64>,
+    pub ready_unix_seconds: Option<i64>,
+    pub slot_acquired_unix_seconds: Option<i64>,
+    pub slot_released_unix_seconds: Option<i64>,
+    pub queue_wait_unix_seconds: Option<i64>,
+    pub service_unix_seconds: Option<i64>,
+    pub wait_reason: Option<String>,
+    pub failure_reason: Option<String>,
+    pub start_ops: u64,
+    pub start_outcome_unproven: bool,
+    pub wait_class: String,
+}
+
+/// Aggregate verification-queue measurements over the durable run
+/// history — queue wait, service time, observation window, derived
+/// slot utilization, and failure reasons (#891). Computed from the
+/// recorded timestamps, never a wall-clock guess.
+///
+/// The queue positions are endpoint-scoped, so the observation window
+/// and utilization are pooled over the same scope: the window is the
+/// sum of each endpoint's recorded timestamp span, and utilization is
+/// `service_seconds_total / observation_window_seconds`. Retained runs
+/// from multiple endpoints (reconfiguration/pin-mismatch history)
+/// therefore contribute one slot-window denominator each instead of
+/// sharing one global timeline, so valid single-slot endpoints cannot
+/// report utilization above 1 (#891).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VerificationMetrics {
+    pub total_runs: usize,
+    pub live_runs: usize,
+    pub acknowledged_runs: usize,
+    pub refused_runs: usize,
+    pub lost_runs: usize,
+    pub queue_wait_runs: usize,
+    pub queue_wait_seconds_total: i64,
+    pub queue_wait_seconds_max: i64,
+    pub service_runs: usize,
+    pub service_seconds_total: i64,
+    pub service_seconds_max: i64,
+    pub observation_window_seconds: i64,
+    pub slot_utilization: Option<f64>,
+    pub failure_reasons: std::collections::BTreeMap<String, u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapacityView {
     pub used: usize,
@@ -341,6 +404,13 @@ pub struct CapacityView {
     /// holding-state update, so an entry here is transient — a
     /// persistent one names a resident that never updates.
     pub unbacked: Vec<ExecutionId>,
+    /// Live remote-verification requests ordered by the durable FIFO
+    /// slot queue (#891).
+    #[serde(default)]
+    pub verification_queue: Vec<VerificationQueueEntry>,
+    /// Durable verification-queue and service measurements (#891).
+    #[serde(default)]
+    pub verification_metrics: VerificationMetrics,
 }
 
 fn store_source() -> SourceStatus {
@@ -1830,6 +1900,8 @@ pub fn capacity(tx: &dyn ReadView) -> Result<QueryResult<CapacityView>, StoreErr
         .filter(|e| e.state.holds_capacity() && !holder_ids.contains(&e.id))
         .map(|e| e.id)
         .collect();
+    let as_of = tx.last_seq()?;
+    let (verification_queue, verification_metrics) = verification_queue_view(tx, as_of)?;
     Ok(QueryResult::Found {
         value: CapacityView {
             used: holders.len(),
@@ -1839,10 +1911,221 @@ pub fn capacity(tx: &dyn ReadView) -> Result<QueryResult<CapacityView>, StoreErr
             deferred,
             leaks,
             unbacked,
+            verification_queue,
+            verification_metrics,
         },
-        as_of: tx.last_seq()?,
+        as_of,
         sources: vec![store_source()],
     })
+}
+
+/// Derive the live verification queue entries and durable aggregate
+/// metrics from the recorded run rows (#891). Wait positions are the
+/// FIFO order among same-endpoint prepared waiters; `wait_class`
+/// distinguishes an ordinary single-slot wait from an orphaned wedge.
+fn verification_queue_view(
+    tx: &dyn ReadView,
+    as_of: i64,
+) -> Result<(Vec<VerificationQueueEntry>, VerificationMetrics), StoreError> {
+    use crate::capacity::{
+        remote_slot_busy, run_holds_execution_slot, verification_run_metrics,
+        verification_subject_orphan_reason,
+    };
+    type QueueKey = (i64, String);
+    type EndpointWaiters = std::collections::BTreeMap<String, Vec<(String, QueueKey)>>;
+    let live = tx.live_verification_runs()?;
+    let mut orphan_reasons: std::collections::HashMap<String, Option<&'static str>> =
+        std::collections::HashMap::new();
+    for run in &live {
+        orphan_reasons.insert(
+            run.verification_id.clone(),
+            verification_subject_orphan_reason(tx, &run.artifact_id)?,
+        );
+    }
+    // FIFO queue positions among same-endpoint prepared first-start
+    // waiters, ordered by the durable queue sequence.
+    let waiters: Vec<(String, QueueKey)> = live
+        .iter()
+        .filter(|run| run.phase == "prepared")
+        .filter(|run| !run_holds_execution_slot(run))
+        .filter(|run| {
+            orphan_reasons
+                .get(&run.verification_id)
+                .is_some_and(|reason| reason.is_none())
+        })
+        .map(|run| {
+            let metrics = verification_run_metrics(run);
+            (
+                run.verification_id.clone(),
+                (
+                    metrics.queue_seq.unwrap_or(run.updated_seq),
+                    run.verification_id.clone(),
+                ),
+            )
+        })
+        .collect();
+    // Position is per endpoint: the slot is endpoint-scoped.
+    let mut positions: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut waiters_by_endpoint: EndpointWaiters = std::collections::BTreeMap::new();
+    for (id, key) in waiters {
+        let endpoint = live
+            .iter()
+            .find(|run| run.verification_id == id)
+            .map(|run| run.endpoint_id.clone())
+            .unwrap_or_default();
+        waiters_by_endpoint
+            .entry(endpoint)
+            .or_default()
+            .push((id, key));
+    }
+    for (_endpoint, mut list) in waiters_by_endpoint {
+        list.sort_by(|a, b| a.1.cmp(&b.1));
+        for (index, (id, _)) in list.into_iter().enumerate() {
+            positions.insert(id, index as u64 + 1);
+        }
+    }
+    let mut queue = Vec::new();
+    for run in &live {
+        let metrics = verification_run_metrics(run);
+        let slot_holder = run_holds_execution_slot(run);
+        // A live run without a driveable handoff/adopted subject (or
+        // whose subject's invocation/Work is gone) can never be driven
+        // — the endpoint slot it may hold is a wedge, not a wait.
+        // Mirror the supervisor's driveability gates: the handoff
+        // loop needs the handoff row plus invocation, execution, Work,
+        // request and the request's bound spec; the adopted path needs
+        // an adopted provenance row under an adopted/change-bound Work
+        // with its approved spec and a matching artifact prefix.
+        let orphan_reason = orphan_reasons.get(&run.verification_id).copied().flatten();
+        let wait_class = if orphan_reason.is_some() {
+            "wedge_orphaned_subject"
+        } else if metrics.stop_fenced {
+            "fenced_stop_unproven"
+        } else if run.phase == "bound" {
+            "staging"
+        } else if run.phase == "prepared"
+            && metrics.start_ops > 0
+            && !metrics.start_admission_refused
+        {
+            if metrics.start_outcome_unproven {
+                "recovering_unproven_start"
+            } else {
+                "recovering_start"
+            }
+        } else if run.phase == "prepared" && !slot_holder {
+            // A prepared waiter behind any live endpoint holder —
+            // either another slot-holding verification run or a
+            // healthy Invocation binding whose start/observe record
+            // still admits a writer — is an ordinary single-slot
+            // wait. Use the same fail-closed admission probe the
+            // drive runs so the reported wait class cannot disagree
+            // with the slot it waits on (#891). A prepared run the
+            // fail-closed predicate itself holds as possibly live
+            // (corrupt/absent detail) is a slot holder, not a waiter.
+            if remote_slot_busy(tx, &run.endpoint_id, &run.verification_id) {
+                "normal_slot_wait"
+            } else {
+                "queued"
+            }
+        } else if slot_holder {
+            "in_service"
+        } else if matches!(run.phase.as_str(), "collected" | "stopping") {
+            "collecting"
+        } else {
+            "live"
+        };
+        let failure_reason = metrics
+            .failure_reason
+            .clone()
+            .or_else(|| orphan_reason.map(str::to_string));
+        queue.push(VerificationQueueEntry {
+            verification_id: run.verification_id.clone(),
+            artifact_id: run.artifact_id.clone(),
+            endpoint_id: run.endpoint_id.clone(),
+            phase: run.phase.clone(),
+            slot_holder,
+            queue_seq: metrics.queue_seq,
+            queue_position: positions.get(&run.verification_id).copied(),
+            queue_age_events: metrics.queue_seq.map(|seq| (as_of - seq).max(0)),
+            queued_unix_seconds: metrics.queued_unix_seconds,
+            ready_unix_seconds: metrics.ready_unix_seconds,
+            slot_acquired_unix_seconds: metrics.slot_acquired_unix_seconds,
+            slot_released_unix_seconds: metrics.slot_released_unix_seconds,
+            queue_wait_unix_seconds: metrics.queue_wait_unix_seconds,
+            service_unix_seconds: metrics.service_unix_seconds,
+            wait_reason: metrics.wait_reason,
+            failure_reason,
+            start_ops: metrics.start_ops,
+            start_outcome_unproven: metrics.start_outcome_unproven,
+            wait_class: wait_class.into(),
+        });
+    }
+    let mut metrics = VerificationMetrics::default();
+    // Per-endpoint timestamp span: queue position and slot ownership are
+    // endpoint-scoped, so the numerator and denominator of
+    // slot_utilization must share that scope. A global min/max span lets
+    // retained overlapping runs from two endpoints count two slots in
+    // the numerator against one timeline in the denominator (#891).
+    let mut windows: std::collections::BTreeMap<String, (Option<i64>, Option<i64>)> =
+        std::collections::BTreeMap::new();
+    for run in tx.verification_runs()? {
+        metrics.total_runs += 1;
+        match run.phase.as_str() {
+            "acknowledged" => metrics.acknowledged_runs += 1,
+            "refused" => metrics.refused_runs += 1,
+            "lost" => metrics.lost_runs += 1,
+            _ => metrics.live_runs += 1,
+        }
+        let m = verification_run_metrics(&run);
+        // Each endpoint's observation window spans every recorded
+        // queue/slot timestamp — including a resumed legacy run whose
+        // queued timestamp is absent but whose acquired/released service
+        // interval contributes to `service_seconds_total`. Using only
+        // `queued_unix_seconds` for the start let the denominator omit
+        // legacy service intervals that the numerator included (#891).
+        let window = windows
+            .entry(run.endpoint_id.clone())
+            .or_insert((None, None));
+        for timestamp in [
+            m.queued_unix_seconds,
+            m.ready_unix_seconds,
+            m.slot_acquired_unix_seconds,
+            m.slot_released_unix_seconds,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            window.0 = Some(window.0.map_or(timestamp, |s| s.min(timestamp)));
+            window.1 = Some(window.1.map_or(timestamp, |e| e.max(timestamp)));
+        }
+        if let Some(w) = m.queue_wait_unix_seconds {
+            metrics.queue_wait_runs += 1;
+            metrics.queue_wait_seconds_total += w;
+            metrics.queue_wait_seconds_max = metrics.queue_wait_seconds_max.max(w);
+        }
+        if let Some(s) = m.service_unix_seconds {
+            metrics.service_runs += 1;
+            metrics.service_seconds_total += s;
+            metrics.service_seconds_max = metrics.service_seconds_max.max(s);
+        }
+        if let Some(reason) = m.failure_reason.or(m.wait_reason)
+            && matches!(run.phase.as_str(), "refused" | "lost" | "prepared")
+        {
+            *metrics.failure_reasons.entry(reason).or_insert(0) += 1;
+        }
+    }
+    for (start, end) in windows.values().copied() {
+        if let (Some(start), Some(end)) = (start, end) {
+            metrics.observation_window_seconds = metrics
+                .observation_window_seconds
+                .saturating_add(end.saturating_sub(start).max(0));
+        }
+    }
+    if metrics.observation_window_seconds > 0 {
+        metrics.slot_utilization =
+            Some(metrics.service_seconds_total as f64 / metrics.observation_window_seconds as f64);
+    }
+    Ok((queue, metrics))
 }
 
 /// The selector protocol's exclusion bound: a request's scoped issue

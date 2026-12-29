@@ -10890,7 +10890,39 @@ pub enum VerificationRecordOutcome {
 /// supersedes the typed row under the same binding).
 pub fn record_verification_result(
     store: &impl Store,
+    result: crate::domain::VerificationResult,
+) -> Result<(VerificationRecordOutcome, crate::domain::VerificationResult), StoreError> {
+    record_verification_result_with_stale_check(store, result, |_, _| Ok(false))
+}
+
+/// The same guarded write path with an atomic stale-binding supersede
+/// gate (#891): `stale_binding` is evaluated inside the write
+/// transaction against the *current* recorded row and view, so a
+/// concurrent terminal verdict or sticky conflict-marker row can never
+/// be overwritten by fresh evidence under a stale snapshot. When the
+/// gate reports true and the incoming evidence is either non-terminal
+/// or the same terminal verdict as the current row, the fresh row
+/// supersedes; a contradicting terminal still contests, a contested
+/// slot stays sticky, and a valid same-binding terminal preserves
+/// finality through the ordinary rules.
+pub fn record_verification_result_superseding_stale(
+    store: &impl Store,
+    result: crate::domain::VerificationResult,
+    stale_binding: impl Fn(
+        &dyn ReadView,
+        &crate::domain::VerificationResult,
+    ) -> Result<bool, StoreError>,
+) -> Result<(VerificationRecordOutcome, crate::domain::VerificationResult), StoreError> {
+    record_verification_result_with_stale_check(store, result, stale_binding)
+}
+
+fn record_verification_result_with_stale_check(
+    store: &impl Store,
     mut result: crate::domain::VerificationResult,
+    stale_binding: impl Fn(
+        &dyn ReadView,
+        &crate::domain::VerificationResult,
+    ) -> Result<bool, StoreError>,
 ) -> Result<(VerificationRecordOutcome, crate::domain::VerificationResult), StoreError> {
     store.transact(|tx| {
         let recorded = tx
@@ -10925,6 +10957,20 @@ pub fn record_verification_result(
             let recorded_terminal = recorded.result.is_terminal()
                 && !crate::domain::is_bound_marker(&recorded.environment_digest);
             if recorded_terminal && same_binding {
+                let incoming_terminal = result.result.is_terminal();
+                if stale_binding(&*tx, &recorded)?
+                    && (!incoming_terminal || result.result == recorded.result)
+                {
+                    // Fresh evidence under the current sealed binding
+                    // supersedes a stale terminal row whose old
+                    // declaration/proof no longer matches the request.
+                    result.recorded_seq = tx.alloc_seq()?;
+                    result.id = tx.alloc_id("verify")?;
+                    tx.apply(&Effect::InsertVerificationResult {
+                        result: result.clone(),
+                    })?;
+                    return Ok((VerificationRecordOutcome::Recorded, result));
+                }
                 match result.result {
                     // A non-verdict delivery never dislodges a recorded
                     // verdict: `Inconclusive` and the typed exit-contract

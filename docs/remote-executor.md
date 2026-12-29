@@ -120,6 +120,78 @@ the recorded incarnation proving the writer gone, or operator fencing
 through the named Attention/`remote_fence` flow (§4.3) — never a
 coordinator-side expiry of the recorded binding.
 
+Remote verification shares this single execution slot under a
+durable FIFO admission queue (#891): every prepared run carries the
+subject's stable enqueue sequence, and a free slot admits the oldest
+prepared waiter first, so a newer arrival — including a continuously
+producing Work — cannot overtake an older request (bounded
+fairness). A run that already spent a start ordinal is reconciled
+rather than deferred against its own unproven residue: the drive
+re-mints the start under a fresh ordinal and lets the endpoint's own
+admission answer, and an `unknown` start answer transitions to
+observation-driven reconciliation instead of a blind start loop. At
+the deadline only a run proven never-started — no start ordinal
+spent, or a verified `refused:limit_exceeded` that admitted no
+writer — refuses outright; such a refusal records
+`refused_before_remote_start` and is freed from
+`MAX_VERIFY_ATTEMPTS`; a `prepared` run with any spent or
+unproven start (or an unreadable run detail) joins the same stop
+reconciliation and fence, never a coordinator-side terminal release.
+An `unknown` start proves no writer absent, so it is never released
+without a bound stop proof: the sealed deadline turns it into stop
+reconciliation, and past the deadline plus the reconcile bound the
+coordinator fences further stop/observe mints while keeping the slot
+held fail-closed (the settle paths remain a bound stop proof or
+operator fencing, never coordinator-side expiry). A verified `refused:limit_exceeded` answer
+is transient backpressure and does not hold the slot against peers
+while the run waits its next turn. A handoff-backed live verification
+run with no driveable subject is recovered by orphan recovery: a
+possibly-live writer is stopped only under a bound stop proof, a
+no-writer phase settles `lost`, and every still-open requirement keeps
+a bounded executor-bound `Inconclusive` marker. Adopted-prefix live
+runs are driven by adopted-head verification only while their Work and
+approved spec exist; handoff orphan recovery skips them by design, so
+an adopted live run whose Work or approved spec is missing is neither
+automatically recovered nor fenceable — it stays classified
+`wedge_orphaned_subject` and holds its endpoint slot fail-closed until
+operator disposition only — no automatic dead-incarnation settlement is
+reachable for it. Orphan recovery
+of a `collected` run shares the driven acknowledge bound and settles
+`lost` past it; it also shares the driven unknown-start
+reconciliation: an unproven start is driven through the same
+stop/observe fence while keeping the slot held fail-closed until a
+bound stop proof or operator fencing, never a coordinator-side terminal
+release.
+The capacity surface reports each live request's phase, FIFO queue
+position, queue wait, service time, failure reason and the ordinary
+`normal_slot_wait` / `wedge_orphaned_subject` distinction, with
+durable aggregate queue-wait, service-time and slot-utilization
+measurements. A non-driveable/orphaned subject is classified as a
+wedge, never a FIFO waiter or queue head. A slot-holding wedge still
+occupies the endpoint slot fail-closed until settled or
+operator-dispositioned — its report class is `wedge_orphaned_subject`
+rather than a `normal_slot_wait`, and later driveable waiters still see
+the endpoint slot held fail-closed by it. The stop-reconcile fence applies only after at least
+one `request_stop` operation and a following `observe` attempt were
+minted: a live run first observed after the bound (downtime or orphan
+discovery) still asks a healthy endpoint to stop once, and if that
+answer is `stop_requested` or `unknown` a later Observe can still
+collect the bound proof before any fence. A recorded terminal result is
+reused only when its collected evidence binds the same revision,
+verification argv, environment declaration and proof contract; fresh
+evidence under the current sealed environment supersedes a stale
+terminal row whose old declaration or proof binding no longer matches
+(keeping conflicting-terminal contest and valid-binding finality
+intact). A stale terminal row rejected by that reuse check is never
+left as the newest accepted proof: refusal/loss/deferral/orphan marker
+paths, attempt exhaustion, early refusal/mint faults, and a replacement
+run still live or wedged all supersede it through the same guarded write
+transaction while a valid terminal row and a sticky contest stay final.
+Legacy pre-pin local Pass/Fail rows (same argv/produced, terminal
+non-marker, no remote run at all or the exact local hygiene digest)
+stay settled under the #506 preservation contract on every such
+guarded path, not only the drive scan.
+
 Should endpoint-side contention still answer a start
 `refused:limit_exceeded`, that answer is transient backpressure,
 never the operation's verdict: it is sealed on neither ledger. The

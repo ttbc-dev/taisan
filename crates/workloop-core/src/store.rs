@@ -1369,6 +1369,15 @@ pub trait ReadView {
         Ok(Vec::new())
     }
 
+    /// Every verification run across all artifacts — the durable
+    /// fleet history the capacity projection reads to report queue
+    /// wait, service time and slot utilization. Stores that cannot
+    /// enumerate it return an empty history rather than a fabricated
+    /// metric.
+    fn verification_runs(&self) -> Result<Vec<crate::executor::VerificationRunRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+
     /// Recorded dispatch deferrals, keyed by Execution — the `capacity`
     /// Query's explanation of queue stalls.
     fn deferrals(&self) -> Result<Vec<Deferral>, StoreError>;
