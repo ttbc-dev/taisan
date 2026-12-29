@@ -13,8 +13,8 @@ termination can lose.
 Date: 2026-12-20 (comment format aligned with the hermes-setup
 shadow-review comment format for #882 on 2026-12-26; verdict comment
 body aligned to the hermes summary shape for #900 on 2026-12-29;
-finding and verdict shadow-review markers aligned to the hermes
-`coding-worker review post` payloads for #901 on 2026-12-29)
+finding and verdict shadow-review markers aligned to the worker repo's
+review-post payloads for #901 on 2026-12-29)
 
 ## 1. Terms
 
@@ -118,10 +118,10 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
 - The **verdict line** carries the verdict content digest's first 12
   hex characters, the examined head's first 12 characters, and the
   category counts (`<icon> <category>×<count>` joined by two spaces, or
-  `no findings`). Category icons follow the hermes category marker set
-  (`CATEGORY_MARKERS` in `coding-worker/src/review/post.ts`):
+  `no findings`). Category icons follow the shadow-review category
+  marker set defined by the worker repo's review-post module:
   `bug`/`security` → 🔴, `data`/`concurrency` → 🟡, `style`/`docs` → 🔵,
-  `other` and any value outside the closed hermes set → 🔍.
+  `other` and any value outside the closed set → 🔍.
   Buckets are ordered by category name and the whole count segment is
   bounded to 1000 bytes; overflow buckets collapse to
   `+<n> more category(ies)`.
@@ -182,9 +182,10 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   truncated path with a line), `claim` (the rendered summary,
   independently bounded below), and `content_sha256` (a 64-hex plain SHA-256 over canonical
   JSON `{"claim": <rendered summary>, "evidence": [<rendered position>]}`,
-  matching hermes `displayContentDigest` over the displayed
-  claim/evidence). Like hermes `findingGroupMarkerPayload`, the marker
-  `claim` string is independently bounded (200 emitted bytes, shrinking
+  matching the worker repo's review-post display-content digest over
+  the displayed claim/evidence). Like the worker repo's finding-marker
+  payload, the marker `claim` string is independently bounded (200
+  emitted bytes, shrinking
   further for the first finding entry), so when that bound truncates
   the claim the marker `claim` is shorter than the digest input;
   `content_sha256` stays the digest of the displayed rendered
@@ -296,8 +297,8 @@ lines, snapshot line, and its verdict-level marker.
 as the publication actor bound in the Work's binding (for example
 `shimpeiws`), not as the GitHub App login
 `coding-worker-shadow-review[bot]` that the hermes shadow review lane
-uses. The hermes watcher (`shadow_verdict_watch_lib.py`) filters
-candidate comments by that bot author, so this format alignment alone
+uses. The hermes watcher filters candidate comments by that bot
+author, so this format alignment alone
 does not make the taisan-posted verdict visible to the watcher.
 Accepting the taisan actor/marker in the hermes watcher is a
 hermes-setup cross-repo follow-up, out of scope for #882/#900/#901.

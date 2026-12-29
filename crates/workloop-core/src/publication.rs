@@ -318,10 +318,10 @@ fn truncate_finding_field(value: &str) -> String {
     out
 }
 
-/// Category icon matching the hermes shadow-review category marker set
-/// (`src/review/post.ts` `CATEGORY_MARKERS`): bug/security → 🔴,
+/// Category icon matching the shadow-review category marker set
+/// defined by the worker repo's review-post module: bug/security → 🔴,
 /// data/concurrency → 🟡, style/docs → 🔵, other (and any value outside
-/// the hermes closed vocabulary) → 🔍.
+/// that closed vocabulary) → 🔍.
 fn category_icon(category: &str) -> &'static str {
     match category {
         "bug" | "security" => "🔴",
@@ -501,13 +501,15 @@ fn anchor_from_position(position: Option<&str>) -> Option<(String, u64)> {
     Some((path.to_string(), line))
 }
 
-/// Hermes `displayContentDigest` over the rendered displayed claim and
-/// evidence: a plain SHA-256 of canonical JSON
-/// `{"claim": ..., "evidence": [...]}`. The digest input is the visible
-/// entry's claim/evidence, never the marker's independently bounded
-/// `claim` field (which may truncate to 200 emitted bytes or shrink
-/// further for the first entry), mirroring hermes
-/// `findingGroupContentDigest` vs `findingGroupMarkerPayload`.
+/// The worker repo's review-post display-content digest over the
+/// rendered displayed claim and evidence: a plain SHA-256 of canonical
+/// JSON `{"claim": ..., "evidence": [...]}`. The digest input is the
+/// visible entry's claim/evidence, never the marker's independently
+/// bounded `claim` field (which may truncate to 200 emitted bytes or
+/// shrink further for the first entry), mirroring the worker repo's
+/// finding-marker payload, where the display-content digest covers the
+/// displayed values while the marker payload's own claim is
+/// independently bounded.
 fn shadow_content_sha256(claim: &str, evidence: &str) -> String {
     use sha2::{Digest, Sha256};
     let material = canonical_json(&serde_json::json!({
@@ -2703,7 +2705,8 @@ mod tests {
         let markers = finding_markers(&body);
         assert_eq!(markers.len(), 1);
         // sha256('{"claim":"first issue","evidence":["src/a.rs:10"]}')
-        // — hermes displayContentDigest over the displayed claim/evidence.
+        // — the worker repo's review-post display-content digest over the
+        // displayed claim/evidence.
         assert_eq!(
             markers[0]["content_sha256"],
             "197d025abbc31aa28775fb75250ae928f9e510eadea23f289745d50d9983eadf"
@@ -2747,8 +2750,9 @@ mod tests {
         // (199 quotes + ellipsis); every quote expands to two bytes in
         // the marker JSON, so the 200-byte marker field bound truncates
         // the marker `claim` further. The digest still covers the
-        // displayed visible claim/evidence per hermes
-        // displayContentDigest, not the marker-bounded claim.
+        // displayed visible claim/evidence per the worker repo's
+        // review-post display-content digest, not the marker-bounded
+        // claim.
         let quotes = "\"".repeat(250);
         let findings = vec![occurrence(Some("bug"), Some("src/a.rs:10"), Some(&quotes))];
         let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
