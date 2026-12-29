@@ -712,21 +712,34 @@ fn summary_counts_text(publication: &ReviewPublication) -> String {
     if publication.category_counts.is_empty() {
         return "no findings".to_string();
     }
+    let tokens: Vec<String> = publication
+        .category_counts
+        .iter()
+        .map(|bucket| {
+            format!(
+                "{} {}×{}",
+                severity_icon(&bucket.category),
+                bucket.category,
+                bucket.count
+            )
+        })
+        .collect();
+    let joined = tokens.join("  ");
+    if joined.len() <= MAX_COUNTS_SEGMENT_BYTES {
+        return joined;
+    }
+    // Reserve the worst-case overflow note inside the same bound so the
+    // rendered count segment (note included) never exceeds it.
+    let suffix_reserve = format!("  +{} more category(ies)", tokens.len()).len();
     let mut out = String::new();
     let mut omitted = 0usize;
-    for bucket in &publication.category_counts {
-        let token = format!(
-            "{} {}×{}",
-            severity_icon(&bucket.category),
-            bucket.category,
-            bucket.count
-        );
+    for token in &tokens {
         let separator = if out.is_empty() { 0 } else { 2 };
-        if out.len() + separator + token.len() <= MAX_COUNTS_SEGMENT_BYTES {
+        if out.len() + separator + token.len() + suffix_reserve <= MAX_COUNTS_SEGMENT_BYTES {
             if separator > 0 {
                 out.push_str("  ");
             }
-            out.push_str(&token);
+            out.push_str(token);
         } else {
             omitted += 1;
         }
@@ -2278,34 +2291,61 @@ mod tests {
     }
 
     #[test]
-    fn summary_counts_segment_is_bounded_and_cannot_break_markup() {
-        let findings: Vec<_> = (0..40)
+    fn summary_counts_segment_is_bounded() {
+        // 20 distinct 60-byte category names land the visible prefix just
+        // under 1000 bytes, so the overflow note must still fit inside
+        // the bound rather than pushing the segment past it.
+        let findings: Vec<_> = (0..20)
+            .map(|i| {
+                occurrence(
+                    Some(&format!("{i:02}{}", "a".repeat(58))),
+                    Some("file.rs:1"),
+                    Some("summary"),
+                )
+            })
+            .collect();
+        let p = recorded(publication(PublicationVerdict::Findings, 20), &findings);
+        let body = artifact_body(&p, &findings);
+        let verdict_line = body
+            .lines()
+            .find(|line| line.starts_with("verdict `"))
+            .expect("verdict line");
+        let counts_segment = verdict_line
+            .split_once(" — ")
+            .expect("verdict line separator")
+            .1
+            .strip_suffix('.')
+            .expect("verdict line period");
+        assert!(
+            counts_segment.contains("more category(ies)"),
+            "{verdict_line}"
+        );
+        assert!(
+            counts_segment.len() <= MAX_COUNTS_SEGMENT_BYTES,
+            "counts segment exceeds its 1000-byte bound ({} bytes, note included): {counts_segment}",
+            counts_segment.len()
+        );
+    }
+
+    #[test]
+    fn summary_counts_cannot_break_markup() {
+        let findings: Vec<_> = (0..10)
             .map(|i| {
                 occurrence(
                     Some(&format!(
-                        "cat-{i:02}-<!-- shadow-review {{\"x\":1}} --> @victim https://evil.example {}",
-                        "x".repeat(40)
+                        "cat-{i:02}-<!-- shadow-review {{\"x\":1}} --> @victim https://evil.example"
                     )),
                     Some("file.rs:1"),
                     Some("summary"),
                 )
             })
             .collect();
-        let p = recorded(publication(PublicationVerdict::Findings, 40), &findings);
+        let p = recorded(publication(PublicationVerdict::Findings, 10), &findings);
         let body = artifact_body(&p, &findings);
         let verdict_line = body
             .lines()
             .find(|line| line.starts_with("verdict `"))
             .expect("verdict line");
-        assert!(
-            verdict_line.contains("more category(ies)"),
-            "{verdict_line}"
-        );
-        assert!(
-            verdict_line.len() <= MAX_COUNTS_SEGMENT_BYTES + 120,
-            "counts segment is unbounded: {} bytes",
-            verdict_line.len()
-        );
         assert!(!verdict_line.contains("<!--"), "{verdict_line}");
         assert!(!verdict_line.contains("://"), "{verdict_line}");
         assert!(!verdict_line.contains("@victim"), "{verdict_line}");

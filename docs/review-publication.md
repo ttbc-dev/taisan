@@ -123,8 +123,9 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   bounded to 1000 bytes; overflow buckets collapse to
   `+<n> more category(ies)`.
 - **Optional lines** render only when they apply: a `pass` verdict (no
-  findings posted) prints the hermes no-new-findings line, and a
-  non-zero withheld count prints
+  findings posted) prints the hermes no-new-findings line — vacuously
+  true when zero candidates were detected — and a non-zero withheld
+  count prints
   `<n> inconclusive candidate(s) withheld from inline output.`. The
   partial-coverage and moved-head lines are not rendered: taisan
   publication obligations exist only for complete sealed verdicts whose
@@ -136,8 +137,12 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   hermes cross-round finding reconciliation, so the first five counts
   stay `0` for a fresh verdict; `inconclusive withheld` counts the
   occurrences the reviewer expressly marked
-  `FindingDecidability::Inconclusive`. These are recorded facts from
-  the obligation, never invented reconciliation state.
+  `FindingDecidability::Inconclusive`. Those occurrences still appear in
+  taisan's bounded findings block (taisan posts no separate inline
+  finding comments; that channel is a follow-up), so the withheld count
+  reports the producer's inconclusive claim rather than hiding the
+  entry. These are recorded facts from the obligation, never invented
+  reconciliation state.
 - For a `findings` verdict with occurrences, the body carries a
   **bounded findings block** (#845/#882): one entry per finding
   occurrence in the round's recorded order in the
