@@ -2580,6 +2580,21 @@ mod tests {
             "197d025abbc31aa28775fb75250ae928f9e510eadea23f289745d50d9983eadf"
         );
         assert_eq!(body, artifact_body(&p, &findings));
+        // The digest hashes the displayed values as plain canonical JSON,
+        // never the marker's unicode-escaped JSON (where `-` becomes
+        // `\u002d` and `<`/`>` become entities in the displayed text).
+        let findings = vec![occurrence(
+            Some("bug"),
+            Some("src/a.rs:10"),
+            Some("safe <tag> - claim"),
+        )];
+        let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
+        let markers = finding_markers(&artifact_body(&p, &findings));
+        assert_eq!(markers.len(), 1);
+        assert_eq!(
+            markers[0]["content_sha256"],
+            "22152a8f97541ba3f882532a38ceeea950f08a0cd395c2737a93e5f56ef40255"
+        );
     }
 
     #[test]
