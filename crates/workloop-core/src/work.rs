@@ -7588,6 +7588,7 @@ pub fn handle_observation(
             | ObservationFact::Review { .. }
             | ObservationFact::HostRead { .. }
             | ObservationFact::HostActionResult { .. }
+            | ObservationFact::InvocationLifecycle { .. }
     ) {
         let mut fact_obs = obs.clone();
         normalize_observation_fact(&mut fact_obs.fact);
@@ -8861,6 +8862,9 @@ fn normalize_observation_fact(fact: &mut ObservationFact) {
             ..
         } => {
             *reason = bound_reason_text(reason);
+        }
+        ObservationFact::InvocationLifecycle { evidence } => {
+            evidence.enforce_bounds();
         }
         _ => {}
     }

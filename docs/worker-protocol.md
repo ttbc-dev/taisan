@@ -360,6 +360,79 @@ Durable acknowledgement means the store row is `acknowledged` **and** the ref re
 
 Each recovery attempt counts against the existing artifact-recovery bound (3 attempts / 30 min by default), not `max_invocations`. A writer that may still be alive blocks export entirely.
 
+### Durable invocation lifecycle evidence (#888)
+
+Abnormal termination must leave more than the final report and artifact. The
+supervisor and a remote executor endpoint therefore persist one bounded,
+credential-free `taisan.invocation.lifecycle/1` record per Invocation,
+incrementally at meaningful transitions (prepared, start intent, process
+spawned, running progress, report/log/handoff observed, stop requested,
+deadline enforced, exit observed, stop proof, collection, acknowledgement,
+executor restart). The record carries the Invocation identity, role and task
+kind, process identity, observed start time, lifecycle phase, bounded
+milestone history (last meaningful progress), explicit exit-status / signal /
+timeout states (`unknown` when unobtainable), interruption evidence, report
+and log presence, artifact custody state, and collection/recovery state.
+
+The endpoint writes the sealed record under its request directory
+(`lifecycle.json`) before an effect-bearing transition is treated as settled,
+retains it as durable metadata through acknowledgement/body reclamation and
+retention (#336), and attaches the bounded snapshot to worker operation
+receipts. The coordinator persists the snapshot as an observation when it
+reconciles receipts only after validating every bounded schema field and
+checking that the embedded request, invocation, execution, work, role, task
+kind, bound incarnation, and observer endpoint/incarnation identity match the
+receipt, request, and recorded executor-binding invocation identity (a pending
+dispatch receipt persists without an Invocation row; dispatch's consume commit
+later dedupes the same snapshot by digest); identical snapshots dedupe by digest.
+Lifecycle snapshots carried by dispatch inline and chunked prepare receipts,
+start receipts before the consume commit, chunked collect transfer leg receipts
+(declare, chunk, and finalize), acknowledge receipts, and non-adopted
+different-incarnation observe probes are persisted the same way. Coordinator
+lifecycle persistence is diagnostic-only on every receipt path: a failed
+lifecycle observation insert degrades to missing evidence and never aborts
+reconcile receipt handling, stop-proof adoption, collection, or
+acknowledgement. A durable stop proof is terminal lifecycle authority; replay
+and executor restart repair nonterminal lifecycle evidence to Stopped before
+any restart-observation update. Leader exit with surviving recorded
+descendants is not final exit: output absence and artifact custody stay open
+until every recorded identity stops, and a later present handoff repairs a
+prior Missing custody state once. The endpoint omits the supplemental lifecycle
+member when attaching it would overflow `MAX_RECEIPT_BYTES`, so a near-bound
+valid result keeps its original verdict. A
+worker-planted `out/objects.bundle` is never collected or reported as object
+bundle custody; only the executor-owned request-directory bundle named by the
+actual collection item set is observed. The local supervisor writes the same
+snapshot shape directly to the observation log and aggregates artifact
+custody across the complete required-artifact set; a lifecycle read or write
+failure degrades to missing evidence and never aborts launch, stop, or finish
+processing. Terminal local lifecycle evidence commits before the terminal
+process observation, is idempotent across a finish retry, and the child is
+reaped immediately once the terminal process observation commits. While a worker runs, each
+output member records only its first observed state (presence or unsafe
+class); final exit settles the full inventory, so worker-controlled byte
+growth or file-type churn cannot append lifecycle evidence on every poll. An
+observe landing during stop escalation or after settlement never regresses
+the lifecycle phase back to `running`; a terminal launch-refused record is
+never mutated by later stop proof, collection, acknowledgement, or reclamation
+outcomes, an acknowledged collection's recorded identity and digest are
+settled evidence that a late retention reclamation never overwrites, and a
+transition back to `running`
+clears stale start-outcome or prior-exit termination evidence to the pending
+state while retaining earlier milestones in bounded history. Deadline enforcement preserves an
+existing ExecutorRestart interruption class while recording explicit timeout
+evidence and the DeadlineEnforced milestone, keeping the restart class through
+settlement.
+Report/log content, credentials, argv, and workspace bytes never enter the
+record — only bounded identities, closed tokens, timestamps, sizes, and
+durations.
+
+Lifecycle evidence is diagnostic evidence only. It never satisfies a gate,
+never replaces writer-stop proof, never binds an artifact, and never relaxes
+artifact-recovery or retention bounds. Missing lifecycle evidence is never
+read as success; a corrupt sealed record fails closed rather than reading as
+absent.
+
 ### Evidence validity
 
 | Evidence | Absent | Valid for the exact schema/identity/revision | Invalid (retain record and reason) |

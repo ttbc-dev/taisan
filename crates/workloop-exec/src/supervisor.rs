@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 
 use workloop_core::domain::*;
 use workloop_core::identity::{ActorRole, HostCapability, RoleBinding};
+use workloop_core::lifecycle_evidence::{
+    ArtifactCustodyState, CollectionEvidence, ExitStatusEvidence, InterruptionEvidence,
+    InvocationLifecycle, LifecycleMilestoneKind, LifecycleObserver, LifecyclePhase,
+    LifecycleProcess, OutputEvidence, TerminationEvidence, TimeoutStatusEvidence,
+};
 use workloop_core::observation::{
     ArtifactFact, DeliveryId, DeliveryScope, Observation, ObservationFact, ProcessStateFact,
 };
@@ -3684,6 +3689,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             })?;
             Ok(())
         })?;
+        self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |_, _| {});
 
         if let Some(reason) = repair_reason {
             // A declaration mismatch or an unanswered `describe` is a
@@ -3708,6 +3714,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 },
                 now_unix_seconds,
             )?;
+            self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                lc.set_phase(LifecyclePhase::Refused);
+                lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                    reason: "launch refused before process creation".into(),
+                };
+                lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+                lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+            });
             return Ok(());
         }
 
@@ -3734,6 +3748,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 })?;
                 Ok(())
             })?;
+            self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                lc.set_phase(LifecyclePhase::Refused);
+                lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                    reason: "execution left Ready before launch".into(),
+                };
+                lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+                lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+            });
             return Ok(());
         }
 
@@ -3883,13 +3905,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 // recorded identity the exit proof must account for. A
                 // failed table read is not a launch failure — the
                 // intent-time snapshot re-covers on the stop path.
-                let descendants = self
+                let descendants: Vec<ProcessIdentity> = self
                     .port
                     .snapshot_descendants(identity.pid)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|d| d.pid != identity.pid)
                     .collect();
+                let descendant_count = descendants.len();
                 store.transact(|tx| {
                     let mut next = invocation.clone();
                     next.state = InvocationState::Running;
@@ -3920,6 +3943,18 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     },
                     now_unix_seconds,
                 )?;
+                let out_dir = self.out_dir_for(&invocation.id.0);
+                let process_identity = local_process_identity(&identity, descendant_count);
+                self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                    lc.process = Some(process_identity);
+                    lc.started_at_unix_seconds = Some(at);
+                    lc.set_phase(LifecyclePhase::Running);
+                    lc.termination.exit_status = ExitStatusEvidence::NotObserved;
+                    lc.termination.timeout = TimeoutStatusEvidence::NotObserved;
+                    lc.termination.observed_at_unix_seconds = None;
+                    local_observe_out(lc, &out_dir, at, false);
+                    lc.record_milestone(LifecycleMilestoneKind::ProcessSpawned, at, None);
+                });
             }
             Err(SpawnError::Refused { reason }) => {
                 self.refuse_launch(store, request, &invocation, reason, now_unix_seconds)?;
@@ -3956,6 +3991,17 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     },
                     now_unix_seconds,
                 )?;
+                self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                    lc.set_phase(LifecyclePhase::Unknown);
+                    lc.termination.exit_status = ExitStatusEvidence::Unknown {
+                        reason: "spawn outcome unproven".into(),
+                    };
+                    lc.termination.timeout = TimeoutStatusEvidence::Unknown {
+                        reason: "start outcome unproven".into(),
+                    };
+                    lc.termination.observed_at_unix_seconds = Some(at);
+                    lc.record_milestone(LifecycleMilestoneKind::StartOutcomeUnknown, at, None);
+                });
             }
         }
         Ok(())
@@ -4595,6 +4641,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
             })?;
             Ok(())
         })?;
+        self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |_, _| {});
 
         if let Some(reason) = repair_reason {
             // A declaration that cannot negotiate the request — or no
@@ -4620,6 +4667,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 },
                 now_unix_seconds,
             )?;
+            self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                lc.set_phase(LifecyclePhase::Refused);
+                lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                    reason: "launch refused before process creation".into(),
+                };
+                lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+                lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+            });
             return Ok(());
         }
 
@@ -4642,6 +4697,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 })?;
                 Ok(())
             })?;
+            self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                lc.set_phase(LifecyclePhase::Refused);
+                lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                    reason: "execution left Ready before launch".into(),
+                };
+                lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+                lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+            });
             self.release_invocation_io(&invocation.id.0);
             return Ok(());
         }
@@ -4912,13 +4975,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         now_unix_seconds,
                     )?;
                 }
-                let descendants = self
+                let descendants: Vec<ProcessIdentity> = self
                     .port
                     .snapshot_descendants(identity.pid)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|d| d.pid != identity.pid)
                     .collect();
+                let descendant_count = descendants.len();
                 store.transact(|tx| {
                     let mut next = invocation.clone();
                     next.state = InvocationState::Running;
@@ -4941,6 +5005,18 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     },
                     now_unix_seconds,
                 )?;
+                let out_dir = self.out_dir_for(&invocation.id.0);
+                let process_identity = local_process_identity(&identity, descendant_count);
+                self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                    lc.process = Some(process_identity);
+                    lc.started_at_unix_seconds = Some(at);
+                    lc.set_phase(LifecyclePhase::Running);
+                    lc.termination.exit_status = ExitStatusEvidence::NotObserved;
+                    lc.termination.timeout = TimeoutStatusEvidence::NotObserved;
+                    lc.termination.observed_at_unix_seconds = None;
+                    local_observe_out(lc, &out_dir, at, false);
+                    lc.record_milestone(LifecycleMilestoneKind::ProcessSpawned, at, None);
+                });
             }
             Err(SpawnError::Refused { reason }) => {
                 // No process exists; the workspace a writer role
@@ -4978,6 +5054,17 @@ impl<P: ProcessControlPort> Supervisor<P> {
                     },
                     now_unix_seconds,
                 )?;
+                self.emit_lifecycle(store, request, &invocation, now_unix_seconds, |lc, at| {
+                    lc.set_phase(LifecyclePhase::Unknown);
+                    lc.termination.exit_status = ExitStatusEvidence::Unknown {
+                        reason: "spawn outcome unproven".into(),
+                    };
+                    lc.termination.timeout = TimeoutStatusEvidence::Unknown {
+                        reason: "start outcome unproven".into(),
+                    };
+                    lc.termination.observed_at_unix_seconds = Some(at);
+                    lc.record_milestone(LifecycleMilestoneKind::StartOutcomeUnknown, at, None);
+                });
             }
         }
         Ok(())
@@ -5161,6 +5248,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
             },
             now_unix_seconds,
         )?;
+        self.emit_lifecycle(store, request, invocation, now_unix_seconds, |lc, at| {
+            lc.set_phase(LifecyclePhase::Refused);
+            lc.termination.exit_status = ExitStatusEvidence::NotApplicable {
+                reason: "launch refused before process creation".into(),
+            };
+            lc.termination.timeout = TimeoutStatusEvidence::NotTimedOut;
+            lc.record_milestone(LifecycleMilestoneKind::LaunchRefused, at, None);
+        });
         Ok(())
     }
 
@@ -5386,6 +5481,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         },
                         now_unix_seconds,
                     )?;
+                    self.note_local_running(
+                        store,
+                        &request,
+                        &invocation,
+                        Some(&identity),
+                        now_unix_seconds,
+                    );
                 }
                 ProcessEvidence::Unknown { .. } => {
                     let request = store
@@ -6462,8 +6564,19 @@ impl<P: ProcessControlPort> Supervisor<P> {
         let v2_manifest = store
             .transact(|tx| tx.worker_request_body(&invocation.request_id))?
             .is_some();
+        let mut artifact_present_count = 0usize;
+        let mut artifact_invalid_count = 0usize;
+        let mut artifact_checked = 0usize;
         for required in &invocation.required_artifacts {
             let state = artifact_fact(&workspace, required, invocation, v2_manifest);
+            artifact_checked += 1;
+            match &state {
+                ArtifactFact::Present { .. } => artifact_present_count += 1,
+                ArtifactFact::Corrupt { .. } | ArtifactFact::Unfulfillable { .. } => {
+                    artifact_invalid_count += 1
+                }
+                ArtifactFact::Missing | ArtifactFact::ManifestDebris { .. } => {}
+            }
             self.report(
                 store,
                 &request,
@@ -6475,13 +6588,113 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 now_unix_seconds,
             )?;
         }
+        // Lifecycle-only reads happen before the terminal process
+        // commit and degrade to missing evidence on failure: the
+        // diagnostic snapshot must never abort finish after the
+        // Invocation is already `Done` (which would skip both terminal
+        // lifecycle evidence and the reap). The process tree is already
+        // proven stopped, so a read failure only omits the snapshot.
+        let lifecycle_facts = store
+            .transact(|tx| {
+                Ok::<_, StoreError>((
+                    tx.stop_intent(&invocation.id)?.is_some(),
+                    tx.execution(&invocation.execution_id)?
+                        .and_then(|e| e.stop_cause),
+                ))
+            })
+            .ok();
+        let artifact_state = if artifact_checked == 0 {
+            ArtifactCustodyState::NotRequired
+        } else if artifact_present_count == artifact_checked {
+            ArtifactCustodyState::Produced
+        } else if artifact_invalid_count > 0 {
+            ArtifactCustodyState::Invalid {
+                reason: "artifact_unfulfillable_or_corrupt".into(),
+            }
+        } else {
+            ArtifactCustodyState::Missing {
+                reason: "required artifact set incomplete at exit".into(),
+            }
+        };
+        let out_dir = self.out_dir_for(&invocation.id.0);
+        let process_identity = invocation
+            .process_identity
+            .as_ref()
+            .map(|identity| local_process_identity(identity, invocation.descendants.len()));
+        // Durable lifecycle evidence commits before the terminal process
+        // commit and before final report collection can fail: the
+        // snapshot's exit/signal/timeout, report/log/handoff presence,
+        // and artifact custody are already settled facts. Emitting it
+        // first removes the crash window where `ProcessState(Exited)`
+        // marks the Invocation `Done` but the terminal lifecycle
+        // snapshot can never be re-emitted. A retry after a failed
+        // terminal process commit sees the already-Stopped snapshot and
+        // leaves it byte-identical.
+        if let Some((stop_intent_present, stop_cause)) = lifecycle_facts {
+            self.emit_lifecycle(store, &request, invocation, now_unix_seconds, |lc, at| {
+                if lc.phase == LifecyclePhase::Stopped
+                    && lc
+                        .milestones
+                        .iter()
+                        .any(|m| m.kind == LifecycleMilestoneKind::ProcessExited)
+                    && lc
+                        .milestones
+                        .iter()
+                        .any(|m| m.kind == LifecycleMilestoneKind::StopProofCommitted)
+                {
+                    return;
+                }
+                if let Some(process_identity) = process_identity {
+                    lc.process = Some(process_identity);
+                }
+                lc.set_phase(LifecyclePhase::Stopped);
+                lc.termination.exit_status = match exit_code {
+                    Some(code) => ExitStatusEvidence::Exited { code },
+                    None => ExitStatusEvidence::Unknown {
+                        reason: "exit status unavailable (signal or unproven)".into(),
+                    },
+                };
+                lc.termination.timeout = if stop_intent_present {
+                    match stop_cause.as_deref() {
+                        Some("runtime_budget_exhausted") | Some("automatic_time_exhausted") => {
+                            TimeoutStatusEvidence::TimedOut {
+                                at_unix_seconds: at,
+                                local_deadline_unix_ms: None,
+                            }
+                        }
+                        Some(_) => TimeoutStatusEvidence::NotTimedOut,
+                        None => TimeoutStatusEvidence::Unknown {
+                            reason: "stop intent recorded without a typed timeout cause".into(),
+                        },
+                    }
+                } else {
+                    TimeoutStatusEvidence::NotTimedOut
+                };
+                lc.termination.observed_at_unix_seconds = Some(at);
+                if stop_intent_present
+                    && matches!(
+                        lc.interruption,
+                        InterruptionEvidence::None | InterruptionEvidence::StopRequested { .. }
+                    )
+                {
+                    lc.interruption = InterruptionEvidence::StopProven {
+                        at_unix_seconds: at,
+                        manner: "supervisor_inspected".into(),
+                    };
+                }
+                local_observe_out(lc, &out_dir, at, true);
+                lc.artifact.state = artifact_state;
+                lc.record_milestone(LifecycleMilestoneKind::ProcessExited, at, None);
+                lc.record_milestone(LifecycleMilestoneKind::StopProofCommitted, at, None);
+            });
+        }
         // The process tree is proven stopped before this runs. Commit
-        // the terminal process observation first: bounded report
-        // collection may begin only after the launch acceptance and
-        // this terminal fact for the same process are both recorded.
-        // The collection itself is idempotent and is retried by the
-        // pending-report sweep if this pass fails between the two
-        // commits. v1 requests collect nothing.
+        // the terminal process observation: bounded report collection
+        // may begin only after the launch acceptance and this terminal
+        // fact for the same process are both recorded. The collection
+        // itself is idempotent and is retried by the pending-report
+        // sweep if this pass fails between the two commits. v1 requests
+        // collect nothing.
         self.report(
             store,
             &request,
@@ -6497,6 +6710,14 @@ impl<P: ProcessControlPort> Supervisor<P> {
             },
             now_unix_seconds,
         )?;
+        // The terminal fact is durable, so the child's exit status has
+        // been consumed: reap immediately even if collection fails. The
+        // Invocation is already `Done`, so no later pass re-enters
+        // finish; a stranded collector error is retried by the
+        // deferred-report sweep, not by keeping the zombie.
+        if let Some(identity) = &invocation.process_identity {
+            let _ = self.port.reap(identity.pid);
+        }
         let collected = crate::report_v2::collect(
             store,
             self.body_store
@@ -6507,14 +6728,6 @@ impl<P: ProcessControlPort> Supervisor<P> {
             &request,
             now_unix_seconds,
         );
-        // The terminal fact is durable, so the child's exit status has
-        // been consumed: reap now even if collection fails. The
-        // Invocation is already `Done`, so no later pass re-enters
-        // finish; a stranded collector error is retried by the
-        // deferred-report sweep, not by keeping the zombie.
-        if let Some(identity) = &invocation.process_identity {
-            let _ = self.port.reap(identity.pid);
-        }
         if let Some(fact) = collected? {
             self.report(store, &request, fact, now_unix_seconds)?;
         }
@@ -6769,6 +6982,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         StopReceipt::Unknown { .. } => continue,
                     },
                 };
+                self.note_local_stop_requested(store, &invocation, now_unix_seconds);
                 let identities = intent
                     .as_ref()
                     .map(|i| i.identities.clone())
@@ -6854,9 +7068,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
         invocation: &Invocation,
         leader: &ProcessIdentity,
     ) -> Result<StopReceipt, ExecError> {
-        self.stop_unless_persisted(invocation, leader, |intent| {
+        let receipt = self.stop_unless_persisted(invocation, leader, |intent| {
             persist_intent_row(store, intent).map(|_| ())
-        })
+        })?;
+        if !matches!(receipt, StopReceipt::Unknown { .. }) {
+            self.note_local_stop_requested(store, invocation, current_unix_seconds());
+        }
+        Ok(receipt)
     }
 
     /// The durable-intent half of `request_stop`: the same descendant
@@ -6875,6 +7093,9 @@ impl<P: ProcessControlPort> Supervisor<P> {
             recorded = Some(persist_intent_row(store, intent)?);
             Ok(())
         })?;
+        if persisted.is_ok() {
+            self.note_local_stop_requested(store, invocation, current_unix_seconds());
+        }
         Ok(match persisted {
             Ok(_) => StopRecord::Recorded(
                 recorded.expect("the intent is recorded before the boundary closes"),
@@ -7237,6 +7458,168 @@ impl<P: ProcessControlPort> Supervisor<P> {
         Ok(())
     }
 
+    /// Bounded durable Invocation lifecycle evidence emitted by the
+    /// local supervisor (#888). The latest snapshot is loaded from the
+    /// durable observation log and only a changed snapshot is reported,
+    /// so repeated polling never grows the evidence set.
+    fn emit_lifecycle(
+        &self,
+        store: &impl Store,
+        request: &InvocationRequest,
+        invocation: &Invocation,
+        now_unix_seconds: i64,
+        mutate: impl FnOnce(&mut InvocationLifecycle, i64),
+    ) {
+        // Lifecycle evidence is diagnostic-only: a store read or
+        // observation write failure degrades to missing evidence and
+        // never aborts the launch, stop-proof, or finish transition
+        // this emission rides on.
+        let Ok(latest) = store.transact(|tx| {
+            let observations = tx.observations_for_execution(&request.execution_id)?;
+            Ok::<_, StoreError>(observations.into_iter().rev().find_map(|observation| {
+                match observation.fact {
+                    ObservationFact::InvocationLifecycle { evidence }
+                        if evidence.invocation_id == invocation.id.0 =>
+                    {
+                        Some(*evidence)
+                    }
+                    _ => None,
+                }
+            }))
+        }) else {
+            return;
+        };
+        let fresh = latest.is_none();
+        let mut lifecycle = latest.unwrap_or_else(|| {
+            let producing = matches!(
+                invocation.role,
+                InvocationRole::Coding | InvocationRole::Fix
+            );
+            let mut base = InvocationLifecycle::prepared(
+                LifecycleObserver::Supervisor,
+                request.request_id.clone(),
+                invocation.id.0.clone(),
+                Some(request.execution_id.0.clone()),
+                Some(request.work_id.0.clone()),
+                Some(invocation.role.clone()),
+                "worker",
+                None,
+                producing,
+                now_unix_seconds,
+            );
+            base.collection = CollectionEvidence::NotApplicable;
+            base
+        });
+        let before = serde_json::to_value(&lifecycle).unwrap_or(serde_json::Value::Null);
+        mutate(&mut lifecycle, now_unix_seconds);
+        lifecycle.enforce_bounds();
+        let after = serde_json::to_value(&lifecycle).unwrap_or(serde_json::Value::Null);
+        if fresh || before != after {
+            if !fresh && before != after {
+                lifecycle.revision = lifecycle.revision.saturating_add(1);
+            }
+            lifecycle.updated_at_unix_seconds =
+                lifecycle.updated_at_unix_seconds.max(now_unix_seconds);
+            let _ = self.report(
+                store,
+                request,
+                ObservationFact::InvocationLifecycle {
+                    evidence: Box::new(lifecycle),
+                },
+                now_unix_seconds,
+            );
+        }
+    }
+
+    fn out_dir_for(&self, invocation_id: &str) -> PathBuf {
+        crate::request_v2::invocation_io_root(&self.workspace_root)
+            .join(isolation::sanitize_key(invocation_id))
+            .join("out")
+    }
+
+    fn note_local_running(
+        &self,
+        store: &impl Store,
+        request: &InvocationRequest,
+        invocation: &Invocation,
+        identity: Option<&ProcessIdentity>,
+        now_unix_seconds: i64,
+    ) {
+        let out_dir = self.out_dir_for(&invocation.id.0);
+        let process_identity =
+            identity.map(|identity| local_process_identity(identity, invocation.descendants.len()));
+        self.emit_lifecycle(store, request, invocation, now_unix_seconds, |lc, at| {
+            if matches!(
+                lc.phase,
+                LifecyclePhase::Stopped
+                    | LifecyclePhase::Collected
+                    | LifecyclePhase::Acknowledged
+                    | LifecyclePhase::Refused
+                    | LifecyclePhase::Stopping
+            ) {
+                return;
+            }
+            let phase_before = lc.phase;
+            if let Some(process_identity) = process_identity {
+                // A running invocation's descendant count can change
+                // under the worker; a repeated poll is not a lifecycle
+                // transition. Bind the identity on entry to Running only.
+                if lc.process.is_none() || phase_before != LifecyclePhase::Running {
+                    lc.process = Some(process_identity);
+                }
+                if lc.started_at_unix_seconds.is_none() {
+                    lc.started_at_unix_seconds = Some(at);
+                }
+            }
+            let phase_changed = phase_before != LifecyclePhase::Running;
+            lc.set_phase(LifecyclePhase::Running);
+            // A Running record carries no start-outcome or prior-exit
+            // termination evidence: an invocation re-bound from an
+            // unproven spawn (StartOutcomeUnknown) or resumed to a live
+            // writer must not keep stale Unknown exit/timeout fields.
+            if lc.termination != TerminationEvidence::pending() {
+                lc.termination = TerminationEvidence::pending();
+            }
+            local_observe_out(lc, &out_dir, at, false);
+            if phase_changed {
+                lc.record_milestone(LifecycleMilestoneKind::RunningObserved, at, None);
+            }
+        })
+    }
+
+    fn note_local_stop_requested(
+        &self,
+        store: &impl Store,
+        invocation: &Invocation,
+        now_unix_seconds: i64,
+    ) {
+        let Ok(Some(request)) = store.transact(|tx| tx.request(&invocation.request_id)) else {
+            return;
+        };
+        self.emit_lifecycle(store, &request, invocation, now_unix_seconds, |lc, at| {
+            if matches!(
+                lc.phase,
+                LifecyclePhase::Stopped
+                    | LifecyclePhase::Collected
+                    | LifecyclePhase::Acknowledged
+                    | LifecyclePhase::Refused
+            ) {
+                return;
+            }
+            lc.set_phase(LifecyclePhase::Stopping);
+            if matches!(
+                lc.interruption,
+                InterruptionEvidence::None | InterruptionEvidence::SupervisorRestart { .. }
+            ) {
+                lc.interruption = InterruptionEvidence::StopRequested {
+                    at_unix_seconds: at,
+                    operation_id: None,
+                };
+                lc.record_milestone(LifecycleMilestoneKind::StopRequested, at, None);
+            }
+        })
+    }
+
     /// Emit an Observation to `work`. A deterministic delivery id derived
     /// from the request and the fact makes a repeated identical report a
     /// store-level duplicate instead of unbounded growth.
@@ -7389,7 +7772,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
                         exit_code: None,
                     },
                     now_unix_seconds,
-                )
+                )?;
+                self.note_local_running(
+                    store,
+                    request,
+                    invocation,
+                    invocation.process_identity.as_ref(),
+                    now_unix_seconds,
+                );
+                Ok(())
             }
             ProcessEvidence::Unknown { .. } => {
                 let id = invocation
@@ -7413,6 +7804,141 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 )
             }
         }
+    }
+}
+
+fn current_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn local_member_evidence(path: &Path) -> OutputEvidence {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => OutputEvidence::Unsafe {
+            reason: "symlink".into(),
+        },
+        Ok(meta) if !meta.is_file() => OutputEvidence::Unsafe {
+            reason: "not_a_regular_file".into(),
+        },
+        Ok(meta) => OutputEvidence::Present { bytes: meta.len() },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OutputEvidence::Absent,
+        Err(_) => OutputEvidence::Unreadable {
+            reason: "metadata_unreadable".into(),
+        },
+    }
+}
+
+fn local_observe_out(
+    lifecycle: &mut InvocationLifecycle,
+    out_dir: &Path,
+    now: i64,
+    final_exit: bool,
+) {
+    // The out directory itself must be a real directory: a symlinked
+    // or non-directory out re-roots every member read onto host paths.
+    // Same trust gate as report_v2's out_dir_safe.
+    let out_evidence = match std::fs::symlink_metadata(out_dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => None,
+        Ok(_) => Some(OutputEvidence::Unsafe {
+            reason: "out_dir_unsafe".into(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(OutputEvidence::Unreadable {
+            reason: "out_dir_unreadable".into(),
+        }),
+    };
+    let member = |lifecycle: &mut InvocationLifecycle,
+                  path: PathBuf,
+                  field: u8,
+                  kind: LifecycleMilestoneKind| {
+        let observed = match &out_evidence {
+            Some(unsafe_evidence) => unsafe_evidence.clone(),
+            None => local_member_evidence(&path),
+        };
+        if !final_exit && matches!(observed, OutputEvidence::Absent) {
+            return;
+        }
+        let current = match field {
+            0 => &lifecycle.report,
+            1 => &lifecycle.log,
+            2 => &lifecycle.artifact.handoff,
+            _ => &lifecycle.artifact.artifact_member,
+        };
+        if !final_exit && !matches!(current, OutputEvidence::NotObserved) {
+            // Worker-owned out metadata is untrusted churn while the
+            // writer runs: record only the first observed state per
+            // member so repeated polling cannot grow the durable
+            // observation log; final exit settles the inventory.
+            return;
+        }
+        if *current == observed && !(final_exit && matches!(current, OutputEvidence::NotObserved)) {
+            return;
+        }
+        let was_present = matches!(current, OutputEvidence::Present { .. });
+        let now_present = matches!(observed, OutputEvidence::Present { .. });
+        if final_exit && field == 0 && matches!(observed, OutputEvidence::Absent) {
+            lifecycle.record_milestone(LifecycleMilestoneKind::ReportAbsentAtExit, now, None);
+        } else if !was_present && now_present {
+            lifecycle.record_milestone(kind, now, None);
+        }
+        match field {
+            0 => lifecycle.report = observed,
+            1 => lifecycle.log = observed,
+            2 => lifecycle.artifact.handoff = observed,
+            _ => lifecycle.artifact.artifact_member = observed,
+        }
+    };
+    member(
+        lifecycle,
+        out_dir.join("report.json"),
+        0,
+        LifecycleMilestoneKind::ReportObserved,
+    );
+    member(
+        lifecycle,
+        out_dir.join("runtime.log"),
+        1,
+        LifecycleMilestoneKind::LogObserved,
+    );
+    member(
+        lifecycle,
+        out_dir.join("handoff.json"),
+        2,
+        LifecycleMilestoneKind::HandoffObserved,
+    );
+    member(
+        lifecycle,
+        out_dir.join("artifact.json"),
+        3,
+        LifecycleMilestoneKind::ArtifactMemberObserved,
+    );
+    if !matches!(lifecycle.artifact.state, ArtifactCustodyState::NotRequired) {
+        let member_present = matches!(lifecycle.artifact.handoff, OutputEvidence::Present { .. })
+            || matches!(
+                lifecycle.artifact.artifact_member,
+                OutputEvidence::Present { .. }
+            );
+        if member_present
+            && matches!(
+                lifecycle.artifact.state,
+                ArtifactCustodyState::AwaitingWorker | ArtifactCustodyState::Missing { .. }
+            )
+        {
+            lifecycle.artifact.state = ArtifactCustodyState::HandoffObserved;
+        }
+    }
+}
+
+fn local_process_identity(identity: &ProcessIdentity, descendant_count: usize) -> LifecycleProcess {
+    LifecycleProcess {
+        evidence_ref: None,
+        leader_pid: Some(identity.pid),
+        leader_started_at: Some(identity.started_at.clone()),
+        leader_pgid: identity.pgid,
+        identity_digest: None,
+        descendant_count,
     }
 }
 

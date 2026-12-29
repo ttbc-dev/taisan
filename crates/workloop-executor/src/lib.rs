@@ -23,6 +23,7 @@ pub mod adapter;
 pub mod auth;
 pub mod channel;
 pub mod config;
+pub mod lifecycle;
 pub mod runner;
 pub mod service;
 pub mod state;

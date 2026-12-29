@@ -55,6 +55,13 @@ pub struct Observation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObservationFact {
+    /// Durable incremental Invocation lifecycle evidence (#888): the
+    /// bounded record the local supervisor and remote executor write at
+    /// meaningful transitions. Diagnostic evidence only — it never
+    /// satisfies a gate or replaces writer-stop proof.
+    InvocationLifecycle {
+        evidence: Box<crate::lifecycle_evidence::InvocationLifecycle>,
+    },
     ProcessState {
         invocation_id: InvocationId,
         process_identity: String,
@@ -462,6 +469,7 @@ impl ObservationFact {
     /// re-serializing the fact.
     pub fn kind_tag(&self) -> &'static str {
         match self {
+            Self::InvocationLifecycle { .. } => "invocation_lifecycle",
             Self::ProcessState { .. } => "process_state",
             Self::Artifact { .. } => "artifact",
             Self::LaunchRefused { .. } => "launch_refused",

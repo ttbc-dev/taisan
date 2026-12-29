@@ -314,6 +314,54 @@ workspace root when the launch could have run contained — finds no
 process attributable to it — honest that no writer exists, never that
 the spawn never ran (#758, §8).
 
+Executor operation receipts for a worker task may carry a bounded
+`lifecycle` member (`taisan.invocation.lifecycle/1`, #888): the durable
+endpoint-held record of identity, process identity, start time, role,
+lifecycle phase, last meaningful progress, explicit exit/signal/timeout
+evidence, interruption class (including executor restart), report/log
+presence, artifact custody, and collection/recovery state. It is incremental
+and survives worker crash, report-write interruption, collection failure, and
+executor reboot; the endpoint retains it as metadata after body reclamation.
+The coordinator validates every bounded schema field and binds the embedded
+request/invocation/execution/work/role/task-kind/bound-incarnation and
+observer endpoint/incarnation identity to the receipt, request, and bound
+invocation identity before persisting it as durable observation evidence (an
+Invocation row exists after dispatch commits consume; pending dispatch
+receipts still bind to the executor binding's recorded invocation identity);
+an identical snapshot replays as a duplicate. Every receipt path that carries a valid worker
+lifecycle snapshot persists it, including dispatch inline and chunked prepare
+receipts (and start receipts before the consume commit), chunked collect
+transfer leg receipts (declare, chunk, and finalize), acknowledge receipts, and
+non-adopted different-incarnation observe probes. Dispatch commits the consumed Invocation independently
+of lifecycle persistence, so a duplicate snapshot already recorded by reconcile
+(or any diagnostic lifecycle persistence failure) never faults the dispatch,
+reconcile receipt handling, stop-proof adoption, collection, or acknowledgement:
+a failed lifecycle insert degrades to missing evidence. The coordinator records
+later receipt snapshots when available, and a durable stop proof is terminal
+lifecycle authority: observe/stop/finalize/restart replay paths repair
+nonterminal lifecycle evidence from the proof before any restart observation
+marks the request interrupted. While the worker runs, each output member is
+recorded at its first observed state and final exit settles the inventory;
+leader exit with surviving recorded descendants is not final exit and leaves
+absence and artifact custody open, while a later present handoff repairs a
+prior missing custody state once. Worker-controlled out metadata churn does not
+advance the snapshot or grow receipt-derived observations; a running
+observation landing during stop escalation or after settlement never regresses
+the recorded phase, an acknowledged collection's recorded identity and digest
+are settled evidence that a late retention reclamation never overwrites, and a
+transition back to running clears stale
+start-outcome or prior-exit termination evidence to the pending state while
+retaining earlier milestones in bounded history. Deadline enforcement preserves an earlier ExecutorRestart
+interruption class while recording explicit timeout evidence and the
+DeadlineEnforced milestone, so the restart class survives settlement. Lifecycle attachment is omitted if it would push an
+otherwise valid operation result over `MAX_RECEIPT_BYTES`, preserving the
+original receipt verdict. Collected
+object-bundle evidence binds only the
+executor-owned request-directory bundle when the collection item set carries
+it, never a worker-planted `out/objects.bundle`. The member is diagnostic only — it never authorizes collection, replaces a stop
+proof, binds an artifact, or changes recovery budgets, and omission or
+malformation never changes a receipt's verdict.
+
 `exited` means the leader process exited. It does not prove that descendants
 have stopped and does not authorize collection. After natural exit, the
 executor inspects the recorded descendant set. It returns `stopped` with a
