@@ -592,6 +592,71 @@ fn scoped_capability_refresh_gates_proof_per_role() {
     );
 }
 
+/// #903/FIND-009: a scoped pass whose required publication role probe
+/// fails never ingests a merged report that carries the previous
+/// publication authorization into newer evidence — even when another
+/// entry would change (e.g. a partial ledger missing a newly declared
+/// capability) — so Core's report redrive cannot release parked writes
+/// on an unproven carried grant.
+#[test]
+fn a_scoped_failed_required_role_probe_never_ingests_carried_authorization() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config_with_review_role();
+    let (work, _execution) = submit(&store, &cfg, "scoped-carried-auth");
+    // Partial prior ledger: only PushRef exists, authorized. The
+    // config declares many more capabilities, so any merged report
+    // would change (synthesizing missing rows) and be ingested.
+    handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: vec![CapabilityEntry {
+                    capability: HostCapability::PushRef,
+                    support: CapabilityState::Supported,
+                    authorization: CapabilityState::Authorized,
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    // Publication credential unresolvable; review credential resolves
+    // with full grants. The scope's required set is publication-class.
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "REVIEW_TOKEN",
+        &installation_envelope(
+            "ghs_review_only",
+            "review-agent[bot]",
+            r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#,
+        ),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_review_only", reviewer_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(
+        reports.len(),
+        1,
+        "a failed required-role probe ingests no merged report"
+    );
+    assert_eq!(
+        entry(&reports[0], HostCapability::PushRef).authorization,
+        CapabilityState::Authorized
+    );
+}
+
 /// A publication credential that authenticates as a foreign account
 /// never lends its permissions to the report: the authorization axis
 /// is `unknown` for every entry, and the probe installs nothing on

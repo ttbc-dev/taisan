@@ -1842,22 +1842,32 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         };
         let publication_probed = publication_permissions.is_some();
         let review_probed = review_permissions.is_some();
-        // A deduped pass re-drives waiters only for capabilities this
-        // pass freshly confirmed: a scoped pass gates each role's
-        // proof on whether the scope's required set actually needs
-        // that role, so an unrelated role's failed probe cannot
-        // suppress the required role's fresh Denial/Authorization.
-        let confirmed_for_scope = match &scoped_work {
-            Some(work) => work.binding.required_capabilities.iter().any(|capability| {
+        // A scoped pass must prove every role its required capability
+        // set actually uses before it may ingest a merged report: an
+        // unproven required role carrying its previous authorization
+        // into a newly ingested host-global report would look freshly
+        // confirmed to Core's redrive and release parked writes on an
+        // unverified grant. A failed probe of a role the scope does not
+        // use never gates the required role's fresh result.
+        let scoped_required_proven = scoped_work.as_ref().is_none_or(|work| {
+            work.binding.required_capabilities.iter().all(|capability| {
                 if capability_requires_review_role(capability) {
                     review_probed
                 } else {
                     publication_probed
                 }
-            }),
+            })
+        });
+        let latest = latest_capability_entries(store, &host)?;
+        if scoped_work.is_some() && !scoped_required_proven && latest.is_some() {
+            return Ok(());
+        }
+        // A deduped pass re-drives waiters only for capabilities this
+        // pass freshly confirmed for the scope's required roles.
+        let confirmed_for_scope = match &scoped_work {
+            Some(_) => scoped_required_proven,
             None => publication_probed || review_probed,
         };
-        let latest = latest_capability_entries(store, &host)?;
         let mut capabilities: Vec<CapabilityEntry> = config
             .declared_capabilities
             .iter()
