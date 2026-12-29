@@ -179,11 +179,17 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   (JSON-escaped, never Markdown-sanitized) so it still resolves to the
   reviewed file; unanchored occurrences, unsafe path text, and paths
   that would need truncation carry neither field (never a sanitized or
-  truncated path with a line), `claim` (the rendered
-  summary), and `content_sha256` (a 64-hex plain SHA-256 over canonical
+  truncated path with a line), `claim` (the rendered summary,
+  independently bounded below), and `content_sha256` (a 64-hex plain SHA-256 over canonical
   JSON `{"claim": <rendered summary>, "evidence": [<rendered position>]}`,
   matching hermes `displayContentDigest` over the displayed
-  claim/evidence). The variable finding fields (`category`, `claim`,
+  claim/evidence). Like hermes `findingGroupMarkerPayload`, the marker
+  `claim` string is independently bounded (200 emitted bytes, shrinking
+  further for the first finding entry), so when that bound truncates
+  the claim the marker `claim` is shorter than the digest input;
+  `content_sha256` stays the digest of the displayed rendered
+  claim/evidence and is never recomputed from the truncated marker
+  `claim`. The variable finding fields (`category`, `claim`,
   `head_sha`, and `path`) are bounded to 200 bytes of the emitted marker
   JSON after canonical JSON and unicode escaping, and `<`, `>`, `@`,
   and `-` are unicode-escaped (`\u003c`, `\u003e`, `\u0040`,

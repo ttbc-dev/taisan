@@ -501,9 +501,13 @@ fn anchor_from_position(position: Option<&str>) -> Option<(String, u64)> {
     Some((path.to_string(), line))
 }
 
-/// Hermes `displayContentDigest` over the rendered claim/evidence: a
-/// plain SHA-256 of canonical JSON `{"claim": ..., "evidence": [...]}`
-/// using the displayed (ordered) values.
+/// Hermes `displayContentDigest` over the rendered displayed claim and
+/// evidence: a plain SHA-256 of canonical JSON
+/// `{"claim": ..., "evidence": [...]}`. The digest input is the visible
+/// entry's claim/evidence, never the marker's independently bounded
+/// `claim` field (which may truncate to 200 emitted bytes or shrink
+/// further for the first entry), mirroring hermes
+/// `findingGroupContentDigest` vs `findingGroupMarkerPayload`.
 fn shadow_content_sha256(claim: &str, evidence: &str) -> String {
     use sha2::{Digest, Sha256};
     let material = canonical_json(&serde_json::json!({
@@ -2719,6 +2723,67 @@ mod tests {
         assert_eq!(
             markers[0]["content_sha256"],
             "22152a8f97541ba3f882532a38ceeea950f08a0cd395c2737a93e5f56ef40255"
+        );
+    }
+
+    fn displayed_digest(claim: &str, evidence: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let material = canonical_json(&serde_json::json!({"claim": claim, "evidence": [evidence]}));
+        let mut hasher = Sha256::new();
+        hasher.update(&material);
+        hasher
+            .finalize()
+            .iter()
+            .fold(String::with_capacity(64), |mut s, b| {
+                use std::fmt::Write;
+                let _ = write!(s, "{b:02x}");
+                s
+            })
+    }
+
+    #[test]
+    fn content_digest_covers_displayed_content_not_bounded_marker_claim() {
+        // A 250-quote summary truncates to the 200-char visible field
+        // (199 quotes + ellipsis); every quote expands to two bytes in
+        // the marker JSON, so the 200-byte marker field bound truncates
+        // the marker `claim` further. The digest still covers the
+        // displayed visible claim/evidence per hermes
+        // displayContentDigest, not the marker-bounded claim.
+        let quotes = "\"".repeat(250);
+        let findings = vec![occurrence(Some("bug"), Some("src/a.rs:10"), Some(&quotes))];
+        let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
+        let body = artifact_body(&p, &findings);
+        let markers = finding_markers(&body);
+        assert_eq!(markers.len(), 1);
+        let visible = visible_body(&body);
+        let displayed_claim = visible
+            .lines()
+            .find_map(|line| line.strip_prefix("🔴 **bug** — "))
+            .expect("displayed finding claim");
+        let evidence = visible
+            .lines()
+            .find_map(|line| line.strip_prefix("evidence: "))
+            .expect("displayed evidence");
+        assert_eq!(evidence, "src/a.rs:10");
+        assert_eq!(displayed_claim, format!("{}…", "\"".repeat(199)));
+        assert_eq!(displayed_claim.chars().count(), 200);
+        let marker_claim = markers[0]["claim"].as_str().unwrap();
+        assert_ne!(
+            marker_claim, displayed_claim,
+            "marker claim must be separately bounded while the digest stays over displayed content"
+        );
+        assert!(marker_claim.ends_with('…'));
+        assert!(marker_claim.chars().count() < 200);
+        let expected = displayed_digest(displayed_claim, evidence);
+        assert_eq!(expected, markers[0]["content_sha256"]);
+        assert_ne!(
+            displayed_digest(marker_claim, evidence),
+            markers[0]["content_sha256"],
+            "the digest must not be computed from the bounded marker claim"
+        );
+        assert_eq!(
+            expected,
+            "32d0eab649d4c8372f4de09b588a723fa1e61b0eb0c34c4436f07a406d8e5c29"
         );
     }
 
