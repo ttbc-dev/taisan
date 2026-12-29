@@ -9,27 +9,36 @@ The open forks this design identified were decided by the owner on
 
 Date: 2026-11-29
 
-## 1. What the current implementation provides — and what it does not
+## 1. What the baseline implementation provided — and what it did not
 
-Everything in this section is verified against the working tree at
-`main@origin` (`d9d2ac2`, post-#380 merge).
+The baseline rows in this section were verified against the working tree at
+`main@origin` (`d9d2ac2`, post-#380 merge). Cells explicitly marked `#893`
+record the target-move reassessment behavior added later on PR #897. The
+arming layer this document designs (§2–§6) has since been implemented on
+current main (`arm_review`, `scan_repository_coverage`,
+`list_open_pull_requests`, and the per-change arm bound), so baseline gaps
+below describe `d9d2ac2`, not the current working tree.
 
-| Surface | Today | Relevance |
+| Surface | d9d2ac2 baseline | Relevance |
 | --- | --- | --- |
 | Review *evidence* ingest | `GitHubAdapter::deliver_webhook` records `pull_request` head facts and `pull_request_review` partial facts plus a fresh findings read; the same adapter's `refresh_change`/`ingest_review_state` produces the `github.poll` equivalents | The transport-level webhook entry exists **only as an adapter method** — no production receiver or route feeds it (exercised by tests and the u36e live scripts only) |
 | Periodic coverage | Phase 1 `source_refresh` of the pre-#322 eight-phase pass (`crates/workloop-cli/src/run_loop.rs`) re-reads declared issue sources and change heads **for attributed changes only** (`declared_sources`, `recorded_change_pairs`, merge scans) | There is no enumeration of open PRs in managed repositories; unowned heads are invisible by construction |
 | PR → Work attribution | `attribute_change` (`crates/workloop-github/src/adapter.rs`) resolves a change to a Work through recorded outbox intents, their receipt effects, or prior `ChangeHead` subjects; an unattributable change is refused | The gate's binding lookup starts here, but attribution today requires lane-produced history — an adopted or external PR resolves `None` |
 | Review evidence → round | `handle_observation` → `seal_round`: a complete `ObservationFact::Review` seals an immutable round **only when its source equals the Work's bound review actor** | Arming must produce evidence through this same path — an armed review that reports under the wrong actor seals nothing |
-| Review lane (success gate) | `assess_completion` waits for a sealed complete round on the current target when `lanes.code_review`; occurrences pause for human judgment | The lane is evidence-driven; it never asks for a review — it waits for one |
-| Review Invocation plumbing | `admit_queued_role(…, Review, …)` mints a CodeReview request and charges `review_rounds_used` (`max_review_rounds`); `request_v2` builds `TaskBody::CodeReview`; dispatch is local (supervisor) or remote (`ProtocolDriver`, #380); `bind_v2_assessments` → `bind_review` emits the gate fact only while the wire target still equals `current_target` and its base is the acknowledged handoff's | All machinery *after* arming exists — the missing piece is exactly the decision to arm |
-| Arming authority | **None.** `Execution.next_role` is only ever `Fix` (or re-armed by `refund_refused_attempt`); `waiting` admits only `InvariantCheck`; the `Reviewer::Shadow` matrix axis exists only inside `validate_review_matrix` | #309–#322 build this missing layer |
+| Review lane (success gate) | `assess_completion` waits for a sealed complete round on the current target when `lanes.code_review`; occurrences pause for human judgment. `#893` current working tree: when no current-target round exists but a stale same-head target-move review obligation remains, it requests one fresh Review for the current target through the credited reassessment admission: a prior charged review round is replaced instead of adding a round, while a zero-round Execution charges its first ordinary round; automatic reassessments are bounded per change by `recovery.max_review_arms_per_change` | The lane is evidence-driven for ordinary review demand; `#893` target-movement reassessment repairs a superseded review and never arms an uncovered head or change |
+| Review Invocation plumbing | `admit_queued_role(…, Review, …)` and `admit_queued_reassessment` mint a CodeReview request. An ordinary Review charges `review_rounds_used` (`max_review_rounds`); `#893` current working tree: a queued admission against a moved target with no pending, in-flight, or current-bound Review owning the obligation and a prior charged round replaces that charge (credited), including operator-authorized resume and automatic reassessment, while a zero-round Execution charges its first round normally. `request_v2` builds `TaskBody::CodeReview`; dispatch is local (supervisor) or remote (`ProtocolDriver`, #380); `bind_v2_assessments` → `bind_review` emits the gate fact only while the wire target still equals `current_target` and its base is the acknowledged handoff's | At the baseline, all machinery *after* arming exists — the missing piece is exactly the decision to arm (#309–#322, now implemented on current main). `#893` target-move reassessment is a separate stale-evidence admission path, not an arming producer |
+| Arming authority | **None** at the `d9d2ac2` baseline: `Execution.next_role` is only ever `Fix` (or re-armed by `refund_refused_attempt`); `waiting` admits only `InvariantCheck`; the `Reviewer::Shadow` matrix axis exists only inside `validate_review_matrix` | #309–#322 added the missing arming layer, implemented on current main (`arm_review`, `review_coverage`); `#893` target-move reassessment is separate and never arms an uncovered head |
 | Open-PR enumeration | `GitHubApi::list_open_pulls` / `list_open_pulls_on_base` exist (merge-scan use, per-base only) | The merge-scan primitive is per-base; §6 ships its own `list_open_pull_requests` covering all base branches |
 | Periodic-invocation pattern | `workloop-intake` + `IntakeDriver`: scheduler tick, durable run + single-flight lease, orphan recovery | The template for how a bounded periodic scan owns a run |
 
-The consequence worth stating plainly: in this codebase today a review
-happens only because a review *arrived* (host-side reviewer evidence via
-poll or a delivered webhook). Nothing — no event, no settle transition,
-no scan — ever decides a review *should* exist. The source workflow's
+The consequence worth stating plainly: an uncovered head is reviewable only
+when review demand arrives (host-side reviewer evidence via poll or a
+delivered webhook) or a §2–§6 arming producer emits an arm request for that
+head. The arming model defines those producers to arm uncovered heads only;
+it defines no target-move reassessment. Target-move reassessment (#893,
+above) is a separate stale-evidence obligation: it requests one fresh Review
+for the current target when a prior same-head review of a stale target
+revision remains, and never arms an uncovered head. The source workflow's
 shadow-review emit lived in automation this repository deliberately did
 not import (`docs/source-workflow-audit.md`: webhook routes, debounce
 timers, and bot-author filters were classified **omit**), so the
@@ -273,11 +282,12 @@ coverage scan ──(reconciler)───────────────┤
   the arm's claimed head at the arm's own anchor time and a delayed
   write for an older head cannot slide between the two.
 - **The arm becomes a dispatch through the single admission seam** —
-  `admit_queued_role(…, Review, …)` — so capacity, placement binding,
-  review-round budget, and adapter binding behave identically for
-  every arm source. This is what makes a reconciler-armed review
-  indistinguishable downstream (#322 AC): the difference is one field
-  on the arm record.
+  `admit_queued_role(…, Review, …)`, sharing the private admission helper
+  with the separate `admit_queued_reassessment` #893 path (the latter is
+  not an arming producer) — so capacity, placement binding, review-round
+  accounting rules, and adapter binding are enforced once for every arm
+  source. This is what makes a reconciler-armed review indistinguishable
+  downstream (#322 AC): the difference is one field on the arm record.
 - **Gate evaluation is event-driven plus revisited**: producer
   state-changing observations (writer resolved, Execution terminal,
   intent receipts, `change_binding` writes) re-evaluate deferrals in
@@ -296,8 +306,9 @@ coverage scan ──(reconciler)───────────────┤
 - **Lane-owned PR, bound Execution `waiting`** — the Execution's own
   review lane already waits for a sealed round; the arm admits the
   Review Invocation *on that Execution* by extending the `waiting`
-  admission rule to Review (today `waiting` admits only
-  `InvariantCheck`) — the contract change decided in D3.
+  admission rule to Review (the `d9d2ac2` baseline admitted only
+  `InvariantCheck`; current working tree admits `Review`, including the
+  `#893` reassessment path) — the contract change decided in D3.
 - **Lane-owned PR, bound Execution `paused`** — the arm records
   `next_role = Review` on the bound Execution durably, so the next
   accepted `resume` dispatches the review before any other role — with
@@ -512,7 +523,9 @@ Where a PR later takes the #382 path, the same binding upgrades
 rather than duplicates.
 
 **D3 — Live-Execution review admission → `waiting` extension.**
-`waiting` admits Review (today InvariantCheck-only); `paused` gets a
+`waiting` admits Review (baseline `d9d2ac2` InvariantCheck-only; waiting
+Review admission is implemented on current main, and the `#893` reassessment
+path is on the PR #897 working tree); `paused` gets a
 durable `next_role = Review` dispatched by the next accepted `resume`;
 a terminal bound Execution gets a successor Execution — unless the
 Work-wide automatic-time ceiling is already spent, which settles the

@@ -968,7 +968,10 @@ fn bind_review(
     {
         // The accepted target moved since dispatch — head, change, or
         // a target-branch-only revision move — the review covers a
-        // superseded target and binds nothing.
+        // superseded target and binds nothing. A stale seal is never
+        // accepted: the Work lane records the discarded result and
+        // requests a bounded fresh Review for the current target
+        // (#893).
         return Ok(None);
     }
     // The wire triple must be self-consistent: the recorded

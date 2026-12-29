@@ -12593,6 +12593,18 @@ fn moved_target(head: &str, target_revision: &str) -> DiffTarget {
     }
 }
 
+/// The change identity part of a review_target_moved_reassessment
+/// decision signature for one change pair.
+fn reassessment_decision_signature(change: &ChangeRequestRef) -> String {
+    serde_json::json!({
+        "change": {
+            "repository": &change.repository,
+            "change_request": &change.change_request,
+        }
+    })
+    .to_string()
+}
+
 /// Seal a complete round with producer decidability marks over an
 /// explicit diff target (the #860 moved-target fixtures need an
 /// explicit `target_revision`).
@@ -12632,6 +12644,101 @@ fn seal_review_marked_for_target(
         NOW,
     )
     .unwrap();
+}
+
+/// Set the review ledger and state on an Execution so the #893 target-move
+/// fixtures start from a realistic charged-round world.
+fn set_review_execution_state(
+    store: &SqliteStore,
+    id: &ExecutionId,
+    state: ExecutionState,
+    invocations_used: u32,
+    review_rounds_used: u32,
+) {
+    let mut e = read_execution(store, id);
+    let from = e.state.clone();
+    e.state = state.clone();
+    e.waiting_reason = if state == ExecutionState::Waiting {
+        Some(WaitingReason::Reconciliation)
+    } else {
+        None
+    };
+    e.invocations_used = invocations_used;
+    e.review_rounds_used = review_rounds_used;
+    e.next_role = None;
+    apply_effects(
+        store,
+        &[Effect::UpdateExecution {
+            execution: e,
+            expected_state: from,
+        }],
+    );
+}
+
+/// Seal a complete review with occurrences and record an all-accept
+/// judgment covering exactly that set, so the moved-round disposition
+/// gate does not intercept the target-move reassessment fixture.
+fn seal_judged_review_for_target(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    work_id: &WorkId,
+    target: &DiffTarget,
+    source_keys: &[&str],
+) -> String {
+    seal_review_for_target(store, config, work_id, target, source_keys);
+    let (round_id, set_digest, occurrence_ids) = store
+        .transact(|tx| {
+            let round = tx.latest_round(work_id)?.expect("sealed round");
+            let occurrences = tx.occurrences(&round.id)?;
+            Ok::<_, StoreError>((
+                round.id.clone(),
+                round.set_digest.clone(),
+                occurrences.into_iter().map(|o| o.id).collect::<Vec<_>>(),
+            ))
+        })
+        .unwrap();
+    let decisions = occurrence_ids
+        .into_iter()
+        .map(|occurrence_id| FindingDecision {
+            occurrence_id,
+            choice: FindingChoice::Accept,
+            rationale: Some("accepted".into()),
+        })
+        .collect();
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRoundJudgment {
+                judgment: RoundJudgment {
+                    id: format!("jdg-{round_id}"),
+                    work_id: work_id.clone(),
+                    round_id: round_id.clone(),
+                    set_digest,
+                    decisions,
+                    actor_id: "op".into(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    round_id
+}
+
+/// Consume the pending Review request a reassessment admission minted so
+/// the next target move sees no duplicate owner.
+fn consume_pending_review_request(store: &SqliteStore, execution_id: &ExecutionId) {
+    let pending = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == *execution_id && r.role == InvocationRole::Review)
+        .expect("pending Review request");
+    apply_effects(
+        store,
+        &[Effect::MarkRequestConsumed {
+            request_id: pending.request_id,
+        }],
+    );
 }
 
 /// The durable v2 `CodeReview` body a real dispatch records for a
@@ -13255,6 +13362,2508 @@ fn moved_target_transient_review_failure_retries_fresh_review() {
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0].role, InvocationRole::Review);
     assert_ne!(pending[0].request_id, first.request_id);
+}
+
+/// #893 w-192 sequence: a review runs on target revision `r1` while the
+/// target branch moves to `r2`. The collected result binds nothing and
+/// seals no round (stale seal rejected), and the waiting Execution is
+/// automatically reassessed for `r2` instead of wedging in
+/// `waiting|reconciliation`. The reassessment replaces the stale round's
+/// charge, so a `max_review_rounds: 1` budget already spent on the stale
+/// attempt does not terminally fail with `review_budget_exhausted`.
+#[test]
+fn review_target_move_during_review_reassesses_without_exhausting_round_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 1);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w192-move"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    let request_id = format!("{}:inv:0", e1.0);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("w192-review".into()),
+                    request_id: request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &request_id,
+        "w192-review",
+        "h1",
+        "r1",
+    );
+
+    // The review finished after the target branch advanced. Its result
+    // cannot bind: bind_review rejects the superseded target and no
+    // round seals.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.terminal_code, None, "no budget exhaustion: {e:?}");
+    assert_eq!(
+        e.review_rounds_used, 1,
+        "the reassessment replaced the stale review round rather than spending a second one"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.rounds_for_work(&work_id))
+            .unwrap()
+            .is_empty(),
+        "the stale review result sealed no round"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+    assert_eq!(pending[0].request_id, format!("{}:inv:1", e1.0));
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let reassessment = decisions
+        .iter()
+        .find(|d| d.classification == "review_target_moved_reassessment")
+        .expect("the reassessment is durably recorded");
+    assert!(
+        reassessment.detail.contains("r1 moved to r2")
+            && reassessment.detail.contains("w192-review")
+            && reassessment.detail.contains("rejected as stale"),
+        "the decision names the superseded target and discarded review: {}",
+        reassessment.detail
+    );
+}
+
+/// #893 w-202 gen3 -> gen6 sequence: target-branch movement after a
+/// sealed pass and after a same-head round invalidates the stale seal
+/// and forces a fresh review, but the reassessment replaces the stale
+/// round's charge instead of consuming another review round. The run
+/// stays under its review budget even at `max_review_rounds`, and the
+/// recorded decisions separate protocol convergence (target-bound round
+/// digest) from semantic convergence (target-independent finding
+/// identity digest).
+#[test]
+fn review_target_move_gen3_to_gen6_reassesses_credited_and_records_finding_identity() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(20, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w202-gen3"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    set_review_execution_state(&store, &e1, ExecutionState::Queued, 4, 4);
+
+    // gen3: complete clean pass on h1/r1, occupying the fourth charged
+    // round (the pre-move budget state).
+    let gen3_round =
+        seal_judged_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 4);
+
+    // Base moves r1 -> r2 after the clean pass: the stale seal is
+    // retained history and a fresh review for r2 is owed.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.review_rounds_used, 4, "gen4 reassessment is credited");
+    assert_eq!(e.terminal_code, None);
+    consume_pending_review_request(&store, &e1);
+
+    // gen4 completes on h1/r2 with one finding, judged accept/dismiss
+    // so the moved-round disposition gate does not hold the lane.
+    let gen4_round = seal_judged_review_for_target(
+        &store,
+        &config,
+        &work_id,
+        &moved_target("h1", "r2"),
+        &["cli-493"],
+    );
+
+    // The gen4 fix moves the head h2 -> normal gen5 review on h2/r2
+    // spends the fifth (max) round.
+    seed_head(&store, &work_id, "h2", NOW + 3);
+    set_review_execution_state(&store, &e1, ExecutionState::Queued, 6, 5);
+    let gen5_round = seal_judged_review_for_target(
+        &store,
+        &config,
+        &work_id,
+        &moved_target("h2", "r2"),
+        &["cli-482"],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 5);
+
+    // Base moves r2 -> r3 after gen5 (fix abandoned, no new head):
+    // gen6 reassesses h2/r3 at the spent max-review budget without
+    // terminal review_budget_exhausted because the stale round's charge
+    // is replaced.
+    emit_branch_state(&store, &work_id, "r3", NOW + 4);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.review_rounds_used, 5, "gen6 reassessment is credited");
+    assert_eq!(e.terminal_code, None);
+    consume_pending_review_request(&store, &e1);
+
+    // gen6 seals on h2/r3 with the same finding identity; another base
+    // move r3 -> r4 owes the ninth review and is still bounded/credited.
+    let gen6_round = seal_judged_review_for_target(
+        &store,
+        &config,
+        &work_id,
+        &moved_target("h2", "r3"),
+        &["cli-482"],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 7, 5);
+    emit_branch_state(&store, &work_id, "r4", NOW + 5);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.review_rounds_used, 5);
+    assert_eq!(
+        e.terminal_code, None,
+        "target movement alone never exhausts review budget"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+
+    // Stale seals are retained as history but none covers the current
+    // target: protocol convergence is the exact current-target round.
+    let rounds = store.transact(|tx| tx.rounds_for_work(&work_id)).unwrap();
+    assert_eq!(rounds.len(), 4, "gen3..gen6 rounds remain append-only");
+    assert!(
+        rounds.iter().all(|r| r.target != moved_target("h2", "r4")),
+        "no stale seal covers the current target"
+    );
+    assert!(
+        rounds
+            .iter()
+            .any(|r| r.id == gen3_round && r.target == moved_target("h1", "r1"))
+            && rounds
+                .iter()
+                .any(|r| r.id == gen4_round && r.target == moved_target("h1", "r2"))
+            && rounds
+                .iter()
+                .any(|r| r.id == gen5_round && r.target == moved_target("h2", "r2"))
+            && rounds
+                .iter()
+                .any(|r| r.id == gen6_round && r.target == moved_target("h2", "r3")),
+        "every superseded round stays historical evidence"
+    );
+
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let reassessments: Vec<_> = decisions
+        .iter()
+        .filter(|d| d.classification == "review_target_moved_reassessment")
+        .collect();
+    assert_eq!(reassessments.len(), 3, "three target-move reassessments");
+    let digest_after = |d: &str, field: &str| -> String {
+        let marker = format!("{field}=");
+        let start = d
+            .find(&marker)
+            .unwrap_or_else(|| panic!("{field} in {d:?}"))
+            + marker.len();
+        d[start..].split([';', ' ']).next().unwrap().to_string()
+    };
+    let gen3_detail = reassessments
+        .iter()
+        .find(|d| d.detail.contains(&gen3_round))
+        .expect("gen3 reassessment names the clean stale round");
+    assert!(
+        gen3_detail.detail.contains("protocol_set_digest=")
+            && gen3_detail.detail.contains("finding_identity_digest="),
+        "{}",
+        gen3_detail.detail
+    );
+    let r3_detail = reassessments
+        .iter()
+        .find(|d| d.detail.contains(&gen5_round))
+        .expect("r3 reassessment names the gen5 stale round");
+    let r4_detail = reassessments
+        .iter()
+        .find(|d| d.detail.contains(&gen6_round))
+        .expect("r4 reassessment names the gen6 stale round");
+    let gen5_protocol = digest_after(&r3_detail.detail, "protocol_set_digest");
+    let gen6_protocol = digest_after(&r4_detail.detail, "protocol_set_digest");
+    let gen5_semantic = digest_after(&r3_detail.detail, "finding_identity_digest");
+    let gen6_semantic = digest_after(&r4_detail.detail, "finding_identity_digest");
+    assert_ne!(
+        gen5_protocol, gen6_protocol,
+        "protocol convergence identity is target-bound: stale rounds on r2 and r3 differ"
+    );
+    assert_eq!(
+        gen5_semantic, gen6_semantic,
+        "semantic finding identity is target-independent: the same finding set keeps one identity"
+    );
+}
+
+/// #893 boundedness: after the per-change automatic reassessment bound is
+/// spent, another target move pauses for an operator decision with a Review
+/// continuation instead of wedging `waiting` or failing on budget exhaustion.
+#[test]
+fn repeated_target_move_reassessment_is_bounded_and_pauses_for_operator() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-bound"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 3);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 3);
+
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    assert_eq!(
+        e.review_rounds_used, 3,
+        "no extra round was minted at the bound"
+    );
+    assert_eq!(e.terminal_code, None);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the reassessment bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("reassessment bound (1) is spent")
+        }),
+        "{decisions:?}"
+    );
+}
+
+/// #893 finding (bug): recovery.max_review_arms_per_change bounds the
+/// automatic target-move reassessments per `(repository, change_request)`
+/// change, not per Work. A Work that already spent its automatic slot on
+/// an earlier change still has a full automatic reassessment budget when
+/// its current target is a different change; spending that change's slot
+/// pauses only that change's next move.
+#[test]
+fn target_move_reassessment_bound_is_per_change_not_per_work() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-per-change"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // The same native change_request id in another repository or on
+    // another host instance is not this change pair: its automatic
+    // reassessment decisions must not consume change A's bound.
+    let other_repo_change = ChangeRequestRef {
+        repository: RepositoryRef::new(host(), RepositoryId::trusted("other-repo")),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: None,
+    };
+    let other_host_change = ChangeRequestRef {
+        repository: RepositoryRef::new(HostInstanceId::trusted("other-host"), repo().repository),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: None,
+    };
+    store
+        .transact(|tx| {
+            for (id, other) in [
+                ("rd-other-repo-same-cr", &other_repo_change),
+                ("rd-other-host-same-cr", &other_host_change),
+            ] {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: id.into(),
+                        work_id: work_id.clone(),
+                        execution_id: None,
+                        classification: "review_target_moved_reassessment".into(),
+                        signature: Some(reassessment_decision_signature(other)),
+                        prerequisites: vec![],
+                        detail: "prior automatic reassessment in another repository pair".into(),
+                        usage_after: serde_json::json!({}),
+                        seq,
+                    },
+                })?;
+            }
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    // Change A (cr-1): one automatic reassessment spends A's bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+
+    // The Work later opens a different change B (cr-2) with its own
+    // applied open receipt; current_target follows the newest receipt.
+    let change_b = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-2"),
+        display_number: Some(2),
+    };
+    let source_branch = format!("work/{}", work_id.0);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open-b".into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: source_branch.clone(),
+                        target_branch: "main".into(),
+                        title: "second change".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test-b".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::HostActionResult {
+                        action_id: "act-open-b".into(),
+                        authenticated_actor: Some(publisher()),
+                        status: HostActionStatus::Applied,
+                        effects: vec![NormalizedEffectFact::ChangeOpened {
+                            change: change_b.clone(),
+                            head: rev("h1"),
+                            source_branch,
+                            target_branch: "main".into(),
+                        }],
+                    },
+                    observed_unix_seconds: NOW + 3,
+                },
+            },
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: change_b.clone(),
+                        head: rev("h1"),
+                    },
+                    observed_unix_seconds: NOW + 3,
+                },
+            },
+        ],
+    );
+
+    let target_b_r2 = DiffTarget {
+        change: change_b.clone(),
+        head: rev("h1"),
+        base: None,
+        target_revision: Some(rev("r2")),
+    };
+    seal_review_for_target(&store, &config, &work_id, &target_b_r2, &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+
+    // Change B's first target move uses B's own automatic budget even
+    // though change A already spent the Work's only automatic slot.
+    emit_branch_state(&store, &work_id, "r3", NOW + 4);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.terminal_code, None);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let admitted_automatic: Vec<_> = decisions
+        .iter()
+        .filter(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites.is_empty()
+                && d.execution_id.as_ref() == Some(&e1)
+        })
+        .collect();
+    assert_eq!(
+        admitted_automatic.len(),
+        2,
+        "change A and change B each spent their own automatic slot: {decisions:?}"
+    );
+    let latest = admitted_automatic
+        .last()
+        .expect("change B reassessment recorded");
+    assert!(
+        latest
+            .detail
+            .contains("review target revision r2 moved to r3"),
+        "{}",
+        latest.detail
+    );
+    let signature: serde_json::Value =
+        serde_json::from_str(latest.signature.as_deref().expect("decision signature")).unwrap();
+    assert_eq!(signature["change"]["repository"]["host"], "test-host");
+    assert_eq!(
+        signature["change"]["repository"]["repository"],
+        "local-repo"
+    );
+    assert_eq!(signature["change"]["change_request"], "cr-2");
+
+    // Change B's next move spends B's own bound and pauses for an
+    // operator decision instead of minting another automatic review.
+    consume_pending_review_request(&store, &e1);
+    let target_b_r3 = DiffTarget {
+        change: change_b,
+        head: rev("h1"),
+        base: None,
+        target_revision: Some(rev("r3")),
+    };
+    seal_review_for_target(&store, &config, &work_id, &target_b_r3, &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 5);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past change B's spent reassessment bound"
+    );
+}
+
+/// #893 finding (pi round-10): a reassessment decision whose signature is
+/// absent, missing `change`, or malformed must not consume any change's
+/// automatic reassessment budget; the current change can still admit its
+/// own automatic reassessment and record its valid change identity.
+#[test]
+fn target_move_reassessment_bound_ignores_missing_or_malformed_change_identity() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-bad-identity"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    store
+        .transact(|tx| {
+            for (id, signature) in [
+                ("rd-legacy-none", None),
+                (
+                    "rd-missing-change",
+                    Some(
+                        serde_json::json!({
+                            "request_id": "legacy",
+                            "review_credit": true,
+                        })
+                        .to_string(),
+                    ),
+                ),
+                (
+                    "rd-malformed-change",
+                    Some(serde_json::json!({"change": "not-a-change-object"}).to_string()),
+                ),
+            ] {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: id.into(),
+                        work_id: work_id.clone(),
+                        execution_id: None,
+                        classification: "review_target_moved_reassessment".into(),
+                        signature,
+                        prerequisites: vec![],
+                        detail: "decision without a usable change identity".into(),
+                        usage_after: serde_json::json!({}),
+                        seq,
+                    },
+                })?;
+            }
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.terminal_code, None);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let recorded = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.signature.as_deref().is_some_and(|signature| {
+                    serde_json::from_str::<serde_json::Value>(signature)
+                        .ok()
+                        .is_some_and(|value| {
+                            value.get("change").is_some_and(|change| {
+                                change.get("change_request").and_then(|id| id.as_str())
+                                    == Some("cr-1")
+                            })
+                        })
+                })
+        })
+        .expect("the admitted reassessment records the current change identity");
+    assert!(
+        recorded
+            .detail
+            .contains("review target revision r1 moved to r2"),
+        "{}",
+        recorded.detail
+    );
+}
+
+/// #893 finding (data): a pre-spawn refusal of a credited target-move
+/// reassessment must not refund the stale round's charge the refused
+/// admission never added. The reassessment keeps `review_rounds_used`
+/// at the replaced charge, re-arms the Review continuation, and the
+/// resumed attempt still admits on the credited seam instead of
+/// terminally failing with `review_budget_exhausted`.
+#[test]
+fn dispatch_refused_after_credited_reassessment_keeps_the_stale_round_charge() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 1);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-refuse"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // Target moves: the credited reassessment admits at max_review_rounds=1
+    // without adding a round.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let adopted = read_execution(&store, &e1);
+    assert_eq!(adopted.state, ExecutionState::Ready, "{adopted:?}");
+    assert_eq!(adopted.review_rounds_used, 1);
+    let refused_request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the reassessment minted a Review request");
+    assert_eq!(refused_request.role, InvocationRole::Review);
+
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_request.request_id.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.review_rounds_used, 1,
+        "the credited reassessment charged no new round, so its refusal refunds none: {e:?}"
+    );
+    assert_eq!(e.next_role, Some(InvocationRole::Review));
+    assert_eq!(e.terminal_code, None);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|v| v.as_str())
+                        == Some(refused_request.request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(true)
+                })
+        }),
+        "the reassessment decision binds the minted request and its credit: {decisions:?}"
+    );
+
+    // Resume and admit again at the spent review-round bound: the same
+    // target-move obligation still credits the replacement charge.
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w893-refuse-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 4,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_some(),
+                "the resumed credited reassessment admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.terminal_code, None, "no review_budget_exhausted: {e:?}");
+    assert_eq!(e.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .filter(|r| r.role == InvocationRole::Review)
+            .count(),
+        2,
+        "the refused request stays recorded and the resumed one is the fresh Review: {pending:?}"
+    );
+    assert!(
+        pending.iter().any(|r| {
+            r.request_id == format!("{}:inv:2", e1.0)
+                && r.role == InvocationRole::Review
+                && r.execution_id == e1
+        }),
+        "{pending:?}"
+    );
+}
+
+/// #893 finding (bug): a Review request already proven `DispatchRefused`
+/// but left unconsumed is not attached to the review obligation. A stale
+/// moved-target round with undispositioned findings must still reach the
+/// moved-target disposition pause instead of wedging the Waiting Execution
+/// (the #893 reassessment context ignores refused requests while the
+/// disposition gate and #860 fallback treated them as pending).
+#[test]
+fn refused_pending_review_request_does_not_skip_moved_target_disposition_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-refused-gate"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("stale-finding", None)],
+    );
+
+    let refused_request = "refused-review-request".to_string();
+    apply_effects(
+        &store,
+        &[Effect::InsertRequest {
+            request: InvocationRequest {
+                request_id: refused_request.clone(),
+                work_id: work_id.clone(),
+                execution_id: e1.clone(),
+                role: InvocationRole::Review,
+                spec_revision: 1,
+                payload: serde_json::json!({"required_artifacts": []}),
+                adapter_binding: None,
+                placement: None,
+                resume_note: None,
+            },
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_request.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Waiting);
+
+    // The target branch moves while the refused request row remains
+    // unconsumed and the stale round still owes an undispositioned finding.
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(
+        held.state,
+        ExecutionState::Paused,
+        "the moved-target disposition gate must pause instead of wedging Waiting: {held:?}"
+    );
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "no fresh Review is minted past undispositioned findings and the refused request stays recorded: {pending:?}"
+    );
+    assert_eq!(pending[0].request_id, refused_request);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("undispositioned findings")
+        }),
+        "the moved-target disposition pause is recorded: {decisions:?}"
+    );
+}
+
+/// #893 finding sibling: an Abandoned (launch-refused) Review invocation
+/// bound to the current target is not a fresh attempt owning the lane and
+/// must not skip the moved-target disposition gate. The #893 context
+/// already ignores Abandoned invocations; the gate and #860 bound-owner
+/// checks now match, so the undispositioned stale round still pauses
+/// instead of leaving the Waiting execution wedged.
+#[test]
+fn abandoned_review_invocation_does_not_skip_moved_target_disposition_gate() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-abandoned-gate"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("stale-finding", None)],
+    );
+    let abandoned_request = "abandoned-review-request".to_string();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: abandoned_request.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("abandoned-review".into()),
+                    request_id: abandoned_request.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Abandoned,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &abandoned_request,
+        "abandoned-review",
+        "h1",
+        "r2",
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let held = read_execution(&store, &e1);
+    assert_eq!(
+        held.state,
+        ExecutionState::Paused,
+        "an abandoned invocation bound to the current target must not skip the moved-target disposition gate: {held:?}"
+    );
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].request_id, abandoned_request);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("undispositioned findings")
+        }),
+        "the moved-target disposition pause is recorded: {decisions:?}"
+    );
+}
+
+/// #893 finding (pi CONSIDER): an unconsumed `DispatchRefused` Review
+/// request must not suppress the #893 fresh credited Review mint when the
+/// moved-target round has no undispositioned findings. The refused row
+/// stays recorded history alongside the newly minted Review request.
+#[test]
+fn refused_pending_review_request_does_not_suppress_fresh_reassessment_mint() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-refused-mint"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    let refused_request = "refused-disposition-clear-request".to_string();
+    apply_effects(
+        &store,
+        &[Effect::InsertRequest {
+            request: InvocationRequest {
+                request_id: refused_request.clone(),
+                work_id: work_id.clone(),
+                execution_id: e1.clone(),
+                role: InvocationRole::Review,
+                spec_revision: 1,
+                payload: serde_json::json!({"required_artifacts": []}),
+                adapter_binding: None,
+                placement: None,
+                resume_note: None,
+            },
+        }],
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_request.clone(),
+                code: "request.body_missing".into(),
+                detail: "no durable v2 request body".into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(
+        admitted.state,
+        ExecutionState::Ready,
+        "the refused pending row must not suppress the fresh credited Review mint: {admitted:?}"
+    );
+    assert_eq!(admitted.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        2,
+        "the refused request stays recorded alongside the fresh Review request: {pending:?}"
+    );
+    assert!(pending.iter().any(|r| r.request_id == refused_request));
+    let fresh = pending
+        .iter()
+        .find(|r| r.request_id != refused_request)
+        .expect("fresh Review request minted");
+    assert_eq!(fresh.role, InvocationRole::Review);
+    assert_eq!(fresh.execution_id, e1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|id| id.as_str())
+                        == Some(fresh.request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(true)
+                })
+        }),
+        "the fresh reassessment decision binds the new request with credit: {decisions:?}"
+    );
+}
+
+/// #893 finding (pi CONSIDER): a refusal observation must not override a
+/// non-Abandoned invocation for the same request id. Request ids are one
+/// attempt each, so the live/completed pending request still owns the
+/// obligation and suppresses a duplicate Review mint.
+#[test]
+fn live_review_invocation_keeps_pending_request_owned_despite_refusal_observation() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-live-wins"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    let request_id = "live-review-request".to_string();
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.clone(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("live-review".into()),
+                    request_id: request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &request_id,
+        "live-review",
+        "h1",
+        "r1",
+    );
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: request_id.clone(),
+                code: "request.body_missing".into(),
+                detail: "stale refusal observation for the same request id".into(),
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(
+        held.state,
+        ExecutionState::Waiting,
+        "a live/completed invocation keeps the pending request owned despite refusal evidence: {held:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "no duplicate Review is minted: {pending:?}"
+    );
+    assert_eq!(pending[0].request_id, request_id);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "review_target_moved_reassessment"),
+        "no reassessment mint decision for the still-owned pending request: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): when the per-change reassessment bound is spent
+/// at `review_rounds_used == max_review_rounds`, the operator decision
+/// releasing the Review continuation must admit a fresh Review for the
+/// current target without terminally failing `review_budget_exhausted`.
+/// The fresh round replaces the stale round's charge.
+#[test]
+fn operator_resume_after_reassessment_bound_grants_credited_review_at_max_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 1)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-op-resume"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // First move: automatic reassessment credits the stale round and
+    // consumes the per-change automatic bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+
+    // Second move with the bound spent pauses for an operator decision
+    // with a Review continuation, at the full review-round budget.
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    assert_eq!(held.review_rounds_used, 1);
+    assert_eq!(held.terminal_code, None);
+
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w893-op-resume-command",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 4,
+    )
+    .unwrap();
+    accepted(&resumed);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(queued.next_role, Some(InvocationRole::Review));
+
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_some(),
+                "the operator-approved reassessment admits at the spent review budget"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(
+        e.terminal_code, None,
+        "operator-approved fresh review never terminally fails review_budget_exhausted: {e:?}"
+    );
+    assert_eq!(
+        e.review_rounds_used, 1,
+        "the fresh round replaces the stale round's charge"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+    assert_eq!(pending[0].request_id, format!("{}:inv:4", e1.0));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|v| v.as_str())
+                        == Some(pending[0].request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(true)
+                })
+        }),
+        "the operator-authorized reassessment records its credit, prerequisite, and request id: {decisions:?}"
+    );
+}
+
+/// #893 finding (consider, audit evidence): when both an older sealed
+/// round and a newer unsealed same-head Review result are superseded by
+/// the current target move, the reassessment decision names the newest
+/// superseded target revision as the old revision while retaining the
+/// older stale round referenced as history.
+#[test]
+fn review_target_move_reassessment_names_newest_superseded_revision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 2,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-newest"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    let r1_round = store
+        .transact(|tx| tx.latest_round(&work_id))
+        .unwrap()
+        .expect("r1 round sealed")
+        .id;
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // r1 -> r2: automatic reassessment admits; consume the request and
+    // finish an unsealed Review bound to r2 (no Review fact seals a round).
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let r2_request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("r2 reassessment request");
+    apply_effects(
+        &store,
+        &[
+            Effect::MarkRequestConsumed {
+                request_id: r2_request.request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-r2-unsealed".into()),
+                    request_id: r2_request.request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        &r2_request.request_id,
+        "review-r2-unsealed",
+        "h1",
+        "r2",
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 1);
+
+    // r2 -> r3 during the unsealed review: the decision must name r2 (the
+    // newest superseded target) as old revision, with the r1 round kept
+    // as historical stale-round evidence.
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "review_target_moved_reassessment")
+        .expect("r3 reassessment decision");
+    assert!(
+        latest
+            .detail
+            .contains("review target revision r2 moved to r3"),
+        "names the newest superseded target revision: {}",
+        latest.detail
+    );
+    assert!(
+        latest.detail.contains(&r1_round) && latest.detail.contains("review-r2-unsealed"),
+        "keeps the stale round and the unsealed stale review as sources: {}",
+        latest.detail
+    );
+
+    // Consume the r3 reassessment and move the target once more: the
+    // per-change bound (2) is spent, so the bound-spent pause detail
+    // must still name the newest superseded r2 revision, not the older
+    // r1 round's target revision.
+    consume_pending_review_request(&store, &e1);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 4);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let pause = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        })
+        .expect("r4 bound-spent pause decision");
+    assert!(
+        pause
+            .detail
+            .contains("review target revision r2 moved to r4")
+            && pause.detail.contains("reassessment bound (2) is spent"),
+        "bound-spent detail names the newest superseded revision: {}",
+        pause.detail
+    );
+}
+
+/// #893 finding (data): when a stale completed Review result and a newer
+/// complete sealed round are both superseded by the current target move,
+/// both the admitted reassessment decision and the bound-spent pause
+/// detail name the newest superseded target revision (the later-observed
+/// round revision), not unconditionally the stale Review's revision.
+#[test]
+fn review_target_move_reassessment_names_newest_sealed_round_revision() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 2,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-newest-sealed"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+
+    // A completed Review bound to r1 stays unsealed (its result was
+    // superseded before any round sealed).
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: "review-r1-request".into(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: "review-r1-request".into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-r1-stale".into()),
+                    request_id: "review-r1-request".into(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        "review-r1-request",
+        "review-r1-stale",
+        "h1",
+        "r1",
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // r1 -> r2: automatic reassessment admits (slot 1/2); consume the
+    // request and seal a complete round for r2, newer than the stale
+    // Review result bound to r1.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    let r2_round = store
+        .transact(|tx| tx.latest_round(&work_id))
+        .unwrap()
+        .expect("r2 round sealed")
+        .id;
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 1);
+
+    // r2 -> r3: both the r2 sealed round and the stale r1 Review result
+    // are superseded; the newest superseded target revision is r2.
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "review_target_moved_reassessment")
+        .expect("r3 reassessment decision");
+    assert!(
+        latest
+            .detail
+            .contains("review target revision r2 moved to r3"),
+        "names the newest superseded target revision: {}",
+        latest.detail
+    );
+    assert!(
+        latest.detail.contains(&r2_round) && latest.detail.contains("review-r1-stale"),
+        "keeps the stale round and the stale review as sources: {}",
+        latest.detail
+    );
+
+    // Consume the r3 reassessment (slot 2/2); the next move spends the
+    // bound, and the bound-spent pause detail must still name r2.
+    consume_pending_review_request(&store, &e1);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 4);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let pause = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        })
+        .expect("r4 bound-spent pause decision");
+    assert!(
+        pause
+            .detail
+            .contains("review target revision r2 moved to r4")
+            && pause.detail.contains("reassessment bound (2) is spent"),
+        "bound-spent detail names the newest superseded revision: {}",
+        pause.detail
+    );
+}
+
+/// #893 finding (pi round-6): a review-arm adopted Work stores the
+/// change in the separate change_bindings row (the works.change_binding
+/// column is NULL), so `applied_opened_change` cannot supply the target
+/// branch. The reassessment old-revision ranking must resolve the
+/// adopted binding like `current_target` instead of falling back to
+/// stale_review-first.
+#[test]
+fn review_target_move_reassessment_ranks_adopted_work_target_timeline() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 2,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (template_id, _) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-adopted-newest"), NOW).unwrap(),
+    );
+    let template_work = store
+        .transact(|tx| tx.work(&template_id))
+        .unwrap()
+        .expect("template work");
+    let template_spec = store
+        .transact(|tx| tx.spec(&template_id, Some(template_work.approved_spec)))
+        .unwrap()
+        .expect("template spec");
+    // Review-arm adopted shape: provenance Adopted, NULL embedded
+    // binding column, durable change_bindings row carrying the branch.
+    let (work_id, e1) = store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let work_id = WorkId(tx.alloc_id("w")?);
+            let execution_id = ExecutionId(tx.alloc_id("e")?);
+            let work = Work {
+                id: work_id.clone(),
+                version: 1,
+                binding: template_work.binding.clone(),
+                spec: 1,
+                approved_spec: 1,
+                source_gate: SourceGate::NotApplicable,
+                policy: config.policy.clone(),
+                provenance: WorkProvenance::Adopted,
+                created_seq: seq,
+                change_binding: None,
+            };
+            let mut spec = template_spec.clone();
+            spec.work_id = work_id.clone();
+            spec.recorded_seq = seq;
+            let execution = Execution {
+                id: execution_id.clone(),
+                work_id: work_id.clone(),
+                ordinal: 0,
+                state: ExecutionState::Queued,
+                waiting_reason: None,
+                desired_action: None,
+                stop_cause: None,
+                terminal_code: None,
+                pause_reason: None,
+                repair_prerequisites: vec![],
+                outcome: None,
+                enqueued_seq: seq,
+                allowed_effects: config.allowed_effects.clone(),
+                input: InvocationInput {
+                    input: serde_json::json!({}),
+                    resume: false,
+                    next_execution_input: None,
+                    previous_execution_outcome: None,
+                },
+                budget: config.budget.clone(),
+                invocations_used: 0,
+                review_rounds_used: 0,
+                started_seq: None,
+                started_unix_seconds: None,
+                recovery_attempts_used: 0,
+                recovery_deadline_unix_seconds: None,
+                uncertain_since_unix_seconds: None,
+                paused_since_unix_seconds: None,
+                paused_seconds_total: 0,
+                next_role: Some(InvocationRole::Review),
+                resume_note: None,
+                paused_waiting_reason: None,
+            };
+            tx.apply(&Effect::InsertWork {
+                work,
+                spec,
+                issue_refs: vec![],
+                claims: vec![],
+                usage: WorkUsage::new(&work_id),
+            })?;
+            tx.apply(&Effect::InsertExecution { execution })?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: repo(),
+                    change_request: "cr-1".to_string(),
+                    work_id: work_id.clone(),
+                    target_branch: Some("main".to_string()),
+                    base: None,
+                    target_revision: Some(rev("r1")),
+                    provenance: workloop_core::arm::BindingProvenance::Adopted,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })?;
+            Ok::<_, StoreError>((work_id, execution_id))
+        })
+        .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::InsertObservation {
+            observation: Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change(),
+                    head: rev("h1"),
+                },
+                observed_unix_seconds: NOW,
+            },
+        }],
+    );
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: "review-r1-request".into(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: "review-r1-request".into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-r1-adopted-stale".into()),
+                    request_id: "review-r1-request".into(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        "review-r1-request",
+        "review-r1-adopted-stale",
+        "h1",
+        "r1",
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    let r2_round = store
+        .transact(|tx| tx.latest_round(&work_id))
+        .unwrap()
+        .expect("r2 round sealed")
+        .id;
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 1);
+
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "review_target_moved_reassessment")
+        .expect("r3 reassessment decision");
+    assert!(
+        latest
+            .detail
+            .contains("review target revision r2 moved to r3"),
+        "adopted Work ranks the observed target timeline: {}",
+        latest.detail
+    );
+    assert!(
+        latest.detail.contains(&r2_round) && latest.detail.contains("review-r1-adopted-stale"),
+        "keeps the stale round id and stale review as history: {}",
+        latest.detail
+    );
+
+    consume_pending_review_request(&store, &e1);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 4);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let pause = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        })
+        .expect("r4 bound-spent pause decision");
+    assert!(
+        pause
+            .detail
+            .contains("review target revision r2 moved to r4")
+            && pause.detail.contains("reassessment bound (2) is spent"),
+        "adopted Work pause names the observed newest revision: {}",
+        pause.detail
+    );
+}
+
+/// #893 finding (bug): an automatic requeue from the moved-target
+/// disposition pause (`AutomaticRequeue` with Review continuation)
+/// reaches admission directly, bypassing the assess_completion bound
+/// check. The admission seam must enforce the per-change automatic
+/// reassessment bound, pause for an operator decision when spent, and
+/// only let an operator-authorized resume reopen the credited review.
+#[test]
+fn automatic_requeue_target_move_reassessment_respects_bound_at_admission() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-auto-bound"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // First target move consumes the automatic reassessment bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+
+    // A marked (producer-decidable) stale round on r2 takes the #860
+    // disposition pause with AutomaticRequeue when the target moves r3.
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r2"),
+        &[("f2", Some(FindingDecidability::Finding))],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused, "{paused:?}");
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(paused.next_role, Some(InvocationRole::Review));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the automatic disposition pause holds before its intent fires"
+    );
+
+    // Fire the AutomaticRequeue continuation: it queues the Execution,
+    // and the direct admission seam enforces the spent bound instead of
+    // minting another credited automatic reassessment.
+    fire_due_recovery(&store, NOW + 4);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(queued.next_role, Some(InvocationRole::Review));
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_none(),
+                "the automatic requeue must not admit past the reassessment bound"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    assert_eq!(held.review_rounds_used, 1);
+    assert_eq!(held.terminal_code, None);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the automatic reassessment bound"
+    );
+    let admitted_reassessment_count = |store: &SqliteStore| -> usize {
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .into_iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment"
+                    && !d
+                        .prerequisites
+                        .iter()
+                        .any(|p| matches!(p, RepairPrerequisite::OperatorDecision))
+            })
+            .count()
+    };
+    assert_eq!(
+        admitted_reassessment_count(&store),
+        1,
+        "the bound-spent pause records no admitted reassessment decision"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("r2 moved to r3")
+                && d.detail.contains("reassessment bound (1) is spent")
+        }),
+        "the bound-spent pause is recorded for the operator: {decisions:?}"
+    );
+
+    // The operator decision releasing that pause authorizes one fresh
+    // credited Review at the spent bound.
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w893-auto-bound-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 6,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 7)?.is_some(),
+                "operator-authorized resume admits the fresh credited Review"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert_eq!(e.terminal_code, None);
+    assert_eq!(e.review_rounds_used, 1);
+    assert_eq!(
+        admitted_reassessment_count(&store),
+        1,
+        "the operator-authorized admission records an OperatorDecision decision, not an automatic slot"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.classification == "operator_review_reassessment_authorization")
+            .count(),
+        1,
+        "the operator resume records one authorization marker: {decisions:?}"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    assert_eq!(pending[0].execution_id, e1);
+
+    // A later automatic queueing on the same Execution is a new queueing:
+    // the earlier operator marker is scoped to the previous enqueued_seq
+    // and must not let an AutomaticRequeue continuation bypass the bound
+    // again.
+    consume_pending_review_request(&store, &e1);
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r3"),
+        &[("f3", Some(FindingDecidability::Finding))],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 9, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 8);
+    let paused_again = read_execution(&store, &e1);
+    assert_eq!(
+        paused_again.state,
+        ExecutionState::Paused,
+        "{paused_again:?}"
+    );
+    assert_eq!(
+        paused_again.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(paused_again.next_role, Some(InvocationRole::Review));
+    fire_due_recovery(&store, NOW + 9);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 10)?.is_none(),
+                "the stale operator marker must not authorize a later automatic queueing"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let held_again = read_execution(&store, &e1);
+    assert_eq!(held_again.state, ExecutionState::Paused, "{held_again:?}");
+    assert_eq!(
+        held_again.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held_again.next_role, Some(InvocationRole::Review));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the bound on the later automatic queueing"
+    );
+    assert_eq!(
+        admitted_reassessment_count(&store),
+        1,
+        "the later bound-spent pause adds no admitted reassessment decision"
+    );
+}
+
+/// #893 finding (bug): a fresh Execution (review_rounds_used == 0)
+/// with Work-level stale rounds must still derive the reassessment
+/// context: the first automatic reassessment records its decision with
+/// review_credit=false and consumes the current change's automatic bound,
+/// so the next target move pauses instead of minting past it.
+#[test]
+fn fresh_execution_target_move_reassessment_records_decision_and_respects_change_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-fresh-zero"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 0);
+
+    // First move on a fresh zero-review-round Execution: the replacement
+    // has no prior charge to credit, so it charges one round but still
+    // records the target-move reassessment and consumes the Work bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].role, InvocationRole::Review);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites.is_empty()
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|v| v.as_str())
+                        == Some(pending[0].request_id.as_str())
+                        && value.get("review_credit").and_then(|v| v.as_bool()) == Some(false)
+                })
+        }),
+        "the fresh-execution reassessment decision is recorded without credit: {decisions:?}"
+    );
+
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 3, 1);
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the change-level bound spent on the zero-round admission pauses the next move"
+    );
+}
+
+/// #893 finding (bug): an AutomaticRequeue admission on a fresh
+/// zero-review-round Execution must respect a spent automatic bound for
+/// the current change instead of skipping the context derivation; it
+/// pauses OperatorDecision and records no admitted reassessment decision.
+#[test]
+fn fresh_execution_automatic_requeue_reassessment_respects_change_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-fresh-requeue"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    // Seed a prior automatic reassessment decision already spent for the
+    // Work's current change.
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-work-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: Some(reassessment_decision_signature(&change())),
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment on the change".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    seal_review_marked_for_target(
+        &store,
+        &work_id,
+        &moved_target("h1", "r1"),
+        &[("f1", Some(FindingDecidability::Finding))],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 0);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused, "{paused:?}");
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+    assert_eq!(paused.next_role, Some(InvocationRole::Review));
+
+    fire_due_recovery(&store, NOW + 3);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 4)?.is_none(),
+                "a zero-round AutomaticRequeue must still honor the current change's bound"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+    assert_eq!(held.review_rounds_used, 0);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted on the fresh zero-round Execution past the change bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        1,
+        "the seed is the only automatic reassessment decision: {decisions:?}"
+    );
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && d.detail.contains("reassessment bound (1) is spent")
+        }),
+        "the bound-spent pause decision is recorded: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): the target-move reassessment-bound pause must
+/// not preempt a terminal invocation-budget failure; the terminal gate
+/// runs first and settles `invocation_budget_exhausted` instead of
+/// pausing for an operator decision.
+#[test]
+fn reassessment_bound_pause_does_not_preempt_terminal_invocation_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(1, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-term-inv"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-term-inv-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: Some(reassessment_decision_signature(&change())),
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    // invocations_used == max_invocations (1): the next admission is
+    // terminally budget-exhausted.
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted on the terminally exhausted Execution"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the bound-spent operator pause must not preempt terminal invocation exhaustion: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): the target-move reassessment-bound pause must
+/// not preempt the terminal runtime-budget gate on the Waiting
+/// assess-completion reassessment path.
+#[test]
+fn reassessment_bound_pause_does_not_preempt_terminal_runtime_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            automatic_time_limit_seconds: 24 * 3600,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-term-rt"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-term-rt-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: Some(reassessment_decision_signature(&change())),
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+    let mut over_runtime = read_execution(&store, &e1);
+    over_runtime.started_unix_seconds = Some(NOW - config.budget.runtime_limit_seconds as i64 - 10);
+    over_runtime.started_seq = Some(1);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: over_runtime,
+            expected_state: ExecutionState::Waiting,
+        }],
+    );
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("runtime_budget_exhausted"));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the runtime bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the bound-spent operator pause must not preempt terminal runtime exhaustion: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): the target-move reassessment-bound pause must
+/// not preempt the Work-wide automatic-time terminal gate on the
+/// Waiting assess-completion reassessment path.
+#[test]
+fn reassessment_bound_pause_does_not_preempt_terminal_automatic_time_budget() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            automatic_time_limit_seconds: 4 * 3600,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-term-auto"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-term-auto-bound".into(),
+                    work_id: work_id.clone(),
+                    execution_id: None,
+                    classification: "review_target_moved_reassessment".into(),
+                    signature: Some(reassessment_decision_signature(&change())),
+                    prerequisites: vec![],
+                    detail: "prior automatic reassessment".into(),
+                    usage_after: serde_json::json!({}),
+                    seq,
+                },
+            })?;
+            let mut usage = tx
+                .work_usage(&work_id)?
+                .unwrap_or_else(|| WorkUsage::new(&work_id));
+            usage.first_dispatch_unix_seconds =
+                Some(NOW - config.policy.automatic_time_limit_seconds as i64 - 10);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("automatic_time_exhausted"));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review is minted past the automatic-time bound"
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        !decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the bound-spent operator pause must not preempt terminal automatic-time exhaustion: {decisions:?}"
+    );
+}
+
+/// #893 finding (bug): an operator-authorized target-move Review
+/// admission before the automatic bound is spent records its decision
+/// with the OperatorDecision prerequisite, so it never consumes an
+/// automatic reassessment slot; the next automatic target move still
+/// uses its own bounded slot.
+#[test]
+fn operator_authorized_reassessment_does_not_consume_automatic_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 2,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 5)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w893-op-slot"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // First automatic reassessment consumes automatic slot 1 of 2.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+
+    // A moved-target stale round with an unmarked finding pauses at the
+    // #860 human disposition gate (OperatorDecision + Review continuation).
+    seal_review_for_target(
+        &store,
+        &config,
+        &work_id,
+        &moved_target("h1", "r2"),
+        &["undecided"],
+    );
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let gated = read_execution(&store, &e1);
+    assert_eq!(gated.state, ExecutionState::Paused, "{gated:?}");
+    assert_eq!(
+        gated.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(gated.next_role, Some(InvocationRole::Review));
+
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w893-op-slot-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 4,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_some(),
+                "the operator-authorized Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.review_rounds_used, 1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        1,
+        "operator-authorized admission consumes no automatic slot: {decisions:?}"
+    );
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the operator-authorized admission records its prerequisite: {decisions:?}"
+    );
+
+    // Automatic slot 2 of 2 is still available for the next target move.
+    // The operator marker is still newer than enqueued_seq, but this
+    // assess_completion mint runs from Waiting: only the queued admission
+    // it was recorded for may consult the marker, so this automatic move
+    // must record an automatic decision and consume slot 2.
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r3"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 6, 1);
+    emit_branch_state(&store, &work_id, "r4", NOW + 6);
+    let next = read_execution(&store, &e1);
+    assert_eq!(
+        next.state,
+        ExecutionState::Ready,
+        "the second automatic reassessment still has its slot: {next:?}"
+    );
+    assert_eq!(next.review_rounds_used, 1);
+    assert_eq!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        2,
+        "the next automatic reassessment consumes slot 2"
+    );
 }
 
 /// Regression (acceptance): a `ChangeOpened` receipt for a different

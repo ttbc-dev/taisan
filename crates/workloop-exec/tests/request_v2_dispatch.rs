@@ -16168,14 +16168,62 @@ fn a_review_binds_only_to_the_dispatch_time_target_revision() {
     rig.sup.consume_requests(&rig.store, NOW).unwrap();
     observe_branch_state(&rig.store, &rig.work_id, &rev_b);
     drive_to_done(&rig.sup, &rig.store, &rid);
-    for _ in 0..3 {
-        rig.sup.run_once(&rig.store, NOW).unwrap();
-    }
     assert!(
         review_facts(&rig.store, &rig.work_id).is_empty(),
-        "a target-branch-only move supersedes the review's target"
+        "the retained report for the superseded target binds no review fact"
     );
-    assert!(sealed_rounds(&rig.store, &rig.work_id).is_empty());
+    assert!(
+        sealed_rounds(&rig.store, &rig.work_id).is_empty(),
+        "the retained report for the superseded target seals no round"
+    );
+    // #893: the stale result leaves an unowned current-target obligation,
+    // so the drive reassesses with a fresh Review bound to r_b and seals
+    // exactly one round for that current target; the superseded r_a
+    // report still never seals a round.
+    // Drive a fixed number of passes so a duplicate mint after the first
+    // seal is still detected instead of breaking out early.
+    for _ in 0..5 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let rounds = sealed_rounds(&rig.store, &rig.work_id);
+    assert_eq!(
+        rounds.len(),
+        1,
+        "the fresh reassessment seals exactly one round: {rounds:?}"
+    );
+    assert_eq!(
+        rounds[0]
+            .target
+            .target_revision
+            .as_ref()
+            .map(|r| r.object.as_str()),
+        Some(rev_b.object.as_str()),
+        "the reassessed round binds the current r_b target, never r_a"
+    );
+    assert_eq!(
+        review_facts(&rig.store, &rig.work_id),
+        vec![(Completeness::Complete, 0)],
+        "the fresh reassessment emits one complete Review fact for r_b"
+    );
+    let review_targets: Vec<workloop_core::identity::DiffTarget> = rig
+        .store
+        .transact(|tx| tx.observations_for_work(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|o| match o.fact {
+            ObservationFact::Review { target, .. } => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(review_targets.len(), 1, "{review_targets:?}");
+    assert_eq!(
+        review_targets[0]
+            .target_revision
+            .as_ref()
+            .map(|r| r.object.as_str()),
+        Some(rev_b.object.as_str()),
+        "the review evidence names the current r_b target: {review_targets:?}"
+    );
 }
 
 /// Drive the real human-judgment path over the newest sealed round:

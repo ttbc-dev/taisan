@@ -1048,6 +1048,68 @@ fn requeue_empty_produce(
     Ok(())
 }
 
+/// The resolved change/target-branch source for a Work. `adopted` is
+/// the adopted-binding-row presence (not merely provenance) — the same
+/// predicate both the head/diff observations and the target-branch
+/// timeline read below and the reassessment old-revision ranking share.
+struct TargetBranchSource {
+    change: ChangeRequestRef,
+    target_branch: String,
+    adopted: bool,
+    binding_target_revision: Option<CommitRevision>,
+}
+
+/// Resolve the Work's change and target branch: the applied
+/// `open_change_request` receipt first, then the durable adopted
+/// binding row (`change_bindings`) for an adopted Work whose embedded
+/// `change_binding` column is NULL (review-arming.md §4.1, D2).
+/// `None` when neither exists.
+fn resolve_target_branch_source(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Option<TargetBranchSource>, StoreError> {
+    let adopted_binding = if work.provenance == WorkProvenance::Adopted {
+        tx.change_binding_for_work(&work.id)?
+    } else {
+        None
+    };
+    if let Some((change, target_branch)) = applied_opened_change(tx, &work.id)? {
+        return Ok(Some(TargetBranchSource {
+            change,
+            target_branch,
+            adopted: adopted_binding.is_some(),
+            binding_target_revision: adopted_binding.and_then(|binding| binding.target_revision),
+        }));
+    }
+    Ok(adopted_binding.map(|binding| TargetBranchSource {
+        change: ChangeRequestRef {
+            repository: binding.repository,
+            change_request: ChangeRequestId::trusted(binding.change_request),
+            display_number: None,
+        },
+        target_branch: binding.target_branch.unwrap_or_default(),
+        adopted: true,
+        binding_target_revision: binding.target_revision,
+    }))
+}
+
+/// The observations that order target-branch revision movement: an
+/// adopted-bound Work reads the host-wide branch-state stream (its
+/// change-scoped reads cannot be subject-scoped), a lane Work reads its
+/// Work/Execution observations. `current_target` and the reassessment
+/// old-revision ranking both consume this one selection rule.
+fn target_timeline_observations(
+    tx: &dyn ReadView,
+    work: &Work,
+    adopted: bool,
+) -> Result<Vec<Observation>, StoreError> {
+    if adopted {
+        tx.observations_of_kind("branch_state")
+    } else {
+        tx.observations_for_work(&work.id)
+    }
+}
+
 /// The Work's current diff target, derived from persisted evidence:
 /// the change request its `open_change_request` receipt opened, the
 /// latest observed head for it, and the latest target-branch revision.
@@ -1058,37 +1120,25 @@ pub fn current_target(
 ) -> Result<Option<DiffTarget>, StoreError> {
     let work = tx.work(work_id)?;
     let Some(work) = work else { return Ok(None) };
-    // Adopted (review-only) Work has no `open_change_request` receipt:
-    // the bound-change record carries change and branches in place of
-    // the handoff chain (review-arming.md §4.1, D2), and observations
-    // are read unscoped (ingest does not subject-bind them to the
-    // adopted Work).
-    let adopted_binding = if work.provenance == WorkProvenance::Adopted {
-        tx.change_binding_for_work(work_id)?
-    } else {
-        None
-    };
-    let (change, target_branch) = match applied_opened_change(tx, work_id)? {
-        Some(pair) => pair,
-        None => match &adopted_binding {
-            Some(b) => (
-                ChangeRequestRef {
-                    repository: b.repository.clone(),
-                    change_request: ChangeRequestId::trusted(b.change_request.clone()),
-                    display_number: None,
-                },
-                b.target_branch.clone().unwrap_or_default(),
-            ),
-            None => return Ok(None),
-        },
+    let Some(TargetBranchSource {
+        change,
+        target_branch,
+        adopted,
+        binding_target_revision,
+    }) = resolve_target_branch_source(tx, &work)?
+    else {
+        return Ok(None);
     };
     // The adopted path cannot subject-scope its reads, so it scopes by
     // the bound change identity and the branch-state kind instead —
     // index-driven reads, not the full log (#733).
-    let observations = if adopted_binding.is_some() {
-        tx.observations_for_change(&change)?
+    let timeline_observations = target_timeline_observations(tx, &work, adopted)?;
+    let change_observations;
+    let observations: &[Observation] = if adopted {
+        change_observations = tx.observations_for_change(&change)?;
+        &change_observations
     } else {
-        tx.observations_for_work(work_id)?
+        &timeline_observations
     };
     // The latest ChangeHead for that change, ordered by observed time
     // with insertion order breaking ties. For adopted Work — which
@@ -1139,14 +1189,7 @@ pub fn current_target(
     // Latest target-branch revision, so a target-only move changes the
     // diff target without any head change. An adopted binding falls
     // back to the host-read revision recorded at bind time.
-    let adopted_branch_states;
-    let target_revision_observations: &[Observation] = if adopted_binding.is_some() {
-        adopted_branch_states = tx.observations_of_kind("branch_state")?;
-        &adopted_branch_states
-    } else {
-        &observations
-    };
-    let target_revision = target_revision_observations
+    let target_revision = timeline_observations
         .iter()
         .enumerate()
         .filter_map(|(index, o)| {
@@ -1164,11 +1207,7 @@ pub fn current_target(
         })
         .max_by_key(|(t, i, _)| (*t, *i))
         .map(|(_, _, r)| r)
-        .or_else(|| {
-            adopted_binding
-                .as_ref()
-                .and_then(|b| b.target_revision.clone())
-        });
+        .or(binding_target_revision);
     Ok(Some(DiffTarget {
         change,
         head,
@@ -3969,6 +4008,20 @@ fn paused_requeue_effects(
     if next.next_role.is_some() {
         next.paused_waiting_reason = None;
     }
+    // An operator decision releasing a target-move Review continuation is
+    // an explicit authorization: admission would otherwise apply the
+    // per-change automatic reassessment bound to the queued continuation
+    // and re-pause before admitting. Record a durable marker whose
+    // `decision_seq` is allocated after the queueing's `enqueued_seq` so
+    // only the operator's own release bypasses the automatic bound; an
+    // AutomaticRequeue firing through this same function records no
+    // marker and stays bounded.
+    let operator_authorized_review = next.next_role == Some(InvocationRole::Review)
+        && execution
+            .repair_prerequisites
+            .iter()
+            .any(|p| matches!(p, RepairPrerequisite::OperatorDecision))
+        && review_target_move_reassessment_context(tx, work, execution, false)?.is_some();
     let mut next_work = work.clone();
     next_work.version += 1;
     let next_version = next_work.version;
@@ -3995,6 +4048,30 @@ fn paused_requeue_effects(
     effects.push(Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     });
+    if operator_authorized_review {
+        let usage = tx
+            .work_usage(&work.id)?
+            .unwrap_or_else(|| WorkUsage::new(&work.id));
+        let decision_seq = tx.alloc_seq()?;
+        effects.push(Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work.id.clone(),
+                execution_id: Some(execution.id.clone()),
+                classification: "operator_review_reassessment_authorization".into(),
+                signature: Some(serde_json::json!({"operator_authorized": true}).to_string()),
+                prerequisites: vec![],
+                detail: format!(
+                    "operator decision released the target-move Review hold on {}; \
+                     the queued Review continuation is authorized to replace the stale \
+                     round's charge",
+                    execution.id.0
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq: decision_seq,
+            },
+        });
+    }
     Ok((effects, seq, next_version))
 }
 
@@ -6087,6 +6164,32 @@ pub fn admit_queued_role(
     role: InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
+    admit_queued_role_with_review_credit(tx, config, execution_id, role, false, now_unix_seconds)
+}
+
+/// Admission for a fresh Review that replaces a review result invalidated
+/// by target movement (#893). The stale round's charge is refunded in the
+/// same admission transaction, so target movement alone cannot exhaust
+/// `max_review_rounds`; the attempt still counts against `max_invocations`
+/// and the caller bounds the number of automatic reassessments per change.
+pub(crate) fn admit_queued_reassessment(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution_id: &ExecutionId,
+    role: InvocationRole,
+    now_unix_seconds: i64,
+) -> Result<Option<Execution>, StoreError> {
+    admit_queued_role_with_review_credit(tx, config, execution_id, role, true, now_unix_seconds)
+}
+
+fn admit_queued_role_with_review_credit(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution_id: &ExecutionId,
+    role: InvocationRole,
+    review_credit_allowed: bool,
+    now_unix_seconds: i64,
+) -> Result<Option<Execution>, StoreError> {
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
@@ -6111,11 +6214,65 @@ pub fn admit_queued_role(
             detail: format!("execution {} has no work", execution.id.0),
         })?;
 
+    // Targeted-move reassessment replaces a stale review round instead of
+    // adding one: the effective ledger for the gate subtracts the refunded
+    // round, while the stored counter stays unchanged after admission
+    // (`review_credit`). A first review with no prior charge keeps its
+    // normal increment. The same credit applies when a resumed or
+    // requeued Review is admitting against an unowned moved target (the
+    // operator-approved continuation after a reassessment-bound pause, or
+    // a re-issued dispatch after a pre-spawn refusal): the shared context
+    // is the exact obligation the assess-completion mint detects, so a
+    // transient retry or a current-target Review still charges normally.
+    let reassessment_context = if role == InvocationRole::Review {
+        // An explicit resume/requeue that reaches this seam has already
+        // passed any disposition gate; only the automatic assessment
+        // mint requires undispositioned findings to stay clear. The current
+        // change's automatic reassessment bound and decision record apply
+        // to a fresh Execution (review_rounds_used == 0) too: stale rounds
+        // live in the Work's rounds, and the prior automatic reassessment
+        // count for that change lives in the Work's recovery_decisions.
+        review_target_move_reassessment_context(tx, &work, &execution, false)?
+    } else {
+        None
+    };
+    // The marker authorizes only the queued admission it was recorded
+    // for; an assess-completion mint on a waiting Execution is automatic
+    // even if an earlier operator resume in this queueing is still later
+    // than `enqueued_seq`.
+    let operator_authorized = role == InvocationRole::Review
+        && execution.state == ExecutionState::Queued
+        && review_target_move_operator_authorized(tx, &execution)?;
+    let review_credit = role == InvocationRole::Review
+        && execution.review_rounds_used > 0
+        && (review_credit_allowed || reassessment_context.is_some());
+    // The authoritative budget_exhaustion gate stays the base; a
+    // credited reassessment relaxes only the ReviewRounds bound when the
+    // effective ledger (the stale round replaced) fits. Invocations,
+    // runtime, and automatic-time gates all keep their ordinary handling.
+    let budget_limit = match execution.budget_exhaustion(&role) {
+        Some(BudgetLimit::ReviewRounds)
+            if review_credit
+                && execution.review_rounds_used.saturating_sub(1)
+                    < execution.budget.max_review_rounds =>
+        {
+            None
+        }
+        other => other,
+    };
     // Budget gate first, before any reservation, deferral, or slot effect:
     // a spent bound is terminal for this Execution and must not be preceded
     // by partial mutation. No counter increments and no request is emitted.
-    if !execution.accepts_invocation(&role) {
-        if let Some(limit) = execution.budget_exhaustion(&role) {
+    if budget_limit.is_some()
+        || !matches!(
+            execution.state,
+            ExecutionState::Queued
+                | ExecutionState::Ready
+                | ExecutionState::Running
+                | ExecutionState::Waiting
+        )
+    {
+        if let Some(limit) = budget_limit {
             // An outstanding host write must reconcile before the terminal
             // outcome is recorded (lifecycle.md): intents are
             // delivery-bound and the outbox drain would still apply a
@@ -6138,14 +6295,16 @@ pub fn admit_queued_role(
         return Ok(None);
     }
 
-    // The active-time runtime deadline gates a requeued Execution here:
-    // one resumed inside its budget can cross the deadline while `queued`,
-    // and admission runs phases before the sweep, which leaves `queued` alone.
-    // A first dispatch has no anchor yet, so queue time before it stays free.
+    // The active-time runtime deadline gates a queued or waiting
+    // Execution here: one resumed inside its budget can cross the
+    // deadline while `queued`, and a review-arming/reassessment mint can
+    // be attempted from `waiting`; admission runs phases before the
+    // sweep, which leaves those states to the timed bound. A first
+    // dispatch has no anchor yet, so queue time before it stays free.
     // The spent boundary matches the request builder's refusal: at
     // `now == deadline` nothing remains to grant, so admitting would
     // only mint a request the builder must refuse (#710).
-    if execution.state == ExecutionState::Queued && execution.runtime_spent(now_unix_seconds) {
+    if execution.runtime_spent(now_unix_seconds) {
         let limit = BudgetLimit::Runtime;
         if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
             return Ok(None);
@@ -6193,6 +6352,31 @@ pub fn admit_queued_role(
             )?;
             return Ok(None);
         }
+    }
+
+    // The per-change automatic reassessment bound governs only a
+    // non-authorized target-move reassessment, and runs after the
+    // terminal invocation/runtime/automatic-time gates above: an
+    // already budget-exhausted Execution fails terminally instead of
+    // being paused for an operator decision that cannot revive it. The
+    // explicit assess_completion mint and the direct AutomaticRequeue
+    // continuation share this one enforcement point; an operator
+    // resume carries a queueing-scoped authorization marker that
+    // reopens the credited continuation below.
+    if let Some(context) = reassessment_context.as_ref()
+        && !operator_authorized
+        && review_target_move_reassessment_count(tx, &work.id, &context.target.change)?
+            >= work.policy.max_review_arms_per_change
+    {
+        pause_review_target_move_reassessment_bound(
+            tx,
+            config,
+            &execution,
+            context,
+            work.policy.max_review_arms_per_change,
+            now_unix_seconds,
+        )?;
+        return Ok(None);
     }
 
     // Source gate: dispatch runs only on approved, matched sources. A
@@ -6481,10 +6665,11 @@ pub fn admit_queued_role(
     } else {
         None
     };
+    // One durable request per recorded attempt; the attempt counter
+    // makes re-admission ids unique.
+    let request_id = format!("{}:inv:{}", execution.id.0, execution.invocations_used);
     let request = InvocationRequest {
-        // One durable request per recorded attempt; the attempt counter
-        // makes re-admission ids unique.
-        request_id: format!("{}:inv:{}", execution.id.0, execution.invocations_used),
+        request_id: request_id.clone(),
         work_id: work.id.clone(),
         execution_id: execution.id.clone(),
         role: role.clone(),
@@ -6520,7 +6705,7 @@ pub fn admit_queued_role(
         next.paused_seconds_total = 0;
     }
     next.invocations_used += 1;
-    if role == InvocationRole::Review {
+    if role == InvocationRole::Review && !review_credit {
         next.review_rounds_used += 1;
     }
     next.next_role = None;
@@ -6591,6 +6776,23 @@ pub fn admit_queued_role(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution_id.clone(),
     })?;
+    if let Some(context) = reassessment_context.as_ref() {
+        record_review_target_moved_reassessment(
+            tx,
+            &work,
+            &next,
+            &context.target,
+            context.moved_round.as_ref(),
+            context
+                .stale_review
+                .as_ref()
+                .map(|(invocation, _)| invocation.id.0.as_str()),
+            context.superseded_revision.as_deref(),
+            &request_id,
+            review_credit,
+            operator_authorized,
+        )?;
+    }
     Ok(Some(next))
 }
 
@@ -7640,7 +7842,13 @@ fn assess(
                     let consumed_note = tx
                         .request(&inv.request_id)?
                         .and_then(|request| request.resume_note);
-                    refund_refused_attempt(tx, &mut next, inv.role, consumed_note)?;
+                    refund_refused_attempt(
+                        tx,
+                        &mut next,
+                        inv.role,
+                        consumed_note,
+                        &inv.request_id,
+                    )?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some("repair: launch refused before spawn".into());
@@ -7789,7 +7997,13 @@ fn assess(
                         .request(request_id)?
                         .filter(|request| request.execution_id == execution.id)
                 {
-                    refund_refused_attempt(tx, &mut next, request.role, request.resume_note)?;
+                    refund_refused_attempt(
+                        tx,
+                        &mut next,
+                        request.role,
+                        request.resume_note,
+                        request_id,
+                    )?;
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
@@ -9654,6 +9868,7 @@ fn refund_refused_attempt(
     next: &mut Execution,
     role: InvocationRole,
     consumed_note: Option<String>,
+    request_id: &str,
 ) -> Result<(), StoreError> {
     next.next_role = Some(role.clone());
     if let Some(note) = consumed_note {
@@ -9668,7 +9883,34 @@ fn refund_refused_attempt(
             tx.apply(&Effect::UpdateWorkUsage { usage })?;
         }
         InvocationRole::Review => {
-            next.review_rounds_used = next.review_rounds_used.saturating_sub(1);
+            // A credited target-move reassessment charged no additional
+            // round (the stale round's charge stayed in the ledger), so
+            // refunding it here would erase a charge that attempt never
+            // made. The recorded reassessment decision carries the minted
+            // request id and whether credit was applied; only an
+            // uncredited Review attempt refunds.
+            let credited = tx
+                .recovery_decisions(&next.work_id)?
+                .iter()
+                .any(|decision| {
+                    decision.execution_id.as_ref() == Some(&next.id)
+                        && decision.classification == "review_target_moved_reassessment"
+                        && decision
+                            .signature
+                            .as_deref()
+                            .and_then(|signature| {
+                                serde_json::from_str::<serde_json::Value>(signature).ok()
+                            })
+                            .is_some_and(|value| {
+                                value.get("request_id").and_then(|id| id.as_str())
+                                    == Some(request_id)
+                                    && value.get("review_credit").and_then(|c| c.as_bool())
+                                        == Some(true)
+                            })
+                });
+            if !credited {
+                next.review_rounds_used = next.review_rounds_used.saturating_sub(1);
+            }
         }
         InvocationRole::Coding | InvocationRole::InvariantCheck => {}
     }
@@ -13795,26 +14037,17 @@ fn newest_bound_review<'i>(
     Ok(None)
 }
 
-/// Whether the review Invocation's durable request bound the target
-/// the lane currently owes. The retained `worker_request_body` wire
-/// record is the only durable proof of which `(change, head, target
-/// revision)` the dispatch examined — the same authority `bind_review`
-/// and the launch record use — and the comparison follows its
-/// identical-target rule: movement in any field invalidates the
-/// binding, and a wire body minted before the revision binding
-/// existed (absent `target_revision`) proves no match. A request
-/// with no retained v2 body — a legacy v1 dispatch — cannot prove
-/// which target it examined, so its verdict keeps the retry-eligible
-/// reading the closed arm ledger still bounds. A recorded body that
-/// fails verification or carries a non-review task is corrupt
-/// durable state — an `Internal` error, never silently unbound.
-fn review_binds_target(
+/// The review Invocation's durable wire target, extracted from the
+/// retained v2 `CodeReview` request body. `None` when no v2 body is
+/// retained (a legacy v1 dispatch); a body that fails verification,
+/// fails to parse, or carries a non-review task is corrupt durable
+/// state — an `Internal` error, never silently unbound.
+fn review_wire_target(
     tx: &dyn ReadView,
     review: &Invocation,
-    target: &DiffTarget,
-) -> Result<bool, StoreError> {
+) -> Result<Option<crate::worker_v2::DiffTarget>, StoreError> {
     let Some(body) = tx.worker_request_body(&review.request_id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if !body.verifies() {
         return Err(StoreError::Internal {
@@ -13843,11 +14076,541 @@ fn review_binds_target(
             ),
         });
     };
+    Ok(Some(wire_target))
+}
+
+/// Whether the review Invocation's durable request bound the target
+/// the lane currently owes. The retained `worker_request_body` wire
+/// record is the only durable proof of which `(change, head, target
+/// revision)` the dispatch examined — the same authority `bind_review`
+/// and the launch record use — and the comparison follows its
+/// identical-target rule: movement in any field invalidates the
+/// binding, and a wire body minted before the revision binding
+/// existed (absent `target_revision`) proves no match. A request
+/// with no retained v2 body — a legacy v1 dispatch — cannot prove
+/// which target it examined, so its verdict keeps the retry-eligible
+/// reading the closed arm ledger still bounds. A recorded body that
+/// fails verification or carries a non-review task is corrupt
+/// durable state — an `Internal` error, never silently unbound.
+fn review_binds_target(
+    tx: &dyn ReadView,
+    review: &Invocation,
+    target: &DiffTarget,
+) -> Result<bool, StoreError> {
+    let Some(wire_target) = review_wire_target(tx, review)? else {
+        return Ok(false);
+    };
     Ok(target.change.change_request.as_str() == wire_target.change
         && target.head.object == wire_target.head
         && wire_target.target_revision.is_some()
         && target.target_revision.as_ref().map(|r| r.object.as_str())
             == wire_target.target_revision.as_deref())
+}
+
+/// The completed Review invocation's wire target is the same change and
+/// the same head under a different target-branch revision — the
+/// target-branch-only move case (#893). Returns the superseded dispatch
+/// revision when it applies.
+fn review_superseded_same_head_target(
+    tx: &dyn ReadView,
+    review: &Invocation,
+    target: &DiffTarget,
+) -> Result<Option<String>, StoreError> {
+    let Some(wire_target) = review_wire_target(tx, review)? else {
+        return Ok(None);
+    };
+    if target.change.change_request.as_str() != wire_target.change
+        || target.head.object != wire_target.head
+    {
+        return Ok(None);
+    }
+    let Some(old_revision) = wire_target.target_revision else {
+        return Ok(None);
+    };
+    if target.target_revision.as_ref().map(|r| r.object.as_str()) == Some(old_revision.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(old_revision))
+}
+
+/// The target-move reassessment opportunity this Execution currently
+/// owns: the enabled review lane has no current-target round, no pending
+/// or in-flight Review owns the obligation, and a stale same-head round
+/// or completed stale same-head Review exists with no undispositioned
+/// findings blocking the gate. Shared by the assess-completion mint and
+/// the admission seam so a resumed/requeued Review for a moved target
+/// gets the same replacement-credit treatment as an automatic one.
+struct ReviewTargetMoveReassessment {
+    target: DiffTarget,
+    moved_round: Option<ReviewRound>,
+    stale_review: Option<(Invocation, String)>,
+    /// The newest superseded target revision among the stale evidence,
+    /// ranked by the observed target-branch timeline so both the
+    /// admitted decision and the bound-spent pause name the same move.
+    superseded_revision: Option<String>,
+}
+
+fn review_request_refused(
+    invocations: &[Invocation],
+    observations: &[Observation],
+    request_id: &str,
+) -> bool {
+    // Request ids are one attempt each (`<execution>:inv:<invocations_used>`),
+    // and the invocation-attempt counter never reuses an id. A non-Abandoned
+    // invocation for the same request therefore proves a live/completed
+    // attempt that a stale refusal observation cannot override.
+    if invocations
+        .iter()
+        .any(|inv| inv.request_id == request_id && inv.state != InvocationState::Abandoned)
+    {
+        return false;
+    }
+    let observed_refusal = observations.iter().any(|o| {
+        matches!(
+            &o.fact,
+            ObservationFact::DispatchRefused { request_id: refused, .. } if refused == request_id
+        )
+    });
+    if observed_refusal {
+        return true;
+    }
+    invocations
+        .iter()
+        .any(|inv| inv.request_id == request_id && inv.state == InvocationState::Abandoned)
+}
+
+/// Whether the Execution has a pending Review request that still owns the
+/// review obligation. An unconsumed request already proven refused
+/// (`DispatchRefused` or an abandoned invocation) is recorded history, not
+/// an attached attempt, at every ownership check: the #893 reassessment
+/// context, the moved-target disposition gate, and the #860 waiting
+/// fallback share this predicate so a refused row can never skip one gate
+/// while another ignores it. Invocations and observations are read once per
+/// call rather than once per pending request.
+fn live_pending_review_request(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    invocations: &[Invocation],
+) -> Result<bool, StoreError> {
+    let mut review_requests = tx
+        .pending_requests()?
+        .into_iter()
+        .filter(|r| r.execution_id == *execution_id && r.role == InvocationRole::Review);
+    let Some(first) = review_requests.next() else {
+        return Ok(false);
+    };
+    let observations = tx.observations_for_execution(execution_id)?;
+    if !review_request_refused(invocations, &observations, &first.request_id) {
+        return Ok(true);
+    }
+    for request in review_requests {
+        if !review_request_refused(invocations, &observations, &request.request_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn review_target_move_reassessment_context(
+    tx: &dyn ReadView,
+    work: &Work,
+    execution: &Execution,
+    require_disposition_clear: bool,
+) -> Result<Option<ReviewTargetMoveReassessment>, StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(None);
+    };
+    let Some(spec) = tx.spec(&work.id, Some(work.approved_spec))? else {
+        return Ok(None);
+    };
+    if !spec.payload.lanes.code_review {
+        return Ok(None);
+    }
+    if latest_round_for_target(tx, &work.id, &target)?.is_some() {
+        return Ok(None);
+    }
+    let invocations = tx.invocations_for_execution(&execution.id)?;
+    if live_pending_review_request(tx, &execution.id, &invocations)? {
+        return Ok(None);
+    }
+    let mut review_in_flight = false;
+    let mut bound_current = false;
+    for invocation in &invocations {
+        if invocation.role != InvocationRole::Review {
+            continue;
+        }
+        if invocation.state.is_unresolved_writer() {
+            review_in_flight = true;
+        } else if invocation.state == InvocationState::Done
+            && review_binds_target(tx, invocation, &target)?
+        {
+            bound_current = true;
+        }
+    }
+    if review_in_flight || bound_current {
+        return Ok(None);
+    }
+    let moved_round = latest_complete_round_for_moved_target(tx, &work.id, &target)?;
+    let mut stale_review: Option<(Invocation, String)> = None;
+    for review in invocations.iter().rev() {
+        if review.role != InvocationRole::Review || review.state != InvocationState::Done {
+            continue;
+        }
+        if let Some(old_revision) = review_superseded_same_head_target(tx, review, &target)? {
+            stale_review = Some((review.clone(), old_revision));
+            break;
+        }
+    }
+    let disposition_owed = match &moved_round {
+        Some(round) => {
+            let occurrences = tx.occurrences(&round.id)?;
+            !occurrences.is_empty() && tx.judgment_for_round(&round.id)?.is_none()
+        }
+        None => false,
+    };
+    if (require_disposition_clear && disposition_owed)
+        || (moved_round.is_none() && stale_review.is_none())
+    {
+        return Ok(None);
+    }
+    Ok(Some(ReviewTargetMoveReassessment {
+        superseded_revision: newest_superseded_target_revision(
+            tx,
+            work,
+            stale_review.as_ref().map(|(_, old)| old.as_str()),
+            moved_round.as_ref(),
+        )?,
+        target,
+        moved_round,
+        stale_review,
+    }))
+}
+
+/// Rank a target-branch revision in the Work's observed target timeline
+/// by `(observed_unix_seconds, index)` — the same latest-wins ordering
+/// `current_target` applies. `None` when no branch-state fact recorded
+/// that revision (for example a revision that only the adopted binding
+/// or the evidence records).
+fn observed_target_revision_rank(
+    work: &Work,
+    target_branch: &str,
+    observations: &[Observation],
+    revision: &str,
+) -> Option<(i64, usize)> {
+    let mut latest: Option<(i64, usize)> = None;
+    for (index, observation) in observations.iter().enumerate() {
+        if let ObservationFact::BranchState {
+            repository,
+            branch,
+            state: BranchState::At { revision: observed },
+        } = &observation.fact
+            && repository == &work.binding.repository
+            && branch == target_branch
+            && observed.object == revision
+        {
+            let rank = (observation.observed_unix_seconds, index);
+            if latest.is_none_or(|current| current < rank) {
+                latest = Some(rank);
+            }
+        }
+    }
+    latest
+}
+
+/// The target branch and its timeline observations for reassessment old-
+/// revision ranking, resolved through the same source as `current_target`.
+fn reassessment_target_timeline(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Option<(String, Vec<Observation>)>, StoreError> {
+    let Some(source) = resolve_target_branch_source(tx, work)? else {
+        return Ok(None);
+    };
+    let observations = target_timeline_observations(tx, work, source.adopted)?;
+    Ok(Some((source.target_branch, observations)))
+}
+
+/// The newest superseded target revision among the reassessment's stale
+/// evidence. Candidate revisions (completed stale Review result, then
+/// latest complete moved-target round) are ranked by the Work's
+/// observed target-branch timeline, so whichever target revision moved
+/// most recently labels both the admitted reassessment decision and
+/// the bound-spent pause — not an older stale result of the other
+/// kind. A ranked candidate outranks an unranked one; when no candidate
+/// has a recorded branch-state observation, the newest-evidence
+/// fallback order (stale Review, then stale round) applies.
+fn newest_superseded_target_revision(
+    tx: &dyn ReadView,
+    work: &Work,
+    stale_review: Option<&str>,
+    moved_round: Option<&ReviewRound>,
+) -> Result<Option<String>, StoreError> {
+    let moved_round_revision = moved_round
+        .and_then(|round| round.target.target_revision.as_ref())
+        .map(|revision| revision.object.as_str());
+    let mut candidates: Vec<&str> = Vec::new();
+    for revision in [stale_review, moved_round_revision].into_iter().flatten() {
+        if !candidates.contains(&revision) {
+            candidates.push(revision);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let Some((target_branch, observations)) = reassessment_target_timeline(tx, work)? else {
+        return Ok(candidates.into_iter().next().map(str::to_string));
+    };
+    let mut newest_ranked: Option<(String, (i64, usize))> = None;
+    let mut first_unranked: Option<String> = None;
+    for candidate in candidates {
+        match observed_target_revision_rank(work, &target_branch, &observations, candidate) {
+            Some(rank) => {
+                if newest_ranked
+                    .as_ref()
+                    .is_none_or(|(_, current)| *current < rank)
+                {
+                    newest_ranked = Some((candidate.to_string(), rank));
+                }
+            }
+            None => {
+                if first_unranked.is_none() {
+                    first_unranked = Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    Ok(newest_ranked
+        .map(|(revision, _)| revision)
+        .or(first_unranked))
+}
+
+/// The target-independent identity of a sealed round's finding set —
+/// semantic convergence evidence recorded separately from the
+/// target-bound round digest. Occurrence identity is the durable
+/// source key plus content digest; equal prose is never identity.
+fn review_finding_identity_digest(
+    tx: &dyn ReadView,
+    round: &ReviewRound,
+) -> Result<(String, usize), StoreError> {
+    let occurrences = tx.occurrences(&round.id)?;
+    let mut material: Vec<(String, String)> = occurrences
+        .iter()
+        .map(|o| {
+            (
+                o.source_key.clone(),
+                o.content_digest.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    material.sort();
+    material.dedup();
+    let digest = crate::domain::sha256_hex(
+        "finding-identity-v1",
+        &crate::domain::canonical_json(&serde_json::json!({
+            "occurrences": material,
+        })),
+    );
+    Ok((digest, occurrences.len()))
+}
+
+#[derive(Deserialize)]
+struct ReviewReassessmentChange {
+    repository: RepositoryRef,
+    change_request: ChangeRequestId,
+}
+
+/// The target change recorded on an automatic reassessment decision.
+/// Missing or malformed identity matches no change: a Work shared across
+/// multiple changes must not charge one change's budget to another.
+fn review_target_move_reassessment_change(decision: &RecoveryDecision) -> Option<ChangeRequestRef> {
+    let value: serde_json::Value = serde_json::from_str(decision.signature.as_deref()?).ok()?;
+    let change: ReviewReassessmentChange =
+        serde_json::from_value(value.get("change")?.clone()).ok()?;
+    Some(ChangeRequestRef {
+        repository: change.repository,
+        change_request: change.change_request,
+        display_number: None,
+    })
+}
+
+/// The automatic target-move reassessments recorded for one exact
+/// `(repository, change_request)` change on this Work. The bound is per
+/// change request, matching the review-arm bound `max_review_arms_per_change`
+/// already applies; operator-authorized decisions consume no automatic
+/// slot, and decisions recorded for another change a Work was bound to
+/// over its life do not consume this change's slot.
+fn review_target_move_reassessment_count(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<u32, StoreError> {
+    Ok(tx
+        .recovery_decisions(work_id)?
+        .iter()
+        .filter(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && !d
+                    .prerequisites
+                    .iter()
+                    .any(|p| matches!(p, RepairPrerequisite::OperatorDecision))
+                && review_target_move_reassessment_change(d)
+                    .is_some_and(|recorded| recorded == *change)
+        })
+        .count() as u32)
+}
+
+fn review_target_move_operator_authorized(
+    tx: &dyn ReadView,
+    execution: &Execution,
+) -> Result<bool, StoreError> {
+    Ok(tx.recovery_decisions(&execution.work_id)?.iter().any(|d| {
+        d.execution_id.as_ref() == Some(&execution.id)
+            && d.classification == "operator_review_reassessment_authorization"
+            && d.seq > execution.enqueued_seq
+            && d.signature
+                .as_deref()
+                .and_then(|signature| serde_json::from_str::<serde_json::Value>(signature).ok())
+                .is_some_and(|value| {
+                    value.get("operator_authorized").and_then(|v| v.as_bool()) == Some(true)
+                })
+    }))
+}
+
+fn pause_review_target_move_reassessment_bound(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    context: &ReviewTargetMoveReassessment,
+    reassessment_bound: u32,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    // The newest superseded target revision is chosen by the observed
+    // target-branch timeline in the shared context; both this pause and
+    // the admitted reassessment decision consume the same field so an
+    // older stale Review result can never mislabel a newer moved round.
+    let old_revision = context
+        .superseded_revision
+        .as_deref()
+        .unwrap_or("unrecorded");
+    let new_revision = context
+        .target
+        .target_revision
+        .as_ref()
+        .map(|r| r.object.as_str())
+        .unwrap_or("unrecorded");
+    let detail = format!(
+        "review target revision {old_revision} moved to {new_revision} on head {}, \
+         and the per-change automatic reassessment bound ({reassessment_bound}) \
+         is spent; an operator decision is required before another fresh review \
+         round",
+        context.target.head.object
+    );
+    pause_for_repair_continuation(
+        tx,
+        execution,
+        "review_target_moved_reassessment",
+        &detail,
+        vec![RepairPrerequisite::OperatorDecision],
+        Some(RepairContinuation {
+            role: Some(InvocationRole::Review),
+            decision_signature: None,
+            preserve_waiting: false,
+        }),
+        now_unix_seconds,
+    )?;
+    if let Some(current) = tx.execution(&execution.id)?
+        && current.state == ExecutionState::Stopping
+    {
+        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_review_target_moved_reassessment(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    target: &DiffTarget,
+    stale_round: Option<&ReviewRound>,
+    stale_review_id: Option<&str>,
+    superseded_revision: Option<&str>,
+    request_id: &str,
+    review_credit: bool,
+    operator_authorized: bool,
+) -> Result<(), StoreError> {
+    let new_revision = target
+        .target_revision
+        .as_ref()
+        .map(|r| r.object.as_str())
+        .unwrap_or("unrecorded");
+    let old_revision = superseded_revision.unwrap_or("unrecorded");
+    let (stale_round_id, protocol_digest, finding_identity, finding_count) = match stale_round {
+        Some(round) => {
+            let (identity, count) = review_finding_identity_digest(tx, round)?;
+            (
+                Some(round.id.clone()),
+                Some(round.set_digest.clone()),
+                Some(identity),
+                count,
+            )
+        }
+        None => (None, None, None, 0usize),
+    };
+    let source = match (stale_round_id.as_deref(), stale_review_id) {
+        (Some(round), Some(invocation)) => {
+            format!(" (stale round {round}, stale review {invocation})")
+        }
+        (Some(round), None) => format!(" (stale round {round})"),
+        (None, Some(invocation)) => format!(" (unsealed stale review {invocation})"),
+        (None, None) => String::new(),
+    };
+    let protocol = protocol_digest
+        .map(|digest| format!("; protocol_set_digest={digest}"))
+        .unwrap_or_default();
+    let semantic = finding_identity
+        .map(|digest| format!("; finding_identity_digest={digest}"))
+        .unwrap_or_default();
+    let detail = format!(
+        "review target revision {old_revision} moved to {new_revision} on head {}{source}: \
+         the superseded review result remains history and is rejected as stale; a fresh sealed \
+         round is owed for the current target{protocol}{semantic}; semantic convergence tracks \
+         finding identity separately from the target-bound protocol round with {finding_count} \
+         occurrence(s)",
+        target.head.object
+    );
+    let usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work.id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: "review_target_moved_reassessment".into(),
+            signature: Some(
+                serde_json::json!({
+                    "request_id": request_id,
+                    "review_credit": review_credit,
+                    "change": {
+                        "repository": &target.change.repository,
+                        "change_request": &target.change.change_request,
+                    },
+                })
+                .to_string(),
+            ),
+            prerequisites: if operator_authorized {
+                vec![RepairPrerequisite::OperatorDecision]
+            } else {
+                vec![]
+            },
+            detail,
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
 }
 
 /// The Work-wide transient-review account (#320), counted like
@@ -14460,15 +15223,14 @@ fn pause_for_undispositioned_findings(
     // gate on every waiting pass would preempt the fresh review's own
     // failure/limit settlement and auto-requeue loops (#860 review).
     if moved_target {
-        let attached = tx
-            .pending_requests()?
-            .iter()
-            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
+        let invocations = tx.invocations_for_execution(&execution.id)?;
+        let attached = live_pending_review_request(tx, &execution.id, &invocations)?;
         let mut bound = false;
         if !attached {
-            for invocation in tx.invocations_for_execution(&execution.id)? {
+            for invocation in &invocations {
                 if invocation.role == InvocationRole::Review
-                    && review_binds_target(tx, &invocation, &target)?
+                    && invocation.state != InvocationState::Abandoned
+                    && review_binds_target(tx, invocation, &target)?
                 {
                     bound = true;
                     break;
@@ -14706,14 +15468,45 @@ fn assess_completion(
         .ok_or_else(|| StoreError::Internal {
             detail: "execution without work".into(),
         })?;
+    // #893: target movement during a running review discards the result
+    // (bind_review rejects the superseded target and seals nothing) and
+    // would otherwise leave the Execution in waiting|reconciliation with
+    // no automatic reassessment until a budget expires. The same seam
+    // covers a sealed same-head round superseded by a target-branch-only
+    // move (#860): when the enabled review lane has no current-target
+    // round, no pending or in-flight Review owns the obligation, and
+    // either a sealed complete moved-target round or a completed stale
+    // same-head Review result exists, request a fresh Review for the
+    // current target. The stale regression evidence stays history; a
+    // stale seal is never accepted. The reassessment replaces the stale
+    // round's charge instead of consuming an additional review round,
+    // and its automatic count is bounded per change, so external target
+    // movement alone cannot exhaust `max_review_rounds` or wedge the
+    // lane.
+    if review_target_move_reassessment_context(tx, &work, execution, true)?.is_some() {
+        // The admission seam enforces the terminal budget gates before
+        // the per-change automatic reassessment bound and records the
+        // reassessment decision, so the assess-completion mint and the
+        // direct queued continuations share one ordering and one record.
+        admit_queued_reassessment(
+            tx,
+            config,
+            &execution.id,
+            InvocationRole::Review,
+            now_unix_seconds,
+        )?;
+        return Ok(());
+    }
     // #860: a target-branch-only move leaves the same head covered only
     // by a sealed round bound to the old target revision. When the
     // enabled review lane has no current-target round and no
     // undispositioned findings held the gate above, re-enter the review
     // lane for the current target through the ordinary admission seam
     // instead of holding the waiting Execution forever. A Review already
-    // bound to the current target (or a pending Review request) owns the
-    // obligation — never mint a duplicate.
+    // bound to the current target (or a live, non-refused pending Review
+    // request) owns the obligation — never mint a duplicate. The #893 block above owns the
+    // unowned target-move reassessment; this branch keeps the transient
+    // current-target retry path.
     if let Some(target) = current_target(tx, &work.id)?
         && tx
             .spec(&work.id, Some(work.approved_spec))?
@@ -14721,14 +15514,14 @@ fn assess_completion(
         && latest_round_for_target(tx, &work.id, &target)?.is_none()
         && let Some(moved_round) = latest_complete_round_for_moved_target(tx, &work.id, &target)?
     {
-        let pending_review = tx
-            .pending_requests()?
-            .iter()
-            .any(|r| r.execution_id == execution.id && r.role == InvocationRole::Review);
+        let pending_review = live_pending_review_request(tx, &execution.id, &invocations)?;
         let mut bound_current = false;
         if !pending_review {
             for i in &invocations {
-                if i.role == InvocationRole::Review && review_binds_target(tx, i, &target)? {
+                if i.role == InvocationRole::Review
+                    && i.state != InvocationState::Abandoned
+                    && review_binds_target(tx, i, &target)?
+                {
                     bound_current = true;
                     break;
                 }

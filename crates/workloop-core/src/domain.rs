@@ -337,7 +337,11 @@ pub struct InvocationInput {
 pub struct ExecutionBudget {
     /// All Invocation creation attempts count, including `not_started`.
     pub max_invocations: u32,
-    /// Every review Invocation consumes one round, including head-driven re-reviews.
+    /// Every ordinary review Invocation consumes one round, including head-driven
+    /// re-reviews. A target-branch-only move's credited reassessment (automatic
+    /// reassessment or operator-authorized credited admission) replaces the
+    /// superseded round's charge instead of adding a round, while the first
+    /// review on a zero-round Execution still charges normally (#893).
     pub max_review_rounds: u32,
     /// From first dispatch (ready), not acceptance.
     pub runtime_limit_seconds: u64,
@@ -399,7 +403,9 @@ pub struct WorkPolicy {
     pub automatic_time_limit_seconds: u64,
     /// Bounded review spend per change request: the maximum number of
     /// armed review passes the deferred-arm gate may record for one
-    /// `(repository, change_request)` pair. `recovery.max_review_arms_per_change`
+    /// `(repository, change_request)` pair, and the maximum number of
+    /// automatic target-move reassessments (#893) the review lane may
+    /// record for that same change. `recovery.max_review_arms_per_change`
     /// in the recovery policy; rows written before the bound existed
     /// decode to the documented default.
     #[serde(default = "default_max_review_arms_per_change")]
