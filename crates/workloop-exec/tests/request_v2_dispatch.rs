@@ -5294,6 +5294,66 @@ fn an_adopted_review_pins_the_target_head_as_its_workspace_base() {
     assert_eq!(target.target_revision.as_deref(), Some(tip.as_str()));
 }
 
+/// The adopted (review-only) path reaches the same typed refusal when
+/// its binding carries no observed target-branch revision: the arm
+/// still mints the Review request, the dispatch builder refuses
+/// `request.target_unobserved` before any Invocation exists.
+#[test]
+fn an_adopted_review_whose_target_branch_revision_is_unobserved_refuses_target_unobserved() {
+    let root = tmp_root("review-adopted-unobserved");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let base = "1".repeat(40);
+    let head = "2".repeat(40);
+    let req = ArmRequest {
+        change: ChangeRequestRef {
+            repository: repo(),
+            change_request: ChangeRequestId::trusted("cr-10"),
+            display_number: Some(10),
+        },
+        event_head: CommitRevision::new(repo(), head.clone()).unwrap(),
+        source: ArmSource::Webhook,
+        author: None,
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: Some("contributor/feature".into()),
+        target_branch: Some("main".into()),
+        base: Some(CommitRevision::new(repo(), base.clone()).unwrap()),
+        target_revision: None,
+    };
+    arm_review(&store, &config(), &req, NOW).unwrap();
+    service_review_arms(&store, &config(), NOW + 300, &mut || NOW + 300, None, None).unwrap();
+    let request = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role == InvocationRole::Review)
+        .expect("the adopted arm must mint a Review request");
+
+    let refusal = build_request_body(
+        &store,
+        &dispatch_profile(&state_root, &root.join("src")),
+        &request,
+        "inv-adopted-unobs",
+        NOW + 301,
+    )
+    .unwrap_err();
+    match refusal {
+        BuildError::Refusal(DispatchRefusal::TargetUnobserved { detail }) => {
+            assert!(detail.contains("not yet observed"), "{detail}");
+        }
+        other => panic!("expected request.target_unobserved, got {other:?}"),
+    }
+    assert!(
+        store
+            .transact(|tx| tx.invocation_for_request(&request.request_id))
+            .unwrap()
+            .is_none(),
+        "no Invocation exists for the refused adopted Review"
+    );
+}
+
 /// #704: a `resume --note` rides the next Coding request as a marked
 /// trailing `constraints` entry — in `task.constraints` and inside the
 /// retained goal body — while every spec-fixed input stays untouched.
