@@ -1150,7 +1150,7 @@ fn build_prompt(
                 }
             }
             p.push_str(&format!(
-                "\nReport only actionable findings on this exact diff, at most {MAX_REPORT_MEMBERS} findings; a longer claim set is rejected. End your reply with exactly one fenced block (empty findings list when the diff is clean):\n\n```{RESULT_BLOCK_TAG}\n{{\"findings\":[{{\"key\":\"<stable key>\",\"summary\":\"<what is wrong and where>\",\"severity\":\"low|medium|high\",\"position\":\"<file:line or hunk>\"}}]}}\n```\n"
+                "\nReport only actionable findings on this exact diff, at most {MAX_REPORT_MEMBERS} findings; a longer claim set is rejected. End your reply with exactly one fenced block (empty findings list when the diff is clean):\n\n```{RESULT_BLOCK_TAG}\n{{\"findings\":[{{\"key\":\"<stable key>\",\"summary\":\"<what is wrong and where>\",\"severity\":\"bug|security|data|concurrency|style|docs|other\",\"position\":\"<file:line or hunk>\"}}]}}\n```\n"
             ));
             Ok(p)
         }

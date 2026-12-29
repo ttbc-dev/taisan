@@ -433,20 +433,58 @@ fn verdict_marker(publication: &ReviewPublication) -> String {
     shadow_review_marker(&serde_json::Value::Object(payload))
 }
 
+/// Whether an anchor path is a plain repository path safe to emit
+/// verbatim in the machine-readable marker: ASCII path characters only
+/// (`/`, `.`, `-`, `+`, `,`, and `_` only between alphanumerics so an
+/// underscore cannot open/close Markdown emphasis), with no markup,
+/// mention, or autolink triggers (`<`/`>`, `@`, `#`, `:`, `www.`,
+/// `gh-<digit>`, Markdown punctuation). A position whose path fails this
+/// grammar is unanchored rather than sanitized — sanitizing would
+/// corrupt the path so it no longer resolves to the reviewed file.
+fn is_safe_anchor_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("www.")
+        || lower.match_indices("gh-").any(|(i, _)| {
+            lower[i + 3..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+        })
+    {
+        return false;
+    }
+    let chars: Vec<char> = path.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '+' | ',') {
+            continue;
+        }
+        if c == '_'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_alphanumeric()
+            && chars[i + 1].is_ascii_alphanumeric()
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
 /// Parse one occurrence position as a resolvable `path:line` anchor
 /// (the cloud-review shim convention). Anchored means: a non-empty
-/// path without whitespace or line/format characters, a final colon,
-/// and a positive decimal line number. Anything else is unanchored and
-/// emits neither `path` nor `line` in the finding marker.
+/// safe repository path ([`is_safe_anchor_path`]), a final colon, and a
+/// positive decimal line number. Anything else is unanchored and emits
+/// neither `path` nor `line` in the finding marker.
 fn anchor_from_position(position: Option<&str>) -> Option<(String, u64)> {
     let raw = position?;
     let (path, line_str) = raw.rsplit_once(':')?;
-    if path.is_empty()
+    if !is_safe_anchor_path(path)
         || line_str.is_empty()
         || !line_str.bytes().all(|b| b.is_ascii_digit())
-        || path
-            .chars()
-            .any(|c| c.is_whitespace() || forges_line_shape(c))
     {
         return None;
     }
@@ -504,16 +542,15 @@ fn render_finding_entry(
     );
     payload.insert("category".into(), field(&category));
     payload.insert("head_sha".into(), field(&publication.head.object));
-    if let Some((path, line)) = anchor_from_position(finding.position.as_deref()) {
-        // The marker path is untrusted text consumers may parse and
-        // display, so it gets the same plain-text neutralization as the
-        // visible fields; an over-bound path drops path and line
-        // together rather than emitting a fabricated truncated anchor.
-        let path = sanitize_finding_field(&path);
-        if !path.is_empty() && marker_escaped_field_len(&path) <= max_marker_bytes {
-            payload.insert("path".into(), serde_json::Value::String(path));
-            payload.insert("line".into(), serde_json::Value::Number(line.into()));
-        }
+    if let Some((path, line)) = anchor_from_position(finding.position.as_deref())
+        && marker_escaped_field_len(&path) <= max_marker_bytes
+    {
+        // The safe anchor path is emitted verbatim (JSON-escaped, not
+        // Markdown-sanitized) so it resolves to the reviewed file; an
+        // over-bound path drops path and line together rather than
+        // emitting a fabricated truncated anchor.
+        payload.insert("path".into(), serde_json::Value::String(path));
+        payload.insert("line".into(), serde_json::Value::Number(line.into()));
     }
     payload.insert("claim".into(), field(&summary));
     payload.insert(
@@ -1927,29 +1964,43 @@ mod tests {
     }
 
     #[test]
-    fn finding_marker_path_is_sanitized_like_other_untrusted_fields() {
+    fn finding_marker_path_keeps_exact_safe_anchors_and_rejects_unsafe_text() {
         let findings = vec![
+            occurrence(
+                Some("bug"),
+                Some("src/issue_901_agent.rs:12"),
+                Some("ordinary path"),
+            ),
             occurrence(Some("bug"), Some("evil<b>@victim:12"), Some("markup path")),
             occurrence(
                 Some("bug"),
                 Some("https://evil.example:7"),
                 Some("link path"),
             ),
+            occurrence(Some("bug"), Some("docs/www.example.md:3"), Some("www path")),
+            occurrence(Some("bug"), Some("notes/_draft_.md:4"), Some("em path")),
         ];
-        let p = recorded(publication(PublicationVerdict::Findings, 2), &findings);
+        let p = recorded(publication(PublicationVerdict::Findings, 5), &findings);
         let markers = finding_markers(&artifact_body(&p, &findings));
-        assert_eq!(markers.len(), 2);
+        assert_eq!(markers.len(), 5);
+        assert_eq!(markers[0]["path"], "src/issue_901_agent.rs");
         assert_eq!(markers[0]["line"], 12);
-        assert_eq!(markers[0]["path"], "evil&lt;b&gt;@\u{200B}victim");
-        assert_eq!(markers[1]["line"], 7);
-        let path = markers[1]["path"].as_str().unwrap();
-        assert_eq!(path, "https:\u{200B}//evil.example");
+        for marker in &markers[1..] {
+            assert!(
+                marker.get("path").is_none(),
+                "unsafe path must drop: {marker}"
+            );
+            assert!(
+                marker.get("line").is_none(),
+                "line must drop with path: {marker}"
+            );
+        }
         for marker in &markers {
-            let path = marker["path"].as_str().unwrap();
-            assert!(!path.contains('<'), "{path}");
-            assert!(!path.contains('>'), "{path}");
-            assert!(!path.contains("@victim"), "{path}");
-            assert!(!path.contains("://"), "{path}");
+            if let Some(path) = marker["path"].as_str() {
+                assert!(!path.contains('\\'), "path corrupted: {marker}");
+                assert!(!path.contains('\u{200B}'), "path corrupted: {marker}");
+                assert!(!path.contains("&lt;"), "path corrupted: {marker}");
+            }
         }
     }
 

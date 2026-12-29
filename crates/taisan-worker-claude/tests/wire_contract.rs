@@ -1146,7 +1146,8 @@ fn review_reports_findings() {
     git(&ws, &["commit", "--allow-empty", "-qm", "head-commit"]);
     let base = git(&ws, &["rev-parse", "HEAD~1"]);
     let head = git(&ws, &["rev-parse", "HEAD"]);
-    let block = "```taisan-result\n{\"findings\":[{\"key\":\"f-1\",\"summary\":\"off-by-one in loop\",\"severity\":\"medium\",\"position\":\"file.txt:1\"}]}\n```";
+    let capture = dir.join("prompt.txt");
+    let block = "```taisan-result\n{\"findings\":[{\"key\":\"f-1\",\"summary\":\"off-by-one in loop\",\"severity\":\"style\",\"position\":\"file.txt:1\"}]}\n```";
     let events = events_file(&dir, &format!("reviewed\n\n{block}"), json!({}));
     let req = request_json(
         "review",
@@ -1177,9 +1178,18 @@ fn review_reports_findings() {
         &request_path,
         &out_dir,
         &ws,
-        &[("FAKE_EVENTS", events.to_str().unwrap())],
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_PROMPT_CAPTURE", capture.to_str().unwrap()),
+        ],
     );
     assert!(out.status.success(), "{:?}", out.stderr);
+    let prompt = fs::read_to_string(&capture).unwrap();
+    assert!(
+        prompt.contains("\"severity\":\"bug|security|data|concurrency|style|docs|other\""),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("low|medium|high"), "{prompt}");
     let r = report(&out_dir);
     assert_eq!(r["status"], "negative");
     assert_eq!(r["reason"]["code"], "findings_reported");
