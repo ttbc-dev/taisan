@@ -9363,6 +9363,25 @@ fn armed_review_rebinds_to_moved_head_after_target_observation_resolution() {
         Some(WaitingReason::TargetObservation),
         "the head move alone does not resolve the target-branch observation wait"
     );
+    let stale_head_while_waiting = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 1,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(
+            stale_head_while_waiting,
+            workloop_core::coverage::CoverageClass::Covered
+        ),
+        "an arm for the old head does not cover it while the wait will bind the new head: {stale_head_while_waiting:?}"
+    );
     emit_branch_state(&store, &w, "r-target", NOW + 2);
     let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
     assert_eq!(
@@ -9401,6 +9420,78 @@ fn armed_review_rebinds_to_moved_head_after_target_observation_resolution() {
     assert!(
         !matches!(old_head, workloop_core::coverage::CoverageClass::Covered),
         "the new Review request never covers the old head: {old_head:?}"
+    );
+}
+
+/// An armed arm created from a paused-dispatch vehicle
+/// (`armed_request_id = None`) still rebinds to the fresh Review
+/// request and current target head when the wait resolves.
+#[test]
+fn paused_dispatch_arm_rebinds_to_fresh_review_after_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "paused-vehicle-arm");
+    store
+        .transact(|tx| {
+            let mut arm = tx.arms_for_work(&w)?.into_iter().next().expect("arm");
+            let expected_seq = arm.recorded_seq;
+            arm.recorded_seq = tx.alloc_seq()?;
+            arm.armed_request_id = None;
+            arm.resolved_head = Some(rev("h1"));
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })
+        })
+        .unwrap();
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change(),
+                head: rev("h2"),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let fresh_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("fresh Review request")
+        .request_id;
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    assert_eq!(
+        arms[0].armed_request_id.as_deref(),
+        Some(fresh_rid.as_str()),
+        "a paused-dispatch arm with no request id still binds the fresh Review request"
+    );
+    assert_eq!(
+        arms[0].resolved_head.as_ref(),
+        Some(&rev("h2")),
+        "the paused-dispatch arm follows the current target head"
+    );
+    let covered = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h2"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(covered, workloop_core::coverage::CoverageClass::Covered),
+        "the rebound paused-dispatch arm covers the new head: {covered:?}"
     );
 }
 

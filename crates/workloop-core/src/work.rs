@@ -1396,11 +1396,20 @@ fn rebind_armed_review_request(
     target_change: &ChangeRequestRef,
     target_head: &CommitRevision,
 ) -> Result<(), StoreError> {
-    for mut arm in tx.arms_for_work(work_id)? {
-        if arm.state == crate::arm::ArmState::Armed
+    let arms = tx.arms_for_work(work_id)?;
+    let has_opener = arms.iter().any(|arm| {
+        arm.state == crate::arm::ArmState::Armed
             && arm.change == *target_change
             && arm.armed_execution_id.as_ref() == Some(execution_id)
             && arm.armed_request_id.as_deref() == Some(opened_by_request)
+    });
+    for mut arm in arms {
+        let owns_wait = arm.armed_request_id.as_deref() == Some(opened_by_request)
+            || (!has_opener && arm.armed_request_id.is_none());
+        if arm.state == crate::arm::ArmState::Armed
+            && arm.change == *target_change
+            && arm.armed_execution_id.as_ref() == Some(execution_id)
+            && owns_wait
             && (arm.armed_request_id.as_deref() != Some(request_id)
                 || arm.resolved_head.as_ref() != Some(target_head))
         {

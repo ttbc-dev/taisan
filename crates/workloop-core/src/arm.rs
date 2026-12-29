@@ -1836,7 +1836,7 @@ pub(crate) fn armed_review_outstanding(
     if target_observation_wait
         && let Some(work_id) = &arm.bound_work_id
         && crate::work::current_target(tx, work_id)?
-            .is_some_and(|target| target.change == arm.change)
+            .is_some_and(|target| target.change == arm.change && target.head == *head)
     {
         return Ok(true);
     }
