@@ -1352,14 +1352,22 @@ fn rebind_armed_review_request(
     work_id: &WorkId,
     execution_id: &ExecutionId,
     request_id: &str,
+    target_head: &CommitRevision,
 ) -> Result<(), StoreError> {
     for mut arm in tx.arms_for_work(work_id)? {
         if arm.state == crate::arm::ArmState::Armed
             && arm.armed_execution_id.as_ref() == Some(execution_id)
-            && arm.armed_request_id.as_deref() != Some(request_id)
+            && (arm.armed_request_id.as_deref() != Some(request_id)
+                || arm.resolved_head.as_ref() != Some(target_head))
         {
             let expected_seq = arm.recorded_seq;
+            arm.recorded_seq = tx.alloc_seq()?;
             arm.armed_request_id = Some(request_id.to_string());
+            // The wait may have spanned a head move: the fresh Review
+            // request binds the current target head, so the arm's
+            // resolved head moves with it and the old head is no
+            // longer covered by it.
+            arm.resolved_head = Some(target_head.clone());
             tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })?;
         }
     }
@@ -1389,11 +1397,13 @@ fn settle_target_observation_wait(
         .map(|source| source.target_branch)
         .unwrap_or_default();
     if current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_some()) {
-        let role = execution
-            .next_role
-            .clone()
-            .unwrap_or(InvocationRole::Review);
-        admit_queued_role(tx, config, &execution.id, role, now_unix_seconds)?;
+        admit_queued_role(
+            tx,
+            config,
+            &execution.id,
+            InvocationRole::Review,
+            now_unix_seconds,
+        )?;
         return Ok(TargetObservationWaitOutcome::Handled);
     }
     let Some((deadline, _)) = active_target_observation_wait(tx, &work.id, &execution.id)? else {
@@ -6804,12 +6814,13 @@ fn admit_queued_role_with_review_credit(
 
     // A Review already waiting for the target-branch observation stays
     // waiting until the observation exists: other admission paths (an
-    // arm re-dispatch, a reassessment mint) must not mint a request that
-    // the dispatch builder would refuse `request.target_unobserved`.
-    if role == InvocationRole::Review
-        && execution.state == ExecutionState::Waiting
+    // arm re-dispatch, a reassessment mint, or an InvariantCheck mint)
+    // must not mint a request that clears the wait or that the dispatch
+    // builder would refuse `request.target_unobserved`.
+    if execution.state == ExecutionState::Waiting
         && execution.waiting_reason == Some(WaitingReason::TargetObservation)
-        && current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_none())
+        && (role != InvocationRole::Review
+            || current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_none()))
     {
         let branch = resolve_target_branch_source(tx, &work)?
             .map(|source| source.target_branch)
@@ -6817,9 +6828,13 @@ fn admit_queued_role_with_review_credit(
         tx.apply(&Effect::RecordDeferral {
             execution_id: execution.id.clone(),
             reason: "target_observation".into(),
-            diagnostic: format!(
-                "review dispatch awaits the target-branch observation for {branch}"
-            ),
+            diagnostic: if role == InvocationRole::Review {
+                format!("review dispatch awaits the target-branch observation for {branch}")
+            } else {
+                format!(
+                    "admission waits for the target-observation Review wait on {branch} to resolve"
+                )
+            },
         })?;
         return Ok(None);
     }
@@ -7036,8 +7051,11 @@ fn admit_queued_role_with_review_credit(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution_id.clone(),
     })?;
-    if execution.waiting_reason == Some(WaitingReason::TargetObservation) {
-        rebind_armed_review_request(tx, &work.id, &execution.id, &request_id)?;
+    if role == InvocationRole::Review
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+        && let Some(target) = current_target(tx, &work.id)?
+    {
+        rebind_armed_review_request(tx, &work.id, &execution.id, &request_id, &target.head)?;
         record_target_observation_resolved(
             tx,
             &work.id,

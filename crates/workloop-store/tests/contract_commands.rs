@@ -9144,6 +9144,11 @@ fn armed_review_stays_outstanding_while_fresh_review_invocation_runs() {
         Some(fresh.request_id.as_str()),
         "the arm follows the freshly admitted Review request"
     );
+    assert!(
+        arms[0].recorded_seq > 0,
+        "the arm rebind advances the optimistic version: {}",
+        arms[0].recorded_seq
+    );
     let coverage = store
         .transact(|tx| {
             workloop_core::coverage::classify_coverage(
@@ -9159,6 +9164,124 @@ fn armed_review_stays_outstanding_while_fresh_review_invocation_runs() {
     assert!(
         matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
         "the running fresh Review still covers the head: {coverage:?}"
+    );
+}
+
+/// If the change head moves while waiting for the target-branch
+/// observation, the resolved Review binds the new head: the arm moves
+/// its resolved head and request id together, and coverage no longer
+/// treats the old head as covered by the new Review request.
+#[test]
+fn armed_review_rebinds_to_moved_head_after_target_observation_resolution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "moved-head-arm");
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change(),
+                head: rev("h2"),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "the head move alone does not resolve the target-branch observation wait"
+    );
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    assert_eq!(
+        arms[0].resolved_head.as_ref(),
+        Some(&rev("h2")),
+        "the arm follows the current target head the fresh Review binds"
+    );
+    let new_head = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h2"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(new_head, workloop_core::coverage::CoverageClass::Covered),
+        "the new head is covered by the fresh Review: {new_head:?}"
+    );
+    let old_head = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(old_head, workloop_core::coverage::CoverageClass::Covered),
+        "the new Review request never covers the old head: {old_head:?}"
+    );
+}
+
+/// A non-Review admission (e.g. InvariantCheck) cannot resolve or
+/// bypass the target-observation Review wait: it defers, leaves the
+/// wait and arm binding intact, and mints no request.
+#[test]
+fn non_review_admission_does_not_resolve_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "non-review-admission");
+    let old_request = store.transact(|tx| tx.arms_for_work(&w)).unwrap()[0]
+        .armed_request_id
+        .clone();
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::InvariantCheck,
+                    NOW + 1,
+                )?
+                .is_none(),
+                "a non-Review admission must not clear the Review target-observation wait"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    assert_eq!(arms[0].armed_request_id, old_request);
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_resolved"),
+        "a non-Review admission never resolves the wait: {decisions:?}"
     );
 }
 
