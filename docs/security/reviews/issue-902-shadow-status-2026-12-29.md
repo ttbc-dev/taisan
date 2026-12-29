@@ -1,9 +1,10 @@
 # Per-change security review — issue #902 / PR #907 (shadow-status comment rendering and gh_cli marker reconciliation)
 
-- **Reviewed head**: `e81dce971cb70d10af98402c1b79f097ee965d1e` plus the
-  pending #902 working-tree diff on this branch (this record lands in the
-  follow-up commit that also carries the final status-selection and
-  head-tracking fixes).
+- **Reviewed head**: the final #902 branch tree carrying this record on
+  top of `a04179077c51c151f5b72bb08a77ac716d644c12` (the same-head
+  duplicate-verdict resettle fix and this record land together in the
+  commit that follows; citations below are line-checked against this
+  tree).
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the diff
   touches.
@@ -63,28 +64,34 @@ upserted comment reflects the latest committed state.
   adapter no-op test
   `github_adapter.rs::a_shadow_status_upsert_with_identical_leading_marker_body_writes_nothing`.
 - **Untrusted finding/head fields remain inert in the posted comment.**
-  Status rows go through `truncate_finding_field`/`sanitize_finding_field`
-  (`crates/workloop-core/src/shadow_status.rs:160-186`) which collapse
+  `sanitize_finding_field` / `truncate_finding_field`
+  (`crates/workloop-core/src/publication.rs:255-318`) collapse
   control/format/line-shape characters, entity-escape HTML, escape GFM
   punctuation, insert zero-width separators at autolink/mention trigger
-  points, and escape raw table pipes; the whole body is bounded to 20
-  rows / 200 chars per field / 60000 chars with an explicit omission note
-  (`shadow_status.rs:21-28, 380-430`). Hidden `shadow-status {...}`
-  markers use canonical JSON with `<`, `>`, `@`, `-` unicode-escaped
-  (`crates/workloop-core/src/shadow_status.rs:192-220`, reusing
-  `publication.rs`'s `escape_marker_json_text`), so field/head text cannot
-  forge markers or a CommonMark-invalid `--`. Pinned by
-  `shadow_status.rs::status_fields_are_plain_text_and_markers_are_inert`
-  and `status_open_rows_link_threads_and_escape_table_cells`.
+  points, and bound each field; `shadow_status.rs::status_field`
+  (`crates/workloop-core/src/shadow_status.rs:153-177`) applies that to
+  status rows, and `table_field` (`:179-201`) escapes raw table pipes
+  within the 200-char rendered bound. The whole body is bounded to 20
+  rows / 60000 chars with an explicit omission note
+  (`shadow_status.rs:29-30, 269-284`). Hidden `shadow-status {...}`
+  markers use canonical JSON with `<`, `>`, `@`, `-` unicode-escaped via
+  `publication.rs::escape_marker_json_text` (`publication.rs:361-368`)
+  called from `status_heads_marker` (`shadow_status.rs:218-241`), so
+  field/head text cannot forge markers or a CommonMark-invalid `--`.
+  Pinned by `shadow_status.rs::status_fields_are_plain_text_and_markers_are_inert`
+  and `table_fields_stay_bounded_after_pipe_escaping_and_use_category_icons`.
 - **Status artifact selection is deterministic and bound to committed
   evidence.** `publications_for_change`/`signals_for_change`/`signals_for_work`
   return insertion/commit order via rowid (`crates/workloop-store/src/sqlite.rs`
   queries), documented on the `ReadView` contract
   (`crates/workloop-core/src/store.rs`); `newest_verdict_publication`
   filters out superseded rows and prefers the status head's own verdict
-  (`crates/workloop-core/src/signal.rs:214-247`). No untrusted input
-  chooses the selected publication or comment id; head guards remain
-  `expected_head` on every `UpsertComment`/`PostComment` vehicle.
+  (`crates/workloop-core/src/signal.rs:224-247`); a duplicate same-head
+  verdict publication re-settles any in-progress status episode with a
+  fresh `status:settled:<publication_id>:<n>` row
+  (`crates/workloop-core/src/publication.rs:1016-1068`). No untrusted
+  input chooses the selected publication or comment id; head guards
+  remain `expected_head` on every `UpsertComment`/`PostComment` vehicle.
 - **No credential or secret path is widened.** The diff adds no new
   credential reference parsing, env passthrough, file read/write path,
   or logging of secret material. `gh_cli.rs` continues to validate
@@ -97,9 +104,10 @@ upserted comment reflects the latest committed state.
   the transport regression test; status-refresh and ordering findings
   were fixed with fail-closed refresh keys and ordering contracts, all
   pinned by `contract_review_signals.rs` (current tests include
-  `head_revert_prefers_the_reverted_heads_own_verdict` and
-  `late_superseded_status_does_not_hide_live_head_tracking`). No finding
-  from this review requires a waiver.
+  `head_revert_prefers_the_reverted_heads_own_verdict`,
+  `late_superseded_status_does_not_hide_live_head_tracking`, and
+  `duplicate_same_head_verdict_after_in_progress_resettles_status`). No
+  finding from this review requires a waiver.
 
 ## Verification
 

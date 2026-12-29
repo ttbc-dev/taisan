@@ -3011,3 +3011,143 @@ fn arm_direct_head_claim_refreshes_shadow_status_head() {
     );
     assert!(moved.body.contains("head `head-2`"), "{}", moved.body);
 }
+
+#[test]
+fn duplicate_same_head_verdict_after_in_progress_resettles_status() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-shadow-duplicate-verdict-resettle");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &["f1"]);
+    let first_publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("first publication");
+    assert_eq!(first_publication.findings_count, 1);
+
+    // A later same-head review attempt moves the shadow-status comment to
+    // InProgress through a fresh request-keyed status artifact.
+    let second_request = format!("{}:inv:2", execution.0);
+    let retry_arm = ReviewArm {
+        arm_id: "arm-duplicate-resettle".into(),
+        change: change(),
+        event_head: rev("head-1"),
+        resolved_head: Some(rev("head-1")),
+        source: ArmSource::Webhook,
+        author: Some("human-author".into()),
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: Some("work/x".into()),
+        target_branch: Some("main".into()),
+        base: None,
+        target_revision: None,
+        state: ArmState::Armed,
+        hold_reason: None,
+        bound_work_id: Some(work.clone()),
+        bound_execution_id: Some(execution.clone()),
+        deferred_since_unix_seconds: None,
+        revisit_count: 0,
+        next_revisit_unix_seconds: None,
+        last_head_update_unix_seconds: NOW,
+        recorded_seq: 0,
+        armed_seq: None,
+        armed_execution_id: Some(execution.clone()),
+        armed_request_id: Some(second_request.clone()),
+        closed_reason: None,
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertReviewArm {
+                arm: retry_arm,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-duplicate-resettle",
+        &second_request,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Ready,
+    );
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-duplicate-resettle".into()),
+            process_identity: "pid:8".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+    let in_progress = signals(&store, &work)
+        .into_iter()
+        .rev()
+        .find(|row| row.artifact == format!("status:running:{second_request}"))
+        .expect("second attempt running status");
+    assert_eq!(in_progress.state, SignalStatus::Pending);
+    assert!(
+        in_progress
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "{}",
+        in_progress.body
+    );
+
+    // A duplicate same-head verdict (same verdict + count, different
+    // finding source) returns the existing publication row; because the
+    // comment is currently in-progress, it must settle a fresh status
+    // episode rather than leaving InProgress behind.
+    seal_review(&store, &work, "head-1", &["f2"]);
+    let rows = signals(&store, &work);
+    let resettled = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.artifact.starts_with(&format!(
+                "status:settled:{}:",
+                first_publication.publication_id
+            ))
+        })
+        .expect("duplicate publication re-settles the status comment");
+    assert_eq!(
+        resettled.artifact,
+        format!("status:settled:{}:2", first_publication.publication_id)
+    );
+    assert_eq!(resettled.state, SignalStatus::Pending);
+    assert!(
+        resettled
+            .body
+            .contains("**🔴 1 finding(s) open at this head**"),
+        "{}",
+        resettled.body
+    );
+    assert!(
+        !resettled
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "{}",
+        resettled.body
+    );
+    assert_eq!(
+        signal_for(&rows, &format!("status:running:{second_request}")).state,
+        SignalStatus::Superseded
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.publications_for_work(&work))
+            .unwrap()
+            .len(),
+        1,
+        "the duplicate verdict still mints no second publication row"
+    );
+}

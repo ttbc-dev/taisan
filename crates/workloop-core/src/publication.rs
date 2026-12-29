@@ -1014,9 +1014,56 @@ pub(crate) fn commit_publication(
     );
     let siblings = tx.publications_for_change(&target.change.repository, &change_request)?;
     if let Some(existing) = siblings.iter().find(|p| p.publication_id == publication_id) {
-        // The identical verdict is already committed — the artifact's
-        // own idempotency: whatever its delivery state, this commit
-        // mints nothing and supersedes nothing.
+        // The identical verdict publication is already committed. If a
+        // later same-head review attempt moved the status comment to a
+        // per-attempt in-progress artifact, re-settle the status
+        // comment for this verdict (the publication obligation itself
+        // still mints nothing and supersedes nothing). Without this a
+        // repeated inconclusive/failure verdict on the same head leaves
+        // the single shadow-status comment stuck InProgress.
+        let in_progress = existing.state != PublicationState::Superseded
+            && tx
+                .signals_for_change(&target.change.repository, change_request.as_str())?
+                .iter()
+                .rev()
+                .find(|signal| {
+                    signal.artifact.starts_with("status:")
+                        && signal.state != crate::signal::SignalStatus::Superseded
+                })
+                .is_some_and(|signal| {
+                    signal.artifact == "status:armed"
+                        || signal.artifact.starts_with("status:armed:")
+                        || signal.artifact == "status:running"
+                        || signal.artifact.starts_with("status:running:")
+                });
+        if in_progress {
+            let execution = match execution {
+                Some(execution) => Some(execution.clone()),
+                None => latest_live_execution(tx, work)?,
+            };
+            let settle_run_id = crate::signal::signal_run_id(
+                tx,
+                work,
+                &target.change,
+                &target.head,
+                &existing.run_id,
+            )?;
+            crate::signal::commit_lifecycle(
+                tx,
+                work,
+                &target.change,
+                &target.head,
+                crate::signal::SignalState::Settled,
+                &settle_run_id,
+                existing
+                    .round_id
+                    .as_deref()
+                    .map(|id| format!("round: {id}")),
+                execution.as_ref(),
+                now_unix_seconds,
+                Some(&publication_id),
+            )?;
+        }
         return Ok(existing.clone());
     }
     let execution = match execution {

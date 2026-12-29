@@ -603,7 +603,23 @@ pub(crate) fn commit_lifecycle(
     // verdict's stored body (same-count re-seals keep the publication).
     let status_artifact = match (state, status_discriminant) {
         (SignalState::Settled, Some(publication_id)) => {
-            format!("status:settled:{publication_id}")
+            // A duplicate verdict publication can re-settle after a later
+            // same-head review attempt moved the comment to in-progress:
+            // each settlement episode gets a distinct suffix so the
+            // `(change, head, artifact)` dedup never replays an earlier
+            // settled row and leaves InProgress behind.
+            let base = format!("status:settled:{publication_id}");
+            let prefix = format!("{base}:");
+            let episodes = tx
+                .signals_for_change(&change.repository, change.change_request.as_str())?
+                .iter()
+                .filter(|signal| signal.artifact == base || signal.artifact.starts_with(&prefix))
+                .count();
+            if episodes == 0 {
+                base
+            } else {
+                format!("{base}:{}", episodes + 1)
+            }
         }
         (SignalState::Armed, Some(arm_id)) => format!("status:armed:{arm_id}"),
         (SignalState::Running, Some(request_id)) => format!("status:running:{request_id}"),
