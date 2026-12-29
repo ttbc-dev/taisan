@@ -1,8 +1,9 @@
 # Review-verdict publication: the durable obligation ledger
 
 Status: normative design for #312 (comment format aligned with the
-hermes-setup shadow-review comment format for #882, summary body
-aligned for #900), implemented in
+hermes-setup shadow-review comment format for #882; summary body
+aligned for #900; shadow-review marker payloads and finding entry
+rendering aligned for #901), implemented in
 `crates/workloop-core/src/publication.rs` (schema v44). Every terminal
 review verdict commits a durable publication obligation in the same
 transaction as the verdict itself; delivery is a bounded retried
@@ -11,7 +12,9 @@ termination can lose.
 
 Date: 2026-12-20 (comment format aligned with the hermes-setup
 shadow-review comment format for #882 on 2026-12-26; verdict comment
-body aligned to the hermes summary shape for #900 on 2026-12-29)
+body aligned to the hermes summary shape for #900 on 2026-12-29;
+finding and verdict shadow-review markers aligned to the hermes
+`coding-worker review post` payloads for #901 on 2026-12-29)
 
 ## 1. Terms
 
@@ -81,7 +84,7 @@ casualty of a stale verdict, and an unproven head's vehicle lets its
 ## 3. The artifact and its vehicle
 
 The artifact body uses the hermes-setup shadow-review summary format
-(#882/#900) so the same comment stream is readable by the hermes
+(#882/#900/#901) so the same comment stream is readable by the hermes
 shadow-verdict consumers:
 
 ```text
@@ -93,7 +96,7 @@ verdict `<verdict_sha12>` on `<head_sha12>` — 🔴 bug×2  🔵 docs×1.
 <n> inconclusive candidate(s) withheld from inline output.
 reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 1 inconclusive withheld
 
-🔴 **<severity>** — <summary>
+🔴 **<category>** — <claim>
 
 evidence: <position>
 
@@ -101,7 +104,7 @@ evidence: <position>
 
 snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
 
-<!-- shadow-review {"category":"findings","claim":"findings: N",...,"snapshot_sha256":"<full>","verdict_sha256":"<full>"} -->
+<!-- shadow-review {"snapshot_sha256":"<full>","verdict_sha256":"<full>"} -->
 ```
 
 - The heading marks the comment as machine-generated candidate findings
@@ -115,10 +118,10 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
 - The **verdict line** carries the verdict content digest's first 12
   hex characters, the examined head's first 12 characters, and the
   category counts (`<icon> <category>×<count>` joined by two spaces, or
-  `no findings`). Category icons follow the shadow-review vocabulary:
-  `critical`/`high`/`blocker`/`error`/`bug`/`security` → 🔴,
-  `medium`/`moderate`/`warning`/`warn`/`data`/`concurrency` → 🟡,
-  `low`/`minor`/`info`/`nit`/`style`/`docs` → 🔵, any other value → 🔍.
+  `no findings`). Category icons follow the hermes category marker set
+  (`CATEGORY_MARKERS` in `coding-worker/src/review/post.ts`):
+  `bug`/`security` → 🔴, `data`/`concurrency` → 🟡, `style`/`docs` → 🔵,
+  `other` and any value outside the closed hermes set → 🔍.
   Buckets are ordered by category name and the whole count segment is
   bounded to 1000 bytes; overflow buckets collapse to
   `+<n> more category(ies)`.
@@ -144,11 +147,11 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   entry. These are recorded facts from the obligation, never invented
   reconciliation state.
 - For a `findings` verdict with occurrences, the body carries a
-  **bounded findings block** (#845/#882): one entry per finding
-  occurrence in the round's recorded order in the
-  `<severity icon> **<severity>** — <summary>` + `evidence: <position>`
-  shape, with explicit placeholders (`unspecified`, `(no position)`,
-  `(no summary)`) when the occurrence recorded none.
+  **bounded findings block** (#845/#882/#901): one entry per finding
+  occurrence in the round's recorded order in the hermes finding entry
+  shape `<category marker> **<category>** — <claim>` +
+  `evidence: <position>`, with explicit placeholders (`unspecified`,
+  `(no position)`, `(no summary)`) when the occurrence recorded none.
 - At most 20 findings are listed, each rendered visible field
   truncated to 200 chars (an ellipsis is included in the bound), and
   the whole findings block capped at 4000 bytes. Each entry carries its
@@ -162,19 +165,23 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   count.
 - Each finding entry is followed by a hidden
   `<!-- shadow-review {...} -->` marker line carrying deterministic
-  canonical JSON: `category` (the rendered severity), `claim` (the
-  rendered summary), `evidence` (the rendered position), `severity`,
+  canonical JSON in the hermes finding payload shape (#901):
   `finding_key` (a 64-hex sha256 over the occurrence's `source_key`
-  under domain `wl-shadow-finding-v1`), and the shared obligation
-  identity `head`, `head_sha`, `publication_id`, `run`, `work`, and
-  `round` when present. The finding fields (`category`, `claim`,
-  `evidence`, `severity`) are bounded to 200 bytes of the emitted
-  marker JSON after canonical JSON and unicode escaping, and `<`, `>`,
-  `@`, and `-` are unicode-escaped (`\u003c`, `\u003e`, `\u0040`,
-  `\u002d`). The shared identity string fields are bounded by the same
-  emitted-byte rule (under normal bounded identities their values are
-  carried in full), and if a first entry with adversarial visible or
-  identity values would still exceed 4000 bytes its marker fields are
+  under domain `wl-shadow-finding-v1`), `category` (the rendered
+  category), `head_sha` (the examined head's object id), `path` and
+  `line` only when the occurrence position is a resolvable `path:line`
+  anchor (a non-empty path with no whitespace or line/format
+  characters, followed by `:` and a positive decimal line number —
+  unanchored occurrences carry neither field), `claim` (the rendered
+  summary), and `content_sha256` (a 64-hex plain SHA-256 over canonical
+  JSON `{"claim": <rendered summary>, "evidence": [<rendered position>]}`,
+  matching hermes `displayContentDigest` over the displayed
+  claim/evidence). The variable finding fields (`category`, `claim`,
+  `head_sha`, `path`) are bounded to 200 bytes of the emitted marker
+  JSON after canonical JSON and unicode escaping, and `<`, `>`, `@`,
+  and `-` are unicode-escaped (`\u003c`, `\u003e`, `\u0040`,
+  `\u002d`). If a first entry with adversarial visible or identity
+  values would still exceed 4000 bytes its marker fields are
   deterministically shrunk further so at least one finding is listed.
   Escaping every `-` leaves no literal `--` in the payload, which
   CommonMark rejects inside an HTML comment and which could otherwise
@@ -189,16 +196,20 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   `review-snapshot-<snapshot_sha12>`.
 - Every verdict body ends with one verdict-level hidden
   `<!-- shadow-review {...} -->` marker after the snapshot line,
-  carrying `category` (the verdict tag: `pass`/`findings`/`inconclusive`),
-  `claim` (the rendered verdict spelling), `severity: "none"`,
-  `verdict_sha256` (a 64-hex digest over the verdict's snapshot
-  binding, verclass, count, and ordered occurrence content under
-  domain `review-verdict-v1`), `snapshot_sha256` (the full digest), and
-  the shared obligation fields. It carries no `finding_key`, so a
-  finding inventory skips it while still reading the verdict identity.
-  A `pass` or `inconclusive` verdict body carries only this marker;
-  a `findings` verdict body carries its finding markers plus this
-  verdict marker.
+  carrying the hermes verdict payload shape (#901): `verdict_sha256`
+  (a 64-hex digest over the verdict's snapshot binding, verdict class,
+  count, and ordered occurrence content under domain
+  `review-verdict-v1`) and `snapshot_sha256` (the full digest). A body
+  that is degraded — the `inconclusive` verdict publication — also
+  carries the degraded-body identity fields `head_sha` (the examined
+  head's object id) and `verdict_result: "inconclusive"`, matching the
+  hermes same-head dedupe identity. Taisan records no review-failure
+  `failure_kind`/`failure_limit` on the obligation, so those optional
+  hermes fields are omitted rather than fabricated. The marker carries
+  no `finding_key`, so a finding inventory skips it while still reading
+  the verdict identity. A `pass` or `inconclusive` verdict body carries
+  only this marker; a `findings` verdict body carries its finding
+  markers plus this verdict marker.
 - All summary-body data — `verdict_sha256`, `snapshot_id`,
   `snapshot_sha256`, the sorted `category_counts` buckets, and the
   `reconciled_counts` recap — is recorded on the durable
