@@ -84,11 +84,13 @@ pub struct ReviewSignal {
     /// guard and its stated subject.
     pub head: CommitRevision,
     /// The `(head, state)` idempotency tag: `armed` | `running` |
-    /// `settled` for lifecycle signals, `status:<state>` for the
-    /// upserted status artifact (`status:settled:<publication_id>` for
-    /// settled verdicts so same-head re-verdicts refresh the comment),
+    /// `settled` for lifecycle signals, `status:armed` | `status:running` |
+    /// `status:settled:<publication_id>` | `status:judgment:<command_id>` |
+    /// `status:head` for the upserted status artifact, and
     /// `resolution:<kind>:<command_id>` for a halt/judgment resolution
-    /// comment.
+    /// comment. The settled key carries the verdict publication id so
+    /// same-head verdict publication changes refresh the comment; the
+    /// judgment/head keys refresh open rows or new-head state.
     pub artifact: String,
     /// Run identity: the Invocation request id (`<execution>:inv:<n>`)
     /// for lifecycle artifacts, the resolved Execution id for
@@ -155,14 +157,6 @@ fn marker_for(signal_id: &str, artifact: &str) -> String {
     } else {
         format!("wl-review-signal-{signal_id}")
     }
-}
-
-/// The marker the upserted status comment carries — the hermes
-/// `<!-- shadow-status -->` marker (#902), scoped to the change by the
-/// adapter's per-change comment listing so every status artifact names
-/// the same remote comment.
-fn status_marker_for(_repository: &RepositoryRef, _change_request: &str) -> String {
-    SHADOW_STATUS_MARKER.to_string()
 }
 
 /// Whether the artifact tag names the upserted status comment — the
@@ -542,7 +536,7 @@ pub(crate) fn commit_signal(
         run_id,
         detail,
         marker: if is_status_artifact(artifact) {
-            status_marker_for(&change.repository, change.change_request.as_str())
+            SHADOW_STATUS_MARKER.to_string()
         } else {
             marker_for(&signal_id, artifact)
         },

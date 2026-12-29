@@ -179,6 +179,16 @@ fn emit_scoped(
     execution_id: &ExecutionId,
     fact: ObservationFact,
 ) {
+    emit_scoped_at(store, work_id, execution_id, fact, NOW);
+}
+
+fn emit_scoped_at(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    fact: ObservationFact,
+    observed_at: i64,
+) {
     handle_observation(
         store,
         &config(),
@@ -187,9 +197,9 @@ fn emit_scoped(
             subject_work_id: Some(work_id.clone()),
             subject_execution_id: Some(execution_id.clone()),
             fact,
-            observed_unix_seconds: NOW,
+            observed_unix_seconds: observed_at,
         },
-        NOW,
+        observed_at,
     )
     .unwrap();
 }
@@ -1227,11 +1237,26 @@ fn a_newer_head_artifact_supersedes_the_stale_pending_obligations() {
     seal_review(&store, &work, "head-2", &[]);
 
     let rows = signals(&store, &work);
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5, "{rows:?}");
     for row in rows.iter().filter(|r| r.head == rev("head-1")) {
         assert_eq!(row.state, SignalStatus::Superseded, "{row:?}");
     }
-    for row in rows.iter().filter(|r| r.head == rev("head-2")) {
+    for row in rows
+        .iter()
+        .filter(|r| r.head == rev("head-2") && r.artifact.starts_with("status:"))
+    {
+        if row.artifact == "status:head" {
+            // The head-move refresh is superseded by the head-2 verdict
+            // status that commits after it.
+            assert_eq!(row.state, SignalStatus::Superseded, "{row:?}");
+        } else {
+            assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
+        }
+    }
+    for row in rows
+        .iter()
+        .filter(|r| r.head == rev("head-2") && r.artifact == "settled")
+    {
         assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
     }
     let stale_intent = intent(&store, &vehicle);
@@ -1677,6 +1702,23 @@ fn an_artifact_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() 
         );
     }
     observe_head(&store, &work, "head-2");
+    // A status artifact already tracks head-2 (the ahead settled
+    // verdict), so the head observation mints no duplicate status:head
+    // refresh and the settled head-2 row stays pending (not superseded).
+    let before_service = signals(&store, &work);
+    assert!(
+        !before_service
+            .iter()
+            .any(|row| row.artifact == "status:head" && row.head == rev("head-2")),
+        "a tracked head must not mint a duplicate status:head refresh: {before_service:?}"
+    );
+    for row in before_service
+        .iter()
+        .filter(|r| r.head == rev("head-2") && r.artifact.starts_with("status:"))
+    {
+        assert_eq!(row.state, SignalStatus::Pending, "{row:?}");
+    }
+    // The service pass still retires the pending head-1 rows.
     let report = service(&store, Some(&work));
     assert_eq!(report.superseded, 2, "{report:?}");
 
@@ -2246,5 +2288,268 @@ fn shadow_status_uses_newest_recorded_finding_decision_per_occurrence() {
         !status.body.contains("first bug"),
         "the newer Dismiss decision must close f1: {}",
         status.body
+    );
+}
+
+#[test]
+fn accepted_judgment_refreshes_the_shadow_status_comment() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-judgment-refresh");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![OccurrenceInput {
+                source_key: "f1".into(),
+                content_digest: None,
+                severity: Some("high".into()),
+                position: Some("src/a.rs:10".into()),
+                thread_id: None,
+                summary: Some("first bug".into()),
+                disposition: None,
+            }],
+        },
+    );
+    let rows = signals(&store, &work);
+    let settled = settled_status_for(&rows, &rev("head-1")).clone();
+    assert!(settled.body.contains("first bug"), "{}", settled.body);
+    assert!(
+        settled
+            .body
+            .contains("**🔴 1 finding(s) open at this head**"),
+        "{}",
+        settled.body
+    );
+
+    let occurrence = occurrence_ids(&store, &work).remove(0);
+    let judge = handle_command(
+        &store,
+        &config(),
+        &command(
+            "judge-shadow-refresh",
+            CommandBody::JudgeFindings {
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                expected_head: rev("head-1"),
+                decisions: vec![FindingDecision {
+                    occurrence_id: occurrence,
+                    choice: FindingChoice::Dismiss,
+                    rationale: Some("not actionable".into()),
+                }],
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(judge, CommandDecision::Accepted { .. }),
+        "judgment accepted: {judge:?}"
+    );
+
+    let rows = signals(&store, &work);
+    let refreshed = rows
+        .iter()
+        .rev()
+        .find(|s| s.artifact.starts_with("status:judgment:"))
+        .expect("accepted judgment commits a status refresh obligation");
+    assert_eq!(refreshed.marker, "shadow-status");
+    assert!(
+        refreshed.body.contains("**✅ No open findings**"),
+        "{}",
+        refreshed.body
+    );
+    assert!(!refreshed.body.contains("first bug"), "{}", refreshed.body);
+    let HostAction::UpsertComment { marker, .. } =
+        &intent(&store, refreshed.action_id.as_deref().unwrap()).action
+    else {
+        panic!("the refreshed status vehicle is an UpsertComment");
+    };
+    assert_eq!(marker, "shadow-status");
+    assert_eq!(
+        signal_for(&rows, &settled.artifact).state,
+        SignalStatus::Superseded,
+        "the pending pre-judgment status row is superseded by the refresh"
+    );
+    assert_eq!(refreshed.state, SignalStatus::Pending);
+}
+
+#[test]
+fn head_move_status_refresh_reaches_the_stale_state() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-head-stale");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    assert!(
+        settled_status_for(&signals(&store, &work), &rev("head-1"))
+            .body
+            .contains("**✅ No open findings**")
+    );
+
+    observe_head(&store, &work, "head-2");
+    let rows = signals(&store, &work);
+    let moved = rows
+        .iter()
+        .find(|s| s.artifact == "status:head" && s.head == rev("head-2"))
+        .expect("an observed head move commits a status refresh");
+    assert_eq!(moved.marker, "shadow-status");
+    assert!(
+        moved
+            .body
+            .contains("**⚪ New head — review not yet dispatched**"),
+        "{}",
+        moved.body
+    );
+    let HostAction::UpsertComment { marker, .. } =
+        &intent(&store, moved.action_id.as_deref().unwrap()).action
+    else {
+        panic!("the head-move status vehicle is an UpsertComment");
+    };
+    assert_eq!(marker, "shadow-status");
+}
+
+#[test]
+fn head_move_status_refresh_reaches_the_fix_pending_state() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-head-fix-pending");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![OccurrenceInput {
+                source_key: "f1".into(),
+                content_digest: None,
+                severity: Some("high".into()),
+                position: Some("src/a.rs:10".into()),
+                thread_id: None,
+                summary: Some("first bug".into()),
+                disposition: None,
+            }],
+        },
+    );
+    let occurrence = occurrence_ids(&store, &work).remove(0);
+    let judge = handle_command(
+        &store,
+        &config(),
+        &command(
+            "judge-shadow-fix-pending",
+            CommandBody::JudgeFindings {
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                expected_head: rev("head-1"),
+                decisions: vec![FindingDecision {
+                    occurrence_id: occurrence,
+                    choice: FindingChoice::Dismiss,
+                    rationale: Some("not actionable".into()),
+                }],
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(judge, CommandDecision::Accepted { .. }),
+        "judgment accepted: {judge:?}"
+    );
+
+    observe_head(&store, &work, "head-2");
+    let rows = signals(&store, &work);
+    let moved = rows
+        .iter()
+        .find(|s| s.artifact == "status:head" && s.head == rev("head-2"))
+        .expect("an observed head move commits a status refresh");
+    assert!(
+        moved
+            .body
+            .contains("**🟡 Findings addressed — re-review pending**"),
+        "{}",
+        moved.body
+    );
+    assert!(!moved.body.contains("first bug"), "{}", moved.body);
+}
+
+#[test]
+fn status_body_is_stored_once_when_the_clock_advances() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-shadow-clock-advance");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+    let request_id = arm.armed_request_id.clone().unwrap();
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-clock",
+        &request_id,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    let running_fact = |state: ProcessStateFact| ObservationFact::ProcessState {
+        invocation_id: InvocationId("inv-clock".into()),
+        process_identity: "pid:7".into(),
+        state,
+        exit_code: None,
+    };
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        running_fact(ProcessStateFact::Running),
+    );
+    let rows = signals(&store, &work);
+    let before = signal_for(&rows, "status:running").body.clone();
+    assert!(before.contains("updated 2023-11-14T22:13:20Z"), "{before}");
+
+    // Advance the clock, drop through uncertain, and re-confirm Running:
+    // the re-entered commit_lifecycle/commit_signal path dedups on the
+    // existing (change, head, artifact) rows before re-rendering, so the
+    // stored body (including `updated`) stays byte-identical.
+    emit_scoped_at(
+        &store,
+        &work,
+        &execution,
+        running_fact(ProcessStateFact::Unknown),
+        NOW + 100,
+    );
+    emit_scoped_at(
+        &store,
+        &work,
+        &execution,
+        running_fact(ProcessStateFact::Running),
+        NOW + 200,
+    );
+    let rows = signals(&store, &work);
+    let after = signal_for(&rows, "status:running").body.clone();
+    assert_eq!(after, before);
+    assert!(!after.contains("updated 2023-11-14T22:16:40Z"), "{after}");
+}
+
+#[test]
+fn terminal_work_does_not_refresh_status_on_head_move() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-shadow-terminal-head");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Queued,
+        ExecutionState::Failed,
+    );
+    observe_head(&store, &work, "head-2");
+    let rows = signals(&store, &work);
+    assert!(
+        !rows.iter().any(|row| row.artifact == "status:head"),
+        "a terminal Work's later head observation must not open a new-head status: {rows:?}"
     );
 }

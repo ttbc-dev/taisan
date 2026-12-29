@@ -129,13 +129,23 @@ fn short_code(value: &str) -> String {
 }
 
 /// Render the snapshot footer token: the full sealed round/footer id
-/// (collapsed to one line and backtick-safe), bounded to 200 chars.
+/// (line-shape controls collapsed, backticks replaced so the code span
+/// stays closed), bounded to 200 chars.
 fn snapshot_token(value: &str) -> String {
-    let rendered = status_field(Some(value), "");
-    if rendered.is_empty() {
+    let collapsed: String = value
+        .chars()
+        .map(|ch| if forges_line_shape(ch) { ' ' } else { ch })
+        .collect();
+    let cleaned: String = collapsed
+        .trim()
+        .replace('`', "'")
+        .chars()
+        .take(200)
+        .collect();
+    if cleaned.is_empty() {
         "—".to_string()
     } else {
-        rendered
+        cleaned
     }
 }
 
@@ -710,7 +720,12 @@ mod tests {
             ),
             "{body}"
         );
-        assert!(body.contains("The last completed verdict (`vvvvvvvvvvvv` on `aaaaaaaaaaaa`) belongs to `aaaaaaaaaaaa`."), "{body}");
+        assert!(
+            body.contains(
+                "The last completed verdict (`vvvvvvvvvvvv` on `aaaaaaaaaaaa`) belongs to `aaaaaaaaaaaa`."
+            ),
+            "{body}"
+        );
     }
 
     #[test]
@@ -763,6 +778,9 @@ mod tests {
             body.contains("snapshot `round-0123456789abcdef0123456789abcdef`"),
             "{body}"
         );
+        v.snapshot_id = Some("round-`x`".into());
+        let body = render_status(&v);
+        assert!(body.contains("snapshot `round-'x'`"), "{body}");
     }
 
     #[test]

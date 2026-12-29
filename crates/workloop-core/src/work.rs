@@ -520,6 +520,23 @@ fn emit_resolution_signal(
         None,
         now_unix_seconds,
     )?;
+    // #902: an accepted judge-findings decision changes the open-finding
+    // set, so refresh the one shadow-status comment in the same
+    // transaction (keyed by the command so a later re-decision also
+    // refreshes instead of replaying the older stored body).
+    if kind == "judge_findings" {
+        crate::signal::commit_signal(
+            tx,
+            &work,
+            &target.change,
+            &target.head,
+            &format!("status:judgment:{}", command_id.0),
+            &run_id,
+            None,
+            None,
+            now_unix_seconds,
+        )?;
+    }
     Ok(())
 }
 
@@ -7756,6 +7773,49 @@ fn assess(
             obs.subject_work_id.as_ref(),
             now_unix_seconds,
         )?;
+    }
+    // #902: a new-head observation refreshes the shadow-status comment
+    // once status tracking exists for the change — making the modeled
+    // new-head states observable (`Stale` for an unreviewed moved head,
+    // `FixPending` when the prior verdict's findings are all closed).
+    // Before any status artifact exists there is no comment to refresh.
+    if let ObservationFact::ChangeHead { change, head } = &obs.fact {
+        let work = match &obs.subject_work_id {
+            Some(work_id) => tx.work(work_id)?,
+            None => match tx.change_binding(&change.repository, change.change_request.as_str())? {
+                Some(binding) => tx.work(&binding.work_id)?,
+                None => None,
+            },
+        };
+        if let Some(work) = work {
+            let status_signals =
+                tx.signals_for_change(&change.repository, change.change_request.as_str())?;
+            let tracked = status_signals
+                .iter()
+                .any(|signal| signal.artifact.starts_with("status:"));
+            let head_tracked = status_signals.iter().any(|signal| {
+                signal.artifact.starts_with("status:")
+                    && signal.head == *head
+                    && signal.state != crate::signal::SignalStatus::Superseded
+            });
+            let work_live = tx
+                .executions_for_work(&work.id)?
+                .iter()
+                .any(|execution| !execution.state.is_terminal());
+            if tracked && !head_tracked && work_live {
+                crate::signal::commit_signal(
+                    tx,
+                    &work,
+                    change,
+                    head,
+                    "status:head",
+                    &work.id.0,
+                    None,
+                    None,
+                    now_unix_seconds,
+                )?;
+            }
+        }
     }
     // Material progress resets the equivalent-failure streak and stamps
     // the no-progress clock with its durable basis.
