@@ -8623,6 +8623,172 @@ fn target_observation_wait_deadline_expires_during_assessment() {
     );
 }
 
+/// A target-branch observation arriving after the wait deadline does
+/// not bypass the bound: the expired wait escalates to the operator
+/// pause instead of admitting the late Review.
+#[test]
+fn target_observation_arriving_after_deadline_still_escalates() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-late-obs"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+
+    emit_branch_state(&store, &w, "r-late", NOW + 31);
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "a post-deadline observation does not admit a late Review: {e:?}"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "the expired wait still records the timeout decision: {decisions:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review request is minted after the wait deadline"
+    );
+}
+
+/// When a target observation resolves the revision but admission is
+/// deferred by another gate (source_check), the wait stays pending
+/// rather than resolving and remains bounded by its timeout.
+#[test]
+fn target_observation_wait_pending_admission_stays_pending() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-sweep-bounds"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    // Force the resolved-time admission onto a non-admitting gate so
+    // the wait stays Pending rather than resolving.
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.expect("work");
+            let expected = work.version;
+            work.source_gate = SourceGate::NeedsCheck;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    sweep(&store, &config, NOW + 2).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "a deferred admission leaves the target-observation wait pending"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_resolved"),
+        "a deferred admission does not resolve the wait: {decisions:?}"
+    );
+    // The pending wait remains bounded: its deadline still escalates.
+    sweep(&store, &config, NOW + 30).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+}
+
 /// A genuine target-head move still keeps the existing
 /// `request.head_stale` refusal and operator pause, and a later
 /// target-branch observation never resumes it automatically.

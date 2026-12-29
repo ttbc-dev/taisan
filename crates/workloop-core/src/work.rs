@@ -1396,7 +1396,12 @@ fn settle_target_observation_wait(
     let branch = resolve_target_branch_source(tx, &work)?
         .map(|source| source.target_branch)
         .unwrap_or_default();
-    if current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_some()) {
+    let active = active_target_observation_wait(tx, &work.id, &execution.id)?;
+    if current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_some())
+        && active
+            .as_ref()
+            .is_none_or(|(deadline, _)| now_unix_seconds < *deadline)
+    {
         admit_queued_role(
             tx,
             config,
@@ -1404,9 +1409,17 @@ fn settle_target_observation_wait(
             InvocationRole::Review,
             now_unix_seconds,
         )?;
-        return Ok(TargetObservationWaitOutcome::Handled);
+        let still_waiting = tx.execution(&execution.id)?.is_some_and(|execution| {
+            execution.state == ExecutionState::Waiting
+                && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+        });
+        return Ok(if still_waiting {
+            TargetObservationWaitOutcome::Pending
+        } else {
+            TargetObservationWaitOutcome::Handled
+        });
     }
-    let Some((deadline, _)) = active_target_observation_wait(tx, &work.id, &execution.id)? else {
+    let Some((deadline, _)) = active else {
         ensure_target_observation_wait(
             tx,
             &work,
@@ -1422,8 +1435,8 @@ fn settle_target_observation_wait(
     }
     let detail = format!(
         "review dispatch waited for the target-branch revision of {branch} but no \
-         branch_state observation arrived within {} seconds; the target-observation \
-         deadline elapsed and an operator decision is required",
+         timely branch_state observation arrived within {} seconds; the \
+         target-observation deadline elapsed and an operator decision is required",
         work.policy.target_observation_wait_seconds
     );
     pause_for_repair_continuation(
