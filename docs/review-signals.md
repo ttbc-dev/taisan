@@ -217,13 +217,13 @@ Next: <next>
   `_… N of M open-finding row(s) omitted to fit the comment size
   limit._`.
 - The footer maps hermes evidence fields onto taisan data: `verdict`
-  is the first 12 hex chars of the committed verdict artifact digest
-  (`sha256_hex("wl-shadow-verdict-v1", publication.body)`), `snapshot`
-  is the full sealed review round id, bounded to 200 rendered chars
-  (taisan has no diff-snapshot digest; `—` when a verdict has no
-  round), and `latest evidence head` is the current head's first 12
-  chars. A moved-head status with open rows notes that the rows belong
-  to the older verdict's head.
+  is the first 12 hex chars of the committed publication's
+  `verdict_sha256` (legacy rows without it fall back to the verdict
+  artifact digest), `snapshot` is the publication's `snapshot_id`
+  (legacy rows fall back to the sealed round id), bounded to 200
+  rendered chars, and `latest evidence head` is the current head's
+  first 12 chars. A moved-head status with open rows notes that the
+  rows belong to the older verdict's head.
 - If the latest verdict is on a different head than the status
   artifact, the hidden heads marker carries both heads (`current_head`
   is the status head and `verdict_head` the verdict examined head);

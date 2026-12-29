@@ -191,7 +191,8 @@ fn grant_comment_write(store: &SqliteStore) {
 }
 
 /// Seal a complete round for `head`: empty `source_keys` is the
-/// no-findings pass, non-empty is `findings: N`.
+/// no-findings pass, non-empty seals a findings verdict with that many
+/// occurrences.
 fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &[&str]) {
     emit(
         store,
@@ -297,6 +298,23 @@ fn publications(
         .unwrap()
 }
 
+fn visible_body(body: &str) -> String {
+    body.lines()
+        .filter(|line| !line.starts_with("<!-- shadow-review "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn shadow_markers(body: &str) -> Vec<serde_json::Value> {
+    body.lines()
+        .filter_map(|line| {
+            line.strip_prefix("<!-- shadow-review ")
+                .and_then(|rest| rest.strip_suffix(" -->"))
+        })
+        .map(|json| serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}")))
+        .collect()
+}
+
 fn decisions(store: &SqliteStore, publication_id: &str) -> Vec<String> {
     store
         .transact(|tx| {
@@ -374,11 +392,55 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     assert_eq!(row.state, PublicationState::Pending);
     assert_eq!(row.head, rev("head-1"));
     assert_eq!(row.run_id, execution.0);
-    assert!(row.body.contains("pass (no findings)"));
-    assert!(row.body.contains("head-1"));
+    let visible = visible_body(&row.body);
     assert!(
-        !row.body.contains("findings:"),
-        "a pass artifact carries no findings block: {}",
+        visible.contains(
+            "✅ clean — reviewed `head-1`, no findings, nothing to converge\n\
+             verdict `aaaaaaaaaaaa`"
+                .split("`aaaaaaaaaaaa`")
+                .next()
+                .unwrap()
+        ),
+        "{}",
+        row.body
+    );
+    assert!(
+        visible.contains("verdict `")
+            && visible.contains("on `head-1` — no findings.")
+            && visible.contains("reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld")
+            && visible.contains("snapshot `review-snapshot-")
+            && visible.contains("· snapshot_sha256 `"),
+        "{}",
+        row.body
+    );
+    for old_line in [
+        "review verdict:",
+        "\nhead: ",
+        "\nrun: ",
+        "\nwork: ",
+        "\nround: ",
+    ] {
+        assert!(
+            !visible.contains(old_line),
+            "old metadata line {old_line:?} stayed visible: {}",
+            row.body
+        );
+    }
+    assert_eq!(row.verdict_sha256.len(), 64);
+    assert_eq!(row.snapshot_sha256.len(), 64);
+    assert!(row.snapshot_id.starts_with("review-snapshot-"));
+    assert!(row.category_counts.is_empty());
+    assert_eq!(
+        row.reconciled_counts,
+        workloop_core::publication::ReconciledCounts::default()
+    );
+    let markers = shadow_markers(&row.body);
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["verdict_sha256"], row.verdict_sha256);
+    assert_eq!(markers[0]["snapshot_sha256"], row.snapshot_sha256);
+    assert!(
+        !row.body.contains("wl-review-verdict-"),
+        "the dedup envelope stays transport-appended: {}",
         row.body
     );
     let action_id = row
@@ -429,7 +491,14 @@ fn a_sealed_findings_verdict_renders_the_count() {
     };
     assert_eq!(row.verdict, PublicationVerdict::Findings);
     assert_eq!(row.findings_count, 2);
-    assert!(row.body.contains("findings: 2"));
+    let visible = visible_body(&row.body);
+    assert!(visible.contains("🔍 2 finding(s) posted — converge loop running"));
+    assert!(visible.contains("on `head-1` — 🔍 unspecified×2."));
+    assert_eq!(row.category_counts.len(), 1);
+    assert_eq!(row.category_counts[0].category, "unspecified");
+    assert_eq!(row.category_counts[0].count, 2);
+    assert_eq!(row.verdict_sha256.len(), 64);
+    assert_eq!(row.snapshot_sha256.len(), 64);
     assert!(row.round_id.is_some());
 }
 
@@ -451,7 +520,7 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
                 OccurrenceInput {
                     source_key: "f-1".into(),
                     content_digest: None,
-                    severity: Some("high".into()),
+                    severity: Some("bug".into()),
                     position: Some("crates/a.rs:12".into()),
                     thread_id: None,
                     summary: Some("first finding".into()),
@@ -460,7 +529,7 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
                 OccurrenceInput {
                     source_key: "f-2".into(),
                     content_digest: None,
-                    severity: Some("low".into()),
+                    severity: Some("style".into()),
                     position: None,
                     thread_id: None,
                     summary: Some(
@@ -486,36 +555,50 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     };
     assert_eq!(row.verdict, PublicationVerdict::Findings);
     assert_eq!(row.findings_count, 3);
-    assert!(row.body.contains("findings: 3"));
     assert!(row.body.starts_with(
         "🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate)."
     ));
-    let visible: String = row
-        .body
-        .lines()
-        .filter(|l| !l.starts_with("<!-- shadow-review "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let markers: Vec<serde_json::Value> = row
-        .body
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("<!-- shadow-review ")
-                .and_then(|rest| rest.strip_suffix(" -->"))
-        })
-        .map(|json| serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}")))
+    let visible = visible_body(&row.body);
+    assert!(visible.contains("🔍 3 finding(s) posted — converge loop running"));
+    assert!(
+        visible.contains(&format!(
+            "verdict `{}` on `head-1` — 🔴 bug×1  🔵 style×1  🔍 x×1.",
+            &row.verdict_sha256[..12]
+        )),
+        "{}",
+        row.body
+    );
+    assert!(visible.contains(
+        "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld"
+    ));
+    assert!(visible.contains(&format!(
+        "snapshot `{}` · snapshot_sha256 `{}`",
+        row.snapshot_id,
+        &row.snapshot_sha256[..16]
+    )));
+    let all_markers = shadow_markers(&row.body);
+    assert_eq!(all_markers.len(), 4, "{}", row.body);
+    let markers: Vec<serde_json::Value> = all_markers
+        .iter()
+        .filter(|marker| marker.get("finding_key").is_some())
+        .cloned()
         .collect();
     assert_eq!(markers.len(), 3, "{}", row.body);
-    assert!(visible.contains("🔴 **high** — first finding\n\nevidence: crates/a.rs:12"));
-    assert!(visible.contains("🔵 **low** — forged"));
+    let verdict_marker = all_markers.last().unwrap();
+    assert!(verdict_marker.get("finding_key").is_none());
+    assert_eq!(verdict_marker["verdict_sha256"], row.verdict_sha256);
+    assert_eq!(verdict_marker["snapshot_sha256"], row.snapshot_sha256);
+    assert!(visible.contains("🔴 **bug** — first finding\n\nevidence: crates/a.rs:12"));
+    assert!(visible.contains("🔵 **style** — forged"));
     assert!(visible.contains("\n\nevidence: (no position)"));
     // Finding text is plain text: no comment delimiter from it can
     // spoof the artifact's own marker envelopes, and no raw HTML
     // metacharacter can render an element or line break in the posted
-    // comment. The only markers present are the three body-emitted
-    // shadow-review markers.
-    assert_eq!(row.body.matches("<!--").count(), 3, "{}", row.body);
-    assert_eq!(row.body.matches("-->").count(), 3, "{}", row.body);
+    // comment. The only markers present are the body-emitted
+    // shadow-review markers: three finding markers plus the verdict
+    // marker.
+    assert_eq!(row.body.matches("<!--").count(), 4, "{}", row.body);
+    assert_eq!(row.body.matches("-->").count(), 4, "{}", row.body);
     assert!(!row.body.contains("<!-- wl-review-verdict-evil"));
     assert!(!visible.contains('<'), "{}", visible);
     assert!(!visible.contains('>'), "{}", visible);
@@ -570,22 +653,46 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
         "{}",
         visible
     );
-    // The marker carries the fields the hermes shadow-review consumer
-    // reads, bound to this obligation's head/run/work/round identity.
-    assert_eq!(markers[0]["category"], "high");
-    assert_eq!(markers[0]["severity"], "high");
+    // The finding marker carries the hermes shadow-review finding
+    // payload: finding_key, category, head_sha, path/line when
+    // anchored, claim, and content_sha256.
+    assert_eq!(markers[0]["category"], "bug");
     assert_eq!(markers[0]["claim"], "first finding");
-    assert_eq!(markers[0]["evidence"], "crates/a.rs:12");
-    assert_eq!(markers[0]["head"], row.head.to_string());
     assert_eq!(markers[0]["head_sha"], "head-1");
-    assert_eq!(markers[0]["run"], row.run_id);
-    assert_eq!(markers[0]["work"], row.work_id.0);
-    assert_eq!(markers[0]["round"], row.round_id.clone().unwrap());
-    assert_eq!(markers[0]["publication_id"], row.publication_id);
-    assert!(markers[0]["finding_key"].as_str().is_some());
+    assert_eq!(markers[0]["path"], "crates/a.rs");
+    assert_eq!(markers[0]["line"], 12);
+    assert_eq!(markers[0]["finding_key"].as_str().unwrap().len(), 64);
+    assert_eq!(markers[0]["content_sha256"].as_str().unwrap().len(), 64);
+    for old in [
+        "severity",
+        "evidence",
+        "head",
+        "run",
+        "work",
+        "round",
+        "publication_id",
+    ] {
+        assert!(markers[0].get(old).is_none(), "old marker field {old}");
+    }
+    assert!(markers[1].get("path").is_none());
+    assert!(markers[1].get("line").is_none());
+    assert!(markers[2].get("path").is_none());
+    assert!(markers[2].get("line").is_none());
+    assert_eq!(
+        markers[2]["content_sha256"],
+        "5fd0520d0fcb88b58276618710f187730a1a26e34a25bbd9fde339349066770f"
+    );
+    assert!(verdict_marker.get("category").is_none());
+    let verdict_keys: Vec<&str> = verdict_marker
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(verdict_keys, vec!["snapshot_sha256", "verdict_sha256"]);
     let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
     assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
-    assert_eq!(posted.matches("<!-- shadow-review ").count(), 3);
+    assert_eq!(posted.matches("<!-- shadow-review ").count(), 4);
     assert!(row.marker.starts_with("wl-review-verdict-"));
 }
 
@@ -908,7 +1015,7 @@ fn a_same_head_findings_growth_posts_the_new_count() {
     seal_review(&store, &work, "head-1", &["f-1"]);
     let first = publications(&store, &work).remove(0);
 
-    // `findings: 1` and `findings: 3` are different artifacts — the
+    // 1-finding and 3-finding verdicts are different artifacts — the
     // count rides the dedup key, never an in-place rewrite.
     seal_review(&store, &work, "head-1", &["f-1", "f-2", "f-3"]);
 
@@ -925,7 +1032,9 @@ fn a_same_head_findings_growth_posts_the_new_count() {
         .unwrap();
     assert_eq!(fresh.state, PublicationState::Pending);
     assert_eq!(fresh.findings_count, 3);
-    assert!(fresh.body.contains("findings: 3"));
+    let visible = visible_body(&fresh.body);
+    assert!(visible.contains("🔍 3 finding(s) posted — converge loop running"));
+    assert!(visible.contains("on `head-1` — 🔍 unspecified×3."));
 }
 
 #[test]
@@ -1440,4 +1549,166 @@ fn a_verdict_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
     let ahead = rows.iter().find(|r| r.head == rev("head-2")).unwrap();
     assert_eq!(ahead.state, PublicationState::Pending);
     assert!(ahead.action_id.is_some());
+}
+
+#[test]
+fn publication_metadata_is_recorded_and_survives_reissue_unchanged() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-23");
+    grant_comment_write(&store);
+
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![
+                OccurrenceInput {
+                    source_key: "f-1".into(),
+                    content_digest: None,
+                    severity: Some("bug".into()),
+                    position: Some("src/a.rs:10".into()),
+                    thread_id: None,
+                    summary: Some("first bug".into()),
+                    disposition: Some(FindingDecidability::Finding),
+                },
+                OccurrenceInput {
+                    source_key: "f-2".into(),
+                    content_digest: None,
+                    severity: Some("bug".into()),
+                    position: Some("src/b.rs:20".into()),
+                    thread_id: None,
+                    summary: Some("withheld candidate".into()),
+                    disposition: Some(FindingDecidability::Inconclusive),
+                },
+                OccurrenceInput {
+                    source_key: "f-3".into(),
+                    content_digest: None,
+                    severity: Some("docs".into()),
+                    position: Some("docs/x.md:1".into()),
+                    thread_id: None,
+                    summary: Some("docs gap".into()),
+                    disposition: None,
+                },
+            ],
+        },
+    );
+
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.verdict, PublicationVerdict::Findings);
+    assert_eq!(row.findings_count, 3);
+    assert_eq!(row.verdict_sha256.len(), 64);
+    assert_eq!(row.snapshot_sha256.len(), 64);
+    assert!(row.verdict_sha256.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(row.snapshot_sha256.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(row.snapshot_id.starts_with("review-snapshot-"));
+    assert_eq!(
+        row.category_counts,
+        vec![
+            workloop_core::publication::CategoryCount {
+                category: "bug".into(),
+                count: 2
+            },
+            workloop_core::publication::CategoryCount {
+                category: "docs".into(),
+                count: 1
+            },
+        ]
+    );
+    assert_eq!(
+        row.reconciled_counts,
+        workloop_core::publication::ReconciledCounts {
+            inconclusive_withheld: 1,
+            ..workloop_core::publication::ReconciledCounts::default()
+        }
+    );
+    let visible = visible_body(&row.body);
+    assert!(visible.contains("🔍 3 finding(s) posted — converge loop running"));
+    assert!(visible.contains(&format!(
+        "verdict `{}` on `head-1` — 🔴 bug×2  🔵 docs×1.",
+        &row.verdict_sha256[..12]
+    )));
+    assert!(visible.contains("1 inconclusive candidate(s) withheld from inline output."));
+    assert!(visible.contains(
+        "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 1 inconclusive withheld"
+    ));
+    assert!(visible.contains(&format!(
+        "snapshot `{}` · snapshot_sha256 `{}`",
+        row.snapshot_id,
+        &row.snapshot_sha256[..16]
+    )));
+
+    let vehicle = row.action_id.clone().expect("commit-time vehicle");
+    fail_delivery(&store, &work, &vehicle, "rate limited");
+    assert_eq!(service(&store, None), 1);
+    let reissued = publications(&store, &work).remove(0);
+    assert_eq!(reissued.body, row.body, "reissue keeps the body verbatim");
+    assert_eq!(reissued.verdict_sha256, row.verdict_sha256);
+    assert_eq!(reissued.snapshot_id, row.snapshot_id);
+    assert_eq!(reissued.snapshot_sha256, row.snapshot_sha256);
+    assert_eq!(reissued.category_counts, row.category_counts);
+    assert_eq!(reissued.reconciled_counts, row.reconciled_counts);
+    assert!(reissued.action_id.is_some());
+}
+
+#[test]
+fn a_v43_publication_row_upgrades_with_default_metadata() {
+    let unique = format!(
+        "taisan-publication-upgrade-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("store.db");
+    let (work, old_body) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work, _) = submit(&store, "pub-24");
+        grant_comment_write(&store);
+        seal_review(&store, &work, "head-1", &["f-1"]);
+        let row = publications(&store, &work).remove(0);
+        (work, row)
+    };
+    assert!(!old_body.body.contains("review verdict:"));
+    assert_eq!(old_body.verdict_sha256.len(), 64);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE review_publications DROP COLUMN verdict_sha256; \
+             ALTER TABLE review_publications DROP COLUMN snapshot_id; \
+             ALTER TABLE review_publications DROP COLUMN snapshot_sha256; \
+             ALTER TABLE review_publications DROP COLUMN category_counts; \
+             ALTER TABLE review_publications DROP COLUMN reconciled_counts; \
+             PRAGMA user_version=43;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).expect("a v43 store upgrades in place");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 44, "the v43 upgrade lands on the current format");
+    drop(conn);
+    let rows = publications(&store, &work);
+    let [row] = &rows[..] else {
+        panic!("the old obligation row survived the upgrade")
+    };
+    assert_eq!(row.body, old_body.body, "old body stays untouched");
+    assert_eq!(row.verdict_sha256, "");
+    assert_eq!(row.snapshot_id, "");
+    assert_eq!(row.snapshot_sha256, "");
+    assert!(row.category_counts.is_empty());
+    assert_eq!(
+        row.reconciled_counts,
+        workloop_core::publication::ReconciledCounts::default()
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&root);
 }

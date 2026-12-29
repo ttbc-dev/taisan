@@ -308,10 +308,20 @@ fn shadow_status_body(
         || artifact.starts_with("status:running:");
     let reported = publication.as_ref().map(|p| p.findings_count).unwrap_or(0);
     let state = derive_state(result, head_moved, in_flight, open.len(), reported);
-    let verdict_digest = publication
-        .as_ref()
-        .map(|p| sha256_hex("wl-shadow-verdict-v1", p.body.as_bytes()));
-    let snapshot_id = publication.as_ref().and_then(|p| p.round_id.clone());
+    let verdict_digest = publication.as_ref().map(|p| {
+        if p.verdict_sha256.is_empty() {
+            sha256_hex("wl-shadow-verdict-v1", p.body.as_bytes())
+        } else {
+            p.verdict_sha256.clone()
+        }
+    });
+    let snapshot_id = publication.as_ref().map(|p| {
+        if p.snapshot_id.is_empty() {
+            p.round_id.clone().unwrap_or_default()
+        } else {
+            p.snapshot_id.clone()
+        }
+    });
     let verdict_head = publication.as_ref().map(|p| p.head.object.clone());
     Ok(render_status(&ShadowStatusView {
         state,
@@ -1037,6 +1047,11 @@ mod tests {
             .unwrap(),
             verdict,
             findings_count: 0,
+            verdict_sha256: format!("{id}-verdict"),
+            snapshot_id: "review-snapshot-test".into(),
+            snapshot_sha256: "snapshot-sha".into(),
+            category_counts: Vec::new(),
+            reconciled_counts: crate::publication::ReconciledCounts::default(),
             run_id: "run-1".into(),
             round_id: round_id.map(str::to_string),
             marker: format!("wl-review-verdict-{id}"),
