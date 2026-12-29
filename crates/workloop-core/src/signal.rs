@@ -212,27 +212,38 @@ fn artifact_body(signal: &ReviewSignal) -> String {
 }
 
 /// The latest committed verdict publication relevant to a status
-/// render: the newest non-superseded publication in the store's
+/// render. Candidates are non-superseded publications in the store's
 /// insertion order (`publications_for_change` returns oldest-first by
-/// commit, independent of `recorded_seq` updates from delivery/reissue).
-/// That order is the verdict-publication commit order, so a newer
-/// round-less `inconclusive` publication or a publication on a head not
-/// yet observed in `ChangeHead` evidence still wins over an older
-/// round-backed/observed publication.
-fn newest_verdict_publication(publications: &[ReviewPublication]) -> Option<&ReviewPublication> {
-    publications
+/// commit, independent of `recorded_seq` updates). A publication whose
+/// head is the status head wins when one exists (a reverted head shows
+/// its own valid earlier verdict, not a newer head's verdict); otherwise
+/// the newest non-superseded publication across the change wins (so a
+/// newer round-less `inconclusive` publication or a publication on a
+/// head not yet observed in `ChangeHead` evidence still beats an older
+/// round-backed/observed publication).
+fn newest_verdict_publication<'a>(
+    publications: &'a [ReviewPublication],
+    current_head: &CommitRevision,
+) -> Option<&'a ReviewPublication> {
+    let live: Vec<&ReviewPublication> = publications
         .iter()
+        .filter(|publication| publication.state != PublicationState::Superseded)
+        .collect();
+    live.iter()
         .rev()
-        .find(|publication| publication.state != PublicationState::Superseded)
+        .find(|publication| publication.head == *current_head)
+        .copied()
+        .or_else(|| live.last().copied())
 }
 
 fn latest_verdict_publication(
     tx: &dyn ReadView,
     change: &ChangeRequestRef,
+    current_head: &CommitRevision,
 ) -> Result<Option<ReviewPublication>, StoreError> {
     let publications =
         tx.publications_for_change(&change.repository, change.change_request.as_str())?;
-    Ok(newest_verdict_publication(&publications).cloned())
+    Ok(newest_verdict_publication(&publications, current_head).cloned())
 }
 
 /// The open findings of the latest verdict's sealed round: an
@@ -287,7 +298,7 @@ fn shadow_status_body(
     artifact: &str,
     now_unix_seconds: i64,
 ) -> Result<String, StoreError> {
-    let publication = latest_verdict_publication(tx, change)?;
+    let publication = latest_verdict_publication(tx, change, head)?;
     let open = open_status_rows(tx, publication.as_ref())?;
     let result = publication.as_ref().map(|p| p.verdict);
     let head_moved = publication.as_ref().is_some_and(|p| p.head != *head);
@@ -995,6 +1006,7 @@ mod tests {
 
     fn publication(
         id: &str,
+        head: &str,
         state: PublicationState,
         verdict: PublicationVerdict,
         round_id: Option<&str>,
@@ -1020,7 +1032,7 @@ mod tests {
                     HostInstanceId::trusted("test-host"),
                     RepositoryId::trusted("test-repo"),
                 ),
-                "head-1",
+                head,
             )
             .unwrap(),
             verdict,
@@ -1038,13 +1050,26 @@ mod tests {
         }
     }
 
+    fn head(name: &str) -> CommitRevision {
+        CommitRevision::new(
+            RepositoryRef::new(
+                HostInstanceId::trusted("test-host"),
+                RepositoryId::trusted("test-repo"),
+            ),
+            name,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn newest_publication_uses_commit_insertion_order_not_recorded_seq_or_round() {
-        // Insertion order is combines commit order: old round-backed
-        // delivered pub first (recorded_seq bumped high by delivery),
-        // new round-less inconclusive pub last (lower recorded_seq).
+        let head_a = head("head-a");
+        // Same current head: the newer round-less inconclusive pub wins
+        // by insertion/commit order despite an older round-backed
+        // publication's delivered recorded_seq bump.
         let old = publication(
             "old-round",
+            "head-a",
             PublicationState::Delivered,
             PublicationVerdict::Pass,
             Some("round-1"),
@@ -1052,34 +1077,50 @@ mod tests {
         );
         let new = publication(
             "new-inconclusive",
+            "head-a",
             PublicationState::Pending,
             PublicationVerdict::Inconclusive,
             None,
             5,
         );
         assert_eq!(
-            newest_verdict_publication(&[old.clone(), new.clone()])
+            newest_verdict_publication(&[old.clone(), new.clone()], &head_a)
                 .map(|p| p.publication_id.as_str()),
             Some("new-inconclusive")
         );
-        // A newer-head publication not seen in ChangeHead evidence still
-        // wins by insertion order; a trailing superseded row is ignored.
+
+        // Reverted current head prefers that head's own valid earlier
+        // verdict over a newer-head publication.
         let newer_head = publication(
             "newer-head",
-            PublicationState::Pending,
+            "head-b",
+            PublicationState::Delivered,
             PublicationVerdict::Pass,
             None,
-            1,
+            2,
         );
         let superseded = publication(
             "superseded",
+            "head-a",
             PublicationState::Superseded,
             PublicationVerdict::Pass,
             Some("round-2"),
             1000,
         );
         assert_eq!(
-            newest_verdict_publication(&[old, new, newer_head, superseded])
+            newest_verdict_publication(
+                &[old.clone(), new, newer_head.clone(), superseded],
+                &head_a
+            )
+            .map(|p| p.publication_id.as_str()),
+            Some("new-inconclusive")
+        );
+
+        // Current head with no publication of its own falls back to the
+        // newest non-superseded publication across the change.
+        let head_c = head("head-c");
+        assert_eq!(
+            newest_verdict_publication(&[old, newer_head], &head_c)
                 .map(|p| p.publication_id.as_str()),
             Some("newer-head")
         );

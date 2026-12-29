@@ -7793,17 +7793,19 @@ fn assess(
             let tracked = status_signals
                 .iter()
                 .any(|signal| signal.artifact.starts_with("status:"));
-            // Only the latest committed status artifact counts as
-            // tracking a head: historical Delivered rows left behind
-            // after the single upserted comment moved to a newer head
-            // must not suppress a revert's status:head refresh.
+            // Only the latest committed *non-superseded* status artifact
+            // counts as tracking a head: historical Delivered rows left
+            // behind after the single comment moved on do not block a
+            // revert, and a late stale-head status row that was itself
+            // inserted Superseded must not hide the live status row.
             let head_tracked = status_signals
                 .iter()
                 .rev()
-                .find(|signal| signal.artifact.starts_with("status:"))
-                .is_some_and(|signal| {
-                    signal.head == *head && signal.state != crate::signal::SignalStatus::Superseded
-                });
+                .find(|signal| {
+                    signal.artifact.starts_with("status:")
+                        && signal.state != crate::signal::SignalStatus::Superseded
+                })
+                .is_some_and(|signal| signal.head == *head);
             let work_live = tx
                 .executions_for_work(&work.id)?
                 .iter()

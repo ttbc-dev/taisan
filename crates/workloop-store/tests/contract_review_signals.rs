@@ -2867,3 +2867,113 @@ fn same_head_second_review_attempt_refreshes_in_progress_status() {
         .expect("first verdict settled status");
     assert_eq!(settled.state, SignalStatus::Superseded);
 }
+
+#[test]
+fn head_revert_prefers_the_reverted_heads_own_verdict() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-revert-verdict");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    // Deliver head-1's pass verdict and settled status so they remain
+    // non-superseded history after head-2's verdict arrives.
+    let head1_pub = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("head-1 publication");
+    deliver(
+        &store,
+        &work,
+        head1_pub.action_id.as_deref().unwrap(),
+        &head1_pub.change,
+        &head1_pub.marker,
+        &head1_pub.body,
+    );
+    let head1_status = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver(
+        &store,
+        &work,
+        head1_status.action_id.as_deref().unwrap(),
+        &head1_status.change,
+        &head1_status.marker,
+        &head1_status.body,
+    );
+
+    observe_head(&store, &work, "head-2");
+    seal_review(&store, &work, "head-2", &["f1"]);
+    observe_head(&store, &work, "head-1");
+
+    let rows = signals(&store, &work);
+    let reverted = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact == "status:head" && row.head == rev("head-1"))
+        .expect("reverting refreshes status:head for head-1");
+    assert!(
+        reverted.body.contains("**✅ No open findings**"),
+        "head-1's own pass verdict must render, not head-2's findings: {}",
+        reverted.body
+    );
+    assert!(
+        !reverted.body.contains("🔴 1 finding(s) open at this head"),
+        "{}",
+        reverted.body
+    );
+    let parsed: serde_json::Value = serde_json::from_str(
+        reverted
+            .body
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("<!-- shadow-status ")
+            .unwrap()
+            .strip_suffix(" -->")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed["current_head"], "head-1");
+    assert_eq!(parsed["verdict_head"], "head-1");
+}
+
+#[test]
+fn late_superseded_status_does_not_hide_live_head_tracking() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-late-superseded");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    let _arm = arm(&store, &work, "head-2");
+    assert_eq!(
+        signal_for(&signals(&store, &work), "status:armed").state,
+        SignalStatus::Pending
+    );
+
+    // A late stale-head verdict on head-1 inserts a newest signal row
+    // that is committed Superseded (evidenced head move to head-2).
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let stale = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact.starts_with("status:settled:"))
+        .expect("late stale status artifact");
+    assert_eq!(stale.head, rev("head-1"));
+    assert_eq!(stale.state, SignalStatus::Superseded);
+
+    // Re-observing the live head must not treat that superseded row as
+    // the tracked head: no duplicate status:head, and the live pending
+    // status:armed on head-2 stays pending.
+    observe_head(&store, &work, "head-2");
+    let rows = signals(&store, &work);
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.artifact == "status:head" && row.head == rev("head-2")),
+        "a superseded stale status row must not hide live head tracking: {rows:?}"
+    );
+    assert_eq!(
+        signal_for(&rows, "status:armed").state,
+        SignalStatus::Pending
+    );
+}

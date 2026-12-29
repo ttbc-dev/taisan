@@ -197,10 +197,12 @@ Next: <next>
   are all closed); a later review attempt on the same head refreshes
   `InProgress`.
 - The displayed verdict is the newest non-superseded verdict
-  publication in commit/insertion order (never ranked by the mutable
-  `recorded_seq` or by round presence, so a newer round-less
-  `inconclusive` publication or a publication on a not-yet-observed
-  head wins over older publications).
+  publication for the status head when one exists (a reverted head
+  shows its own valid earlier verdict); otherwise it is the newest
+  non-superseded publication across the change, in commit/insertion
+  order (never ranked by the mutable `recorded_seq` or by round
+  presence, so a newer round-less `inconclusive` publication or a
+  publication on a not-yet-observed head wins over older publications).
 - The open-findings table lists the latest verdict publication's
   sealed-round occurrences whose newest recorded decision is not
   `accept` or `dismiss` (`fix`, `wait`, and undispositioned
@@ -273,7 +275,9 @@ never a silent gap. `head_moved_past` treats the latest recorded
 `ChangeHead` as current, so re-observing a previously moved-past
 revision and making it the latest head is not stale: its history
 includes older status rows, but only the latest committed status
-artifact counts as tracking a head, so `status:head` refreshes the
+artifact that is not superseded counts as tracking a head (a late
+stale-head status row inserted Superseded does not hide the live row),
+so `status:head` refreshes the
 single comment for the reverted head rather than leaving the
 intermediate head rendered. Each revisit episode names a distinct
 `status:head[:<n>]` artifact (`status:head` first, `status:head:2`,
