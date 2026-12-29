@@ -1216,6 +1216,211 @@ pub fn current_target(
     }))
 }
 
+/// Classification of the durable decision that opens a bounded wait for
+/// a target-branch revision observation.
+const TARGET_OBSERVATION_WAIT: &str = "target_observation_wait";
+const TARGET_OBSERVATION_RESOLVED: &str = "target_observation_resolved";
+const TARGET_OBSERVATION_TIMEOUT: &str = "target_observation_timeout";
+
+/// What `settle_target_observation_wait` decided for one Execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetObservationWaitOutcome {
+    /// The Execution is not waiting for a target-branch observation.
+    NotApplicable,
+    /// The wait is still open and within its deadline.
+    Pending,
+    /// The wait was resolved, escalated, or the admitting pass handled it.
+    Handled,
+}
+
+/// The active target-observation wait deadline for an Execution, derived
+/// from the newest target-observation decision row. `None` when the newest
+/// row resolved, timed out, or never existed. A malformed deadline fails
+/// closed to an already-expired instant so a corrupt row can never extend
+/// the wait unboundedly.
+fn active_target_observation_wait(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+) -> Result<Option<(i64, RecoveryDecision)>, StoreError> {
+    let mut latest: Option<RecoveryDecision> = None;
+    for decision in tx.recovery_decisions(work_id)? {
+        if decision.execution_id.as_ref() == Some(execution_id)
+            && matches!(
+                decision.classification.as_str(),
+                TARGET_OBSERVATION_WAIT | TARGET_OBSERVATION_RESOLVED | TARGET_OBSERVATION_TIMEOUT
+            )
+        {
+            latest = Some(decision);
+        }
+    }
+    match latest {
+        Some(decision) if decision.classification == TARGET_OBSERVATION_WAIT => {
+            let deadline = decision
+                .signature
+                .as_deref()
+                .and_then(|signature| serde_json::from_str::<serde_json::Value>(signature).ok())
+                .and_then(|value| value.get("deadline_unix_seconds").and_then(|v| v.as_i64()))
+                .unwrap_or(i64::MIN);
+            Ok(Some((deadline, decision)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Record the bounded wait decision when none is active yet. Re-delivered
+/// notices never extend an in-flight wait: the first recorded deadline
+/// governs the episode until it resolves or times out.
+fn ensure_target_observation_wait(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    branch: &str,
+    detail: &str,
+    now_unix_seconds: i64,
+) -> Result<i64, StoreError> {
+    if let Some((deadline, _)) = active_target_observation_wait(tx, &work.id, &execution.id)? {
+        return Ok(deadline);
+    }
+    let deadline =
+        now_unix_seconds.saturating_add(work.policy.target_observation_wait_seconds as i64);
+    let usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work.id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: TARGET_OBSERVATION_WAIT.into(),
+            signature: Some(
+                serde_json::json!({
+                    "deadline_unix_seconds": deadline,
+                    "branch": branch,
+                    "role": "review",
+                })
+                .to_string(),
+            ),
+            prerequisites: vec![],
+            detail: detail.into(),
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(deadline)
+}
+
+/// Mark an active target-observation wait resolved once the Review was
+/// admitted against the observed revision. Does nothing when no wait is
+/// active so ordinary Review admissions record no extra decision.
+fn record_target_observation_resolved(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    detail: &str,
+) -> Result<(), StoreError> {
+    if active_target_observation_wait(tx, work_id, execution_id)?.is_none() {
+        return Ok(());
+    }
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work_id.clone(),
+            execution_id: Some(execution_id.clone()),
+            classification: TARGET_OBSERVATION_RESOLVED.into(),
+            signature: None,
+            prerequisites: vec![],
+            detail: detail.into(),
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
+}
+
+/// Resolve or expire one waiting Review whose target-branch revision was
+/// unobserved at dispatch. A fresh `BranchState::At` observation makes
+/// `current_target` carry a revision and releases the Review through the
+/// ordinary admission seam; until then the wait stays `waiting` with its
+/// deadline, and expiry pauses for an operator decision.
+fn settle_target_observation_wait(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<TargetObservationWaitOutcome, StoreError> {
+    if execution.state != ExecutionState::Waiting
+        || execution.waiting_reason != Some(WaitingReason::TargetObservation)
+    {
+        return Ok(TargetObservationWaitOutcome::NotApplicable);
+    }
+    let Some(work) = tx.work(&execution.work_id)? else {
+        return Ok(TargetObservationWaitOutcome::NotApplicable);
+    };
+    let branch = resolve_target_branch_source(tx, &work)?
+        .map(|source| source.target_branch)
+        .unwrap_or_default();
+    if current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_some()) {
+        let role = execution
+            .next_role
+            .clone()
+            .unwrap_or(InvocationRole::Review);
+        admit_queued_role(tx, config, &execution.id, role, now_unix_seconds)?;
+        return Ok(TargetObservationWaitOutcome::Handled);
+    }
+    let Some((deadline, _)) = active_target_observation_wait(tx, &work.id, &execution.id)? else {
+        ensure_target_observation_wait(
+            tx,
+            &work,
+            execution,
+            &branch,
+            &format!("review dispatch awaits the target-branch revision of {branch}"),
+            now_unix_seconds,
+        )?;
+        return Ok(TargetObservationWaitOutcome::Pending);
+    };
+    if now_unix_seconds < deadline {
+        return Ok(TargetObservationWaitOutcome::Pending);
+    }
+    let detail = format!(
+        "review dispatch waited for the target-branch revision of {branch} but no \
+         branch_state observation arrived within {} seconds; the target-observation \
+         deadline elapsed and an operator decision is required",
+        work.policy.target_observation_wait_seconds
+    );
+    pause_for_repair_continuation(
+        tx,
+        execution,
+        TARGET_OBSERVATION_TIMEOUT,
+        &detail,
+        vec![RepairPrerequisite::OperatorDecision],
+        Some(RepairContinuation {
+            role: Some(InvocationRole::Review),
+            decision_signature: None,
+            preserve_waiting: false,
+        }),
+        now_unix_seconds,
+    )?;
+    tx.apply(&Effect::ClearDeferral {
+        execution_id: execution.id.clone(),
+    })?;
+    if let Some(current) = tx.execution(&execution.id)?
+        && current.state == ExecutionState::Stopping
+        && !tx
+            .invocations_for_execution(&execution.id)?
+            .iter()
+            .any(|invocation| invocation.state.is_unresolved_writer())
+    {
+        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+    }
+    Ok(TargetObservationWaitOutcome::Handled)
+}
+
 /// The latest sealed round binding this exact diff target, if any.
 /// Rounds are immutable per-target evidence: an out-of-order review for
 /// a superseded target is recorded, but it never masks the current
@@ -6564,6 +6769,28 @@ fn admit_queued_role_with_review_credit(
         }
     };
 
+    // A Review already waiting for the target-branch observation stays
+    // waiting until the observation exists: other admission paths (an
+    // arm re-dispatch, a reassessment mint) must not mint a request that
+    // the dispatch builder would refuse `request.target_unobserved`.
+    if role == InvocationRole::Review
+        && execution.state == ExecutionState::Waiting
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+        && current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_none())
+    {
+        let branch = resolve_target_branch_source(tx, &work)?
+            .map(|source| source.target_branch)
+            .unwrap_or_default();
+        tx.apply(&Effect::RecordDeferral {
+            execution_id: execution.id.clone(),
+            reason: "target_observation".into(),
+            diagnostic: format!(
+                "review dispatch awaits the target-branch observation for {branch}"
+            ),
+        })?;
+        return Ok(None);
+    }
+
     // Atomic recheck: another writer may have claimed since acceptance. A
     // reservation this Execution itself holds (a paused/resumed Execution
     // retains its claims) is already-held, not a conflict.
@@ -6776,6 +7003,16 @@ fn admit_queued_role_with_review_credit(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution_id.clone(),
     })?;
+    if execution.waiting_reason == Some(WaitingReason::TargetObservation) {
+        record_target_observation_resolved(
+            tx,
+            &work.id,
+            &execution.id,
+            &format!(
+                "target-branch revision observed; waiting Review dispatch admitted {request_id}"
+            ),
+        )?;
+    }
     if let Some(context) = reassessment_context.as_ref() {
         record_review_target_moved_reassessment(
             tx,
@@ -7993,18 +8230,61 @@ fn assess(
                     execution.id.0,
                     execution.invocations_used.saturating_sub(1)
                 );
-                if *request_id == live_request
-                    && let Some(request) = tx
-                        .request(request_id)?
+                let live = if *request_id == live_request {
+                    tx.request(request_id)?
                         .filter(|request| request.execution_id == execution.id)
-                {
+                } else {
+                    None
+                };
+                if let Some(request) = &live {
                     refund_refused_attempt(
                         tx,
                         &mut next,
-                        request.role,
-                        request.resume_note,
+                        request.role.clone(),
+                        request.resume_note.clone(),
                         request_id,
                     )?;
+                }
+                // A Review whose target-branch revision is not yet
+                // observed waits for the next source refresh to record
+                // `branch_state` instead of parking the Work for an
+                // operator decision. A genuine head move keeps the
+                // `request.head_stale` refusal and operator pause below.
+                if *code == "request.target_unobserved"
+                    && let Some(request) = &live
+                    && request.role == InvocationRole::Review
+                    && let Some(work) = tx.work(&execution.work_id)?
+                {
+                    let branch = resolve_target_branch_source(tx, &work)?
+                        .map(|source| source.target_branch)
+                        .unwrap_or_default();
+                    next.state = ExecutionState::Waiting;
+                    next.waiting_reason = Some(WaitingReason::TargetObservation);
+                    next.next_role = Some(InvocationRole::Review);
+                    tx.apply(&Effect::UpdateExecution {
+                        execution: next,
+                        expected_state: ExecutionState::Ready,
+                    })?;
+                    tx.apply(&Effect::RecordDeferral {
+                        execution_id: execution.id.clone(),
+                        reason: "target_observation".into(),
+                        diagnostic: format!(
+                            "review dispatch awaits the target-branch observation for \
+                             {branch}: {code}: {detail}"
+                        ),
+                    })?;
+                    ensure_target_observation_wait(
+                        tx,
+                        &work,
+                        &execution,
+                        &branch,
+                        &format!(
+                            "review dispatch refused {code}: {detail}; awaiting \
+                             target-branch observation for {branch}"
+                        ),
+                        now_unix_seconds,
+                    )?;
+                    return Ok(());
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
@@ -15441,6 +15721,12 @@ fn assess_completion(
     if invocations.iter().any(|i| i.state.is_unresolved_writer()) {
         return Ok(());
     }
+    if !matches!(
+        settle_target_observation_wait(tx, config, execution, now_unix_seconds)?,
+        TargetObservationWaitOutcome::NotApplicable
+    ) {
+        return Ok(());
+    }
     // The producing writer for both the refusal and the declared-set
     // gate below: the latest Coding/Fix Invocation that resolved
     // `Done`. A successor that never reached `Done` produced nothing,
@@ -16782,6 +17068,18 @@ fn sweep_one(
         clear_deferral(tx, execution_id)?;
         return Ok(SweepOutcome::Absent);
     };
+    if !matches!(
+        settle_target_observation_wait(tx, config, &execution, now_unix_seconds)?,
+        TargetObservationWaitOutcome::NotApplicable
+    ) {
+        let settled = tx.execution(execution_id)?.map(|e| e.state);
+        clear_sweep_conflict(tx, execution_id)?;
+        return Ok(match settled {
+            Some(ExecutionState::Failed) => SweepOutcome::TerminalFailure,
+            Some(ExecutionState::Succeeded) => SweepOutcome::Completed,
+            _ => SweepOutcome::Unchanged,
+        });
+    }
     match execution.state {
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
             // Recovery bound is separate from the runtime budget.

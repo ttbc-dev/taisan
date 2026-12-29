@@ -879,6 +879,7 @@ pub fn anomaly_census(
             let eligible: Vec<&Execution> = executions
                 .iter()
                 .filter(|e| !e.state.is_terminal() && e.state == ExecutionState::Waiting)
+                .filter(|e| e.waiting_reason != Some(WaitingReason::TargetObservation))
                 .filter(|e| matches!(scan.execution_invocations.get(&e.id), Some(Some(false))))
                 .collect();
             if !eligible.is_empty() {

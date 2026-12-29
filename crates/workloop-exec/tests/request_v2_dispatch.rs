@@ -957,6 +957,42 @@ fn open_change_target(
     head: &CommitRevision,
     target_branch: &str,
 ) {
+    open_change_target_head(store, work_id, change, head, target_branch);
+    let cfg = config();
+    let obs = |fact| Observation {
+        delivery: None,
+        subject_work_id: Some(work_id.clone()),
+        subject_execution_id: None,
+        fact,
+        observed_unix_seconds: NOW,
+    };
+    // The target-branch state a poller records before any review can
+    // dispatch: an absent revision is ignorance, never a bound target.
+    handle_observation(
+        store,
+        &cfg,
+        &obs(ObservationFact::BranchState {
+            repository: cfg.host.repository.clone(),
+            branch: target_branch.into(),
+            state: BranchState::At {
+                revision: fixture_target_revision(),
+            },
+        }),
+        NOW,
+    )
+    .unwrap();
+}
+
+/// Open the change and record its head without the target-branch
+/// state, so a Review dispatch can be exercised while the revision is
+/// still unobserved.
+fn open_change_target_head(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    target_branch: &str,
+) {
     let cfg = config();
     let action_id = store
         .transact(|tx| {
@@ -1020,19 +1056,32 @@ fn open_change_target(
         NOW,
     )
     .unwrap();
-    // The target-branch state a poller records before any review can
-    // dispatch: an absent revision is ignorance, never a bound target.
+}
+
+fn record_branch_state(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    branch: &str,
+    revision: &str,
+    at: i64,
+) {
     handle_observation(
         store,
-        &cfg,
-        &obs(ObservationFact::BranchState {
-            repository: cfg.host.repository.clone(),
-            branch: target_branch.into(),
-            state: BranchState::At {
-                revision: fixture_target_revision(),
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: branch.into(),
+                state: BranchState::At {
+                    revision: CommitRevision::new(repo(), revision).unwrap(),
+                },
             },
-        }),
-        NOW,
+            observed_unix_seconds: at,
+        },
+        at,
     )
     .unwrap();
 }
@@ -4243,6 +4292,69 @@ fn a_review_without_a_current_target_is_head_stale_never_dispatched() {
     assert_eq!(refusals[0].0, "request.head_stale");
     assert!(invocation_for(&store, &rid1).is_none());
     assert!(!pending_ids(&store).contains(&rid1));
+}
+
+#[test]
+fn a_review_whose_target_branch_revision_is_unobserved_refuses_target_unobserved() {
+    let root = tmp_root("review-target-unobserved");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-reviewtargetunobserved", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), produced.clone()).unwrap();
+    open_change_target_head(&store, &w, &change, &head, "main");
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.target_unobserved", "{refusals:?}");
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+    let waiting = execution(&store, &e);
+    assert_eq!(waiting.state, ExecutionState::Waiting, "{waiting:?}");
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "the transient unobserved target waits instead of pausing: {waiting:?}"
+    );
+    assert_eq!(waiting.next_role, Some(InvocationRole::Review));
+    assert!(
+        waiting.repair_prerequisites.is_empty(),
+        "no operator decision is recorded: {waiting:?}"
+    );
+
+    // The next source refresh records the target-branch revision; the
+    // waiting Review is admitted without any operator Command.
+    record_branch_state(&store, &w, "main", &"1".repeat(40), NOW + 10);
+    let resumed = execution(&store, &e);
+    assert_eq!(resumed.state, ExecutionState::Ready, "{resumed:?}");
+    assert_eq!(resumed.waiting_reason, None);
+    let rid2 = format!("{}:inv:2", e.0);
+    let pending = pending_ids(&store);
+    assert!(
+        pending.contains(&rid2),
+        "a fresh Review request is minted: {pending:?}"
+    );
+    assert!(!pending.contains(&rid1));
 }
 
 #[test]
