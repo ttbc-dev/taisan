@@ -28,8 +28,8 @@ use crate::text::forges_line_shape;
 use crate::work::WorkloopConfig;
 
 /// The verdict class an obligation publishes. The stored tag is the
-/// closed vocabulary; the artifact's rendered line adds the finding
-/// count (`pass (no findings)` / `findings: N` / `inconclusive`).
+/// closed vocabulary (`pass` / `findings` / `inconclusive`) recorded on
+/// the obligation and carried by the summary state line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicationVerdict {
@@ -504,8 +504,13 @@ fn render_finding_entry(
     );
     payload.insert("category".into(), field(&category));
     payload.insert("head_sha".into(), field(&publication.head.object));
-    if let Some((path, line)) = anchor_from_position(finding.position.as_deref()) {
-        payload.insert("path".into(), field(&path));
+    if let Some((path, line)) = anchor_from_position(finding.position.as_deref())
+        && marker_escaped_field_len(&path) <= max_marker_bytes
+    {
+        // The anchor path is emitted exactly or not at all: truncating a
+        // path while keeping `line` would fabricate an unresolvable
+        // `path:line` anchor.
+        payload.insert("path".into(), serde_json::Value::String(path));
         payload.insert("line".into(), serde_json::Value::Number(line.into()));
     }
     payload.insert("claim".into(), field(&summary));
@@ -1832,8 +1837,15 @@ mod tests {
             let markers = shadow_markers(&block);
             assert_eq!(markers.len(), 1, "first finding suppressed: {block}");
             assert!(!block.contains("more finding(s)"), "{block}");
-            assert_eq!(markers[0]["line"], 12);
-            for field in ["category", "claim", "path"] {
+            assert!(
+                markers[0].get("path").is_none(),
+                "overlong path must drop: {block}"
+            );
+            assert!(
+                markers[0].get("line").is_none(),
+                "overlong path must drop line: {block}"
+            );
+            for field in ["category", "claim"] {
                 let value = markers[0][field].as_str().expect("string marker field");
                 assert!(value.ends_with('…'), "{field} not truncated: {value}");
                 assert!(
@@ -1888,8 +1900,7 @@ mod tests {
     fn marker_field_bounds_hold_on_the_emitted_json_bytes() {
         let p = publication(PublicationVerdict::Findings, 1);
         let long = "@\"\\-&<".repeat(200);
-        let position = format!("{long}:12");
-        let findings = vec![occurrence(Some(&long), Some(&position), Some(&long))];
+        let findings = vec![occurrence(Some(&long), Some("src/a.rs:12"), Some(&long))];
         let block = findings_block(&p, &findings).expect("findings block");
         let marker_line = block
             .lines()
@@ -1910,6 +1921,40 @@ mod tests {
                 "{field} emitted {} bytes (> {MAX_MARKER_FIELD_BYTES}): {raw}",
                 raw.len()
             );
+        }
+    }
+
+    #[test]
+    fn an_overlong_anchor_path_is_omitted_instead_of_truncated() {
+        let p = publication(PublicationVerdict::Findings, 3);
+        let long_path = format!("{}.rs:42", "a".repeat(300));
+        let escaping_path = format!("{}.rs:7", "-".repeat(40));
+        let exact_path = format!("{}.rs:9", "b".repeat(150));
+        let findings = vec![
+            occurrence(Some("bug"), Some(&long_path), Some("long path")),
+            occurrence(Some("bug"), Some(&escaping_path), Some("escaping path")),
+            occurrence(Some("bug"), Some(&exact_path), Some("exact path")),
+        ];
+        let p = recorded(p, &findings);
+        let markers = finding_markers(&artifact_body(&p, &findings));
+        assert_eq!(markers.len(), 3);
+        for marker in &markers[..2] {
+            assert!(
+                marker.get("path").is_none(),
+                "overlong/escaping path must be omitted: {marker}"
+            );
+            assert!(
+                marker.get("line").is_none(),
+                "line must drop with path: {marker}"
+            );
+        }
+        let expected_path = format!("{}.rs", "b".repeat(150));
+        assert_eq!(markers[2]["path"], expected_path.as_str());
+        assert_eq!(markers[2]["line"], 9);
+        for marker in &markers {
+            if let Some(path) = marker["path"].as_str() {
+                assert!(!path.contains('…'), "fabricated truncated path: {marker}");
+            }
         }
     }
 

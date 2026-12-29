@@ -171,8 +171,10 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   category), `head_sha` (the examined head's object id), `path` and
   `line` only when the occurrence position is a resolvable `path:line`
   anchor (a non-empty path with no whitespace or line/format
-  characters, followed by `:` and a positive decimal line number —
-  unanchored occurrences carry neither field), `claim` (the rendered
+  characters, followed by `:` and a positive decimal line number) and
+  the exact path fits the marker field bound — unanchored occurrences
+  and paths that would need truncation carry neither field (never a
+  truncated path with a line), `claim` (the rendered
   summary), and `content_sha256` (a 64-hex plain SHA-256 over canonical
   JSON `{"claim": <rendered summary>, "evidence": [<rendered position>]}`,
   matching hermes `displayContentDigest` over the displayed
@@ -287,7 +289,7 @@ uses. The hermes watcher (`shadow_verdict_watch_lib.py`) filters
 candidate comments by that bot author, so this format alignment alone
 does not make the taisan-posted verdict visible to the watcher.
 Accepting the taisan actor/marker in the hermes watcher is a
-hermes-setup cross-repo follow-up, out of scope for #882/#900.
+hermes-setup cross-repo follow-up, out of scope for #882/#900/#901.
 
 The vehicle is minted through `record_intent` under
 `ActorRole::Publication`, gated by the binding's publication actor and
