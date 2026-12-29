@@ -348,6 +348,8 @@ it every pass, appending the `vehicle_unavailable` decision only once
 per unbroken run so the append-only log does not grow with the tick
 rate.
 
+Pending obligations minted before #903 keep whatever vehicle their row already names: a legacy `PostComment` vehicle still pending or `unknown` settles through its own receipt (`applied` → `delivered`, absent reconcile → `failed`), and only a failed or dead legacy vehicle is reissued — through the review channel above. A legacy `unknown` vehicle reconciles before any reissue, so an upgrade cannot post both a legacy comment and a review for one obligation.
+
 ## 4. Receipts, retry, supersede, exhaustion
 
 - `applied` → `delivered` (`delivered_seq` recorded). A late `applied`

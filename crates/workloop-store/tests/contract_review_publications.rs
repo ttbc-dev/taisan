@@ -1861,7 +1861,7 @@ fn a_publication_only_binding_or_missing_review_feedback_never_mints_a_comment_v
         vec!["committed", "vehicle_unavailable"]
     );
     assert!(
-        !store
+        !store2
             .transact(|tx| tx.action_intents())
             .unwrap()
             .iter()
