@@ -59,6 +59,18 @@ fn installation_envelope(token: &str, actor: &str, permissions: &str) -> String 
     )
 }
 
+fn config_with_review_role() -> WorkloopConfig {
+    let mut config = config();
+    config.host.actors[0].actor = publisher_bot();
+    config.host.actors[0].credential_ref = CredentialRef::trusted("env:PUB_TOKEN");
+    config.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer_bot(),
+        credential_ref: CredentialRef::trusted("env:REVIEW_TOKEN"),
+    });
+    config
+}
+
 type Adapter = GitHubAdapter<InMemoryGitHub>;
 
 fn config() -> WorkloopConfig {
@@ -449,6 +461,135 @@ fn review_lane_capabilities_are_probed_with_the_review_role_credential() {
             "review credential's read-only grant denies {capability:?} despite write-capable publication token"
         );
     }
+}
+
+/// #903/FIND-008: a scoped refresh proves each role independently.
+/// A failed review-role probe must not discard the publication role's
+/// fresh Denial (leaving a stale authorized row) or its fresh
+/// Authorization (suppressing the re-drive of a parked waiter).
+#[test]
+fn scoped_capability_refresh_gates_proof_per_role() {
+    let pub_read_only =
+        r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    let pub_write =
+        r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+    // Phase 1: publication probe proves Denial while the review
+    // credential is unresolvable; the stale authorized row must be
+    // replaced by the fresh Denial.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config_with_review_role();
+    let (work, _execution) = submit(&store, &cfg, "scoped-per-role-deny");
+    handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: cfg
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "PUB_TOKEN",
+        &installation_envelope("ghs_pub_scoped", "pub-agent[bot]", pub_read_only),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_pub_scoped", publisher_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(
+        reports.len(),
+        2,
+        "the scoped pass records the publication role's fresh result"
+    );
+    assert_eq!(
+        entry(reports.last().unwrap(), HostCapability::PushRef).authorization,
+        CapabilityState::Denied,
+        "review probe failure must not discard the publication role's Denial"
+    );
+
+    // Phase 2: publication probe proves Authorization while the review
+    // credential is unresolvable; the fresh Authorization must be
+    // recorded and re-drive the parked publish waiter.
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work2, execution2) = submit(&store, &cfg, "scoped-per-role-allow");
+    park_on_capability_gate(&store, &cfg, &work2, &execution2);
+    handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: cfg
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: if *capability == HostCapability::PushRef {
+                            CapabilityState::Denied
+                        } else {
+                            CapabilityState::Authorized
+                        },
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    assert!(intents(&store).is_empty(), "the denied row holds the gate");
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "PUB_TOKEN",
+        &installation_envelope("ghs_pub_scoped2", "pub-agent[bot]", pub_write),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_pub_scoped2", publisher_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &cfg, &mut || NOW + 2, None, Some(&work2))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 2);
+    assert_eq!(
+        entry(reports.last().unwrap(), HostCapability::PushRef).authorization,
+        CapabilityState::Authorized,
+        "review probe failure must not discard the publication role's fresh Authorization"
+    );
+    assert!(
+        intents(&store)
+            .iter()
+            .any(|intent| intent.work_id == work2
+                && matches!(intent.action, HostAction::PushRef { .. })),
+        "the fresh required-role Authorization still re-drives the parked waiter"
+    );
 }
 
 /// A publication credential that authenticates as a foreign account

@@ -1717,12 +1717,16 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// An unscoped pass issues the host's complete declaration. A
     /// scoped (`run --work`) pass issues a bounded report instead
     /// (#454): the probe reads the scoped Work's bound repository under
-    /// its bound publication credential, and an entry is refreshed
-    /// only when the capability sits in the Work's required set —
-    /// every other entry repeats the previous report's row verbatim,
-    /// so the bounded report can neither widen authorization beyond
-    /// the scope's granted set nor, when its probe cannot prove the
-    /// bound credential, poison entries a stronger report recorded.
+    /// each role's bound credential (publication vs review for the
+    /// capabilities that role performs), and an entry is refreshed
+    /// only when the capability sits in the Work's required set and
+    /// its role's probe proved the credential — every other entry
+    /// repeats the previous report's row verbatim, so the bounded
+    /// report can neither widen authorization beyond the scope's
+    /// granted set nor, when a role probe cannot prove its bound
+    /// credential, poison entries a stronger report recorded. A
+    /// failed probe for an unrelated role never discards the required
+    /// role's fresh result.
     /// A scope whose frozen publication binding no longer matches the
     /// configured one emits nothing: stale-generation evidence never
     /// speaks for the current binding. The observation carries the
@@ -1836,22 +1840,24 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         } else {
             publication_permissions.clone()
         };
-        let permissions_proven =
-            publication_permissions.is_some() && (review.is_none() || review_permissions.is_some());
+        let publication_probed = publication_permissions.is_some();
+        let review_probed = review_permissions.is_some();
+        // A deduped pass re-drives waiters only for capabilities this
+        // pass freshly confirmed: a scoped pass gates each role's
+        // proof on whether the scope's required set actually needs
+        // that role, so an unrelated role's failed probe cannot
+        // suppress the required role's fresh Denial/Authorization.
+        let confirmed_for_scope = match &scoped_work {
+            Some(work) => work.binding.required_capabilities.iter().any(|capability| {
+                if capability_requires_review_role(capability) {
+                    review_probed
+                } else {
+                    publication_probed
+                }
+            }),
+            None => publication_probed || review_probed,
+        };
         let latest = latest_capability_entries(store, &host)?;
-        // A scoped pass whose probe could not prove the bound
-        // credential is a no-op over an existing report: every merged
-        // entry would carry or synthesize nothing the pass confirmed,
-        // and recording it or re-driving waiters on it would release
-        // parked publishes on carried grants the pass never proved —
-        // a revoked credential's stale `authorized` kept current by
-        // verbatim carry. An empty ledger still gets the honest
-        // `unknown` synthesis the unscoped failure path records; a
-        // partial ledger (a capability first declared after the last
-        // report) defers that synthesis to the next proving pass.
-        if scoped_work.is_some() && !permissions_proven && latest.is_some() {
-            return Ok(());
-        }
         let mut capabilities: Vec<CapabilityEntry> = config
             .declared_capabilities
             .iter()
@@ -1926,7 +1932,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // a bounded pass, host-wide for an unscoped one. A pass
             // that proved nothing re-drives nothing: the released rows
             // are always ones this pass freshly confirmed.
-            if permissions_proven {
+            if confirmed_for_scope {
                 workloop_core::work::reassess_capability_waiters(
                     store,
                     config,
