@@ -6556,6 +6556,58 @@ fn an_upsert_comment_already_current_writes_nothing_and_records_no_write() {
     );
 }
 
+/// #902 — an identical leading-marker shadow-status body is a no-op
+/// even when the stored comment carries the transport's trailing copy
+/// of the same marker: `logical_comment_body` strips only the tail.
+#[test]
+fn a_shadow_status_upsert_with_identical_leading_marker_body_writes_nothing() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, opened_head) = push_and_open(&mut adapter, &store, &config, "shadowcur");
+    let body = "<!-- shadow-status -->\n<!-- shadow-status {\"current_head\":\"h1\"} -->\n🤖 **Shadow review status** — head `h1` · updated 2023-11-14T22:13:20Z\n\n**✅ No open findings**\nNo open findings are recorded at this head.\n\nNext: nothing to chase — any later finding appears in a fresh verdict.\n\n| Severity | Finding | Thread |\n|---|---|---|\n| — | (none open at last verdict) | — |\n\n<sub>verdict `—` · snapshot `—` · latest evidence head `h1`</sub>";
+    adapter.client_mut().seed_comment(
+        &repo(),
+        change.change_request.as_str(),
+        "shadow-status",
+        &format!("{body}\n\n<!-- shadow-status -->"),
+        "pub-agent",
+    );
+
+    let upsert = insert_intent(
+        &store,
+        &work_id,
+        HostAction::UpsertComment {
+            change: change.clone(),
+            expected_head: opened_head,
+            marker: "shadow-status".into(),
+            body: body.into(),
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &config, NOW).unwrap();
+    assert_eq!(intent_status(&store, &upsert), HostActionStatus::Applied);
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "the current stored body needs no write: {:?}",
+        adapter.client().writes()
+    );
+    assert!(
+        !adapter
+            .applied()
+            .iter()
+            .any(|a| a.starts_with("upsert_comment:")),
+        "a no-op upsert records no host write: {:?}",
+        adapter.applied()
+    );
+    let comments = adapter
+        .client_mut()
+        .issue_comments(&repo(), &change.change_request)
+        .unwrap();
+    assert_eq!(comments.len(), 1);
+}
+
 /// #902 — the hermes shadow-status marker locates and patches the one
 /// status comment in place even though the logical body itself starts
 /// with `<!-- shadow-status -->` and the transport appends its own

@@ -342,9 +342,10 @@ pub(crate) fn render_status(view: &ShadowStatusView) -> String {
                      The last verdict ({reference}) belongs to `{}`.",
                     short_code(verdict_head)
                 ),
-                _ => {
-                    format!("The head moved to {head} and no review has been observed for it yet.")
-                }
+                _ => format!(
+                    "No review verdict has been recorded for {head} yet; \
+                     a review starts on the next dispatch."
+                ),
             };
             (
                 "⚪ New head — review not yet dispatched".to_string(),
@@ -718,6 +719,26 @@ mod tests {
         assert!(body.contains("<sub>verdict `vvvvvvvvvvvv`"));
         // Each cell field is bounded before the body-budget pass.
         assert!(!body.contains(&"あ".repeat(201)));
+    }
+
+    #[test]
+    fn stale_without_a_verdict_never_claims_the_head_moved() {
+        let mut v = view(ShadowStatusState::Stale, vec![]);
+        v.verdict_head = None;
+        v.verdict_digest = None;
+        v.snapshot_id = None;
+        let body = render_status(&v);
+        assert!(
+            body.contains("**⚪ New head — review not yet dispatched**"),
+            "{body}"
+        );
+        assert!(
+            body.contains("No review verdict has been recorded for `bbbbbbbbbbbb` yet"),
+            "{body}"
+        );
+        assert!(!body.contains("head moved"), "{body}");
+        assert!(!body.contains("nothing has been observed"), "{body}");
+        assert!(!body.contains("The last verdict"), "{body}");
     }
 
     #[test]

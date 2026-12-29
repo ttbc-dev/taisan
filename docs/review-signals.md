@@ -96,7 +96,10 @@ SHA), a `run:` line (the run identity above), and a `work:` line;
 resolution bodies add `decision:` and `evidence:` lines. A
 field-presence contract test covers each artifact type. The status
 artifact uses the hermes shadow-status body below instead; its head
-and identity travel in the hidden heads marker and the footer.
+travels in the hidden heads marker and the footer, while run and work
+identity remain on the `review_signals` row and the
+`WorkDetailView.signals` projection (the hermes status shape carries
+only head/verdict/snapshot fields, not run/work lines).
 
 - **Signal artifacts** mint a head-guarded `PostComment` vehicle with
   a per-obligation marker (`wl-review-signal-<signal_id>`,
@@ -123,7 +126,7 @@ and identity travel in the hidden heads marker and the footer.
 ### 3.1 The hermes shadow-status body (#902)
 
 The status artifact body is derived at commit time from the recorded
-transition and the latest committed verdict publication, and stored
+transition and the latest non-superseded verdict publication, and stored
 on the signal row so retries and reissues reuse identical bytes:
 
 ```text
@@ -162,7 +165,8 @@ Next: <next>
   moved head an in-flight (`armed`/`running`) transition wins, then
   addressed findings (`findings_count > 0` with zero open), then a
   new head not yet reviewed. No verdict with no in-flight transition
-  is the new-head state.
+  is the new-head state; its explanation says no verdict has been
+  recorded for the head yet and never claims the head moved.
 - The open-findings table lists the latest verdict publication's
   sealed-round occurrences whose newest recorded decision is not
   `accept` or `dismiss` (`fix`, `wait`, and undispositioned
