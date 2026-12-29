@@ -455,9 +455,10 @@ fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execut
 ///   addresses the existing row and mints nothing;
 /// - a pending sibling under a different head is `head_moved`-
 ///   superseded — its head-guarded vehicle could never land;
-/// - a pending `status:` sibling under a different `(head, state)` is
-///   `state_moved`-superseded — the upserted comment reflects only
-///   the newest state. Lifecycle and resolution rows are historical:
+/// - a pending `status:` sibling on the same head (older state or
+///   older verdict publication) is `state_moved`-superseded — the
+///   upserted comment reflects only the newest state. Lifecycle and
+///   resolution rows are historical:
 ///   a newer state never retires them;
 /// - an artifact committed for a head the recorded `ChangeHead`
 ///   evidence already moved past commits `superseded` itself — no

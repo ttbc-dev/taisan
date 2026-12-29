@@ -1,6 +1,8 @@
 //! The persistent hermes-format shadow review status comment (#902):
-//! the upserted status artifact (`status:<state>`, `docs/review-signals.md`)
-//! rewrites ONE issue comment per change request with the
+//! the upserted status artifact (`status:<state>`, with settled
+//! verdicts keyed as `status:settled:<publication_id>`; see
+//! `docs/review-signals.md`) rewrites ONE issue comment per change
+//! request with the
 //! `<!-- shadow-status -->` marker so readers see the current-head
 //! review state, open findings, and footer evidence at a glance.
 //!
