@@ -888,6 +888,7 @@ fn evaluate(
                     None,
                     execution.as_ref(),
                     now_unix_seconds,
+                    None,
                 )?;
             }
         }

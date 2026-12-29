@@ -85,8 +85,10 @@ pub struct ReviewSignal {
     pub head: CommitRevision,
     /// The `(head, state)` idempotency tag: `armed` | `running` |
     /// `settled` for lifecycle signals, `status:<state>` for the
-    /// upserted status artifact, `resolution:<kind>:<command_id>` for
-    /// a halt/judgment resolution comment.
+    /// upserted status artifact (`status:settled:<publication_id>` for
+    /// settled verdicts so same-head re-verdicts refresh the comment),
+    /// `resolution:<kind>:<command_id>` for a halt/judgment resolution
+    /// comment.
     pub artifact: String,
     /// Run identity: the Invocation request id (`<execution>:inv:<n>`)
     /// for lifecycle artifacts, the resolved Execution id for
@@ -331,7 +333,7 @@ fn shadow_status_body(
     artifact: &str,
     now_unix_seconds: i64,
 ) -> Result<String, StoreError> {
-    let settled = artifact == "status:settled";
+    let settled = artifact == "status:settled" || artifact.starts_with("status:settled:");
     let publication = latest_verdict_publication(tx, work, change, head, settled)?;
     let open = open_status_rows(tx, publication.as_ref())?;
     let result = publication.as_ref().map(|p| p.verdict);
@@ -585,6 +587,9 @@ pub(crate) fn commit_signal(
 /// Commit the paired lifecycle artifacts one transition owes — the
 /// append-only `armed`/`running`/`settled` signal comment plus the
 /// upserted `status:<state>` artifact for the same `(change, head)`.
+/// A settled status is keyed by its verdict publication
+/// (`status:settled:<publication_id>`) so a same-head re-verdict
+/// commits a fresh status obligation that refreshes the comment.
 /// The two are one logical emission: a caller never commits one
 /// without the other.
 #[allow(clippy::too_many_arguments)]
@@ -598,6 +603,7 @@ pub(crate) fn commit_lifecycle(
     detail: Option<String>,
     execution: Option<&Execution>,
     now_unix_seconds: i64,
+    status_discriminant: Option<&str>,
 ) -> Result<(), StoreError> {
     commit_signal(
         tx,
@@ -610,12 +616,23 @@ pub(crate) fn commit_lifecycle(
         execution,
         now_unix_seconds,
     )?;
+    // A settled status displays the verdict publication's content, so
+    // same-head re-verdicts (e.g. finding growth) key their status
+    // artifact by the publication id: each distinct verdict commits a
+    // fresh `UpsertComment` that patches the one shadow-status comment
+    // in place instead of returning the older verdict's stored body.
+    let status_artifact = match (state, status_discriminant) {
+        (SignalState::Settled, Some(publication_id)) => {
+            format!("status:settled:{publication_id}")
+        }
+        _ => format!("status:{}", state.as_str()),
+    };
     commit_signal(
         tx,
         work,
         change,
         head,
-        &format!("status:{}", state.as_str()),
+        &status_artifact,
         run_id,
         detail,
         execution,

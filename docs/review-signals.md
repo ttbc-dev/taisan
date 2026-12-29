@@ -28,9 +28,13 @@ shadow-status comment format for #902 on 2026-12-29)
   pass and is never a silent absence.
 - **Artifact tag** — the `artifact` column and idempotency key:
   `armed` | `running` | `settled` for the lifecycle signals,
-  `status:armed` | `status:running` | `status:settled` for the
-  upserted status comment, `resolution:<kind>:<command_id>` for a
-  halt/judgment resolution comment.
+  `status:armed` | `status:running` | `status:settled:<publication_id>`
+  for the upserted status comment, `resolution:<kind>:<command_id>`
+  for a halt/judgment resolution comment. The settled status key
+  includes the verdict publication id so a same-head verdict change
+  (for example finding growth) commits a fresh status obligation whose
+  upsert refreshes the one comment instead of replaying the older
+  verdict body.
 - **Vehicle** — the outbox intent the obligation currently delivers
   through: `HostAction::PostComment` for signal and resolution
   artifacts, `HostAction::UpsertComment` (new, #334) for the status
@@ -52,7 +56,7 @@ shadow-status comment format for #902 on 2026-12-29)
 | --- | --- | --- |
 | Arm binds a vehicle (`Eval::Armed`) | `arm.rs::evaluate` | `armed`, `status:armed` |
 | Review Invocation reports `Running` (vehicle `ready` → `running`) | `work.rs::assess_process` | `running`, `status:running` |
-| Terminal review verdict commits (#312 `commit_publication`) | `publication.rs::commit_publication` | `settled`, `status:settled` |
+| Terminal review verdict commits (#312 `commit_publication`) | `publication.rs::commit_publication` | `settled`, `status:settled:<publication_id>` |
 | Accepted halt/judgment resolution Command | `work.rs::decide_attempts` post-apply | `resolution:<kind>:<cmd>` |
 
 Dedup is on `(repository, change_request, head, artifact)`, enforced
@@ -216,10 +220,13 @@ is never mistaken for the envelope.
   Applies at commit (moved-past siblings retire pending rows) and in
   the service pass.
 - `state_moved` — status artifacts only: a newly committed status
-  artifact supersedes pending status rows of the same change under
-  an older `(head, state)` — the upserted comment must reflect only
-  the newest state. Signal and resolution rows are historical
-  artifacts: a newer lifecycle state never retires them.
+  artifact supersedes pending status rows of the same change on the
+  same head — the upserted comment must reflect only the newest
+  state/verdict rendering. A same-head verdict change carries a new
+  `status:settled:<publication_id>` artifact, so it refreshes the
+  comment instead of returning the older verdict's stored body.
+  Signal and resolution rows are historical artifacts: a newer
+  lifecycle state never retires them.
 
 Signals on superseded heads therefore remain in history as delivered
 comments; pending ones close `superseded` — bounded and recorded,
@@ -269,8 +276,10 @@ Contract cases the tests pin:
 - `Running` on the review Invocation mints `running` +
   `status:running`; a non-review Invocation mints nothing; a
   re-reported `Running` (uncertain recovery) dedupes on the same row;
-- a sealed round mints `settled` + `status:settled` with the round id
-  in `detail`; inconclusive verdict paths mint `settled` too;
+- a sealed round mints `settled` + `status:settled:<publication_id>` with the round id
+  in `detail`; inconclusive verdict paths mint `settled` too; a same-head
+  re-verdict mints a fresh publication-keyed status obligation and
+  supersedes the older pending status row;
 - each accepted resolution Command mints `resolution:<kind>:<cmd>`
   carrying `decision:`/`evidence:` lines and the current-target head;
 - `UpsertComment` delivery: absent → create; same body → applied
@@ -279,7 +288,9 @@ Contract cases the tests pin:
   marker is `shadow-status` and the live adapter patches the same
   comment even though the body starts with the locating marker;
 - a second status artifact supersedes the pending first
-  (`state_moved`); a delivered one stays delivered;
+  (`state_moved`); a delivered one stays delivered; a same-head
+  re-verdict writes a fresh pending status obligation so the upserted
+  comment body reflects the newer verdict;
 - receipt hook: `applied` → `delivered`; `failed` → `delivery_failed`
   and the service pass re-mints, bounded by the attempt budget;
 - every non-status emitted body carries `head:`/`run:`/`work:`;

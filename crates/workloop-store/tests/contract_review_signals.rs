@@ -493,6 +493,19 @@ fn signal_for<'a>(
         .unwrap_or_else(|| panic!("a `{artifact}` obligation exists: {rows:?}"))
 }
 
+/// The settled status artifact for a verdict: #902 keys it by the
+/// verdict publication id (`status:settled:<publication_id>`) so a
+/// same-head changed verdict commits a fresh status obligation.
+fn settled_status_for<'a>(
+    rows: &'a [workloop_core::signal::ReviewSignal],
+    head: &CommitRevision,
+) -> &'a workloop_core::signal::ReviewSignal {
+    rows.iter()
+        .rev()
+        .find(|s| s.head == *head && s.artifact.starts_with("status:settled:"))
+        .unwrap_or_else(|| panic!("a settled status obligation exists: {rows:?}"))
+}
+
 fn decisions(store: &SqliteStore, signal_id: &str) -> Vec<String> {
     store
         .transact(|tx| {
@@ -852,7 +865,7 @@ fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
             .is_some_and(|d| d.starts_with("round:"))
     );
     assert_identity_fields(settled, &rev("head-1"), &execution.0, &work);
-    let status = signal_for(&rows, "status:settled");
+    let status = settled_status_for(&rows, &rev("head-1"));
     assert_shadow_status_body(status, &rev("head-1"), Some(&rev("head-1")));
     assert!(
         status.body.contains("**✅ No open findings**"),
@@ -1525,7 +1538,7 @@ fn a_retryable_pending_signal_holds_the_terminal_settle() {
         &publication.marker,
         &publication.body,
     );
-    let status_row = signal_for(&signals(&store, &work), "status:settled").clone();
+    let status_row = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
     deliver(
         &store,
         &work,
@@ -1862,7 +1875,7 @@ fn lifecycle_and_resolution_signal_comments_stay_unchanged() {
         settled.body
     );
     assert_identity_fields(settled, &rev("head-1"), &settled.run_id.clone(), &work);
-    let settled_status = signal_for(&rows, "status:settled");
+    let settled_status = settled_status_for(&rows, &rev("head-1"));
     assert_eq!(settled_status.marker, "shadow-status");
     assert!(settled_status.body.starts_with("<!-- shadow-status -->"));
     let HostAction::PostComment { marker, .. } =
@@ -1881,10 +1894,10 @@ fn status_body_is_stored_once_and_reused_across_retries() {
     seal_review(&store, &work, "head-1", &[]);
 
     let rows = signals(&store, &work);
-    let original = signal_for(&rows, "status:settled").clone();
+    let original = settled_status_for(&rows, &rev("head-1")).clone();
     assert_eq!(
         rows.iter()
-            .filter(|row| row.artifact == "status:settled")
+            .filter(|row| row.artifact.starts_with("status:settled:"))
             .count(),
         1
     );
@@ -1893,7 +1906,7 @@ fn status_body_is_stored_once_and_reused_across_retries() {
     // with the stored body and mints no new vehicle.
     seal_review(&store, &work, "head-1", &[]);
     let rows = signals(&store, &work);
-    let recommitted = signal_for(&rows, "status:settled");
+    let recommitted = settled_status_for(&rows, &rev("head-1"));
     assert_eq!(recommitted.signal_id, original.signal_id);
     assert_eq!(recommitted.body, original.body);
     assert_eq!(recommitted.attempts, original.attempts);
@@ -1904,7 +1917,7 @@ fn status_body_is_stored_once_and_reused_across_retries() {
     let vehicle = original.action_id.clone().unwrap();
     fail_delivery(&store, &work, &vehicle, "rate limited");
     let rows = signals(&store, &work);
-    let failed = signal_for(&rows, "status:settled");
+    let failed = settled_status_for(&rows, &rev("head-1"));
     assert_eq!(failed.state, SignalStatus::Pending);
     assert_eq!(failed.body, original.body);
     assert!(failed.action_id.is_none());
@@ -1912,14 +1925,14 @@ fn status_body_is_stored_once_and_reused_across_retries() {
     let report = service(&store, Some(&work));
     assert_eq!(report.reissued, 1, "{report:?}");
     let rows = signals(&store, &work);
-    let reissued = signal_for(&rows, "status:settled");
+    let reissued = settled_status_for(&rows, &rev("head-1"));
     assert_eq!(reissued.body, original.body);
     assert!(reissued.action_id.is_some());
     assert_ne!(reissued.action_id, original.action_id);
     assert_eq!(reissued.attempts, 2);
     assert_eq!(
         rows.iter()
-            .filter(|row| row.artifact == "status:settled")
+            .filter(|row| row.artifact.starts_with("status:settled:"))
             .count(),
         1
     );
@@ -1964,7 +1977,7 @@ fn shadow_status_lists_open_findings_and_omits_accept_dismiss_decisions() {
     );
 
     let rows = signals(&store, &work);
-    let settled_status = signal_for(&rows, "status:settled");
+    let settled_status = settled_status_for(&rows, &rev("head-1"));
     assert!(
         settled_status
             .body
@@ -2066,4 +2079,60 @@ fn shadow_status_lists_open_findings_and_omits_accept_dismiss_decisions() {
         "{}",
         running_status.body
     );
+}
+
+#[test]
+fn same_head_reverdict_refreshes_the_shadow_status_comment() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-same-head");
+    grant_comment_write(&store);
+
+    // Head-1 starts clean: the status comment records no open findings.
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let clean = settled_status_for(&rows, &rev("head-1")).clone();
+    assert!(
+        clean.body.contains("**✅ No open findings**"),
+        "{}",
+        clean.body
+    );
+    assert_eq!(clean.marker, "shadow-status");
+    assert!(clean.artifact.starts_with("status:settled:"));
+
+    // A same-head finding-growth re-seal commits a newer verdict
+    // publication on the same head. The status artifact is keyed by
+    // that publication, so a fresh pending UpsertComment obligation
+    // carries the new verdict's open finding and supersedes the older
+    // pending status row rather than returning its stale stored body.
+    seal_review(&store, &work, "head-1", &["f1"]);
+    let rows = signals(&store, &work);
+    let findings = settled_status_for(&rows, &rev("head-1")).clone();
+    assert_ne!(findings.signal_id, clean.signal_id);
+    assert_ne!(findings.artifact, clean.artifact);
+    assert!(
+        findings
+            .body
+            .contains("**🔴 1 finding(s) open at this head**"),
+        "{}",
+        findings.body
+    );
+    assert_eq!(findings.marker, "shadow-status");
+    assert_shadow_status_body(&findings, &rev("head-1"), Some(&rev("head-1")));
+    let old = signal_for(&rows, &clean.artifact);
+    assert_eq!(old.state, SignalStatus::Superseded);
+    let HostAction::UpsertComment { marker, .. } =
+        &intent(&store, findings.action_id.as_deref().unwrap()).action
+    else {
+        panic!("the refreshed status vehicle is an UpsertComment");
+    };
+    assert_eq!(marker, "shadow-status");
+
+    // A second identical re-seal dedupes on the same publication-keyed
+    // status artifact and mints nothing.
+    seal_review(&store, &work, "head-1", &["f1"]);
+    let rows = signals(&store, &work);
+    let again = settled_status_for(&rows, &rev("head-1"));
+    assert_eq!(again.signal_id, findings.signal_id);
+    assert_eq!(again.body, findings.body);
+    assert_eq!(again.attempts, findings.attempts);
 }

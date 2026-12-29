@@ -734,7 +734,7 @@ pub(crate) fn commit_publication(
     record_decision(tx, &publication_id, "committed", None)?;
     // #334 (docs/review-signals.md §2): the terminal verdict settling
     // is itself a head-bound signal — the `settled` +
-    // `status:settled` obligations commit in the same transaction as
+    // `status:settled:<publication_id>` obligations commit in the same transaction as
     // the verdict's publication obligation. The signal's own
     // staleness check mirrors this verdict's: a stale-head commit
     // closes superseded rather than minting a doomed vehicle. Its run
@@ -753,6 +753,7 @@ pub(crate) fn commit_publication(
         round_id.map(|id| format!("round: {id}")),
         execution.as_ref(),
         now_unix_seconds,
+        Some(&publication_id),
     )?;
     if stale_head {
         // The recorded head already moved past this verdict — the
