@@ -16,7 +16,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    EventSequence, Execution, FindingOccurrence, Work, WorkId, canonical_json, sha256_hex,
+    EventSequence, Execution, FindingDecidability, FindingOccurrence, Work, WorkId, canonical_json,
+    sha256_hex,
 };
 use crate::identity::{
     ActorRole, ChangeRequestRef, CommitRevision, DiffTarget, HostCapability, RepositoryRef,
@@ -58,6 +59,31 @@ impl PublicationVerdict {
     }
 }
 
+/// One rendered category bucket the verdict artifact's count line
+/// carries (#900): the display-ready category string (sanitized and
+/// bounded at commit time) and how many findings fall in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryCount {
+    pub category: String,
+    pub count: u32,
+}
+
+/// The reconciliation recap the hermes shadow-review summary shape
+/// carries (#900). Taisan does not run hermes' cross-round finding
+/// reconciliation, so the first five counts stay zero for a fresh
+/// verdict; `inconclusive_withheld` records the occurrences the
+/// producer expressly marked `FindingDecidability::Inconclusive`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReconciledCounts {
+    pub still_open: u32,
+    pub regressed: u32,
+    pub verified_fixed: u32,
+    pub kept_open: u32,
+    pub already_reported: u32,
+    pub inconclusive_withheld: u32,
+}
+
 /// Delivery state of one obligation. `pending` is the only open
 /// state: a `delivered` artifact landed and a `superseded` row can
 /// never land — both terminal.
@@ -97,6 +123,21 @@ pub struct ReviewPublication {
     pub head: CommitRevision,
     pub verdict: PublicationVerdict,
     pub findings_count: u32,
+    /// Content digest of the verdict (target + verdict class + the
+    /// ordered finding content) — the artifact's `verdict \`<sha12>\``
+    /// identity and the hidden verdict marker's `verdict_sha256`.
+    pub verdict_sha256: String,
+    /// The reviewed diff-target snapshot identity (`review-snapshot-<sha12>`).
+    pub snapshot_id: String,
+    /// Digest of the reviewed diff-target snapshot — the artifact's
+    /// `snapshot_sha256` and the hidden verdict marker field.
+    pub snapshot_sha256: String,
+    /// Category buckets the summary count line renders, sorted by
+    /// display category. Recorded at verdict commit so the posted body
+    /// and the durable obligation can never disagree.
+    pub category_counts: Vec<CategoryCount>,
+    /// The reconciliation recap line's counts (#900).
+    pub reconciled_counts: ReconciledCounts,
     /// Run identity: the Execution whose verdict this publishes.
     pub run_id: String,
     /// The sealed round a pass/findings verdict came from.
@@ -291,9 +332,9 @@ fn truncate_finding_field(value: &str) -> String {
 /// Severity/category icon matching the shadow-review comment vocabulary.
 fn severity_icon(severity: &str) -> &'static str {
     match severity.trim().to_ascii_lowercase().as_str() {
-        "critical" | "high" | "blocker" | "error" => "🔴",
-        "medium" | "moderate" | "warning" | "warn" => "🟡",
-        "low" | "minor" | "info" | "nit" | "style" => "🔵",
+        "critical" | "high" | "blocker" | "error" | "bug" | "security" => "🔴",
+        "medium" | "moderate" | "warning" | "warn" | "data" | "concurrency" => "🟡",
+        "low" | "minor" | "info" | "nit" | "style" | "docs" => "🔵",
         _ => "🔍",
     }
 }
@@ -407,6 +448,20 @@ fn verdict_marker(publication: &ReviewPublication) -> String {
     );
     payload.insert("claim".into(), serde_json::Value::String(verdict));
     payload.insert("severity".into(), serde_json::Value::String("none".into()));
+    payload.insert(
+        "verdict_sha256".into(),
+        serde_json::Value::String(truncate_marker_field_to(
+            &publication.verdict_sha256,
+            MAX_MARKER_FIELD_BYTES,
+        )),
+    );
+    payload.insert(
+        "snapshot_sha256".into(),
+        serde_json::Value::String(truncate_marker_field_to(
+            &publication.snapshot_sha256,
+            MAX_MARKER_FIELD_BYTES,
+        )),
+    );
     shadow_review_marker(&serde_json::Value::Object(payload))
 }
 
@@ -519,36 +574,234 @@ fn findings_block(
     Some(block)
 }
 
-/// The artifact body the vehicle posts: the advisory shadow-review
-/// heading, the verdict metadata (verdict spelling, head, run, work,
-/// round), and either the bounded findings entries for `findings` or a
-/// verdict-level `<!-- shadow-review {...} -->` marker. The delivery
-/// idempotency marker (`wl-review-verdict-<publication_id>`) stays the
-/// adapter-appended trailing envelope, unchanged.
-fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
-    let mut body = format!(
-        "{SHADOW_REVIEW_HEADER}\n\nreview verdict: {}\nhead: {}\nrun: {}\nwork: {}",
-        publication.verdict.rendered(publication.findings_count),
-        publication.head,
-        publication.run_id,
-        publication.work_id.0,
-    );
-    if let Some(round_id) = &publication.round_id {
-        body.push_str(&format!("\nround: {round_id}"));
-    }
-    match publication.verdict {
-        PublicationVerdict::Findings => match findings_block(publication, findings) {
-            Some(block) => body.push_str(&block),
-            None => {
-                body.push_str("\n\n");
-                body.push_str(&verdict_marker(publication));
+/// Bound for the category-counts segment of the summary verdict line:
+/// untrusted severity values are already sanitized/bounded per bucket,
+/// and this keeps a verdict with many distinct categories bounded too.
+const MAX_COUNTS_SEGMENT_BYTES: usize = 1000;
+
+/// Sanitize one identifier rendered inside a Markdown code span: keep
+/// the safe identifier alphabet, replace anything else, and bound the
+/// displayed length so an untrusted head/id can neither break the code
+/// span nor grow the line without bound.
+fn code_span_token(value: &str, max_chars: usize) -> String {
+    let mut out: String = value
+        .chars()
+        .take(max_chars)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '?'
             }
+        })
+        .collect();
+    if out.is_empty() {
+        out.push_str("unknown");
+    }
+    out
+}
+
+/// Digest of the reviewed diff-target snapshot and its deterministic
+/// display identity. Covers every field of the exact target so a base
+/// or target-revision move is a different snapshot, not the same one.
+fn review_snapshot(target: &DiffTarget) -> (String, String) {
+    let material = canonical_json(&serde_json::json!({
+        "change": {
+            "repository": target.change.repository,
+            "change_request": target.change.change_request,
         },
-        PublicationVerdict::Pass | PublicationVerdict::Inconclusive => {
-            body.push_str("\n\n");
-            body.push_str(&verdict_marker(publication));
+        "head": target.head,
+        "base": target.base,
+        "target_revision": target.target_revision,
+    }));
+    let sha256 = sha256_hex("review-snapshot-v1", material.as_slice());
+    let id = format!("review-snapshot-{}", &sha256[..12]);
+    (id, sha256)
+}
+
+/// Deterministic content digest of one terminal verdict: its snapshot
+/// binding, verdict class, finding count, and the ordered occurrence
+/// content the artifact renders. Round/run instance ids stay out so the
+/// same verdict content has the same digest.
+fn review_verdict_sha256(
+    snapshot_sha256: &str,
+    verdict: PublicationVerdict,
+    findings_count: u32,
+    findings: &[FindingOccurrence],
+) -> String {
+    let findings_material: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|finding| {
+            serde_json::json!({
+                "source_key": finding.source_key,
+                "content_digest": finding.content_digest,
+                "severity": finding.severity,
+                "position": finding.position,
+                "thread_id": finding.thread_id,
+                "summary": finding.summary,
+                "disposition": finding.disposition,
+            })
+        })
+        .collect();
+    let material = canonical_json(&serde_json::json!({
+        "snapshot_sha256": snapshot_sha256,
+        "verdict": verdict.as_str(),
+        "findings_count": findings_count,
+        "findings": findings_material,
+    }));
+    sha256_hex("review-verdict-v1", material.as_slice())
+}
+
+/// Count every finding occurrence by its rendered category (severity),
+/// keeping the deterministic display-named order. When the verdict's
+/// count exceeds the supplied occurrence list (a synthetic or
+/// occurrence-less findings verdict), the remainder is counted under
+/// the documented `unspecified` placeholder so the buckets always sum
+/// to `findings_count`.
+fn category_counts_for(findings: &[FindingOccurrence], findings_count: u32) -> Vec<CategoryCount> {
+    let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let mut counted = 0u32;
+    for finding in findings {
+        let category = advisory_field(finding.severity.as_deref(), "unspecified");
+        *counts.entry(category).or_insert(0) += 1;
+        counted += 1;
+    }
+    if findings_count > counted {
+        *counts.entry("unspecified".to_string()).or_insert(0) += findings_count - counted;
+    }
+    counts
+        .into_iter()
+        .map(|(category, count)| CategoryCount { category, count })
+        .collect()
+}
+
+/// Taisan's real reconciliation recap for a fresh verdict: no
+/// cross-round reconciliation state exists here, so only the
+/// producer-withheld count is derived, never fabricated.
+fn reconciled_counts_for(findings: &[FindingOccurrence]) -> ReconciledCounts {
+    ReconciledCounts {
+        inconclusive_withheld: findings
+            .iter()
+            .filter(|finding| finding.disposition == Some(FindingDecidability::Inconclusive))
+            .count() as u32,
+        ..ReconciledCounts::default()
+    }
+}
+
+/// The hermes summary state line for the verdict class.
+fn summary_state_line(publication: &ReviewPublication) -> String {
+    match publication.verdict {
+        PublicationVerdict::Pass => format!(
+            "✅ clean — reviewed `{}`, no findings, nothing to converge",
+            code_span_token(&publication.head.object, 12)
+        ),
+        PublicationVerdict::Findings => format!(
+            "🔍 {} finding(s) posted — converge loop running",
+            publication.findings_count
+        ),
+        PublicationVerdict::Inconclusive => {
+            "⚠️ inconclusive verdict — no completed review verdict covers this head".to_string()
         }
     }
+}
+
+/// The category marker + count segment of the verdict line. Recorded
+/// bucket labels are already sanitized and bounded; this additionally
+/// bounds the whole segment and names the overflow categories count.
+fn summary_counts_text(publication: &ReviewPublication) -> String {
+    if publication.category_counts.is_empty() {
+        return "no findings".to_string();
+    }
+    let mut out = String::new();
+    let mut omitted = 0usize;
+    for bucket in &publication.category_counts {
+        let token = format!(
+            "{} {}×{}",
+            severity_icon(&bucket.category),
+            bucket.category,
+            bucket.count
+        );
+        let separator = if out.is_empty() { 0 } else { 2 };
+        if out.len() + separator + token.len() <= MAX_COUNTS_SEGMENT_BYTES {
+            if separator > 0 {
+                out.push_str("  ");
+            }
+            out.push_str(&token);
+        } else {
+            omitted += 1;
+        }
+    }
+    if omitted > 0 {
+        if !out.is_empty() {
+            out.push_str("  ");
+        }
+        out.push_str(&format!("+{omitted} more category(ies)"));
+    }
+    out
+}
+
+/// The artifact body the vehicle posts (#900): the hermes
+/// shadow-review summary shape — advisory heading, state line, verdict
+/// sha/head/counts line, applicable optional lines, the reconciled
+/// recap, the bounded findings entries for `findings`, the snapshot
+/// line, and the hidden verdict-level `<!-- shadow-review {...} -->`
+/// marker carrying `verdict_sha256`/`snapshot_sha256` plus the shared
+/// obligation identity. Every summary value comes from the recorded
+/// obligation fields. The delivery idempotency marker
+/// (`wl-review-verdict-<publication_id>`) stays the adapter-appended
+/// trailing envelope, unchanged.
+fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
+    let state_line = summary_state_line(publication);
+    let verdict_line = format!(
+        "verdict `{}` on `{}` — {}.",
+        code_span_token(&publication.verdict_sha256, 12),
+        code_span_token(&publication.head.object, 12),
+        summary_counts_text(publication)
+    );
+    let mut optional = Vec::new();
+    if publication.verdict == PublicationVerdict::Pass {
+        optional.push(
+            "✅ No new findings — every detected candidate was already reported or withheld as inconclusive."
+                .to_string(),
+        );
+    }
+    if publication.reconciled_counts.inconclusive_withheld > 0 {
+        optional.push(format!(
+            "{} inconclusive candidate(s) withheld from inline output.",
+            publication.reconciled_counts.inconclusive_withheld
+        ));
+    }
+    let reconciled = publication.reconciled_counts;
+    let reconciled_line = format!(
+        "reconciled: {} still-open · {} regressed · {} verified-fixed · {} kept-open · {} already-reported · {} inconclusive withheld",
+        reconciled.still_open,
+        reconciled.regressed,
+        reconciled.verified_fixed,
+        reconciled.kept_open,
+        reconciled.already_reported,
+        reconciled.inconclusive_withheld,
+    );
+    let snapshot_line = format!(
+        "snapshot `{}` · snapshot_sha256 `{}`",
+        code_span_token(&publication.snapshot_id, 80),
+        code_span_token(&publication.snapshot_sha256, 16),
+    );
+    let mut body = format!("{SHADOW_REVIEW_HEADER}\n\n{state_line}\n{verdict_line}");
+    for line in optional {
+        body.push('\n');
+        body.push_str(&line);
+    }
+    body.push('\n');
+    body.push_str(&reconciled_line);
+    if publication.verdict == PublicationVerdict::Findings
+        && let Some(block) = findings_block(publication, findings)
+    {
+        body.push_str(&block);
+    }
+    body.push_str(&format!(
+        "\n\n{snapshot_line}\n\n{}",
+        verdict_marker(publication)
+    ));
     body
 }
 
@@ -708,6 +961,14 @@ pub(crate) fn commit_publication(
         };
         supersede(tx, stale, reason)?;
     }
+    let (snapshot_id, snapshot_sha256) = review_snapshot(target);
+    let verdict_sha256 = review_verdict_sha256(&snapshot_sha256, verdict, findings_count, findings);
+    let category_counts = if verdict == PublicationVerdict::Findings {
+        category_counts_for(findings, findings_count)
+    } else {
+        Vec::new()
+    };
+    let reconciled_counts = reconciled_counts_for(findings);
     let mut publication = ReviewPublication {
         publication_id: publication_id.clone(),
         work_id: work.id.clone(),
@@ -717,6 +978,11 @@ pub(crate) fn commit_publication(
         head: target.head.clone(),
         verdict,
         findings_count,
+        verdict_sha256,
+        snapshot_id,
+        snapshot_sha256,
+        category_counts,
+        reconciled_counts,
         run_id,
         round_id: round_id.map(str::to_string),
         marker: marker_for(&publication_id),
@@ -1201,6 +1467,28 @@ mod tests {
         }
     }
 
+    fn with_disposition(
+        mut occurrence: FindingOccurrence,
+        disposition: FindingDecidability,
+    ) -> FindingOccurrence {
+        occurrence.disposition = Some(disposition);
+        occurrence
+    }
+
+    /// Attach the recorded summary metadata the commit path writes, so
+    /// hand-constructed obligations render the same body shape as
+    /// durable rows.
+    fn recorded(
+        mut publication: ReviewPublication,
+        findings: &[FindingOccurrence],
+    ) -> ReviewPublication {
+        if publication.verdict == PublicationVerdict::Findings {
+            publication.category_counts = category_counts_for(findings, publication.findings_count);
+        }
+        publication.reconciled_counts = reconciled_counts_for(findings);
+        publication
+    }
+
     fn publication(verdict: PublicationVerdict, findings_count: u32) -> ReviewPublication {
         let repo = RepositoryRef::new(
             HostInstanceId::trusted("test-host"),
@@ -1220,6 +1508,11 @@ mod tests {
             head: CommitRevision::new(repo, "head-1").unwrap(),
             verdict,
             findings_count,
+            verdict_sha256: "a".repeat(64),
+            snapshot_id: "review-snapshot-bbbbbbbbbbbb".into(),
+            snapshot_sha256: "b".repeat(64),
+            category_counts: Vec::new(),
+            reconciled_counts: ReconciledCounts::default(),
             run_id: "run-1".into(),
             round_id: Some("round-1".into()),
             marker: "wl-review-verdict-pub-test".into(),
@@ -1254,6 +1547,15 @@ mod tests {
             .collect()
     }
 
+    /// Only the per-finding markers (the verdict-level marker carries no
+    /// `finding_key`).
+    fn finding_markers(body: &str) -> Vec<serde_json::Value> {
+        shadow_markers(body)
+            .into_iter()
+            .filter(|marker| marker.get("finding_key").is_some())
+            .collect()
+    }
+
     /// Raw JSON-string content bytes for one field in an emitted marker line.
     fn raw_marker_field<'a>(marker_line: &'a str, field: &str) -> &'a str {
         let needle = format!("\"{field}\":\"");
@@ -1279,15 +1581,17 @@ mod tests {
 
     #[test]
     fn findings_block_lists_multiple_severities_in_recorded_order() {
-        let p = publication(PublicationVerdict::Findings, 3);
         let findings = vec![
             occurrence(Some("high"), Some("src/a.rs:10"), Some("first issue")),
             occurrence(Some("low"), None, Some("second issue")),
             occurrence(None, Some("src/c.rs:3"), None),
         ];
+        let p = recorded(publication(PublicationVerdict::Findings, 3), &findings);
         let body = artifact_body(&p, &findings);
         assert!(body.starts_with(SHADOW_REVIEW_HEADER));
-        assert!(body.contains("findings: 3"));
+        assert!(body.contains(
+            "verdict `aaaaaaaaaaaa` on `head-1` — 🔴 high×1  🔵 low×1  🔍 unspecified×1."
+        ));
         let visible = visible_body(&body);
         let high = visible
             .find("🔴 **high** — first issue\n\nevidence: src/a.rs:10")
@@ -1299,8 +1603,12 @@ mod tests {
             .find("🔍 **unspecified** — (no summary)\n\nevidence: src/c.rs:3")
             .unwrap();
         assert!(high < low && low < unspecified);
-        let markers = shadow_markers(&body);
+        let markers = finding_markers(&body);
         assert_eq!(markers.len(), 3);
+        let verdict_marker = shadow_markers(&body).into_iter().last().unwrap();
+        assert!(verdict_marker.get("finding_key").is_none());
+        assert_eq!(verdict_marker["verdict_sha256"], "a".repeat(64));
+        assert_eq!(verdict_marker["snapshot_sha256"], "b".repeat(64));
         assert_eq!(markers[0]["category"], "high");
         assert_eq!(markers[0]["severity"], "high");
         assert_eq!(markers[0]["claim"], "first issue");
@@ -1325,9 +1633,9 @@ mod tests {
 
     #[test]
     fn a_long_summary_truncates_to_200_chars() {
-        let p = publication(PublicationVerdict::Findings, 1);
         let long = "x".repeat(500);
         let findings = vec![occurrence(Some("high"), Some("p"), Some(&long))];
+        let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
         let body = artifact_body(&p, &findings);
         let visible = visible_body(&body);
         let line = visible
@@ -1352,14 +1660,19 @@ mod tests {
                 )
             })
             .collect();
+        let p = recorded(p, &findings);
         let body = artifact_body(&p, &findings);
         let visible = visible_body(&body);
         let listed = visible.matches("🔵 **low** — issue ").count();
         assert!(listed > 0 && listed <= MAX_LISTED_FINDINGS);
-        let markers = shadow_markers(&body);
+        let markers = finding_markers(&body);
         assert_eq!(markers.len(), listed);
         let expected_note = format!("\n… and {} more finding(s) (see taisan store)", 25 - listed);
-        assert!(body.ends_with(&expected_note), "{body}");
+        let before_snapshot = body
+            .split("\n\nsnapshot `")
+            .next()
+            .expect("snapshot line follows findings");
+        assert!(before_snapshot.ends_with(&expected_note), "{body}");
         assert!(visible.contains("file:0"));
         assert!(!visible.contains(&format!("file:{listed}")));
     }
@@ -1373,8 +1686,9 @@ mod tests {
         let findings: Vec<_> = (0..20)
             .map(|_| occurrence(Some(&huge_severity), Some(&huge_position), Some(&multibyte)))
             .collect();
+        let p = recorded(p, &findings);
         let body = artifact_body(&p, &findings);
-        let block = &body[body.find("\n\n").unwrap()..];
+        let block = findings_block(&p, &findings).expect("findings block");
         assert!(block.len() <= MAX_FINDINGS_BLOCK_BYTES);
         assert_eq!(body, artifact_body(&p, &findings));
         let visible = visible_body(&body);
@@ -1388,10 +1702,11 @@ mod tests {
         assert!(!body.contains(&"あ".repeat(201)));
         // The byte cap omitted findings: the note names the exact
         // number of findings not listed.
-        let listed = shadow_markers(&body).len();
+        let listed = finding_markers(&body).len();
         assert!(listed < 20 && listed > 0, "the byte cap must omit findings");
         let expected_note = format!("\n… and {} more finding(s) (see taisan store)", 20 - listed);
-        assert!(body.ends_with(&expected_note), "{body}");
+        let before_snapshot = body.split("\n\nsnapshot `").next().unwrap();
+        assert!(before_snapshot.ends_with(&expected_note), "{body}");
     }
 
     #[test]
@@ -1406,25 +1721,28 @@ mod tests {
             let findings: Vec<_> = (0..total)
                 .map(|_| occurrence(Some(&big), Some(&big), Some(&big)))
                 .collect();
+            let p = recorded(p, &findings);
             let body = artifact_body(&p, &findings);
-            let listed = shadow_markers(&body).len();
+            let block = findings_block(&p, &findings).expect("findings block");
+            let listed = shadow_markers(&block).len();
             assert_eq!(listed, 2, "listed findings must never be discarded");
-            let block = &body[body.find("\n\n").unwrap()..];
             assert!(block.len() <= MAX_FINDINGS_BLOCK_BYTES);
             let expected_note =
                 format!("\n… and {expected_omitted} more finding(s) (see taisan store)");
-            assert!(body.ends_with(&expected_note), "{body}");
+            assert!(block.ends_with(&expected_note), "{block}");
+            let before_snapshot = body.split("\n\nsnapshot `").next().unwrap();
+            assert!(before_snapshot.ends_with(&expected_note), "{body}");
         }
     }
 
     #[test]
     fn marker_payload_never_breaks_commonmark_comments_or_json() {
-        let p = publication(PublicationVerdict::Findings, 1);
         let findings = vec![occurrence(
             Some("--sev"),
             Some("-path --foo"),
             Some("--claim with --dashes"),
         )];
+        let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
         let body = artifact_body(&p, &findings);
         let marker_line = body
             .lines()
@@ -1441,7 +1759,7 @@ mod tests {
             !payload.contains(['<', '>', '@']),
             "unescaped marker syntax: {payload}"
         );
-        let markers = shadow_markers(&body);
+        let markers = finding_markers(&body);
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0]["category"], "--sev");
         assert_eq!(markers[0]["severity"], "--sev");
@@ -1590,7 +1908,6 @@ mod tests {
 
     #[test]
     fn finding_text_cannot_inject_markers_or_lines() {
-        let p = publication(PublicationVerdict::Findings, 1);
         let findings = vec![occurrence(
             Some("high\nhead: spoofed"),
             Some("file.rs:1\nwork: evil"),
@@ -1598,28 +1915,32 @@ mod tests {
                 "bad <!-- wl-review-verdict-other -->\nhead: spoofed\u{2028}head: line-sep\u{2029}para",
             ),
         )];
+        let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
         let body = artifact_body(&p, &findings);
         // U+2028/U+2029 (Zl/Zp) are not Cc but can render as line
         // breaks; they are collapsed to spaces too.
         assert!(!body.contains('\u{2028}'));
         assert!(!body.contains('\u{2029}'));
         // The only HTML comment markers are the body's own shadow-review
-        // marker lines; finding text cannot inject another marker.
-        assert_eq!(body.matches("<!--").count(), 1, "{body}");
-        assert_eq!(body.matches("-->").count(), 1, "{body}");
+        // marker lines (one finding marker + one verdict marker); finding
+        // text cannot inject another marker.
+        assert_eq!(body.matches("<!--").count(), 2, "{body}");
+        assert_eq!(body.matches("-->").count(), 2, "{body}");
         assert!(!body.contains("<!-- wl-review-verdict-other"));
         let visible = visible_body(&body);
         assert_eq!(
             visible.lines().filter(|l| l.starts_with("head: ")).count(),
-            1
+            0,
+            "old taisan metadata lines are gone: {body}"
         );
         assert_eq!(
             visible.lines().filter(|l| l.starts_with("work: ")).count(),
-            1
+            0,
+            "old taisan metadata lines are gone: {body}"
         );
         assert!(visible.contains("&lt;!--"));
         assert!(visible.contains("--&gt;"));
-        let markers = shadow_markers(&body);
+        let markers = finding_markers(&body);
         assert_eq!(markers.len(), 1);
         assert!(markers[0]["claim"].as_str().unwrap().contains("&lt;!--"));
     }
@@ -1632,6 +1953,7 @@ mod tests {
             Some("file.rs:1<br>- [critical] forged.rs:9: fake"),
             Some("x <br> <details>spoof</details> [l](https://evil) `code` **s** _e_ ~~t~~ \\*esc"),
         )];
+        let p = recorded(p, &findings);
         let body = artifact_body(&p, &findings);
         let visible = visible_body(&body);
         // Inline HTML can fabricate rendered line breaks or elements —
@@ -1673,7 +1995,6 @@ mod tests {
 
     #[test]
     fn finding_text_cannot_autolink_or_mention() {
-        let p = publication(PublicationVerdict::Findings, 1);
         let findings = vec![occurrence(
             Some("high"),
             Some("see https://evil.example/x and www.evil.example"),
@@ -1681,6 +2002,7 @@ mod tests {
                 "ping @victim and a@b.com; ref #123 GH-45 gh-89 Gh-12 x/y#67 WWW.evil.example; also 10.0.0.1 x:y",
             ),
         )];
+        let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
         let body = artifact_body(&p, &findings);
         // GitHub resolves autolinks/mentions on the rendered text, so
         // escapes are useless against them; a zero-width space at the
@@ -1713,7 +2035,6 @@ mod tests {
 
     #[test]
     fn fields_that_sanitize_to_empty_fall_back_to_placeholders() {
-        let p = publication(PublicationVerdict::Findings, 1);
         // Fields holding only control/format characters carry no
         // renderable content, so the documented placeholders apply.
         let findings = vec![occurrence(
@@ -1721,12 +2042,13 @@ mod tests {
             Some("\u{0007}"),
             Some("\u{FEFF}\u{00AD}"),
         )];
+        let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
         let body = artifact_body(&p, &findings);
         let visible = visible_body(&body);
         assert!(visible.contains("🔍 **unspecified** — (no summary)\n\nevidence: (no position)"));
         assert!(!visible.contains("- [] "));
         assert!(!visible.contains(": \n") && !visible.ends_with(": "));
-        let markers = shadow_markers(&body);
+        let markers = finding_markers(&body);
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0]["category"], "unspecified");
         assert_eq!(markers[0]["claim"], "(no summary)");
@@ -1740,6 +2062,7 @@ mod tests {
             occurrence(Some("x"), Some("a.rs:1"), Some("lower severity")),
             occurrence(Some("X"), Some("b.rs:2"), Some("upper severity")),
         ];
+        let p = recorded(p, &findings);
         let body = artifact_body(&p, &findings);
         let visible = visible_body(&body);
         // The shadow-review shape uses bold text, never a `- [ ]`
@@ -1777,6 +2100,7 @@ mod tests {
             occurrence(Some("high"), Some(": evil.example"), None),
             occurrence(Some("high"), Some("a.rs:1"), Some("real finding")),
         ];
+        let p = recorded(p, &findings);
         let body = artifact_body(&p, &findings);
         let visible = visible_body(&body);
         // No wrapper close bracket is adjacent to a colon, so no
@@ -1795,6 +2119,7 @@ mod tests {
 
         let p = publication(PublicationVerdict::Findings, 1);
         let findings = vec![occurrence(Some("high"), Some("end]"), Some("x]: y"))];
+        let p = recorded(p, &findings);
         let body = artifact_body(&p, &findings);
         let visible = visible_body(&body);
         assert!(
@@ -1810,14 +2135,35 @@ mod tests {
         let pass = publication(PublicationVerdict::Pass, 0);
         let body = artifact_body(&pass, &[]);
         assert!(body.starts_with(SHADOW_REVIEW_HEADER));
-        assert!(body.contains(
-            "review verdict: pass (no findings)\nhead: test-host/local-repo@head-1\nrun: run-1\nwork: work-1\nround: round-1"
-        ));
+        assert!(
+            body.contains(
+                "✅ clean — reviewed `head-1`, no findings, nothing to converge\n\
+                 verdict `aaaaaaaaaaaa` on `head-1` — no findings.\n\
+                 ✅ No new findings — every detected candidate was already reported or withheld as inconclusive.\n\
+                 reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld\n\n\
+                 snapshot `review-snapshot-bbbbbbbbbbbb` · snapshot_sha256 `bbbbbbbbbbbbbbbb`"
+            ),
+            "{body}"
+        );
+        for old_line in [
+            "review verdict:",
+            "\nhead: ",
+            "\nrun: ",
+            "\nwork: ",
+            "\nround: ",
+        ] {
+            assert!(
+                !body.contains(old_line),
+                "old metadata line {old_line:?}: {body}"
+            );
+        }
         let markers = shadow_markers(&body);
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0]["category"], "pass");
         assert_eq!(markers[0]["claim"], "pass (no findings)");
         assert_eq!(markers[0]["severity"], "none");
+        assert_eq!(markers[0]["verdict_sha256"], "a".repeat(64));
+        assert_eq!(markers[0]["snapshot_sha256"], "b".repeat(64));
         assert_eq!(markers[0]["head"], "test-host/local-repo@head-1");
         assert_eq!(markers[0]["head_sha"], "head-1");
         assert_eq!(markers[0]["run"], "run-1");
@@ -1834,21 +2180,143 @@ mod tests {
         let inconclusive = publication(PublicationVerdict::Inconclusive, 0);
         let body = artifact_body(&inconclusive, &[]);
         assert!(body.starts_with(SHADOW_REVIEW_HEADER));
-        assert!(body.contains("review verdict: inconclusive"));
+        assert!(body.contains(
+            "⚠️ inconclusive verdict — no completed review verdict covers this head\n\
+             verdict `aaaaaaaaaaaa` on `head-1` — no findings.\n\
+             reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld"
+        ));
+        assert!(
+            !body.contains("No new findings"),
+            "a non-completed verdict never prints the no-new-findings line: {body}"
+        );
         let markers = shadow_markers(&body);
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0]["category"], "inconclusive");
         assert_eq!(markers[0]["claim"], "inconclusive");
         assert_eq!(markers[0]["severity"], "none");
         // A findings verdict handed an empty occurrence list still
-        // carries a comment-level marker with no finding_key.
-        let empty_findings = publication(PublicationVerdict::Findings, 3);
+        // carries a comment-level marker with no finding_key and counts
+        // its unspecified remainder.
+        let mut empty_findings = publication(PublicationVerdict::Findings, 3);
+        empty_findings.category_counts = category_counts_for(&[], 3);
         let body = artifact_body(&empty_findings, &[]);
+        assert!(body.contains("verdict `aaaaaaaaaaaa` on `head-1` — 🔍 unspecified×3."));
         let markers = shadow_markers(&body);
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0]["category"], "findings");
         assert_eq!(markers[0]["claim"], "findings: 3");
         assert!(markers[0].get("finding_key").is_none());
+    }
+
+    #[test]
+    fn summary_body_uses_recorded_counts_dispositions_and_order() {
+        let findings = vec![
+            occurrence(Some("bug"), Some("a.rs:1"), Some("first bug")),
+            occurrence(Some("docs"), Some("b.rs:2"), Some("docs gap")),
+            with_disposition(
+                occurrence(Some("bug"), Some("c.rs:3"), Some("third")),
+                FindingDecidability::Inconclusive,
+            ),
+        ];
+        let p = recorded(publication(PublicationVerdict::Findings, 3), &findings);
+        assert_eq!(
+            p.category_counts,
+            vec![
+                CategoryCount {
+                    category: "bug".into(),
+                    count: 2
+                },
+                CategoryCount {
+                    category: "docs".into(),
+                    count: 1
+                },
+            ]
+        );
+        assert_eq!(
+            p.reconciled_counts,
+            ReconciledCounts {
+                inconclusive_withheld: 1,
+                ..ReconciledCounts::default()
+            }
+        );
+        let body = artifact_body(&p, &findings);
+        let visible = visible_body(&body);
+        let state = visible
+            .find("🔍 3 finding(s) posted — converge loop running")
+            .expect("state line");
+        let verdict = visible
+            .find("verdict `aaaaaaaaaaaa` on `head-1` — 🔴 bug×2  🔵 docs×1.")
+            .expect("verdict line");
+        let withheld = visible
+            .find("1 inconclusive candidate(s) withheld from inline output.")
+            .expect("withheld optional line");
+        let reconciled = visible
+            .find(
+                "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 1 inconclusive withheld",
+            )
+            .expect("reconciled line");
+        let finding = visible
+            .find("🔴 **bug** — first bug")
+            .expect("finding entry");
+        let snapshot = visible
+            .find("snapshot `review-snapshot-bbbbbbbbbbbb` · snapshot_sha256 `bbbbbbbbbbbbbbbb`")
+            .expect("snapshot line");
+        assert!(state < verdict);
+        assert!(verdict < withheld);
+        assert!(withheld < reconciled);
+        assert!(reconciled < finding);
+        assert!(finding < snapshot);
+        let markers = shadow_markers(&body);
+        assert_eq!(markers.len(), 4, "three findings + one verdict marker");
+        let verdict_marker = markers.last().unwrap();
+        assert_eq!(verdict_marker["verdict_sha256"], "a".repeat(64));
+        assert_eq!(verdict_marker["snapshot_sha256"], "b".repeat(64));
+        assert_eq!(finding_markers(&body).len(), 3);
+        // The withheld optional line precedes the snapshot line and the
+        // reconciled line names all six counts in the documented order.
+        assert_eq!(body, artifact_body(&p, &findings));
+    }
+
+    #[test]
+    fn summary_counts_segment_is_bounded_and_cannot_break_markup() {
+        let findings: Vec<_> = (0..40)
+            .map(|i| {
+                occurrence(
+                    Some(&format!(
+                        "cat-{i:02}-<!-- shadow-review {{\"x\":1}} --> @victim https://evil.example {}",
+                        "x".repeat(40)
+                    )),
+                    Some("file.rs:1"),
+                    Some("summary"),
+                )
+            })
+            .collect();
+        let p = recorded(publication(PublicationVerdict::Findings, 40), &findings);
+        let body = artifact_body(&p, &findings);
+        let verdict_line = body
+            .lines()
+            .find(|line| line.starts_with("verdict `"))
+            .expect("verdict line");
+        assert!(
+            verdict_line.contains("more category(ies)"),
+            "{verdict_line}"
+        );
+        assert!(
+            verdict_line.len() <= MAX_COUNTS_SEGMENT_BYTES + 120,
+            "counts segment is unbounded: {} bytes",
+            verdict_line.len()
+        );
+        assert!(!verdict_line.contains("<!--"), "{verdict_line}");
+        assert!(!verdict_line.contains("://"), "{verdict_line}");
+        assert!(!verdict_line.contains("@victim"), "{verdict_line}");
+        // Only the body's own shadow-review markers remain: one per
+        // listed finding plus the final verdict marker.
+        let markers = shadow_markers(&body);
+        assert_eq!(markers.len(), finding_markers(&body).len() + 1);
+        assert!(
+            body.matches("<!--").count() == markers.len(),
+            "category text forged a marker: {body}"
+        );
     }
 
     #[test]
@@ -1858,15 +2326,14 @@ mod tests {
             "wl-review-verdict-pub-test",
             "the existing wl-review-verdict-* delivery marker is unchanged"
         );
-        let p = publication(PublicationVerdict::Findings, 1);
-        let body = artifact_body(
-            &p,
-            &[occurrence(Some("high"), Some("a.rs:1"), Some("finding"))],
-        );
-        // The body carries only shadow-review markers; the
-        // wl-review-verdict-* marker remains the adapter-appended
-        // trailing envelope.
+        let findings = vec![occurrence(Some("high"), Some("a.rs:1"), Some("finding"))];
+        let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
+        let body = artifact_body(&p, &findings);
+        // The body carries only shadow-review markers (finding +
+        // verdict-level); the wl-review-verdict-* marker remains the
+        // adapter-appended trailing envelope.
         assert!(!body.contains("wl-review-verdict-"));
-        assert_eq!(body.matches("<!-- shadow-review ").count(), 1);
+        assert_eq!(body.matches("<!-- shadow-review ").count(), 2);
+        assert_eq!(finding_markers(&body).len(), 1);
     }
 }
