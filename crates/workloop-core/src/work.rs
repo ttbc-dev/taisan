@@ -1221,6 +1221,7 @@ pub fn current_target(
 const TARGET_OBSERVATION_WAIT: &str = "target_observation_wait";
 const TARGET_OBSERVATION_RESOLVED: &str = "target_observation_resolved";
 const TARGET_OBSERVATION_TIMEOUT: &str = "target_observation_timeout";
+const TARGET_OBSERVATION_SUPERSEDED: &str = "target_observation_superseded";
 
 /// What `settle_target_observation_wait` decided for one Execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1248,7 +1249,10 @@ fn active_target_observation_wait(
         if decision.execution_id.as_ref() == Some(execution_id)
             && matches!(
                 decision.classification.as_str(),
-                TARGET_OBSERVATION_WAIT | TARGET_OBSERVATION_RESOLVED | TARGET_OBSERVATION_TIMEOUT
+                TARGET_OBSERVATION_WAIT
+                    | TARGET_OBSERVATION_RESOLVED
+                    | TARGET_OBSERVATION_TIMEOUT
+                    | TARGET_OBSERVATION_SUPERSEDED
             )
         {
             latest = Some(decision);
@@ -1335,6 +1339,39 @@ fn record_target_observation_resolved(
             work_id: work_id.clone(),
             execution_id: Some(execution_id.clone()),
             classification: TARGET_OBSERVATION_RESOLVED.into(),
+            signature: None,
+            prerequisites: vec![],
+            detail: detail.into(),
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
+}
+
+/// Close an active target-observation wait when another continuation
+/// (conflict repair, release judgment) requeues the Execution away from
+/// it, so a later wait episode cannot inherit the old deadline or opener
+/// request binding.
+fn supersede_target_observation_wait(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution: &Execution,
+    detail: &str,
+) -> Result<(), StoreError> {
+    if active_target_observation_wait(tx, work_id, &execution.id)?.is_none() {
+        return Ok(());
+    }
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work_id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: TARGET_OBSERVATION_SUPERSEDED.into(),
             signature: None,
             prerequisites: vec![],
             detail: detail.into(),
@@ -1439,6 +1476,61 @@ fn settle_target_observation_wait(
     };
     if now_unix_seconds < deadline {
         return Ok(TargetObservationWaitOutcome::Pending);
+    }
+    // Terminal budget gates precede the operator handoff (the same
+    // budget-gate-first ordering admission and the sweep apply): a
+    // spent bound settles terminally instead of pausing an operator.
+    if let Some(limit) = execution.budget_exhaustion(&InvocationRole::Review) {
+        if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
+            return Ok(TargetObservationWaitOutcome::Pending);
+        }
+        fail_terminal(
+            tx,
+            execution,
+            limit.terminal_code(),
+            &limit.detail(),
+            now_unix_seconds,
+        )?;
+        return Ok(TargetObservationWaitOutcome::Handled);
+    }
+    if execution.runtime_spent(now_unix_seconds) {
+        let limit = BudgetLimit::Runtime;
+        if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
+            return Ok(TargetObservationWaitOutcome::Pending);
+        }
+        fail_terminal(
+            tx,
+            execution,
+            limit.terminal_code(),
+            &limit.detail(),
+            now_unix_seconds,
+        )?;
+        return Ok(TargetObservationWaitOutcome::Handled);
+    }
+    {
+        let usage = tx
+            .work_usage(&work.id)?
+            .unwrap_or_else(|| WorkUsage::new(&work.id));
+        if automatic_seconds_used(&usage, now_unix_seconds)
+            .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds)
+        {
+            if defer_terminal_while_outstanding(
+                tx,
+                &work.id,
+                &execution.id,
+                "automatic_time_exhausted",
+            )? {
+                return Ok(TargetObservationWaitOutcome::Pending);
+            }
+            fail_terminal(
+                tx,
+                execution,
+                "automatic_time_exhausted",
+                "Work-wide automatic time limit reached",
+                now_unix_seconds,
+            )?;
+            return Ok(TargetObservationWaitOutcome::Handled);
+        }
     }
     let detail = format!(
         "review dispatch waited for the target-branch revision of {branch} but no \
@@ -5953,6 +6045,12 @@ fn decide_release_judgment(
             vec![],
         ));
     };
+    supersede_target_observation_wait(
+        tx,
+        work_id,
+        &execution,
+        "release_judgment requeued the Execution",
+    )?;
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Queued;
@@ -8938,6 +9036,12 @@ fn trigger_conflict_repair(
     if let Some(active) = tx.active_execution(work_id)? {
         return match active.state {
             ExecutionState::Queued | ExecutionState::Waiting => {
+                supersede_target_observation_wait(
+                    tx,
+                    work_id,
+                    &active,
+                    "conflict repair queued a Fix continuation",
+                )?;
                 let payload = conflict_payload(&request.episode, &request.paths);
                 let seq = tx.alloc_seq()?;
                 let mut next = active.clone();

@@ -9942,6 +9942,417 @@ fn non_review_admission_does_not_resolve_target_observation_wait() {
     );
 }
 
+/// Expired target-observation waits obey the budget-gate-first rule:
+/// a spent invocation, runtime, or automatic-time bound settles the
+/// Execution terminally instead of pausing it for an operator decision.
+#[test]
+fn expired_target_observation_wait_settles_terminal_before_operator_pause() {
+    let mut invocations = budget_config(1, 5);
+    invocations.policy.target_observation_wait_seconds = 30;
+    let mut runtime = budget_config(10, 5);
+    runtime.policy.target_observation_wait_seconds = 30;
+    runtime.budget.runtime_limit_seconds = 1;
+    let mut automatic = budget_config(10, 5);
+    automatic.policy.target_observation_wait_seconds = 30;
+    automatic.policy.automatic_time_limit_seconds = 1;
+    for (key, config, expected_code) in [
+        (
+            "expired-wait-invocations",
+            invocations,
+            "invocation_budget_exhausted",
+        ),
+        ("expired-wait-runtime", runtime, "runtime_budget_exhausted"),
+        (
+            "expired-wait-automatic",
+            automatic,
+            "automatic_time_exhausted",
+        ),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (_w, e1) = seed_armed_target_observation_review(&store, &config, key);
+        sweep(&store, &config, NOW + 31).unwrap();
+        let e = read_execution(&store, &e1);
+        assert_eq!(
+            e.state,
+            ExecutionState::Failed,
+            "{key}: a spent budget settles terminally: {e:?}"
+        );
+        assert_eq!(
+            e.terminal_code.as_deref(),
+            Some(expected_code),
+            "{key}: the spent bound names its terminal code: {e:?}"
+        );
+        assert!(
+            e.repair_prerequisites.is_empty(),
+            "{key}: no operator hold is recorded: {e:?}"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&_w)).unwrap();
+        assert!(
+            !decisions
+                .iter()
+                .any(|d| d.classification == "target_observation_timeout"),
+            "{key}: the timeout operator pause never records: {decisions:?}"
+        );
+    }
+}
+
+/// When an expired wait and a spent budget coincide on the observation
+/// path (BranchState arrives past the deadline), the Execution settles
+/// terminally and no Review request is minted.
+#[test]
+fn expired_target_observation_wait_budget_fails_observation_path_without_minting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(1, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "expired-wait-obs");
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::BranchState {
+                repository: repo(),
+                branch: "main".into(),
+                state: BranchState::At {
+                    revision: rev("r-late"),
+                },
+            },
+            observed_unix_seconds: NOW + 31,
+        },
+        NOW + 31,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no Review request is minted for a terminally failed expired wait"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "budget terminal settle precedes the operator timeout: {decisions:?}"
+    );
+}
+
+/// A spent review-round bound also settles terminally before any
+/// target-observation operator timeout.
+#[test]
+fn expired_target_observation_wait_settles_terminal_on_review_round_exhaustion() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 1);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "expired-wait-review");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            assert_eq!(e.review_rounds_used, 0);
+            e.review_rounds_used = 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(e.terminal_code.as_deref(), Some("review_budget_exhausted"));
+    assert!(e.repair_prerequisites.is_empty());
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "review-round exhaustion settles terminal without an operator timeout: {decisions:?}"
+    );
+}
+
+/// An outstanding host write defers the terminal budget settle of an
+/// expired target-observation wait; once the write reconciles, the next
+/// sweep records the terminal budget code.
+#[test]
+fn expired_target_observation_wait_defers_terminal_while_outstanding_write() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(1, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "expired-wait-outbox");
+    apply_effects(
+        &store,
+        &[Effect::InsertHostActionIntent {
+            intent: HostActionIntent {
+                action_id: "act-wait-outstanding".into(),
+                work_id: w.clone(),
+                host: host(),
+                repository: repo(),
+                role: ActorRole::Publication,
+                actor: publisher(),
+                action: HostAction::PushRef {
+                    branch: format!("work/{}", w.0),
+                    produced: rev("artifact-digest"),
+                    expected_prior: None,
+                },
+                payload_digest: "test".into(),
+                status: HostActionStatus::Pending,
+                authenticated_actor: None,
+                effects: vec![],
+                created_seq: 0,
+            },
+        }],
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.terminal_code, None);
+    assert!(
+        store
+            .transact(|tx| tx.deferrals())
+            .unwrap()
+            .iter()
+            .any(|d| d.execution_id == e1 && d.reason == "outbox_reconciliation"),
+        "the terminal budget settle defers behind the pending host write"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "the deferred settle never escalates to operator timeout: {decisions:?}"
+    );
+    apply_effects(
+        &store,
+        &[Effect::UpdateHostActionIntent {
+            action_id: "act-wait-outstanding".into(),
+            status: HostActionStatus::Applied,
+            authenticated_actor: Some(publisher()),
+            effects: vec![],
+        }],
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Failed, "{e:?}");
+    assert_eq!(
+        e.terminal_code.as_deref(),
+        Some("invocation_budget_exhausted")
+    );
+}
+
+/// Drive a fresh Review wait episode on the same Execution after a
+/// superseded wait and assert the new wait decision has a fresh deadline
+/// and opener request id.
+fn assert_superseded_wait_does_not_leak_to_next_episode(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    work_id: &WorkId,
+    e1: &ExecutionId,
+) {
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Queued;
+            e.next_role = Some(InvocationRole::Review);
+            e.waiting_reason = None;
+            e.paused_waiting_reason = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    config,
+                    e1,
+                    InvocationRole::Review,
+                    NOW + 10,
+                )?
+                .is_some(),
+                "fresh Review admission succeeds after supersede"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let fresh_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|r| r.execution_id == *e1 && r.role == InvocationRole::Review)
+        .expect("fresh Review request")
+        .request_id;
+    handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: fresh_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 100,
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    let decisions = store.transact(|tx| tx.recovery_decisions(work_id)).unwrap();
+    let wait = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "target_observation_wait")
+        .expect("fresh wait decision");
+    let signature: serde_json::Value =
+        serde_json::from_str(wait.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature
+            .get("deadline_unix_seconds")
+            .and_then(|v| v.as_i64()),
+        Some(NOW + 100 + config.policy.target_observation_wait_seconds as i64),
+        "the next wait episode gets a fresh deadline, not the superseded one"
+    );
+    assert_eq!(
+        signature.get("request_id").and_then(|v| v.as_str()),
+        Some(fresh_rid.as_str()),
+        "the next wait episode records its own opener request"
+    );
+}
+
+/// Conflict repair's queued rewrite closes the active target-observation
+/// wait decision before it admits the Fix continuation, so the old
+/// deadline/opener binding cannot leak into a later wait episode.
+#[test]
+fn conflict_repair_queued_rewrite_supersedes_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "conflict-supersede");
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Mergeability {
+                target: DiffTarget {
+                    change: change(),
+                    head: rev("h1"),
+                    base: Some(rev("b1")),
+                    target_revision: Some(rev("r1")),
+                },
+                state: workloop_core::mergeability::MergeabilityState::Conflicting,
+                conflicting_paths: vec!["src/a.rs".into()],
+                reason: None,
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        requests.last().map(|r| r.role.clone()),
+        Some(InvocationRole::Fix)
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            matches!(
+                d.classification.as_str(),
+                "target_observation_wait"
+                    | "target_observation_resolved"
+                    | "target_observation_timeout"
+                    | "target_observation_superseded"
+            )
+        })
+        .expect("wait lifecycle decision exists");
+    assert_eq!(
+        latest.classification, "target_observation_superseded",
+        "the conflict repair rewrite closes the active wait: {decisions:?}"
+    );
+    assert_superseded_wait_does_not_leak_to_next_episode(&store, &config, &w, &e1);
+}
+
+/// Release-judgment's queued rewrite also closes the active
+/// target-observation wait before requeueing the judged role.
+#[test]
+fn release_judgment_queued_rewrite_supersedes_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "release-supersede");
+    seal_review(&store, &w, "h1", &["f1"]);
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(
+                &store,
+                "release-sup-judge",
+                &w,
+                version,
+                "h1",
+                FindingChoice::Fix,
+            ),
+            NOW + 1,
+        )
+        .unwrap(),
+    );
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &release_request("release-sup", &w, version, "h1"),
+            NOW + 1,
+        )
+        .unwrap(),
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Queued, "{e:?}");
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let latest = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            matches!(
+                d.classification.as_str(),
+                "target_observation_wait"
+                    | "target_observation_resolved"
+                    | "target_observation_timeout"
+                    | "target_observation_superseded"
+            )
+        })
+        .expect("wait lifecycle decision exists");
+    assert_eq!(
+        latest.classification, "target_observation_superseded",
+        "the release judgment rewrite closes the active wait: {decisions:?}"
+    );
+    assert_superseded_wait_does_not_leak_to_next_episode(&store, &config, &w, &e1);
+}
+
 /// The dispatch-refusal twin: the durable request row outlives its
 /// attempt, so a stale re-delivery naming the old request id must not
 /// refund the live attempt's charge.
