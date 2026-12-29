@@ -9404,6 +9404,95 @@ fn armed_review_rebinds_to_moved_head_after_target_observation_resolution() {
     );
 }
 
+/// Rebind is scoped to the current target's change: an armed arm for a
+/// different change on the same shared Work/Execution is untouched and
+/// cannot claim the fresh Review request as its own coverage.
+#[test]
+fn armed_review_rebind_is_scoped_to_the_current_change() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "multi-change-arm");
+    let other_change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-2"),
+        display_number: Some(2),
+    };
+    apply_effects(
+        &store,
+        &[Effect::UpsertReviewArm {
+            arm: workloop_core::arm::ReviewArm {
+                arm_id: "arm-other-change".into(),
+                change: other_change.clone(),
+                event_head: rev("h1"),
+                resolved_head: Some(rev("h1")),
+                source: workloop_core::arm::ArmSource::Reconciler,
+                author: None,
+                delivery: None,
+                emitted_at_unix_seconds: Some(NOW),
+                source_branch: None,
+                target_branch: Some("main".into()),
+                base: None,
+                target_revision: None,
+                state: workloop_core::arm::ArmState::Armed,
+                hold_reason: None,
+                bound_work_id: Some(w.clone()),
+                bound_execution_id: Some(e1.clone()),
+                deferred_since_unix_seconds: None,
+                revisit_count: 0,
+                next_revisit_unix_seconds: None,
+                last_head_update_unix_seconds: NOW,
+                recorded_seq: 0,
+                armed_seq: Some(1),
+                armed_execution_id: Some(e1.clone()),
+                armed_request_id: Some("other-consumed-request".into()),
+                closed_reason: None,
+            },
+            expected_seq: 0,
+        }],
+    );
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    let refreshed = arms
+        .iter()
+        .find(|a| a.arm_id == "arm-multi-change-arm")
+        .expect("current change arm");
+    assert_ne!(
+        refreshed.armed_request_id.as_deref(),
+        Some("other-consumed-request"),
+        "the current change's arm is rebound to its fresh Review request"
+    );
+    let other = arms
+        .iter()
+        .find(|a| a.arm_id == "arm-other-change")
+        .expect("other change arm");
+    assert_eq!(
+        other.armed_request_id.as_deref(),
+        Some("other-consumed-request"),
+        "another change's arm is not rebound"
+    );
+    assert_eq!(other.resolved_head.as_ref(), Some(&rev("h1")));
+    assert_eq!(
+        other.recorded_seq, 0,
+        "another change's arm version is untouched"
+    );
+    let coverage = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &other_change,
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
+        "the fresh Review for the current change cannot cover the other change's head: {coverage:?}"
+    );
+}
+
 /// A non-Review admission (e.g. InvariantCheck) cannot resolve or
 /// bypass the target-observation Review wait: it defers, leaves the
 /// wait and arm binding intact, and mints no request.

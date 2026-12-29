@@ -1352,10 +1352,12 @@ fn rebind_armed_review_request(
     work_id: &WorkId,
     execution_id: &ExecutionId,
     request_id: &str,
+    target_change: &ChangeRequestRef,
     target_head: &CommitRevision,
 ) -> Result<(), StoreError> {
     for mut arm in tx.arms_for_work(work_id)? {
         if arm.state == crate::arm::ArmState::Armed
+            && arm.change == *target_change
             && arm.armed_execution_id.as_ref() == Some(execution_id)
             && (arm.armed_request_id.as_deref() != Some(request_id)
                 || arm.resolved_head.as_ref() != Some(target_head))
@@ -7068,7 +7070,14 @@ fn admit_queued_role_with_review_credit(
         && execution.waiting_reason == Some(WaitingReason::TargetObservation)
         && let Some(target) = current_target(tx, &work.id)?
     {
-        rebind_armed_review_request(tx, &work.id, &execution.id, &request_id, &target.head)?;
+        rebind_armed_review_request(
+            tx,
+            &work.id,
+            &execution.id,
+            &request_id,
+            &target.change,
+            &target.head,
+        )?;
         record_target_observation_resolved(
             tx,
             &work.id,
