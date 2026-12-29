@@ -322,9 +322,10 @@ pub(crate) fn truncate_finding_field(value: &str) -> String {
 /// severity vocabulary such as `high`/`low`).
 pub(crate) fn severity_icon(severity: &str) -> &'static str {
     match severity.trim().to_ascii_lowercase().as_str() {
-        "critical" | "high" | "blocker" | "error" => "🔴",
-        "medium" | "moderate" | "warning" | "warn" => "🟡",
-        "low" | "minor" | "info" | "nit" | "style" => "🔵",
+        "critical" | "high" | "blocker" | "error" | "bug" | "security" => "🔴",
+        "medium" | "moderate" | "warning" | "warn" | "data" | "concurrency" => "🟡",
+        "low" | "minor" | "info" | "nit" | "style" | "docs" => "🔵",
+        "other" => "🔍",
         _ => "🔍",
     }
 }

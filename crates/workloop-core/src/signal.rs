@@ -623,6 +623,87 @@ pub(crate) fn commit_lifecycle(
     Ok(())
 }
 
+/// Refresh the upserted shadow-status comment for an observed head
+/// move. Shared by the observation ingest path (`work::assess`) and
+/// the arm path, which writes a head-claim `ChangeHead` observation
+/// directly without running `assess`.
+pub(crate) fn refresh_status_on_change_head(
+    tx: &mut dyn TxView,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    subject_work_id: Option<&WorkId>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let work = match subject_work_id {
+        Some(work_id) => tx.work(work_id)?,
+        None => match tx.change_binding(&change.repository, change.change_request.as_str())? {
+            Some(binding) => tx.work(&binding.work_id)?,
+            None => None,
+        },
+    };
+    let Some(work) = work else {
+        return Ok(());
+    };
+    let status_signals =
+        tx.signals_for_change(&change.repository, change.change_request.as_str())?;
+    let tracked = status_signals
+        .iter()
+        .any(|signal| signal.artifact.starts_with("status:"));
+    // Only the latest committed *non-superseded* status artifact counts
+    // as tracking a head: historical Delivered rows left behind after
+    // the single comment moved on do not block a revert, and a late
+    // stale-head status row that was itself inserted Superseded must
+    // not hide the live status row.
+    let head_tracked = status_signals
+        .iter()
+        .rev()
+        .find(|signal| {
+            signal.artifact.starts_with("status:") && signal.state != SignalStatus::Superseded
+        })
+        .is_some_and(|signal| signal.head == *head);
+    let work_live = tx
+        .executions_for_work(&work.id)?
+        .iter()
+        .any(|execution| !execution.state.is_terminal());
+    if !tracked || head_tracked || !work_live {
+        return Ok(());
+    }
+    // Each revisit episode gets a distinct artifact key: the signal
+    // ledger dedups on `(change, head, artifact)`, so a plain
+    // `status:head` would replay the row from an earlier visit to this
+    // head and never refresh the comment on A->B->A reverts.
+    let head_visits = status_signals
+        .iter()
+        .filter(|signal| {
+            signal.head == *head
+                && (signal.artifact == "status:head" || signal.artifact.starts_with("status:head:"))
+        })
+        .count();
+    let artifact = if head_visits == 0 {
+        "status:head".to_string()
+    } else {
+        format!("status:head:{}", head_visits + 1)
+    };
+    let run_id = tx
+        .executions_for_work(&work.id)?
+        .into_iter()
+        .max_by_key(|execution| execution.ordinal)
+        .map(|execution| execution.id.0)
+        .unwrap_or_else(|| work.id.0.clone());
+    commit_signal(
+        tx,
+        &work,
+        change,
+        head,
+        &artifact,
+        &run_id,
+        None,
+        None,
+        now_unix_seconds,
+    )?;
+    Ok(())
+}
+
 /// The run identity a settle artifact names for `(work, head)`: the
 /// review request id the arm recorded for this head when one exists —
 /// the same `<execution>:inv:<n>` the arm/launch signals carry — else

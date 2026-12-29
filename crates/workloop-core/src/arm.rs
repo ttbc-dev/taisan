@@ -422,7 +422,7 @@ pub(crate) fn arm_review_tx(
                 // the arm level, and `observations` keys a delivery to
                 // at most one row — the arm record carries it instead.
                 delivery: None,
-                subject_work_id: claim_work,
+                subject_work_id: claim_work.clone(),
                 subject_execution_id: None,
                 fact: ObservationFact::ChangeHead {
                     change: req.change.clone(),
@@ -431,6 +431,16 @@ pub(crate) fn arm_review_tx(
                 observed_unix_seconds: head_claim_unix_seconds,
             },
         })?;
+        // This observation bypasses `work::assess`; refresh the
+        // shadow-status head state here so pending/deferred/skipped
+        // arms still update the comment on a new head claim.
+        crate::signal::refresh_status_on_change_head(
+            tx,
+            &req.change,
+            &req.event_head,
+            claim_work.as_ref(),
+            now_unix_seconds,
+        )?;
     }
     // Open-arm supersession: a re-emit for the same pair never mints a
     // second open arm — the open arm re-targets the newer head and its

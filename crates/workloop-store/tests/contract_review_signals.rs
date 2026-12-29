@@ -2977,3 +2977,37 @@ fn late_superseded_status_does_not_hide_live_head_tracking() {
         SignalStatus::Pending
     );
 }
+
+#[test]
+fn arm_direct_head_claim_refreshes_shadow_status_head() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-arm-head-claim");
+    grant_comment_write(&store);
+    bind_change(&store, &work);
+    seal_review(&store, &work, "head-1", &[]);
+    assert!(settled_status_for(&signals(&store, &work), &rev("head-1")).head == rev("head-1"));
+
+    // arm_review writes its ChangeHead claim directly (bypassing
+    // work::assess). Even though the quiet window keeps this arm pending
+    // (not armed), the head-claim observation must refresh status:head.
+    let outcome = arm_review(&store, &config(), &request("head-2"), NOW).unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "quiet-window arm stays pending: {outcome:?}"
+    );
+    let rows = signals(&store, &work);
+    let moved = rows
+        .iter()
+        .find(|row| row.artifact == "status:head" && row.head == rev("head-2"))
+        .expect("arm's direct ChangeHead claim refreshes status:head");
+    assert_eq!(moved.state, SignalStatus::Pending);
+    assert_eq!(moved.marker, "shadow-status");
+    assert!(
+        moved
+            .body
+            .contains("**⚪ New head — review not yet dispatched**"),
+        "{}",
+        moved.body
+    );
+    assert!(moved.body.contains("head `head-2`"), "{}", moved.body);
+}

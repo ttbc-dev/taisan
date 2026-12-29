@@ -173,19 +173,42 @@ fn table_cell(value: &str) -> String {
     value.replace('|', "\\|")
 }
 
+/// A table cell field bounded to MAX_STATUS_FIELD_CHARS *after*
+/// pipe escaping, so a pipe-heavy untrusted field cannot double past
+/// the documented per-field bound.
+fn table_field(value: Option<&str>, placeholder: &str) -> String {
+    let base = status_field(value, placeholder);
+    let escaped = table_cell(&base);
+    if escaped.chars().count() <= MAX_STATUS_FIELD_CHARS {
+        return escaped;
+    }
+    let budget = MAX_STATUS_FIELD_CHARS - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in base.chars() {
+        let piece_len = 1 + usize::from(ch == '|');
+        if used + piece_len > budget {
+            break;
+        }
+        if ch == '|' {
+            out.push('\\');
+        }
+        out.push(ch);
+        used += piece_len;
+    }
+    out.push('…');
+    out
+}
+
 fn render_row(row: &ShadowStatusRow) -> String {
-    let severity = status_field(row.severity.as_deref(), "unspecified");
+    let severity = table_field(row.severity.as_deref(), "unspecified");
     let icon = severity_icon(row.severity.as_deref().unwrap_or(""));
-    let position = status_field(row.position.as_deref(), "(no position)");
-    let summary = status_field(row.summary.as_deref(), "(no summary)");
-    let thread = status_field(row.thread_id.as_deref(), "—");
+    let position = table_field(row.position.as_deref(), "(no position)");
+    let summary = table_field(row.summary.as_deref(), "(no summary)");
+    let thread = table_field(row.thread_id.as_deref(), "—");
     format!(
         "| {} {} | {} — {} | {} |",
-        icon,
-        table_cell(&severity),
-        table_cell(&position),
-        table_cell(&summary),
-        table_cell(&thread)
+        icon, severity, position, summary, thread
     )
 }
 
@@ -684,6 +707,35 @@ mod tests {
         // The body still has exactly one Call-To-Action marker line at line 0
         // and one hidden heads marker line.
         assert_eq!(body.lines().next(), Some("<!-- shadow-status -->"));
+    }
+
+    #[test]
+    fn table_fields_stay_bounded_after_pipe_escaping_and_use_category_icons() {
+        let pipes = "|".repeat(300);
+        let field = table_field(Some(&pipes), "(no summary)");
+        assert!(
+            field.chars().count() <= MAX_STATUS_FIELD_CHARS,
+            "{} chars",
+            field.chars().count()
+        );
+        assert!(field.ends_with('…'));
+        assert!(!field.ends_with('\\'), "no dangling escape: {field}");
+
+        let body = render_status(&view(
+            ShadowStatusState::Open,
+            vec![
+                row("bug", "a.rs:1", "bug row", None),
+                row("security", "a.rs:2", "security row", None),
+                row("data", "a.rs:3", "data row", None),
+                row("concurrency", "a.rs:4", "concurrency row", None),
+                row("docs", "a.rs:5", "docs row", None),
+            ],
+        ));
+        assert!(body.contains("| 🔴 bug |"), "{body}");
+        assert!(body.contains("| 🔴 security |"), "{body}");
+        assert!(body.contains("| 🟡 data |"), "{body}");
+        assert!(body.contains("| 🟡 concurrency |"), "{body}");
+        assert!(body.contains("| 🔵 docs |"), "{body}");
     }
 
     #[test]

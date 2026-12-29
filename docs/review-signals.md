@@ -75,7 +75,7 @@ shadow-status comment format for #902 on 2026-12-29)
 | Review Invocation reports `Running` (vehicle `ready` → `running`) | `work.rs::assess_process` | `running`, `status:running:<request_id>` |
 | Terminal review verdict commits (#312 `commit_publication`) | `publication.rs::commit_publication` | `settled`, `status:settled:<publication_id>` |
 | Accepted `judge-findings` Command | `work.rs::emit_resolution_signal` post-apply | `resolution:judge_findings:<cmd>`, `status:judgment:<cmd>` |
-| Observed `ChangeHead` while status tracking exists, the latest committed status does not track that head, and the Work has a nonterminal Execution | `work.rs::assess` | `status:head[:<n>]` |
+| Observed `ChangeHead` while status tracking exists, the latest committed status does not track that head, and the Work has a nonterminal Execution | `work.rs::assess`, `arm.rs::arm_review_tx` (direct arm head claim) | `status:head[:<n>]` |
 | Accepted halt resolution Command | `work.rs::decide_attempts` post-apply | `resolution:<kind>:<cmd>` |
 
 Dedup is on `(repository, change_request, head, artifact)`, enforced
@@ -207,12 +207,12 @@ Next: <next>
   sealed-round occurrences whose newest recorded decision is not
   `accept` or `dismiss` (`fix`, `wait`, and undispositioned
   occurrences stay open), in recorded order. Each row renders its
-  severity icon + text, `position — summary`, and the recorded
+  category/severity icon + text, `position — summary`, and the recorded
   `thread_id` (never a fabricated URL). Untrusted fields use the
   same plain-text sanitization as the verdict artifact (line-shape
   controls, HTML, GFM punctuation, and autolink/mention triggers are
   neutralized; raw `|` is escaped so a finding cannot break the
-  table). At most 20 rows and 200 chars per field are rendered, and
+  table). At most 20 rows and 200 chars per rendered table field (after pipe escaping) are rendered, and
   the whole body stays within 60000 chars; omitted rows end with
   `_… N of M open-finding row(s) omitted to fit the comment size
   limit._`.
