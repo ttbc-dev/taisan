@@ -191,7 +191,8 @@ fn grant_comment_write(store: &SqliteStore) {
 }
 
 /// Seal a complete round for `head`: empty `source_keys` is the
-/// no-findings pass, non-empty is `findings: N`.
+/// no-findings pass, non-empty seals a findings verdict with that many
+/// occurrences.
 fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &[&str]) {
     emit(
         store,
@@ -519,7 +520,7 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
                 OccurrenceInput {
                     source_key: "f-1".into(),
                     content_digest: None,
-                    severity: Some("high".into()),
+                    severity: Some("bug".into()),
                     position: Some("crates/a.rs:12".into()),
                     thread_id: None,
                     summary: Some("first finding".into()),
@@ -528,7 +529,7 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
                 OccurrenceInput {
                     source_key: "f-2".into(),
                     content_digest: None,
-                    severity: Some("low".into()),
+                    severity: Some("style".into()),
                     position: None,
                     thread_id: None,
                     summary: Some(
@@ -561,7 +562,7 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     assert!(visible.contains("🔍 3 finding(s) posted — converge loop running"));
     assert!(
         visible.contains(&format!(
-            "verdict `{}` on `head-1` — 🔴 high×1  🔵 low×1  🔍 x×1.",
+            "verdict `{}` on `head-1` — 🔴 bug×1  🔵 style×1  🔍 x×1.",
             &row.verdict_sha256[..12]
         )),
         "{}",
@@ -587,8 +588,8 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     assert!(verdict_marker.get("finding_key").is_none());
     assert_eq!(verdict_marker["verdict_sha256"], row.verdict_sha256);
     assert_eq!(verdict_marker["snapshot_sha256"], row.snapshot_sha256);
-    assert!(visible.contains("🔴 **high** — first finding\n\nevidence: crates/a.rs:12"));
-    assert!(visible.contains("🔵 **low** — forged"));
+    assert!(visible.contains("🔴 **bug** — first finding\n\nevidence: crates/a.rs:12"));
+    assert!(visible.contains("🔵 **style** — forged"));
     assert!(visible.contains("\n\nevidence: (no position)"));
     // Finding text is plain text: no comment delimiter from it can
     // spoof the artifact's own marker envelopes, and no raw HTML
@@ -652,19 +653,43 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
         "{}",
         visible
     );
-    // The marker carries the fields the hermes shadow-review consumer
-    // reads, bound to this obligation's head/run/work/round identity.
-    assert_eq!(markers[0]["category"], "high");
-    assert_eq!(markers[0]["severity"], "high");
+    // The finding marker carries the hermes shadow-review finding
+    // payload: finding_key, category, head_sha, path/line when
+    // anchored, claim, and content_sha256.
+    assert_eq!(markers[0]["category"], "bug");
     assert_eq!(markers[0]["claim"], "first finding");
-    assert_eq!(markers[0]["evidence"], "crates/a.rs:12");
-    assert_eq!(markers[0]["head"], row.head.to_string());
     assert_eq!(markers[0]["head_sha"], "head-1");
-    assert_eq!(markers[0]["run"], row.run_id);
-    assert_eq!(markers[0]["work"], row.work_id.0);
-    assert_eq!(markers[0]["round"], row.round_id.clone().unwrap());
-    assert_eq!(markers[0]["publication_id"], row.publication_id);
-    assert!(markers[0]["finding_key"].as_str().is_some());
+    assert_eq!(markers[0]["path"], "crates/a.rs");
+    assert_eq!(markers[0]["line"], 12);
+    assert_eq!(markers[0]["finding_key"].as_str().unwrap().len(), 64);
+    assert_eq!(markers[0]["content_sha256"].as_str().unwrap().len(), 64);
+    for old in [
+        "severity",
+        "evidence",
+        "head",
+        "run",
+        "work",
+        "round",
+        "publication_id",
+    ] {
+        assert!(markers[0].get(old).is_none(), "old marker field {old}");
+    }
+    assert!(markers[1].get("path").is_none());
+    assert!(markers[1].get("line").is_none());
+    assert!(markers[2].get("path").is_none());
+    assert!(markers[2].get("line").is_none());
+    assert_eq!(
+        markers[2]["content_sha256"],
+        "5fd0520d0fcb88b58276618710f187730a1a26e34a25bbd9fde339349066770f"
+    );
+    assert!(verdict_marker.get("category").is_none());
+    let verdict_keys: Vec<&str> = verdict_marker
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(verdict_keys, vec!["snapshot_sha256", "verdict_sha256"]);
     let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
     assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
     assert_eq!(posted.matches("<!-- shadow-review ").count(), 4);
@@ -990,7 +1015,7 @@ fn a_same_head_findings_growth_posts_the_new_count() {
     seal_review(&store, &work, "head-1", &["f-1"]);
     let first = publications(&store, &work).remove(0);
 
-    // `findings: 1` and `findings: 3` are different artifacts — the
+    // 1-finding and 3-finding verdicts are different artifacts — the
     // count rides the dedup key, never an in-place rewrite.
     seal_review(&store, &work, "head-1", &["f-1", "f-2", "f-3"]);
 
