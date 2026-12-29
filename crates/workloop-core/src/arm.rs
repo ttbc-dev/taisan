@@ -1836,10 +1836,19 @@ pub(crate) fn armed_review_outstanding(
     }
     match &arm.armed_request_id {
         Some(request_id) => {
-            if tx
-                .pending_requests()?
-                .iter()
-                .any(|r| r.request_id == *request_id)
+            let pending = tx.pending_requests()?;
+            if pending.iter().any(|r| r.request_id == *request_id) {
+                return Ok(true);
+            }
+            // A refused Review that was waiting for the target-branch
+            // observation is re-minted under a fresh request id on the
+            // same Execution; the arm still names the consumed refused
+            // id, so a pending Review request bound to that Execution
+            // proves the obligation was carried forward.
+            if let Some(execution_id) = &arm.armed_execution_id
+                && pending
+                    .iter()
+                    .any(|r| r.execution_id == *execution_id && r.role == InvocationRole::Review)
             {
                 return Ok(true);
             }

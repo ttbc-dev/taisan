@@ -1409,14 +1409,24 @@ fn settle_target_observation_wait(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution.id.clone(),
     })?;
-    if let Some(current) = tx.execution(&execution.id)?
-        && current.state == ExecutionState::Stopping
-        && !tx
-            .invocations_for_execution(&execution.id)?
-            .iter()
-            .any(|invocation| invocation.state.is_unresolved_writer())
-    {
-        settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+    if let Some(mut current) = tx.execution(&execution.id)? {
+        if current.state == ExecutionState::Stopping
+            && current.waiting_reason == Some(WaitingReason::TargetObservation)
+        {
+            current.waiting_reason = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: current.clone(),
+                expected_state: ExecutionState::Stopping,
+            })?;
+        }
+        if current.state == ExecutionState::Stopping
+            && !tx
+                .invocations_for_execution(&execution.id)?
+                .iter()
+                .any(|invocation| invocation.state.is_unresolved_writer())
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
     }
     Ok(TargetObservationWaitOutcome::Handled)
 }
@@ -8223,19 +8233,20 @@ fn assess(
                 // admission minted — `<eid>:inv:<invocations_used - 1>`
                 // since the counter never decrements. A refusal
                 // re-delivered under a fresh delivery id for an earlier
-                // attempt's durable request row must not refund a
-                // charged attempt a second time.
+                // attempt's durable request row is stale history for
+                // this live attempt: ignore it instead of refunding the
+                // live attempt or pausing the Execution.
                 let live_request = format!(
                     "{}:inv:{}",
                     execution.id.0,
                     execution.invocations_used.saturating_sub(1)
                 );
-                let live = if *request_id == live_request {
-                    tx.request(request_id)?
-                        .filter(|request| request.execution_id == execution.id)
-                } else {
-                    None
-                };
+                if *request_id != live_request {
+                    return Ok(());
+                }
+                let live = tx
+                    .request(request_id)?
+                    .filter(|request| request.execution_id == execution.id);
                 if let Some(request) = &live {
                     refund_refused_attempt(
                         tx,
@@ -17068,9 +17079,9 @@ fn sweep_one(
         clear_deferral(tx, execution_id)?;
         return Ok(SweepOutcome::Absent);
     };
-    if !matches!(
+    if matches!(
         settle_target_observation_wait(tx, config, &execution, now_unix_seconds)?,
-        TargetObservationWaitOutcome::NotApplicable
+        TargetObservationWaitOutcome::Handled
     ) {
         let settled = tx.execution(execution_id)?.map(|e| e.state);
         clear_sweep_conflict(tx, execution_id)?;

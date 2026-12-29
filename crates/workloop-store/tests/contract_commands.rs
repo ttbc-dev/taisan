@@ -8508,6 +8508,7 @@ fn target_observation_wait_deadline_escalates_to_operator() {
     sweep(&store, &config, NOW + 30).unwrap();
     let e = read_execution(&store, &e1);
     assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(e.waiting_reason, None, "the timeout clears the wait state");
     assert_eq!(
         e.repair_prerequisites,
         vec![RepairPrerequisite::OperatorDecision]
@@ -8518,6 +8519,12 @@ fn target_observation_wait_deadline_escalates_to_operator() {
             .is_some_and(|r| r.contains("target-branch revision")),
         "the pause names the unobserved target-branch revision: {:?}",
         e.pause_reason
+    );
+    assert!(
+        store
+            .transact(|tx| Ok(tx.slot_holders()?.is_empty()))
+            .unwrap(),
+        "the timeout pause releases the capacity slot"
     );
     let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
     assert!(
@@ -8699,6 +8706,181 @@ fn moved_target_head_refusal_keeps_operator_pause() {
     );
 }
 
+/// Redelivered refusals never move an already-waiting Execution into
+/// the operator-pause path, and after resolution a stale refusal naming
+/// the old request is ignored rather than pausing the fresh attempt.
+#[test]
+fn redelivered_target_unobserved_refusal_keeps_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-wait-redeliver"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    for (at, code) in [
+        (NOW, "request.target_unobserved"),
+        (NOW + 1, "request.head_stale"),
+    ] {
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::DispatchRefused {
+                    request_id: refused_rid.clone(),
+                    code: code.into(),
+                    detail: "the target-branch revision is not yet observed".into(),
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    }
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+    let waiting = read_execution(&store, &e1);
+    assert_eq!(waiting.state, ExecutionState::Waiting, "{waiting:?}");
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    assert_eq!(waiting.review_rounds_used, 0, "one refund only");
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.classification == "target_observation_wait")
+            .count(),
+        1,
+        "redelivery never opens a second wait: {decisions:?}"
+    );
+
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let resolved = read_execution(&store, &e1);
+    assert_eq!(resolved.state, ExecutionState::Ready, "{resolved:?}");
+    let fresh_rid = format!("{}:inv:1", e1.0);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.request_id == fresh_rid)
+    );
+
+    // A late delivery naming the refused request while the fresh
+    // attempt is Ready must not refund or pause the live attempt.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid,
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e1);
+    assert_eq!(after.state, ExecutionState::Ready, "{after:?}");
+    assert_eq!(after.review_rounds_used, 1);
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.request_id == fresh_rid),
+        "the fresh Review request survives the stale redelivery"
+    );
+}
+
+/// A target-bound Fix with the same unobserved revision refuses the new
+/// code too, but non-Review roles keep the existing operator pause.
+#[test]
+fn fix_review_whose_target_branch_revision_is_unobserved_refuses_target_unobserved_and_keeps_operator_pause()
+ {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("target-fix-unobs"), NOW).unwrap(),
+    );
+    admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    let refused_rid = format!("{}:inv:0", e1.0);
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(usage.fix_invocations_used, 1);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_ne!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+    assert_eq!(e.next_role, Some(InvocationRole::Fix));
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(
+        usage.fix_invocations_used, 0,
+        "the refused Fix attempt refunds its charge"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_wait"),
+        "the Fix path never enters the Review target-observation wait: {decisions:?}"
+    );
+}
+
 /// While a Review waits for the target-branch observation, its armed
 /// review arm still owns the head so coverage does not re-arm a
 /// duplicate review or burn the per-change arm bound.
@@ -8797,6 +8979,126 @@ fn armed_review_stays_outstanding_while_target_observation_waits() {
     assert!(
         matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
         "the waiting review still covers the head: {coverage:?}"
+    );
+}
+
+fn seed_armed_target_observation_review(
+    store: &SqliteStore,
+    config: &WorkloopConfig,
+    key: &str,
+) -> (WorkId, ExecutionId) {
+    let (w, e1) =
+        accepted_with_execution(&handle_command(store, config, &submit(key), NOW).unwrap());
+    seed_change(store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+    apply_effects(
+        store,
+        &[Effect::UpsertReviewArm {
+            arm: workloop_core::arm::ReviewArm {
+                arm_id: format!("arm-{key}"),
+                change: change(),
+                event_head: rev("h1"),
+                resolved_head: Some(rev("h1")),
+                source: workloop_core::arm::ArmSource::Reconciler,
+                author: None,
+                delivery: None,
+                emitted_at_unix_seconds: Some(NOW),
+                source_branch: None,
+                target_branch: Some("main".into()),
+                base: None,
+                target_revision: None,
+                state: workloop_core::arm::ArmState::Armed,
+                hold_reason: None,
+                bound_work_id: Some(w.clone()),
+                bound_execution_id: Some(e1.clone()),
+                deferred_since_unix_seconds: None,
+                revisit_count: 0,
+                next_revisit_unix_seconds: None,
+                last_head_update_unix_seconds: NOW,
+                recorded_seq: 0,
+                armed_seq: Some(1),
+                armed_execution_id: Some(e1.clone()),
+                armed_request_id: Some(refused_rid),
+                closed_reason: None,
+            },
+            expected_seq: 0,
+        }],
+    );
+    (w, e1)
+}
+
+/// After the BranchState observation resolves the wait and the fresh
+/// Review request is pending, coverage still treats the same arm as
+/// outstanding while its old request id is consumed.
+#[test]
+fn armed_review_stays_outstanding_after_target_observation_resolution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "resolved-arm");
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Ready, "{e:?}");
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.execution_id == e1 && r.role == InvocationRole::Review),
+        "the resolved wait admitted a fresh Review request"
+    );
+    let coverage = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
+        "the freshly admitted Review still covers the head: {coverage:?}"
     );
 }
 
