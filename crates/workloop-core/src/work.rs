@@ -10173,7 +10173,7 @@ fn emit_launch_signal(
         None,
         Some(execution),
         now_unix_seconds,
-        None,
+        Some(invocation.request_id.as_str()),
     )
 }
 

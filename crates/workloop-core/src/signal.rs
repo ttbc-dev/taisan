@@ -84,9 +84,10 @@ pub struct ReviewSignal {
     /// guard and its stated subject.
     pub head: CommitRevision,
     /// The `(head, state)` idempotency tag: `armed` | `running` |
-    /// `settled` for lifecycle signals, `status:armed` | `status:running` |
-    /// `status:settled:<publication_id>` | `status:judgment:<command_id>` |
-    /// `status:head` for the upserted status artifact, and
+    /// `settled` for lifecycle signals, `status:armed:<arm_id>` |
+    /// `status:running:<request_id>` | `status:settled:<publication_id>` |
+    /// `status:judgment:<command_id>` | `status:head[:<n>]` for the
+    /// upserted status artifact, and
     /// `resolution:<kind>:<command_id>` for a halt/judgment resolution
     /// comment. The settled key carries the verdict publication id so
     /// same-head verdict publication changes refresh the comment; the
@@ -290,7 +291,10 @@ fn shadow_status_body(
     let open = open_status_rows(tx, publication.as_ref())?;
     let result = publication.as_ref().map(|p| p.verdict);
     let head_moved = publication.as_ref().is_some_and(|p| p.head != *head);
-    let in_flight = matches!(artifact, "status:armed" | "status:running");
+    let in_flight = artifact == "status:armed"
+        || artifact.starts_with("status:armed:")
+        || artifact == "status:running"
+        || artifact.starts_with("status:running:");
     let reported = publication.as_ref().map(|p| p.findings_count).unwrap_or(0);
     let state = derive_state(result, head_moved, in_flight, open.len(), reported);
     let verdict_digest = publication
@@ -580,6 +584,8 @@ pub(crate) fn commit_lifecycle(
         (SignalState::Settled, Some(publication_id)) => {
             format!("status:settled:{publication_id}")
         }
+        (SignalState::Armed, Some(arm_id)) => format!("status:armed:{arm_id}"),
+        (SignalState::Running, Some(request_id)) => format!("status:running:{request_id}"),
         _ => format!("status:{}", state.as_str()),
     };
     commit_signal(

@@ -5860,10 +5860,12 @@ impl ReadView for Tx<'_> {
     }
 
     fn signals_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewSignal>, StoreError> {
+        // Commit/insertion order (implicit rowid), matching
+        // signals_for_change; recorded_seq bumps on delivery/reissue.
         self.query_all(
             &format!(
                 "SELECT {SIG_COLS} FROM review_signals \
-                 WHERE work_id=?1 ORDER BY recorded_seq"
+                 WHERE work_id=?1 ORDER BY rowid"
             ),
             params![work_id.0],
             signal_from_row,

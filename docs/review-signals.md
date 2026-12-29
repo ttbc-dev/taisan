@@ -28,8 +28,9 @@ shadow-status comment format for #902 on 2026-12-29)
   pass and is never a silent absence.
 - **Artifact tag** — the `artifact` column and idempotency key:
   `armed` | `running` | `settled` for the lifecycle signals,
-  `status:armed` | `status:running` | `status:settled:<publication_id>`
-  | `status:judgment:<command_id>` | `status:head[:<n>]` for the upserted
+  `status:armed:<arm_id>` | `status:running:<request_id>` |
+  `status:settled:<publication_id>` | `status:judgment:<command_id>` |
+  `status:head[:<n>]` for the upserted
   status comment, `resolution:<kind>:<command_id>` for a halt/judgment
   resolution comment. The settled status key includes the verdict
   publication id so a same-head verdict publication change (for
@@ -38,7 +39,12 @@ shadow-status comment format for #902 on 2026-12-29)
   instead of replaying the older verdict body. An accepted
   `judge-findings` decision commits `status:judgment:<command_id>` so
   the open-findings table closes dismissed/accepted rows immediately
-  (a later re-decision is another command id and refreshes again). An
+  (a later re-decision is another command id and refreshes again).
+  Each review attempt keys its in-progress status by its own identity
+  (`status:armed:<arm_id>`, `status:running:<request_id>`), so a later
+  review attempt on the same head mints a fresh pending status
+  obligation that supersedes the pending status row and refreshes the
+  single comment to the in-progress state. An
   observed `ChangeHead` for a tracked change commits `status:head[:<n>]` when
   no live status artifact already tracks that head, giving the
   new-head `Stale`/`FixPending` states a concrete emit point. A same-head
@@ -65,8 +71,8 @@ shadow-status comment format for #902 on 2026-12-29)
 
 | Transition | Commit point | Artifact(s) |
 | --- | --- | --- |
-| Arm binds a vehicle (`Eval::Armed`) | `arm.rs::evaluate` | `armed`, `status:armed` |
-| Review Invocation reports `Running` (vehicle `ready` → `running`) | `work.rs::assess_process` | `running`, `status:running` |
+| Arm binds a vehicle (`Eval::Armed`) | `arm.rs::evaluate` | `armed`, `status:armed:<arm_id>` |
+| Review Invocation reports `Running` (vehicle `ready` → `running`) | `work.rs::assess_process` | `running`, `status:running:<request_id>` |
 | Terminal review verdict commits (#312 `commit_publication`) | `publication.rs::commit_publication` | `settled`, `status:settled:<publication_id>` |
 | Accepted `judge-findings` Command | `work.rs::emit_resolution_signal` post-apply | `resolution:judge_findings:<cmd>`, `status:judgment:<cmd>` |
 | Observed `ChangeHead` while status tracking exists, the latest committed status does not track that head, and the Work has a nonterminal Execution | `work.rs::assess` | `status:head[:<n>]` |
@@ -176,17 +182,20 @@ Next: <next>
   open at this head` (open), `🟡 Findings addressed — re-review
   pending`, `⏳ Review in progress on this head`, `⚪ Review
   inconclusive on this head — retry on the next dispatch`, and `⚪
-  New head — review not yet dispatched`. State derivation follows the
-  hermes rule: an `inconclusive` verdict dominates; a completed
-  verdict on the live head is clean/open by its open count; on a
-  moved head an in-flight (`armed`/`running`) transition wins, then
-  addressed findings (`findings_count > 0` with zero open), then a
-  new head not yet reviewed. No verdict with no in-flight transition
-  is the new-head state; its explanation says no verdict has been
-  recorded for the head yet and never claims the head moved. The
-  refreshed events make all six states reachable: a judged finding
-  updates open/clean immediately; a moved head refreshes `Stale` (or
-  `FixPending` when the prior verdict's findings are all closed).
+  New head — review not yet dispatched`. State derivation: an
+  in-flight (`armed`/`running`) transition dominates — including a
+  same-head re-review — and renders `⏳ Review in progress on this
+  head`; otherwise an `inconclusive` verdict dominates; a completed
+  verdict on the live head is clean/open by its open count; on a moved
+  head addressed findings (`findings_count > 0` with zero open) render
+  `FixPending`, otherwise the new-head `Stale` state. No verdict with
+  no in-flight transition is the new-head state; its explanation says
+  no verdict has been recorded for the head yet and never claims the
+  head moved. The refreshed events make all six states reachable: a
+  judged finding updates open/clean immediately; a moved head
+  refreshes `Stale` (or `FixPending` when the prior verdict's findings
+  are all closed); a later review attempt on the same head refreshes
+  `InProgress`.
 - The displayed verdict is the newest non-superseded verdict
   publication in commit/insertion order (never ranked by the mutable
   `recorded_seq` or by round presence, so a newer round-less

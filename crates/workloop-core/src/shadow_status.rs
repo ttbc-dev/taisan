@@ -85,12 +85,15 @@ pub(crate) fn derive_state(
     open_total: usize,
     reported: u32,
 ) -> ShadowStatusState {
+    // An in-flight armed/running transition is the current lifecycle
+    // state and dominates any prior verdict on the same head (e.g. a
+    // same-head re-review): the comment must say the review is running,
+    // not repeat the previous verdict/inconclusive readout.
+    if in_flight {
+        return ShadowStatusState::InProgress;
+    }
     let Some(result) = result else {
-        return if in_flight {
-            ShadowStatusState::InProgress
-        } else {
-            ShadowStatusState::Stale
-        };
+        return ShadowStatusState::Stale;
     };
     if result == PublicationVerdict::Inconclusive {
         return ShadowStatusState::Inconclusive;
@@ -101,9 +104,6 @@ pub(crate) fn derive_state(
         } else {
             ShadowStatusState::Open
         };
-    }
-    if in_flight {
-        return ShadowStatusState::InProgress;
     }
     if open_total == 0 && reported > 0 {
         ShadowStatusState::FixPending
@@ -555,19 +555,24 @@ mod tests {
             derive_state(None, false, false, 0, 0),
             ShadowStatusState::Stale
         );
-        // Inconclusive dominates head/in-flight/open state.
-        for (moved, in_flight, open) in [(false, false, 0), (true, true, 3), (true, false, 0)] {
+        // In-flight dominates; otherwise inconclusive dominates
+        // head/open state.
+        for (moved, open) in [(false, 0), (true, 0)] {
             assert_eq!(
                 derive_state(
                     Some(PublicationVerdict::Inconclusive),
                     moved,
-                    in_flight,
+                    false,
                     open,
                     0
                 ),
                 ShadowStatusState::Inconclusive
             );
         }
+        assert_eq!(
+            derive_state(Some(PublicationVerdict::Inconclusive), true, true, 3, 0),
+            ShadowStatusState::InProgress
+        );
         // Completed verdict on the live head: clean/open by open count.
         assert_eq!(
             derive_state(Some(PublicationVerdict::Pass), false, false, 0, 0),
@@ -579,7 +584,11 @@ mod tests {
         );
         assert_eq!(
             derive_state(Some(PublicationVerdict::Findings), false, true, 0, 0),
-            ShadowStatusState::Clean
+            ShadowStatusState::InProgress
+        );
+        assert_eq!(
+            derive_state(Some(PublicationVerdict::Pass), false, true, 0, 0),
+            ShadowStatusState::InProgress
         );
         // Moved head: in-flight wins; addressed findings wait for re-review; otherwise stale.
         assert_eq!(

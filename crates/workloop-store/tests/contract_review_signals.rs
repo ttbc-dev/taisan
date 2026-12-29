@@ -499,7 +499,12 @@ fn signal_for<'a>(
     artifact: &str,
 ) -> &'a workloop_core::signal::ReviewSignal {
     rows.iter()
+        .rev()
         .find(|s| s.artifact == artifact)
+        .or_else(|| {
+            let prefix = format!("{artifact}:");
+            rows.iter().rev().find(|s| s.artifact.starts_with(&prefix))
+        })
         .unwrap_or_else(|| panic!("a `{artifact}` obligation exists: {rows:?}"))
 }
 
@@ -670,6 +675,7 @@ fn an_armed_review_commits_the_armed_and_status_obligations() {
     );
     assert_identity_fields(armed, &rev("head-1"), &armed.run_id.clone(), &work);
     let status = signal_for(&rows, "status:armed");
+    assert_eq!(status.artifact, format!("status:armed:{}", arm.arm_id));
     assert_eq!(status.state, SignalStatus::Pending);
     assert_shadow_status_body(status, &rev("head-1"), None);
     assert!(
@@ -2724,4 +2730,140 @@ fn head_revert_revisit_mints_distinct_status_head_artifacts() {
     assert_eq!(latest.artifact, "status:head:2");
     assert_eq!(latest.state, SignalStatus::Pending);
     assert!(latest.body.contains("head `head-1`"), "{}", latest.body);
+}
+
+#[test]
+fn same_head_second_review_attempt_refreshes_in_progress_status() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-shadow-same-head-retry");
+    grant_comment_write(&store);
+    let first_arm = arm(&store, &work, "head-1");
+    let first_request = first_arm.armed_request_id.clone().unwrap();
+    let first_armed_status = signal_for(&signals(&store, &work), "status:armed").clone();
+    assert_eq!(
+        first_armed_status.artifact,
+        format!("status:armed:{}", first_arm.arm_id)
+    );
+
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-retry-1",
+        &first_request,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-retry-1".into()),
+            process_identity: "pid:7".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+    let first_running = signal_for(&signals(&store, &work), "status:running").clone();
+    assert_eq!(
+        first_running.artifact,
+        format!("status:running:{first_request}")
+    );
+    // A verdict lands and its settled status becomes the current comment.
+    seal_review(&store, &work, "head-1", &[]);
+    // Complete the first review Invocation so the Execution can accept
+    // a second same-head review launch (one unresolved writer per
+    // Execution).
+    store
+        .transact(|tx| {
+            let mut invocation = tx
+                .invocations_for_execution(&execution)?
+                .into_iter()
+                .find(|inv| inv.id.0 == "inv-retry-1")
+                .expect("first review invocation");
+            let expected = invocation.state.clone();
+            invocation.state = InvocationState::Done;
+            tx.apply(&Effect::UpdateInvocation {
+                invocation,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+
+    // A later review attempt on the same head (coverage re-arm or
+    // same-head re-review after target-branch movement): a fresh arm +
+    // Review Invocation launch on the same head must mint fresh
+    // in-progress status keys and supersede the pending settled status
+    // so the comment no longer shows the prior verdict.
+    let second_request = format!("{}:inv:2", execution.0);
+    let first_arm_row = store
+        .transact(|tx| Ok(tx.arms_for_work(&work)?.into_iter().next().unwrap()))
+        .unwrap();
+    let mut second_arm = first_arm_row;
+    second_arm.arm_id = "arm-second-attempt".into();
+    second_arm.armed_request_id = Some(second_request.clone());
+    second_arm.recorded_seq = 0;
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertReviewArm {
+                arm: second_arm,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-retry-2",
+        &second_request,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    set_execution_state(
+        &store,
+        &execution,
+        ExecutionState::Running,
+        ExecutionState::Ready,
+    );
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-retry-2".into()),
+            process_identity: "pid:8".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+
+    let rows = signals(&store, &work);
+    let second_running = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact == format!("status:running:{second_request}"))
+        .expect("second attempt mints its own request-keyed running status");
+    assert_eq!(second_running.state, SignalStatus::Pending);
+    assert_eq!(second_running.marker, "shadow-status");
+    assert!(
+        second_running
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "{}",
+        second_running.body
+    );
+    assert!(
+        rows.iter()
+            .filter(|row| row.head == rev("head-1"))
+            .filter(|row| row.artifact.starts_with("status:"))
+            .filter(|row| row.state == SignalStatus::Pending)
+            .count()
+            == 1,
+        "only the second attempt's status remains pending: {rows:?}"
+    );
+    let settled = rows
+        .iter()
+        .find(|row| row.artifact.starts_with("status:settled:"))
+        .expect("first verdict settled status");
+    assert_eq!(settled.state, SignalStatus::Superseded);
 }

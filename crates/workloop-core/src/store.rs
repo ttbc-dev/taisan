@@ -1625,8 +1625,9 @@ pub trait ReadView {
     fn pending_signals(&self) -> Result<Vec<crate::signal::ReviewSignal>, StoreError> {
         Ok(Vec::new())
     }
-    /// Every signal obligation the Work's lifecycle commits — the
-    /// queryable per-(head, state) signal state.
+    /// Every signal obligation the Work's lifecycle commits, oldest
+    /// first by insertion/commit order (not mutable `recorded_seq`) —
+    /// the queryable per-(head, state) signal state.
     fn signals_for_work(
         &self,
         _work_id: &WorkId,
