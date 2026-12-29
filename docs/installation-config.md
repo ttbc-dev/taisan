@@ -60,10 +60,10 @@ host = "h1"
 actor = "taisan-publisher"            # verified adapter-side actor identity
 credential_ref = "env:TAISAN_GH_TOKEN"
 
-[roles.review]                        # recommended: a distinct reviewer identity
+[roles.review]                        # review App identity for review effects and verdict publication
 host = "h1"
-actor = "taisan-reviewer"
-credential_ref = "file:/home/user/.secrets/taisan-review.token"
+actor = "coding-worker-shadow-review[bot]"  # the App slug's GitHub bot login
+credential_ref = "command:/path/to/mint-app-token.py"  # mints the review App installation token envelope
 
 [roles.discussion]
 host = "h1"
@@ -309,6 +309,8 @@ semantics are specified in the
 by the [v0.2 walkthrough](v0.2.md#operation-walkthrough). Changing only
 the selector binding is a configuration-only adapter replacement; it
 never rewrites accepted Work bindings.
+
+Review-verdict publications (`docs/review-publication.md`) are PR reviews posted under the `review` role's bound actor and credential slot, requiring the `review_feedback` capability — never the `publication` role's issue-comment actor. Bind `roles.review` to the review App's GitHub login (`<app-slug>[bot]`, in the worker-repo deployment `coding-worker-shadow-review[bot]` for the `github-app:coding-worker-review` App config) with a `command:` credential slot minting that App's installation token envelope; a Work accepted without a `review` actor mints no review-verdict vehicle (it stays `pending` / `vehicle_unavailable`) and does not fall back to the publication actor. The hermes shadow-verdict watcher filters PR reviews by author `coding-worker-shadow-review[bot]`; a deployment using a different review App slug must align the watcher's author filter with this binding.
 
 ## Credential references and secret hygiene
 

@@ -180,14 +180,13 @@ pub struct PublicationServiceReport {
     pub deferred_scan: bool,
 }
 
-/// The artifact's dedup marker. Unique per obligation, so a retried
-/// vehicle's comment is recognized by the reconcile scan as this
-/// row's own — never a duplicate post and never a foreign comment.
-///
-/// The live transports append this marker as the trailing
-/// `<!-- wl-review-verdict-<publication_id> -->` envelope; the
-/// shadow-review markers embedded in the body are advisory content
-/// and never replace this dedup identity.
+/// The artifact's durable obligation marker. Unique per obligation,
+/// kept on the ledger row and query surface as the obligation's
+/// delivery identity. The review vehicle itself does not append it to
+/// the PR review body: the GitHub review transport reconciles by the
+/// exact recorded body on the bound head and verifies the review
+/// author is the bound review actor, so a foreign review is never
+/// adopted and a retried vehicle never posts a duplicate.
 fn marker_for(publication_id: &str) -> String {
     format!("wl-review-verdict-{publication_id}")
 }
@@ -829,8 +828,11 @@ fn summary_counts_text(publication: &ReviewPublication) -> String {
 /// marker carrying the hermes verdict payload (`verdict_sha256`,
 /// `snapshot_sha256`, plus degraded-body fields when inconclusive).
 /// Every summary value comes from the recorded obligation fields. The
-/// delivery idempotency marker (`wl-review-verdict-<publication_id>`)
-/// stays the adapter-appended trailing envelope, unchanged.
+/// durable obligation marker (`wl-review-verdict-<publication_id>`)
+/// stays on the ledger row; the review transport posts this body
+/// verbatim and reconciles it by exact body, bound head, and reviewer
+/// author, so the body carries only the advisory shadow-review
+/// markers.
 fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
     let state_line = summary_state_line(publication);
     let verdict_line = format!(
@@ -919,29 +921,31 @@ fn upsert_publication(
     })
 }
 
-/// Mint the delivery vehicle — a `PostComment` intent under the
-/// publication role, head-guarded and carrying the obligation's
-/// marker. Returns the action id, or `None` when the capability
-/// report does not authorize `comment_create` or the binding names no
-/// publication actor — the row stays `pending` vehicle-less and the
-/// service pass re-offers it every pass.
+/// Mint the delivery vehicle — a `PublishReviewFeedback` PR review
+/// intent under the review role (the Work binding's configured review
+/// App identity), head-guarded through the review's `head` and
+/// carrying the obligation's artifact body. Returns the action id, or
+/// `None` when the binding names no review actor or the capability
+/// report does not authorize `review_feedback` — the row stays
+/// `pending` vehicle-less and the service pass re-offers it every
+/// pass. The publication role's issue-comment channel is never used:
+/// the verdict is published as a PR review, not a comment.
 fn mint_vehicle(
     tx: &mut dyn TxView,
     work: &Work,
     publication: &ReviewPublication,
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
-    if work.binding.actor_for(ActorRole::Publication).is_none() {
+    if work.binding.actor_for(ActorRole::Review).is_none() {
         return Ok(None);
     }
     crate::work::record_intent(
         tx,
         work,
-        ActorRole::Publication,
-        HostAction::PostComment {
+        ActorRole::Review,
+        HostAction::PublishReviewFeedback {
             change: publication.change.clone(),
-            expected_head: publication.head.clone(),
-            marker: publication.marker.clone(),
+            head: publication.head.clone(),
             body: publication.body.clone(),
         },
         execution,
@@ -1125,7 +1129,7 @@ pub(crate) fn commit_publication(
                 tx,
                 &publication_id,
                 "vehicle_unavailable",
-                Some("no live execution, publication actor, or comment_create grant".into()),
+                Some("no live execution, review actor, or review_feedback grant".into()),
             )?;
         }
     }
@@ -1247,7 +1251,7 @@ pub(crate) fn note_publication_receipt(
 /// carry the re-issue and the obligation strands `pending` forever.
 /// An obligation defers exactly while a vehicle could still deliver —
 /// attempts unspent, the Work's latest Execution live and
-/// write-granted, a publication actor bound, `comment_write` reported
+/// write-granted, a review actor bound, `review_feedback` reported
 /// usable. An unmintable or exhausted row cannot defer: there is no
 /// in-flight effect to wait for, the same rule a pending intent under
 /// a denied grant follows.
@@ -1260,11 +1264,11 @@ pub(crate) fn settle_blocking_publications(
         .into_iter()
         .max_by_key(|e| e.ordinal)
         .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write)
-        && work.binding.actor_for(ActorRole::Publication).is_some()
+        && work.binding.actor_for(ActorRole::Review).is_some()
         && crate::work::capability_held(
             tx,
             &work.binding.repository.host,
-            &HostCapability::CommentWrite,
+            &HostCapability::ReviewFeedback,
         )?;
     if !mintable {
         return Ok(vec![]);
@@ -1514,7 +1518,7 @@ fn service_one(
                     tx,
                     &publication.publication_id,
                     "vehicle_unavailable",
-                    Some("no publication actor or comment_create grant".into()),
+                    Some("no review actor or review_feedback grant".into()),
                 )?;
             }
             Ok(ServiceOutcome::Unchanged)
@@ -2802,8 +2806,8 @@ mod tests {
         let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
         let body = artifact_body(&p, &findings);
         // The body carries only shadow-review markers (finding +
-        // verdict-level); the wl-review-verdict-* marker remains the
-        // adapter-appended trailing envelope.
+        // verdict-level); the wl-review-verdict-* marker stays on the
+        // ledger row and is never embedded in the review body.
         assert!(!body.contains("wl-review-verdict-"));
         assert_eq!(body.matches("<!-- shadow-review ").count(), 2);
         assert_eq!(finding_markers(&body).len(), 1);

@@ -72,6 +72,13 @@ fn publisher() -> HostActorRef {
     }
 }
 
+fn reviewer() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("review-bot[bot]"),
+    }
+}
+
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
@@ -82,11 +89,18 @@ fn config() -> WorkloopConfig {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
             contract_version: 1,
-            actors: vec![RoleBinding {
-                role: ActorRole::Publication,
-                actor: publisher(),
-                credential_ref: CredentialRef::trusted("cred-publication"),
-            }],
+            actors: vec![
+                RoleBinding {
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    credential_ref: CredentialRef::trusted("cred-publication"),
+                },
+                RoleBinding {
+                    role: ActorRole::Review,
+                    actor: reviewer(),
+                    credential_ref: CredentialRef::trusted("cred-review"),
+                },
+            ],
         },
         declared_capabilities: BTreeSet::from([
             HostCapability::RepositoryRead,
@@ -96,6 +110,7 @@ fn config() -> WorkloopConfig {
             HostCapability::ChecksRead,
             HostCapability::ReviewFindingsRead,
             HostCapability::CommentWrite,
+            HostCapability::ReviewFeedback,
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
@@ -194,8 +209,9 @@ fn emit_scoped(
     .unwrap();
 }
 
-/// The capability report the mint gate reads: `comment_create` is the
-/// capability both comment vehicles require.
+/// The capability report the mint gates read: `comment_write` covers
+/// the comment/Upsert signal vehicles, and `review_feedback` covers
+/// the publication vehicle a verdict seal mints alongside them.
 fn grant_comment_write(store: &SqliteStore) {
     handle_observation(
         store,
@@ -206,11 +222,18 @@ fn grant_comment_write(store: &SqliteStore) {
             subject_execution_id: None,
             fact: ObservationFact::CapabilityReport {
                 host: host(),
-                capabilities: vec![CapabilityEntry {
-                    capability: HostCapability::CommentWrite,
-                    support: CapabilityState::Supported,
-                    authorization: CapabilityState::Authorized,
-                }],
+                capabilities: vec![
+                    CapabilityEntry {
+                        capability: HostCapability::CommentWrite,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    },
+                    CapabilityEntry {
+                        capability: HostCapability::ReviewFeedback,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    },
+                ],
             },
             observed_unix_seconds: NOW,
         },
@@ -396,7 +419,7 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &
         work_id,
         ObservationFact::Review {
             target: target(head),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: source_keys
@@ -459,6 +482,37 @@ fn deliver(
                 marker: marker.into(),
                 body_digest,
                 target: None,
+            }],
+        },
+    );
+}
+
+/// The adapter's applied receipt for a publication vehicle — the
+/// `ReviewPublished` effect echoes the intent's change and bound head.
+fn deliver_review(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    action_id: &str,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    body: &str,
+) {
+    let body_digest = sha256_hex(
+        "review-v1",
+        &canonical_json(&serde_json::json!({ "body": body })),
+    );
+    emit(
+        store,
+        work_id,
+        ObservationFact::HostActionResult {
+            action_id: action_id.into(),
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: change.clone(),
+                review_id: "rv-1".into(),
+                head: head.clone(),
+                body_digest,
             }],
         },
     );
@@ -1454,12 +1508,12 @@ fn a_retryable_pending_signal_holds_the_terminal_settle() {
         .transact(|tx| tx.publications_for_work(&work))
         .unwrap()
         .remove(0);
-    deliver(
+    deliver_review(
         &store,
         &work,
         publication.action_id.as_deref().unwrap(),
         &publication.change,
-        &publication.marker,
+        &publication.head,
         &publication.body,
     );
     let status_row = signal_for(&signals(&store, &work), "status:settled").clone();
