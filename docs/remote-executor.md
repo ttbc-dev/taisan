@@ -154,7 +154,8 @@ approved spec exist; handoff orphan recovery skips them by design, so
 an adopted live run whose Work or approved spec is missing is neither
 automatically recovered nor fenceable — it stays classified
 `wedge_orphaned_subject` and holds its endpoint slot fail-closed until
-dead-incarnation settlement or operator disposition. Orphan recovery
+operator disposition only — no automatic dead-incarnation settlement is
+reachable for it. Orphan recovery
 of a `collected` run shares the driven acknowledge bound and settles
 `lost` past it; it also shares the driven unknown-start
 reconciliation: an unproven start is driven through the same
@@ -183,9 +184,9 @@ terminal row whose old declaration or proof binding no longer matches
 (keeping conflicting-terminal contest and valid-binding finality
 intact). A stale terminal row rejected by that reuse check is never
 left as the newest accepted proof: refusal/loss/deferral/orphan marker
-paths, attempt exhaustion, and a replacement run still live or wedged
-all supersede it through the same guarded write transaction while a
-valid terminal row and a sticky contest stay final.
+paths, attempt exhaustion, early refusal/mint faults, and a replacement
+run still live or wedged all supersede it through the same guarded write
+transaction while a valid terminal row and a sticky contest stay final.
 
 Should endpoint-side contention still answer a start
 `refused:limit_exceeded`, that answer is transient backpressure,

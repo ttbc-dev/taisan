@@ -8846,3 +8846,312 @@ fn stale_terminal_result_supersede_preserves_concurrent_different_digest() {
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
+
+/// Shadow verdict 147af9af4c15 FIND-052 / INV-031: a local verification
+/// result from before remote placement was pinned has no verification_runs
+/// row because the local runner never creates one. Wiring a remote drive
+/// must preserve that Pass/Fail under the #506 preservation contract, not
+/// classify it stale and supersede it.
+#[test]
+fn legacy_local_terminal_result_is_preserved_with_remote_drive_wired() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    for (tag, outcome) in [
+        ("pass", VerificationOutcome::Pass),
+        ("fail", VerificationOutcome::Fail),
+    ] {
+        let fixture = fixture(&format!("legacy-local-{tag}"), argv_set.clone(), vec![]);
+        let aid = fixture.handoff.artifact_id.clone();
+        let local_digest = workloop_core::domain::hygiene_verification_env_digest(
+            &argv_set[0],
+            &fixture.produced,
+            &artifact_ref(&aid),
+        );
+        fixture
+            .store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                let id = tx.alloc_id("verify")?;
+                tx.apply(&Effect::InsertVerificationResult {
+                    result: VerificationResult {
+                        id,
+                        artifact_id: aid.clone(),
+                        requirement: "verification_argv[0]".into(),
+                        argv: argv_set[0].clone(),
+                        produced: fixture.produced.clone(),
+                        environment_digest: local_digest.clone(),
+                        result: outcome.clone(),
+                        output: format!("pre-pin local {tag}"),
+                        recorded_seq: seq,
+                    },
+                })
+            })
+            .unwrap();
+        let (driver, factory) = ScriptedFactory::up(vec![]);
+        let remote = drive_with(&fixture, driver);
+        drive_at(&fixture, &remote, NOW);
+        assert!(
+            runs(&fixture).is_empty(),
+            "{tag}: no remote attempt mints for preserved local evidence"
+        );
+        assert!(
+            factory.sent().is_empty() && factory.opens() == 0,
+            "{tag}: no remote session/operation is opened"
+        );
+        let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+        assert_eq!(standing.result, outcome, "{tag}: {standing:?}");
+        assert_eq!(
+            standing.environment_digest, local_digest,
+            "{tag}: the local digest is preserved, never replaced by a marker: {standing:?}"
+        );
+        assert!(
+            !workloop_core::domain::is_bound_marker(&standing.environment_digest),
+            "{tag}: preserved local evidence is not a bound marker: {standing:?}"
+        );
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+}
+
+/// Shadow verdict 147af9af4c15 FIND-053 / INV-032: a mint/staging error
+/// returning through `mint_run(...)?` must not bypass the stale-terminal
+/// supersede for the exact rejected digest; the stale Pass/Fail cannot
+/// stay standing proof just because the replacement mint failed.
+#[test]
+fn stale_terminal_result_is_superseded_when_mint_faults() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let mut fixture = fixture("stale-mint-fault", argv_set.clone(), vec![]);
+    seed_passing_result(&fixture, &argv_set);
+    let mut drifted = fixture.seed.clone();
+    drifted.verification_egress_hosts = vec!["api.example.com".into()];
+    let blocker = fixture.root.join("out-blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    fixture.layout.out_root = blocker;
+    let (driver, factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+    let err = remote_verify::drive(
+        &fixture.store,
+        &fixture.layout,
+        &remote,
+        &VerifySubject::Handoff(fixture.handoff.clone()),
+        &VerifySpec::from(&drifted),
+        &recorded(&fixture),
+        NOW,
+    )
+    .expect_err("mint staging fails under the blocked out root");
+    assert!(
+        matches!(err, workloop_exec::handoff::HandoffError::Io(_)),
+        "the mint failure is the expected staging IO error: {err:?}"
+    );
+    assert_eq!(
+        runs(&fixture).len(),
+        1,
+        "the faulted mint writes no replacement run row"
+    );
+    assert!(factory.sent().is_empty(), "no wire operation is issued");
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.result,
+        VerificationOutcome::Inconclusive,
+        "the stale Pass is superseded even when the mint faults: {standing:?}"
+    );
+    assert_eq!(
+        standing.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR),
+        "the stale Pass is replaced by the bounded marker: {standing:?}"
+    );
+    assert!(
+        standing
+            .output
+            .contains("stale terminal verification evidence"),
+        "the marker names the stale rejection: {standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Shadow verdict 147af9af4c15 FIND-052 / INV-031 (multi-argv partial
+/// legacy state): a pinned local Pass for one requirement stays settled
+/// while a sibling requirement starts a remote run, instead of becoming
+/// stale once the artifact has a verification_run row.
+#[test]
+fn partial_legacy_local_result_survives_sibling_remote_run() {
+    let argv_set = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+    ];
+    let fixture = fixture("legacy-local-partial", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    let local_digest = workloop_core::domain::hygiene_verification_env_digest(
+        &argv_set[0],
+        &fixture.produced,
+        &artifact_ref(&aid),
+    );
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv_set[0].clone(),
+                    produced: fixture.produced.clone(),
+                    environment_digest: local_digest.clone(),
+                    result: VerificationOutcome::Pass,
+                    output: "pre-pin local pass".into(),
+                    recorded_seq: seq,
+                },
+            })?;
+            let env_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertArtifactVerifyEnv {
+                env: ArtifactVerifyEnv {
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    environment_key: "local-environment-key".into(),
+                    recorded_seq: env_seq,
+                },
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    assert_eq!(
+        runs(&fixture).len(),
+        1,
+        "the missing sibling requirement mints one remote run"
+    );
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(standing.result, VerificationOutcome::Pass);
+    assert_eq!(
+        standing.environment_digest, local_digest,
+        "the pinned local Pass stays settled while the sibling remote run exists"
+    );
+    // A second pass with the remote run still present must not classify
+    // the pinned local row as stale and supersede it.
+    drive_at(&fixture, &remote, NOW + 1);
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(standing.result, VerificationOutcome::Pass);
+    assert_eq!(standing.environment_digest, local_digest);
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Pi round-8 FIND-055 / INV-031: a stale REMOTE terminal row must not
+/// be preserved as legacy local evidence just because another parsed
+/// collected run exists or a pin row exists; only a digest matching the
+/// local hygiene environment (or a subject with no remote runs) is local.
+#[test]
+fn stale_remote_terminal_result_with_parsed_sibling_run_is_superseded() {
+    let argv_set = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+    ];
+    let fixture = fixture("stale-remote-sibling-parsed", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    let verification_id = format!("verify/{aid}");
+    let parsed_evidence =
+        verify_result(&verification_id, &aid, &fixture.produced, &argv_set, "pass");
+    fixture
+        .store
+        .transact(|tx| {
+            let mut run = run_row(&aid, EXECUTOR, INCARNATION, "acknowledged");
+            run.collection_body = Some(parsed_evidence);
+            run.collection_digest = Some("d".repeat(64));
+            run.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run,
+                expected_seq: 0,
+            })?;
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv_set[0].clone(),
+                    produced: fixture.produced.clone(),
+                    environment_digest: "remote-stale-env".into(),
+                    result: VerificationOutcome::Pass,
+                    output: "stale remote pass".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        standing.result,
+        VerificationOutcome::Inconclusive,
+        "remote stale Pass is not misclassified local despite parsed sibling evidence: {standing:?}"
+    );
+    assert_eq!(
+        standing.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR),
+        "remote stale Pass is superseded by the bounded marker: {standing:?}"
+    );
+    assert!(
+        standing
+            .output
+            .contains("stale terminal verification evidence"),
+        "{standing:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}
+
+/// Pi round-8 FIND-055 sibling case / INV-031: an unpinned legacy local
+/// Pass (recognized by its hygiene digest) stays settled even when a
+/// sibling remote run exists but has not yet collected parseable evidence.
+#[test]
+fn unpinned_legacy_local_result_survives_sibling_prepared_run() {
+    let argv_set = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+    ];
+    let fixture = fixture("legacy-local-unpinned-partial", argv_set.clone(), vec![]);
+    let aid = fixture.handoff.artifact_id.clone();
+    let local_digest = workloop_core::domain::hygiene_verification_env_digest(
+        &argv_set[0],
+        &fixture.produced,
+        &artifact_ref(&aid),
+    );
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv_set[0].clone(),
+                    produced: fixture.produced.clone(),
+                    environment_digest: local_digest.clone(),
+                    result: VerificationOutcome::Pass,
+                    output: "unpinned pre-pin local pass".into(),
+                    recorded_seq: seq,
+                },
+            })?;
+            let mut run = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+            run.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let standing = result_for(&fixture, "verification_argv[0]").expect("standing row");
+    assert_eq!(standing.result, VerificationOutcome::Pass);
+    assert_eq!(
+        standing.environment_digest, local_digest,
+        "the local hygiene digest stays settled with a sibling prepared run"
+    );
+    let _ = std::fs::remove_dir_all(&fixture.root);
+}

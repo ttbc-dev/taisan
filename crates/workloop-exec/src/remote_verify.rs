@@ -763,6 +763,26 @@ pub fn drive(
         {
             continue;
         }
+        // Local verification records no verification_runs of its own.
+        // Recognize legacy pre-pin local evidence by the exact local
+        // hygiene environment digest (or by a subject with no remote
+        // runs at all); a remote digest that matches neither is history
+        // and must still go through the reuse check and stale supersede.
+        let local_hygiene_digest = workloop_core::domain::hygiene_verification_env_digest(
+            &argv_set[i],
+            &produced,
+            &artifact_ref(subject.artifact_id()),
+        );
+        let legacy_local_terminal =
+            attempts.is_empty() || row.environment_digest == local_hygiene_digest;
+        if legacy_local_terminal {
+            // A pre-pin local Pass/Fail is valid evidence for this argv
+            // and produced commit and stays settled on the #506
+            // preservation contract; it must not be re-bound or
+            // superseded just because the remote drive is now wired.
+            settled.insert(i);
+            continue;
+        }
         if anchor.is_none() {
             anchor = Some(request_anchor(store, subject)?.1);
         }
@@ -790,6 +810,21 @@ pub fn drive(
             stale_terminal_results.insert(requirement, row.environment_digest.clone());
         }
     }
+    // Any return or `?` after this scan point (mint/staging failures,
+    // `mint_run` None arms, early refusals, persistence faults) must
+    // still supersede the exact stale digest before leaving `drive`,
+    // otherwise a rejected Pass/Fail stays standing proof. The guard's
+    // in-transaction digest + binding checks make it a no-op when a
+    // fresh result or specific terminal marker already replaced the row.
+    let _stale_terminal_guard = StaleTerminalGuard {
+        store,
+        remote,
+        subject,
+        spec,
+        produced: &produced,
+        stale_terminal_results: &stale_terminal_results,
+        armed: true,
+    };
     let unsettled: Vec<usize> = (0..argv_set.len())
         .filter(|i| !settled.contains(i))
         .collect();
@@ -2138,6 +2173,37 @@ fn record_slot_wait(
         class,
         note,
     )
+}
+
+/// Drop guard ensuring a stale terminal row rejected by the drive scan
+/// cannot stay standing proof when a later step returns early or faults
+/// before the explicit supersede point. A fresh result or specific
+/// terminal marker changes the row's digest, so the exact-digest
+/// supersede is a no-op in those cases.
+struct StaleTerminalGuard<'a, S: Store> {
+    store: &'a S,
+    remote: &'a RemoteVerifyDrive,
+    subject: &'a VerifySubject,
+    spec: &'a VerifySpec,
+    produced: &'a str,
+    stale_terminal_results: &'a BTreeMap<String, String>,
+    armed: bool,
+}
+
+impl<S: Store> Drop for StaleTerminalGuard<'_, S> {
+    fn drop(&mut self) {
+        if self.armed && !self.stale_terminal_results.is_empty() {
+            let _ = supersede_stale_terminal_markers(
+                self.store,
+                self.remote,
+                self.subject,
+                self.spec,
+                self.produced,
+                self.stale_terminal_results,
+                "stale terminal verification evidence rejected under the current binding",
+            );
+        }
+    }
 }
 
 /// Supersede stale terminal verification rows with the bounded
