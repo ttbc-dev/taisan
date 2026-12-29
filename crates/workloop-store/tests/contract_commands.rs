@@ -9450,6 +9450,25 @@ fn armed_review_rebind_is_scoped_to_the_current_change() {
             expected_seq: 0,
         }],
     );
+    let waiting_other = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &other_change,
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 1,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(
+            waiting_other,
+            workloop_core::coverage::CoverageClass::Covered
+        ),
+        "while the current change waits, another change's arm is not Covered: {waiting_other:?}"
+    );
     emit_branch_state(&store, &w, "r-target", NOW + 2);
     let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
     let refreshed = arms
@@ -9490,6 +9509,187 @@ fn armed_review_rebind_is_scoped_to_the_current_change() {
     assert!(
         !matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
         "the fresh Review for the current change cannot cover the other change's head: {coverage:?}"
+    );
+}
+
+/// A wait-preserving source/spec pause keeps paused_waiting_reason =
+/// TargetObservation, and restore_paused_waiting restores Waiting with
+/// no next_role; the arm still owns the head in both shapes.
+#[test]
+fn armed_review_stays_outstanding_across_wait_preserving_pause_and_restore() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "wait-preserve-arm");
+    // Restored Waiting(TargetObservation) with next_role cleared.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.next_role = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let restored = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 1,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(restored, workloop_core::coverage::CoverageClass::Covered),
+        "restored Waiting(TargetObservation) still covers the head: {restored:?}"
+    );
+    // Wait-preserving pause carries paused_waiting_reason = TargetObservation.
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.waiting_reason = None;
+            e.paused_waiting_reason = Some(WaitingReason::TargetObservation);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let paused = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 2,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(paused, workloop_core::coverage::CoverageClass::Covered),
+        "wait-preserving pause still covers the head: {paused:?}"
+    );
+}
+
+/// A Review admission from another path (arm/coverage dispatch) also
+/// sees the expired target-observation wait: it defers once the
+/// revision appears past the deadline, and the wait then escalates to
+/// the operator timeout instead of being resolved.
+#[test]
+fn expired_target_observation_wait_blocks_admission_until_timeout() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("expired-admission"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    // Record the BranchState directly so current_target sees the
+    // revision without running the assessment/settle path first.
+    apply_effects(
+        &store,
+        &[Effect::InsertObservation {
+            observation: Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::BranchState {
+                    repository: repo(),
+                    branch: "main".into(),
+                    state: BranchState::At {
+                        revision: rev("r-late"),
+                    },
+                },
+                observed_unix_seconds: NOW + 31,
+            },
+        }],
+    );
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW + 31,
+                )?
+                .is_none(),
+                "an expired wait blocks Review admission even after the revision appears"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_resolved"),
+        "no admission path may resolve an expired wait: {decisions:?}"
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
     );
 }
 

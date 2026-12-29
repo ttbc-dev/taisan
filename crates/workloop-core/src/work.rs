@@ -6834,24 +6834,30 @@ fn admit_queued_role_with_review_credit(
     // builder would refuse `request.target_unobserved`.
     if execution.state == ExecutionState::Waiting
         && execution.waiting_reason == Some(WaitingReason::TargetObservation)
-        && (role != InvocationRole::Review
-            || current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_none()))
     {
-        let branch = resolve_target_branch_source(tx, &work)?
-            .map(|source| source.target_branch)
-            .unwrap_or_default();
-        tx.apply(&Effect::RecordDeferral {
-            execution_id: execution.id.clone(),
-            reason: "target_observation".into(),
-            diagnostic: if role == InvocationRole::Review {
-                format!("review dispatch awaits the target-branch observation for {branch}")
-            } else {
-                format!(
-                    "admission waits for the target-observation Review wait on {branch} to resolve"
-                )
-            },
-        })?;
-        return Ok(None);
+        let target_unobserved =
+            current_target(tx, &work.id)?.map_or(true, |target| target.target_revision.is_none());
+        let deadline_elapsed = active_target_observation_wait(tx, &work.id, &execution.id)?
+            .is_some_and(|(deadline, _)| now_unix_seconds >= deadline);
+        if role != InvocationRole::Review || target_unobserved || deadline_elapsed {
+            let branch = resolve_target_branch_source(tx, &work)?
+                .map(|source| source.target_branch)
+                .unwrap_or_default();
+            tx.apply(&Effect::RecordDeferral {
+                execution_id: execution.id.clone(),
+                reason: "target_observation".into(),
+                diagnostic: if role == InvocationRole::Review {
+                    format!(
+                        "review dispatch awaits the target-branch observation for {branch}"
+                    )
+                } else {
+                    format!(
+                        "admission waits for the target-observation Review wait on {branch} to resolve"
+                    )
+                },
+            })?;
+            return Ok(None);
+        }
     }
 
     // Atomic recheck: another writer may have claimed since acceptance. A

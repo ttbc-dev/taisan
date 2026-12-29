@@ -1824,14 +1824,20 @@ pub(crate) fn armed_review_outstanding(
         None
     };
     // A Review whose target-branch revision was unobserved now waits
-    // for the observation under the same Execution with the Review
-    // continuation recorded; that obligation still owns the head, so
-    // coverage does not re-arm duplicates while the wait is open.
-    if recorded_execution.as_ref().is_some_and(|execution| {
-        execution.state == ExecutionState::Waiting
-            && execution.waiting_reason == Some(WaitingReason::TargetObservation)
-            && execution.next_role == Some(InvocationRole::Review)
-    }) {
+    // for the observation under the same Execution, including a
+    // wait-preserving source/spec pause or the restored Waiting row
+    // with no next_role; that obligation still owns the arm's change
+    // head, so coverage does not re-arm duplicates while the wait is
+    // open.
+    let target_observation_wait = recorded_execution.as_ref().is_some_and(|execution| {
+        execution.waiting_reason == Some(WaitingReason::TargetObservation)
+            || execution.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+    });
+    if target_observation_wait
+        && let Some(work_id) = &arm.bound_work_id
+        && crate::work::current_target(tx, work_id)?
+            .is_some_and(|target| target.change == arm.change)
+    {
         return Ok(true);
     }
     match &arm.armed_request_id {
