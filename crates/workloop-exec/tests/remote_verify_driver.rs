@@ -9155,3 +9155,241 @@ fn unpinned_legacy_local_result_survives_sibling_prepared_run() {
     );
     let _ = std::fs::remove_dir_all(&fixture.root);
 }
+
+/// Seed one pre-pin local Pass for `verification_argv[0]` under the
+/// exact local hygiene environment digest (#506 preservation contract).
+fn seed_legacy_local_pass(fixture: &Fixture, argv: &[String]) -> String {
+    let aid = fixture.handoff.artifact_id.clone();
+    let local_digest = workloop_core::domain::hygiene_verification_env_digest(
+        argv,
+        &fixture.produced,
+        &artifact_ref(&aid),
+    );
+    fixture
+        .store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let id = tx.alloc_id("verify")?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id,
+                    artifact_id: aid.clone(),
+                    requirement: "verification_argv[0]".into(),
+                    argv: argv.to_vec(),
+                    produced: fixture.produced.clone(),
+                    environment_digest: local_digest.clone(),
+                    result: VerificationOutcome::Pass,
+                    output: "pre-pin local pass".into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    local_digest
+}
+
+/// Shadow verdict 4ee0a20de92b FIND-058 / INV-033: a legacy pre-pin
+/// local Pass is recognized as preserved on the guarded stale-supersede
+/// paths too, not only in the drive scan — a sibling unresolved
+/// requirement's deferral or terminal refusal marker must not overwrite
+/// it.
+#[test]
+fn legacy_local_result_survives_sibling_deferral_and_refusal_markers() {
+    let argv_set = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+    ];
+    // Session unavailable -> record_deferral marker for the sibling.
+    let fx = mk_fixture("legacy-local-sibling-deferral", argv_set.clone(), vec![]);
+    let local_digest = seed_legacy_local_pass(&fx, &argv_set[0]);
+    let (driver, factory) = ScriptedFactory::down();
+    let remote = drive_with(&fx, driver);
+    drive_at(&fx, &remote, NOW);
+    assert!(factory.sent().is_empty());
+    let local = result_for(&fx, "verification_argv[0]").expect("local row");
+    assert_eq!(
+        local.result,
+        VerificationOutcome::Pass,
+        "sibling deferral must not overwrite the local Pass: {local:?}"
+    );
+    assert_eq!(local.environment_digest, local_digest);
+    let sibling = result_for(&fx, "verification_argv[1]").expect("sibling marker");
+    assert_eq!(sibling.result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        sibling.environment_digest,
+        workloop_core::domain::deferred_bound_marker("session_unavailable", EXECUTOR)
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+
+    // Deterministic terminal refusal of the sibling's oversized argv ->
+    // record_terminal_inconclusive over every requirement.
+    let argv_set = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["x".repeat(4097)],
+    ];
+    let fx = mk_fixture("legacy-local-sibling-refusal", argv_set.clone(), vec![]);
+    let local_digest = seed_legacy_local_pass(&fx, &argv_set[0]);
+    let (driver, _factory) = ScriptedFactory::up(vec![]);
+    let remote = drive_with(&fx, driver);
+    drive_at(&fx, &remote, NOW);
+    let run = runs(&fx).pop().expect("terminal run row");
+    assert_eq!(run.phase, "refused");
+    let local = result_for(&fx, "verification_argv[0]").expect("local row");
+    assert_eq!(
+        local.result,
+        VerificationOutcome::Pass,
+        "sibling terminal refusal marker must not overwrite the local Pass: {local:?}"
+    );
+    assert_eq!(local.environment_digest, local_digest);
+    let sibling = result_for(&fx, "verification_argv[1]").expect("sibling marker");
+    assert_eq!(sibling.result, VerificationOutcome::Inconclusive);
+    assert_eq!(
+        sibling.environment_digest,
+        handoff::placement_bound_marker(EXECUTOR)
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Shadow verdict 4ee0a20de92b FIND-058 / INV-033 (record_evidence
+/// path): fresh collected remote evidence for a sibling requirement
+/// must not stale-supersede a legacy pre-pin local Pass, even when the
+/// remote evidence reports the local requirement `unavailable`.
+#[test]
+fn legacy_local_result_survives_sibling_collected_evidence() {
+    let argv_set = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+    ];
+    let fx = mk_fixture("legacy-local-sibling-collected", argv_set.clone(), vec![]);
+    let local_digest = seed_legacy_local_pass(&fx, &argv_set[0]);
+    let aid = fx.handoff.artifact_id.clone();
+    let verification_id = format!("verify/{aid}");
+    let mut parsed = VerifyResultV1::parse(
+        &verify_result(&verification_id, &aid, &fx.produced, &argv_set, "pass"),
+        workloop_core::executor::MAX_VERIFY_COMMANDS as u64,
+    )
+    .unwrap();
+    parsed.results[0].outcome = "unavailable".into();
+    parsed.results[0].detail = "verifier spawn failed".into();
+    parsed.result_set_digest = verify_result_set_digest(&parsed.results).unwrap();
+    let body = parsed.to_canonical_bytes().unwrap();
+    fx.store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "collected");
+            row.verification_id = verification_id.clone();
+            row.collection_body = Some(body.clone());
+            row.collection_digest = Some("d".repeat(64));
+            row.deadline_unix_seconds = NOW + 3600;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": fx.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 10,
+                    "ready_unix_seconds": NOW - 10,
+                    "slot_acquired_unix_seconds": NOW - 10,
+                    "slot_released_unix_seconds": NOW - 5,
+                    "op_counts": {"prepare": 1, "start": 1, "collect": 1},
+                    "stop_receipt": "d".repeat(64),
+                    "collection_id": "col-local-sibling",
+                    "subject_produced": fx.produced,
+                    "subject_argv_digests": [
+                        workloop_core::executor::verify_argv_digest(&argv_set[0]).unwrap(),
+                        workloop_core::executor::verify_argv_digest(&argv_set[1]).unwrap(),
+                    ],
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![acknowledged()]);
+    let remote = drive_with(&fx, driver);
+    drive_at(&fx, &remote, NOW);
+    let local = result_for(&fx, "verification_argv[0]").expect("local row");
+    assert_eq!(
+        local.result,
+        VerificationOutcome::Pass,
+        "collected sibling evidence must not overwrite the local Pass: {local:?}"
+    );
+    assert_eq!(local.environment_digest, local_digest);
+    let sibling = result_for(&fx, "verification_argv[1]").expect("sibling row");
+    assert_eq!(
+        sibling.result,
+        VerificationOutcome::Pass,
+        "fresh remote evidence for the sibling still lands: {sibling:?}"
+    );
+    assert_eq!(runs(&fx).pop().unwrap().phase, "acknowledged");
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Shadow verdict 4ee0a20de92b FIND-058 / INV-033 (contradicting fresh
+/// evidence contract): a legacy pre-pin local Pass stays non-stale, so
+/// a fresh remote Fail for the *same* requirement reaches the ordinary
+/// guarded rules and contests the slot (bounded conflict marker),
+/// rather than being silently discarded as stale or leaving the local
+/// Pass standing as proof.
+#[test]
+fn legacy_local_pass_contests_contradicting_fresh_remote_fail() {
+    let argv_set = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+    ];
+    let fx = mk_fixture("legacy-local-contradict", argv_set.clone(), vec![]);
+    let local_digest = seed_legacy_local_pass(&fx, &argv_set[0]);
+    let aid = fx.handoff.artifact_id.clone();
+    let verification_id = format!("verify/{aid}");
+    let body = verify_result(&verification_id, &aid, &fx.produced, &argv_set, "fail");
+    fx.store
+        .transact(|tx| {
+            let mut row = run_row(&aid, EXECUTOR, INCARNATION, "collected");
+            row.verification_id = verification_id.clone();
+            row.collection_body = Some(body.clone());
+            row.collection_digest = Some("d".repeat(64));
+            row.deadline_unix_seconds = NOW + 3600;
+            row.detail = Some(
+                json!({
+                    "limits": limits(),
+                    "queue_seq": fx.handoff.recorded_seq,
+                    "queued_unix_seconds": NOW - 10,
+                    "ready_unix_seconds": NOW - 10,
+                    "slot_acquired_unix_seconds": NOW - 10,
+                    "slot_released_unix_seconds": NOW - 5,
+                    "op_counts": {"prepare": 1, "start": 1, "collect": 1},
+                    "stop_receipt": "d".repeat(64),
+                    "collection_id": "col-local-contradict",
+                    "subject_produced": fx.produced,
+                    "subject_argv_digests": [
+                        workloop_core::executor::verify_argv_digest(&argv_set[0]).unwrap(),
+                        workloop_core::executor::verify_argv_digest(&argv_set[1]).unwrap(),
+                    ],
+                })
+                .to_string(),
+            );
+            row.updated_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertVerificationRun {
+                run: row,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let (driver, _factory) = ScriptedFactory::up(vec![acknowledged()]);
+    let remote = drive_with(&fx, driver);
+    drive_at(&fx, &remote, NOW);
+    let local = result_for(&fx, "verification_argv[0]").expect("standing row");
+    assert_eq!(
+        local.result,
+        VerificationOutcome::Inconclusive,
+        "a contradicting fresh remote Fail contests the local Pass instead of leaving it as proof: {local:?}"
+    );
+    assert!(
+        workloop_core::domain::is_conflict_bound_marker(&local.environment_digest),
+        "the contested slot carries the sticky conflict marker, not the old local digest {local_digest}: {local:?}"
+    );
+    let sibling = result_for(&fx, "verification_argv[1]").expect("sibling row");
+    assert_eq!(sibling.result, VerificationOutcome::Fail);
+    let _ = std::fs::remove_dir_all(&fx.root);
+}

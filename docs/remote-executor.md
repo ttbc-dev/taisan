@@ -187,6 +187,10 @@ left as the newest accepted proof: refusal/loss/deferral/orphan marker
 paths, attempt exhaustion, early refusal/mint faults, and a replacement
 run still live or wedged all supersede it through the same guarded write
 transaction while a valid terminal row and a sticky contest stay final.
+Legacy pre-pin local Pass/Fail rows (same argv/produced, terminal
+non-marker, no remote run at all or the exact local hygiene digest)
+stay settled under the #506 preservation contract on every such
+guarded path, not only the drive scan.
 
 Should endpoint-side contention still answer a start
 `refused:limit_exceeded`, that answer is transient backpressure,

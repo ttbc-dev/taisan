@@ -764,22 +764,22 @@ pub fn drive(
             continue;
         }
         // Local verification records no verification_runs of its own.
-        // Recognize legacy pre-pin local evidence by the exact local
-        // hygiene environment digest (or by a subject with no remote
-        // runs at all); a remote digest that matches neither is history
-        // and must still go through the reuse check and stale supersede.
-        let local_hygiene_digest = workloop_core::domain::hygiene_verification_env_digest(
-            &argv_set[i],
+        // Recognize legacy pre-pin local evidence with the same exact
+        // hygiene-digest / no-runs rule every guarded stale-supersede
+        // path shares (legacy_local_terminal_evidence): a pre-pin local
+        // Pass/Fail is valid evidence for this argv and produced commit
+        // and stays settled on the #506 preservation contract; it must
+        // not be re-bound or superseded just because the remote drive
+        // is now wired. Remote digests passing neither condition still
+        // go through the reuse check and stale supersede.
+        if legacy_local_terminal_evidence(
+            argv_set,
+            subject.artifact_id(),
             &produced,
-            &artifact_ref(subject.artifact_id()),
-        );
-        let legacy_local_terminal =
-            attempts.is_empty() || row.environment_digest == local_hygiene_digest;
-        if legacy_local_terminal {
-            // A pre-pin local Pass/Fail is valid evidence for this argv
-            // and produced commit and stays settled on the #506
-            // preservation contract; it must not be re-bound or
-            // superseded just because the remote drive is now wired.
+            i,
+            row,
+            &attempts,
+        ) {
             settled.insert(i);
             continue;
         }
@@ -2007,7 +2007,7 @@ pub fn record_deferral(
                 result,
                 |tx, recorded_row| {
                     let runs = tx.verification_runs_for_artifact(subject.artifact_id())?;
-                    Ok(!evidence_reuse_matches_expectation(
+                    Ok(recorded_terminal_row_is_stale(
                         expectation,
                         spec,
                         argv_set,
@@ -2281,8 +2281,8 @@ fn supersede_stale_terminal_markers(
                     return Ok(false);
                 }
                 let runs = tx.verification_runs_for_artifact(subject.artifact_id())?;
-                Ok(!evidence_reuse_matches(
-                    remote,
+                Ok(recorded_terminal_row_is_stale(
+                    EvidenceReuseExpectation::configured(remote),
                     spec,
                     argv_set,
                     subject.artifact_id(),
@@ -4044,8 +4044,8 @@ fn record_evidence(
                 result,
                 |tx, recorded_row| {
                     let runs = tx.verification_runs_for_artifact(&run.artifact_id)?;
-                    Ok(!evidence_reuse_matches(
-                        remote,
+                    Ok(recorded_terminal_row_is_stale(
+                        EvidenceReuseExpectation::configured(remote),
                         spec,
                         argv_set,
                         &run.artifact_id,
@@ -4152,8 +4152,8 @@ fn record_terminal_inconclusive(
             result,
             |tx, recorded_row| {
                 let runs = tx.verification_runs_for_artifact(subject.artifact_id())?;
-                Ok(!evidence_reuse_matches(
-                    remote,
+                Ok(recorded_terminal_row_is_stale(
+                    EvidenceReuseExpectation::configured(remote),
                     spec,
                     argv_set,
                     subject.artifact_id(),
@@ -4523,6 +4523,71 @@ fn record_orphan_inconclusive(
         )?;
     }
     Ok(())
+}
+
+/// Whether a recorded terminal verification row is legacy pre-pin
+/// local evidence the #506 preservation contract keeps settled (#891):
+/// local verification never creates a verification_runs row, so a
+/// terminal verdict bound to this argv/produced commit is local when
+/// the artifact has no remote run at all or the row carries the exact
+/// local hygiene environment digest. A remote digest matching neither
+/// is history and must go through evidence reuse and stale supersede.
+fn legacy_local_terminal_evidence(
+    argv_set: &[Vec<String>],
+    artifact_id: &str,
+    produced: &str,
+    index: usize,
+    row: &VerificationResult,
+    runs: &[VerificationRunRecord],
+) -> bool {
+    if row.argv != argv_set[index]
+        || row.produced != produced
+        || !row.result.is_terminal()
+        || workloop_core::domain::is_bound_marker(&row.environment_digest)
+        || workloop_core::domain::is_conflict_bound_marker(&row.environment_digest)
+    {
+        return false;
+    }
+    let local_hygiene_digest = workloop_core::domain::hygiene_verification_env_digest(
+        &argv_set[index],
+        produced,
+        &artifact_ref(artifact_id),
+    );
+    runs.is_empty() || row.environment_digest == local_hygiene_digest
+}
+
+/// Whether the currently recorded terminal row is stale under the
+/// caller's endpoint expectation: legacy local evidence stays settled,
+/// every other row is stale unless its collected evidence re-binds the
+/// current request through the single reuse predicate. Shared by every
+/// guarded stale-supersede path so the drive scan and marker/evidence
+/// writes cannot disagree about local preservation (#891).
+#[allow(clippy::too_many_arguments)]
+fn recorded_terminal_row_is_stale(
+    expectation: EvidenceReuseExpectation<'_>,
+    spec: &VerifySpec,
+    argv_set: &[Vec<String>],
+    artifact_id: &str,
+    produced: &str,
+    repository: &HandoffRepository,
+    index: usize,
+    row: &VerificationResult,
+    runs: &[VerificationRunRecord],
+) -> bool {
+    if legacy_local_terminal_evidence(argv_set, artifact_id, produced, index, row, runs) {
+        return false;
+    }
+    !evidence_reuse_matches_expectation(
+        expectation,
+        spec,
+        argv_set,
+        artifact_id,
+        produced,
+        repository,
+        index,
+        row,
+        runs,
+    )
 }
 
 #[cfg(test)]
