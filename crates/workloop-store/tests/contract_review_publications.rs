@@ -191,7 +191,8 @@ fn grant_comment_write(store: &SqliteStore) {
 }
 
 /// Seal a complete round for `head`: empty `source_keys` is the
-/// no-findings pass, non-empty is `findings: N`.
+/// no-findings pass, non-empty seals a findings verdict with that many
+/// occurrences.
 fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &[&str]) {
     emit(
         store,
@@ -1014,7 +1015,7 @@ fn a_same_head_findings_growth_posts_the_new_count() {
     seal_review(&store, &work, "head-1", &["f-1"]);
     let first = publications(&store, &work).remove(0);
 
-    // `findings: 1` and `findings: 3` are different artifacts — the
+    // 1-finding and 3-finding verdicts are different artifacts — the
     // count rides the dedup key, never an in-place rewrite.
     seal_review(&store, &work, "head-1", &["f-1", "f-2", "f-3"]);
 

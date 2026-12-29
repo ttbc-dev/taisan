@@ -61,8 +61,8 @@ same round re-sealed through a replayed observation, a settle path
 re-entered — addresses the existing row and mints nothing.
 
 A verdict that *changes* on the same head is a different obligation,
-not a dedup hit: same-head round growth (`findings: 1` → `findings:
-2`), a pass that a later seal overturns, or an `inconclusive` arriving
+not a dedup hit: same-head round growth (a 1-finding verdict → a
+2-finding verdict), a pass that a later seal overturns, or an `inconclusive` arriving
 behind a sealed verdict each commit a fresh row, and the newest commit
 supersedes the change's other still-pending rows — `head_moved` when
 the stale row's head differs, `verdict_changed` when it shares the
@@ -172,14 +172,15 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   `line` only when the occurrence position is a resolvable `path:line`
   anchor (a non-empty path with no whitespace or line/format
   characters, followed by `:` and a positive decimal line number) and
-  the exact path fits the marker field bound — unanchored occurrences
-  and paths that would need truncation carry neither field (never a
-  truncated path with a line), `claim` (the rendered
+  the exact path, sanitized with the same plain-text neutralization as
+  the other untrusted fields, fits the marker field bound — unanchored
+  occurrences and paths that would need truncation carry neither field
+  (never a truncated path with a line), `claim` (the rendered
   summary), and `content_sha256` (a 64-hex plain SHA-256 over canonical
   JSON `{"claim": <rendered summary>, "evidence": [<rendered position>]}`,
   matching hermes `displayContentDigest` over the displayed
   claim/evidence). The variable finding fields (`category`, `claim`,
-  `head_sha`, `path`) are bounded to 200 bytes of the emitted marker
+  `head_sha`, and the sanitized `path`) are bounded to 200 bytes of the emitted marker
   JSON after canonical JSON and unicode escaping, and `<`, `>`, `@`,
   and `-` are unicode-escaped (`\u003c`, `\u003e`, `\u0040`,
   `\u002d`). If a first entry with adversarial visible or identity

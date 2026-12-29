@@ -195,8 +195,8 @@ fn marker_for(publication_id: &str) -> String {
 /// Deterministic obligation identity over the unique key: the same
 /// `(change, head, verdict, findings_count)` recommitted addresses the
 /// same row — the idempotency the acceptance criteria require. The
-/// count rides the key because it rides the artifact: `findings: 1`
-/// and `findings: 2` are different completion artifacts, never the
+/// count rides the key because it rides the artifact: a 1-finding and a
+/// 2-finding verdict are different completion artifacts, never the
 /// same obligation.
 fn publication_id(
     repository: &RepositoryRef,
@@ -504,14 +504,16 @@ fn render_finding_entry(
     );
     payload.insert("category".into(), field(&category));
     payload.insert("head_sha".into(), field(&publication.head.object));
-    if let Some((path, line)) = anchor_from_position(finding.position.as_deref())
-        && marker_escaped_field_len(&path) <= max_marker_bytes
-    {
-        // The anchor path is emitted exactly or not at all: truncating a
-        // path while keeping `line` would fabricate an unresolvable
-        // `path:line` anchor.
-        payload.insert("path".into(), serde_json::Value::String(path));
-        payload.insert("line".into(), serde_json::Value::Number(line.into()));
+    if let Some((path, line)) = anchor_from_position(finding.position.as_deref()) {
+        // The marker path is untrusted text consumers may parse and
+        // display, so it gets the same plain-text neutralization as the
+        // visible fields; an over-bound path drops path and line
+        // together rather than emitting a fabricated truncated anchor.
+        let path = sanitize_finding_field(&path);
+        if !path.is_empty() && marker_escaped_field_len(&path) <= max_marker_bytes {
+            payload.insert("path".into(), serde_json::Value::String(path));
+            payload.insert("line".into(), serde_json::Value::Number(line.into()));
+        }
     }
     payload.insert("claim".into(), field(&summary));
     payload.insert(
@@ -1921,6 +1923,33 @@ mod tests {
                 "{field} emitted {} bytes (> {MAX_MARKER_FIELD_BYTES}): {raw}",
                 raw.len()
             );
+        }
+    }
+
+    #[test]
+    fn finding_marker_path_is_sanitized_like_other_untrusted_fields() {
+        let findings = vec![
+            occurrence(Some("bug"), Some("evil<b>@victim:12"), Some("markup path")),
+            occurrence(
+                Some("bug"),
+                Some("https://evil.example:7"),
+                Some("link path"),
+            ),
+        ];
+        let p = recorded(publication(PublicationVerdict::Findings, 2), &findings);
+        let markers = finding_markers(&artifact_body(&p, &findings));
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0]["line"], 12);
+        assert_eq!(markers[0]["path"], "evil&lt;b&gt;@\u{200B}victim");
+        assert_eq!(markers[1]["line"], 7);
+        let path = markers[1]["path"].as_str().unwrap();
+        assert_eq!(path, "https:\u{200B}//evil.example");
+        for marker in &markers {
+            let path = marker["path"].as_str().unwrap();
+            assert!(!path.contains('<'), "{path}");
+            assert!(!path.contains('>'), "{path}");
+            assert!(!path.contains("@victim"), "{path}");
+            assert!(!path.contains("://"), "{path}");
         }
     }
 
