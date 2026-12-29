@@ -31,10 +31,14 @@ shadow-status comment format for #902 on 2026-12-29)
   `status:armed` | `status:running` | `status:settled:<publication_id>`
   for the upserted status comment, `resolution:<kind>:<command_id>`
   for a halt/judgment resolution comment. The settled status key
-  includes the verdict publication id so a same-head verdict change
-  (for example finding growth) commits a fresh status obligation whose
-  upsert refreshes the one comment instead of replaying the older
-  verdict body.
+  includes the verdict publication id so a same-head verdict publication
+  change (for example finding-count growth or a pass/findings switch)
+  commits a fresh status obligation whose upsert refreshes the one
+  comment instead of replaying the older verdict body. A same-head
+  re-seal whose verdict and findings_count are unchanged hits the
+  existing verdict publication's early return and keeps its stored
+  status body (the same-count limitation in
+  [review-publication](review-publication.md) §3).
 - **Vehicle** — the outbox intent the obligation currently delivers
   through: `HostAction::PostComment` for signal and resolution
   artifacts, `HostAction::UpsertComment` (new, #334) for the status
@@ -187,16 +191,19 @@ Next: <next>
 - The footer maps hermes evidence fields onto taisan data: `verdict`
   is the first 12 hex chars of the committed verdict artifact digest
   (`sha256_hex("wl-shadow-verdict-v1", publication.body)`), `snapshot`
-  is the sealed review round id (taisan has no diff-snapshot digest;
-  `—` when a verdict has no round), and `latest evidence head` is the
-  current head's first 12 chars. A moved-head status with open rows
-  notes that the rows belong to the older verdict's head.
+  is the full sealed review round id, bounded to 200 rendered chars
+  (taisan has no diff-snapshot digest; `—` when a verdict has no
+  round), and `latest evidence head` is the current head's first 12
+  chars. A moved-head status with open rows notes that the rows belong
+  to the older verdict's head.
 - If the latest verdict is on a different head than the status
-  artifact, the header carries both heads: `current_head` is the
-  status head and `verdict_head` the verdict examined head. The status
-  artifact remains head-guarded by `expected_head` (`current_head`) on
-  its upsert vehicle, so a stale-head status write fails the guard
-  instead of overwriting a live-head readout.
+  artifact, the hidden heads marker carries both heads (`current_head`
+  is the status head and `verdict_head` the verdict examined head);
+  the visible header shows the current head and the moved-head note
+  names the older verdict head. The status artifact remains head-guarded
+  by `expected_head` (`current_head`) on its upsert vehicle, so a
+  stale-head status write fails the guard instead of overwriting a
+  live-head readout.
 
 `UpsertComment` requires a comment edit: `GitHubApi::update_comment`
 (`PATCH repos/{slug}/issues/comments/{id}`) joins `comment_on_pull`
@@ -206,7 +213,11 @@ the comment-write class the host report already declares. The live
 transport appends its own trailing `<!-- shadow-status -->` marker
 envelope to the body; reconciliation strips exactly that tail before
 comparing the stored body, so the leading locating marker in the body
-is never mistaken for the envelope.
+is never mistaken for the envelope. Marker lookup also matches only
+that exact trailing envelope: a `<!-- shadow-status -->` string quoted
+inside another same-actor comment body (for example an
+operator-supplied resolution reason) is never adopted or patched as
+the status comment.
 
 ## 4. Supersede rules
 
@@ -222,9 +233,11 @@ is never mistaken for the envelope.
 - `state_moved` — status artifacts only: a newly committed status
   artifact supersedes pending status rows of the same change on the
   same head — the upserted comment must reflect only the newest
-  state/verdict rendering. A same-head verdict change carries a new
-  `status:settled:<publication_id>` artifact, so it refreshes the
-  comment instead of returning the older verdict's stored body.
+  state/verdict rendering. A same-head verdict publication change
+  carries a new `status:settled:<publication_id>` artifact, so it
+  refreshes the comment instead of returning the older verdict's stored
+  body (a same-count, same-verdict re-seal keeps the existing
+  publication and body).
   Signal and resolution rows are historical artifacts: a newer
   lifecycle state never retires them.
 
@@ -259,6 +272,16 @@ class. `review_signal_decisions` is the append-only audit log
 - **No new remote surface.** Signals are issue comments; the status
   artifact edits a comment in place. No checks, labels, or review
   bodies.
+- **Posting identity, PR review channel, inline comments (follow-ups).**
+  taisan posts the status comment as the bound publication actor rather
+  than the hermes review bot identity; posting verdicts as PR reviews
+  and inline finding comments are tracked separately (#903/#904). The
+  hermes watcher accepting the taisan actor/marker is a hermes-setup
+  cross-repo follow-up.
+- **No same-count status refresh.** A same-head re-seal whose verdict
+  and `findings_count` are unchanged keeps the existing verdict
+  publication and stored status body (the same-count limitation in
+  `docs/review-publication.md` §3).
 - **No signal supersede across lifecycle states.** An undelivered
   `armed` artifact never blocks `running`: each `(head, state)`
   artifact is independently guaranteed, and out-of-order delivery is
@@ -278,8 +301,9 @@ Contract cases the tests pin:
   re-reported `Running` (uncertain recovery) dedupes on the same row;
 - a sealed round mints `settled` + `status:settled:<publication_id>` with the round id
   in `detail`; inconclusive verdict paths mint `settled` too; a same-head
-  re-verdict mints a fresh publication-keyed status obligation and
-  supersedes the older pending status row;
+  verdict publication change mints a fresh publication-keyed status
+  obligation and supersedes the older pending status row (a same-count
+  re-seal keeps the existing publication/body);
 - each accepted resolution Command mints `resolution:<kind>:<cmd>`
   carrying `decision:`/`evidence:` lines and the current-target head;
 - `UpsertComment` delivery: absent → create; same body → applied
@@ -288,9 +312,9 @@ Contract cases the tests pin:
   marker is `shadow-status` and the live adapter patches the same
   comment even though the body starts with the locating marker;
 - a second status artifact supersedes the pending first
-  (`state_moved`); a delivered one stays delivered; a same-head
-  re-verdict writes a fresh pending status obligation so the upserted
-  comment body reflects the newer verdict;
+  (`state_moved`); a delivered one stays delivered; a same-head verdict
+  publication change writes a fresh pending status obligation so the
+  upserted comment body reflects the newer verdict;
 - receipt hook: `applied` → `delivered`; `failed` → `delivery_failed`
   and the service pass re-mints, bounded by the attempt budget;
 - every non-status emitted body carries `head:`/`run:`/`work:`;

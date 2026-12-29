@@ -126,6 +126,17 @@ fn short_code(value: &str) -> String {
     }
 }
 
+/// Render the snapshot footer token: the full sealed round/footer id
+/// (collapsed to one line and backtick-safe), bounded to 200 chars.
+fn snapshot_token(value: &str) -> String {
+    let rendered = status_field(Some(value), "");
+    if rendered.is_empty() {
+        "—".to_string()
+    } else {
+        rendered
+    }
+}
+
 /// Render one untrusted field as bounded plain table text.
 fn status_field(value: Option<&str>, placeholder: &str) -> String {
     let rendered = value
@@ -363,7 +374,7 @@ pub(crate) fn render_status(view: &ShadowStatusView) -> String {
             .unwrap_or_else(|| "—".to_string()),
         view.snapshot_id
             .as_deref()
-            .map(short_code)
+            .map(snapshot_token)
             .unwrap_or_else(|| "—".to_string()),
     );
 
@@ -739,6 +750,17 @@ mod tests {
         assert!(!body.contains("head moved"), "{body}");
         assert!(!body.contains("nothing has been observed"), "{body}");
         assert!(!body.contains("The last verdict"), "{body}");
+    }
+
+    #[test]
+    fn footer_keeps_the_full_snapshot_id() {
+        let mut v = view(ShadowStatusState::Clean, vec![]);
+        v.snapshot_id = Some("round-0123456789abcdef0123456789abcdef".into());
+        let body = render_status(&v);
+        assert!(
+            body.contains("snapshot `round-0123456789abcdef0123456789abcdef`"),
+            "{body}"
+        );
     }
 
     #[test]

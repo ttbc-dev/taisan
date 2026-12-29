@@ -299,14 +299,23 @@ fn open_status_rows(
     let Some(round_id) = publication.and_then(|p| p.round_id.as_deref()) else {
         return Ok(vec![]);
     };
-    let mut latest_choice = std::collections::HashMap::new();
+    // `finding_decisions` is append-only; pick the newest seq per
+    // occurrence explicitly so open/closed never depends on iteration
+    // order (re-decisions append a newer row superseding the older).
+    let mut latest_choice: std::collections::HashMap<String, (EventSequence, FindingChoice)> =
+        std::collections::HashMap::new();
     for decision in tx.finding_decisions(round_id)? {
-        latest_choice.insert(decision.occurrence_id, decision.choice);
+        let newer = latest_choice
+            .get(&decision.occurrence_id)
+            .is_none_or(|(seq, _)| decision.seq >= *seq);
+        if newer {
+            latest_choice.insert(decision.occurrence_id, (decision.seq, decision.choice));
+        }
     }
     let mut rows = vec![];
     for occurrence in tx.occurrences(round_id)? {
         if matches!(
-            latest_choice.get(&occurrence.id),
+            latest_choice.get(&occurrence.id).map(|(_, choice)| choice),
             Some(FindingChoice::Accept | FindingChoice::Dismiss)
         ) {
             continue;
@@ -588,8 +597,9 @@ pub(crate) fn commit_signal(
 /// append-only `armed`/`running`/`settled` signal comment plus the
 /// upserted `status:<state>` artifact for the same `(change, head)`.
 /// A settled status is keyed by its verdict publication
-/// (`status:settled:<publication_id>`) so a same-head re-verdict
-/// commits a fresh status obligation that refreshes the comment.
+/// (`status:settled:<publication_id>`) so a same-head verdict
+/// publication change commits a fresh status obligation that refreshes
+/// the comment (same-count re-seals keep the existing publication).
 /// The two are one logical emission: a caller never commits one
 /// without the other.
 #[allow(clippy::too_many_arguments)]
@@ -617,10 +627,11 @@ pub(crate) fn commit_lifecycle(
         now_unix_seconds,
     )?;
     // A settled status displays the verdict publication's content, so
-    // same-head re-verdicts (e.g. finding growth) key their status
-    // artifact by the publication id: each distinct verdict commits a
-    // fresh `UpsertComment` that patches the one shadow-status comment
-    // in place instead of returning the older verdict's stored body.
+    // a same-head verdict publication change (e.g. finding growth) keys
+    // its status artifact by the publication id: each distinct verdict
+    // publication commits a fresh `UpsertComment` that patches the one
+    // shadow-status comment in place instead of returning the older
+    // verdict's stored body (same-count re-seals keep the publication).
     let status_artifact = match (state, status_discriminant) {
         (SignalState::Settled, Some(publication_id)) => {
             format!("status:settled:{publication_id}")

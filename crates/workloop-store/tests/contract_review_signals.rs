@@ -2136,3 +2136,115 @@ fn same_head_reverdict_refreshes_the_shadow_status_comment() {
     assert_eq!(again.body, findings.body);
     assert_eq!(again.attempts, findings.attempts);
 }
+
+#[test]
+fn shadow_status_uses_newest_recorded_finding_decision_per_occurrence() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-redecision");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![
+                OccurrenceInput {
+                    source_key: "f1".into(),
+                    content_digest: None,
+                    severity: Some("high".into()),
+                    position: Some("src/a.rs:10".into()),
+                    thread_id: None,
+                    summary: Some("first bug".into()),
+                    disposition: None,
+                },
+                OccurrenceInput {
+                    source_key: "f2".into(),
+                    content_digest: None,
+                    severity: Some("low".into()),
+                    position: Some("src/b.rs:3".into()),
+                    thread_id: None,
+                    summary: Some("second bug".into()),
+                    disposition: None,
+                },
+            ],
+        },
+    );
+
+    let (round_id, ids) = store
+        .transact(|tx| {
+            let round = tx.latest_round(&work)?.expect("sealed round");
+            let ids: Vec<(String, String)> = tx
+                .occurrences(&round.id)?
+                .into_iter()
+                .map(|o| (o.source_key, o.id))
+                .collect();
+            Ok((round.id, ids))
+        })
+        .unwrap();
+    let id_for = |key: &str| {
+        ids.iter()
+            .find(|(source_key, _)| source_key == key)
+            .map(|(_, id)| id.clone())
+            .unwrap()
+    };
+    let f1 = id_for("f1");
+    let f2 = id_for("f2");
+    store
+        .transact(|tx| {
+            // f1: Fix then Dismiss -> newest decision closes it.
+            // f2: Dismiss then Fix -> newest decision keeps it open.
+            let rows = [
+                (f1.clone(), FindingChoice::Fix, None, "operator"),
+                (
+                    f1.clone(),
+                    FindingChoice::Dismiss,
+                    Some("not actionable"),
+                    "operator",
+                ),
+                (
+                    f2.clone(),
+                    FindingChoice::Dismiss,
+                    Some("initially dismissed"),
+                    "operator",
+                ),
+                (
+                    f2.clone(),
+                    FindingChoice::Fix,
+                    Some("reopened for repair"),
+                    "operator",
+                ),
+            ];
+            for (occurrence_id, choice, rationale, actor_id) in rows {
+                let seq = tx.alloc_seq()?;
+                let id = tx.alloc_id("fd")?;
+                tx.apply(&Effect::InsertFindingDecision {
+                    decision: FindingDecisionRecord {
+                        id,
+                        round_id: round_id.clone(),
+                        occurrence_id,
+                        choice,
+                        actor_id: actor_id.into(),
+                        rationale: rationale.map(str::to_string),
+                        seq,
+                    },
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    arm(&store, &work, "head-2");
+    let rows = signals(&store, &work);
+    let status = signal_for(&rows, "status:armed");
+    assert!(status.body.contains("second bug"), "{}", status.body);
+    assert!(
+        !status.body.contains("first bug"),
+        "the newer Dismiss decision must close f1: {}",
+        status.body
+    );
+}

@@ -54,7 +54,10 @@ with the locating `<!-- shadow-status -->` line plus the hidden
 own trailing `<!-- shadow-status -->` envelope; `logical_comment_body`
 strips that tail, so the body's leading locating marker keeps
 `find_comment`/`update_comment` patching the one status comment per PR in
-place; see [review-signals](review-signals.md) §3.1.
+place. `find_comment` matches only that exact trailing envelope, so a
+marker string embedded inside another comment's body (such as a
+resolution reason quoting `<!-- shadow-status -->`) is never adopted;
+see [review-signals](review-signals.md) §3.1.
 
 ## Change-request payload derivation (#702)
 
