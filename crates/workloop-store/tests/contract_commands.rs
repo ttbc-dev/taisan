@@ -9693,6 +9693,71 @@ fn expired_target_observation_wait_blocks_admission_until_timeout() {
     );
 }
 
+/// Rebind targets only the armed arm whose refused request opened the
+/// target-observation wait; an older armed arm for the same change and
+/// Execution keeps its original head and request binding.
+#[test]
+fn armed_review_rebind_targets_only_the_refused_opener_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "opener-arm");
+    apply_effects(
+        &store,
+        &[Effect::UpsertReviewArm {
+            arm: workloop_core::arm::ReviewArm {
+                arm_id: "arm-older-head".into(),
+                change: change(),
+                event_head: rev("h0"),
+                resolved_head: Some(rev("h0")),
+                source: workloop_core::arm::ArmSource::Reconciler,
+                author: None,
+                delivery: None,
+                emitted_at_unix_seconds: Some(NOW),
+                source_branch: None,
+                target_branch: Some("main".into()),
+                base: None,
+                target_revision: None,
+                state: workloop_core::arm::ArmState::Armed,
+                hold_reason: None,
+                bound_work_id: Some(w.clone()),
+                bound_execution_id: Some(e1.clone()),
+                deferred_since_unix_seconds: None,
+                revisit_count: 0,
+                next_revisit_unix_seconds: None,
+                last_head_update_unix_seconds: NOW,
+                recorded_seq: 0,
+                armed_seq: Some(1),
+                armed_execution_id: Some(e1.clone()),
+                armed_request_id: Some("older-request".into()),
+                closed_reason: None,
+            },
+            expected_seq: 0,
+        }],
+    );
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    let opener = arms
+        .iter()
+        .find(|a| a.arm_id == "arm-opener-arm")
+        .expect("opener arm");
+    assert_eq!(
+        opener.armed_request_id.as_deref(),
+        Some(format!("{}:inv:1", e1.0).as_str()),
+        "the opener arm follows the fresh Review request"
+    );
+    let older = arms
+        .iter()
+        .find(|a| a.arm_id == "arm-older-head")
+        .expect("older arm");
+    assert_eq!(
+        older.armed_request_id.as_deref(),
+        Some("older-request"),
+        "an older arm for the same change keeps its original request binding"
+    );
+    assert_eq!(older.resolved_head.as_ref(), Some(&rev("h0")));
+    assert_eq!(older.recorded_seq, 0);
+}
+
 /// A non-Review admission (e.g. InvariantCheck) cannot resolve or
 /// bypass the target-observation Review wait: it defers, leaves the
 /// wait and arm binding intact, and mints no request.

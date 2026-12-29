@@ -1276,6 +1276,7 @@ fn ensure_target_observation_wait(
     work: &Work,
     execution: &Execution,
     branch: &str,
+    opened_by_request: Option<&str>,
     detail: &str,
     now_unix_seconds: i64,
 ) -> Result<i64, StoreError> {
@@ -1299,6 +1300,7 @@ fn ensure_target_observation_wait(
                     "deadline_unix_seconds": deadline,
                     "branch": branch,
                     "role": "review",
+                    "request_id": opened_by_request,
                 })
                 .to_string(),
             ),
@@ -1351,6 +1353,7 @@ fn rebind_armed_review_request(
     tx: &mut dyn TxView,
     work_id: &WorkId,
     execution_id: &ExecutionId,
+    opened_by_request: &str,
     request_id: &str,
     target_change: &ChangeRequestRef,
     target_head: &CommitRevision,
@@ -1359,6 +1362,7 @@ fn rebind_armed_review_request(
         if arm.state == crate::arm::ArmState::Armed
             && arm.change == *target_change
             && arm.armed_execution_id.as_ref() == Some(execution_id)
+            && arm.armed_request_id.as_deref() == Some(opened_by_request)
             && (arm.armed_request_id.as_deref() != Some(request_id)
                 || arm.resolved_head.as_ref() != Some(target_head))
         {
@@ -1427,6 +1431,7 @@ fn settle_target_observation_wait(
             &work,
             execution,
             &branch,
+            None,
             &format!("review dispatch awaits the target-branch revision of {branch}"),
             now_unix_seconds,
         )?;
@@ -7076,14 +7081,31 @@ fn admit_queued_role_with_review_credit(
         && execution.waiting_reason == Some(WaitingReason::TargetObservation)
         && let Some(target) = current_target(tx, &work.id)?
     {
-        rebind_armed_review_request(
-            tx,
-            &work.id,
-            &execution.id,
-            &request_id,
-            &target.change,
-            &target.head,
-        )?;
+        let opened_by = active_target_observation_wait(tx, &work.id, &execution.id)?.and_then(
+            |(_, decision)| {
+                decision
+                    .signature
+                    .as_deref()
+                    .and_then(|signature| serde_json::from_str::<serde_json::Value>(signature).ok())
+                    .and_then(|value| {
+                        value
+                            .get("request_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+            },
+        );
+        if let Some(opened_by) = opened_by.as_deref() {
+            rebind_armed_review_request(
+                tx,
+                &work.id,
+                &execution.id,
+                opened_by,
+                &request_id,
+                &target.change,
+                &target.head,
+            )?;
+        }
         record_target_observation_resolved(
             tx,
             &work.id,
@@ -8359,6 +8381,7 @@ fn assess(
                         &work,
                         &execution,
                         &branch,
+                        Some(request_id.as_str()),
                         &format!(
                             "review dispatch refused {code}: {detail}; awaiting \
                              target-branch observation for {branch}"
