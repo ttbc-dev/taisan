@@ -29,14 +29,19 @@ shadow-status comment format for #902 on 2026-12-29)
 - **Artifact tag** — the `artifact` column and idempotency key:
   `armed` | `running` | `settled` for the lifecycle signals,
   `status:armed:<arm_id>` | `status:running:<request_id>` |
-  `status:settled:<publication_id>` | `status:judgment:<command_id>` |
+  `status:settled:<publication_id>[:<n>]` | `status:judgment:<command_id>` |
   `status:head[:<n>]` for the upserted
   status comment, `resolution:<kind>:<command_id>` for a halt/judgment
   resolution comment. The settled status key includes the verdict
   publication id so a same-head verdict publication change (for
   example finding-count growth or a pass/findings switch) commits a
   fresh status obligation whose upsert refreshes the one comment
-  instead of replaying the older verdict body. An accepted
+  instead of replaying the older verdict body. A duplicate same-head
+  verdict publication (same `publication_id`, including an identical
+  clean pass or identical finding set through `seal_round`'s idempotent
+  early return) re-settles an in-progress comment with a fresh
+  `status:settled:<publication_id>:<n>` episode, so a later same-head
+  review attempt's `InProgress` state is not left behind. An accepted
   `judge-findings` decision commits `status:judgment:<command_id>` so
   the open-findings table closes dismissed/accepted rows immediately
   (a later re-decision is another command id and refreshes again).
@@ -195,7 +200,9 @@ Next: <next>
   judged finding updates open/clean immediately; a moved head
   refreshes `Stale` (or `FixPending` when the prior verdict's findings
   are all closed); a later review attempt on the same head refreshes
-  `InProgress`.
+  `InProgress`, and an accepted judgment while an armed/running review
+  on that head is outstanding preserves `InProgress` instead of
+  superseding it with the verdict readout.
 - The displayed verdict is the newest non-superseded verdict
   publication for the status head when one exists (a reverted head
   shows its own valid earlier verdict); otherwise it is the newest
@@ -368,6 +375,11 @@ Contract cases the tests pin:
   comments keep their pre-#902 body and markers;
 - an accepted `judge-findings` command commits a
   `status:judgment:<command_id>` refresh whose table closes the judged
-  occurrences; an observed new head commits `status:head[:<n>]`, reaching
-  the `Stale` and `FixPending` headlines, while a head already tracked
-  by a live status artifact does not mint a duplicate refresh.
+  occurrences (keeping `InProgress` while a same-head review is still
+  outstanding); an observed new head commits `status:head[:<n>]`,
+  reaching the `Stale` and `FixPending` headlines, while a head already
+  tracked by a live status artifact does not mint a duplicate refresh;
+- a duplicate same-head verdict publication—including an identical
+  clean pass or finding set that hits `seal_round`'s idempotent early
+  return—re-settles an in-progress comment with a fresh
+  `status:settled:<publication_id>:<n>` episode.

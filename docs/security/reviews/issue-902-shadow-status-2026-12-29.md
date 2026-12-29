@@ -1,10 +1,10 @@
 # Per-change security review — issue #902 / PR #907 (shadow-status comment rendering and gh_cli marker reconciliation)
 
-- **Reviewed head**: the final #902 branch tree carrying this record on
-  top of `a04179077c51c151f5b72bb08a77ac716d644c12` (the same-head
-  duplicate-verdict resettle fix and this record land together in the
-  commit that follows; citations below are line-checked against this
-  tree).
+- **Reviewed head**: the branch commit that contains this record and
+  the final #902 status-refresh fixes (same-head duplicate-verdict
+  re-settle, identical-set/clean-pass re-settle, and judgment-while-
+  running InProgress preservation). Line citations below are checked
+  against the exact tree of that commit.
 - **Reviewer**: implementer self-review against
   `docs/security/audit-checklist.md`, restricted to the surfaces the diff
   touches.
@@ -87,11 +87,16 @@ upserted comment reflects the latest committed state.
   (`crates/workloop-core/src/store.rs`); `newest_verdict_publication`
   filters out superseded rows and prefers the status head's own verdict
   (`crates/workloop-core/src/signal.rs:224-247`); a duplicate same-head
-  verdict publication re-settles any in-progress status episode with a
-  fresh `status:settled:<publication_id>:<n>` row
-  (`crates/workloop-core/src/publication.rs:1016-1068`). No untrusted
-  input chooses the selected publication or comment id; head guards
-  remain `expected_head` on every `UpsertComment`/`PostComment` vehicle.
+  verdict publication or identical-set seal re-settles any in-progress
+  status episode with a fresh `status:settled:<publication_id>:<n>` row
+  (`crates/workloop-core/src/publication.rs:981-1038`, called from the
+  duplicate branch in `commit_publication` and from `work.rs::seal_round`'s
+  idempotent early return), and an accepted judgment while a same-head
+  review is outstanding preserves `InProgress`
+  (`crates/workloop-core/src/signal.rs` `shadow_status_body`). No
+  untrusted input chooses the selected publication or comment id; head
+  guards remain `expected_head` on every `UpsertComment`/`PostComment`
+  vehicle.
 - **No credential or secret path is widened.** The diff adds no new
   credential reference parsing, env passthrough, file read/write path,
   or logging of secret material. `gh_cli.rs` continues to validate
@@ -105,9 +110,11 @@ upserted comment reflects the latest committed state.
   were fixed with fail-closed refresh keys and ordering contracts, all
   pinned by `contract_review_signals.rs` (current tests include
   `head_revert_prefers_the_reverted_heads_own_verdict`,
-  `late_superseded_status_does_not_hide_live_head_tracking`, and
-  `duplicate_same_head_verdict_after_in_progress_resettles_status`). No
-  finding from this review requires a waiver.
+  `late_superseded_status_does_not_hide_live_head_tracking`,
+  `duplicate_same_head_verdict_after_in_progress_resettles_status`,
+  `identical_clean_pass_re_review_after_in_progress_resettles_status`,
+  and `accepted_judgment_while_same_head_review_running_stays_in_progress`).
+  No finding from this review requires a waiver.
 
 ## Verification
 

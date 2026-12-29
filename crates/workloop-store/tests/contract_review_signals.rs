@@ -3107,7 +3107,10 @@ fn duplicate_same_head_verdict_after_in_progress_resettles_status() {
     // finding source) returns the existing publication row; because the
     // comment is currently in-progress, it must settle a fresh status
     // episode rather than leaving InProgress behind.
-    seal_review(&store, &work, "head-1", &["f2"]);
+    // The identical finding set hits seal_round's idempotent early
+    // return (before publication commit); it must still re-settle the
+    // in-progress status comment.
+    seal_review(&store, &work, "head-1", &["f1"]);
     let rows = signals(&store, &work);
     let resettled = rows
         .iter()
@@ -3149,5 +3152,213 @@ fn duplicate_same_head_verdict_after_in_progress_resettles_status() {
             .len(),
         1,
         "the duplicate verdict still mints no second publication row"
+    );
+}
+
+fn start_same_head_review_attempt(
+    store: &SqliteStore,
+    work: &WorkId,
+    execution: &ExecutionId,
+    arm_id: &str,
+    invocation_suffix: &str,
+) -> String {
+    let request = format!("{}:inv:{}", execution.0, invocation_suffix);
+    let retry_arm = ReviewArm {
+        arm_id: arm_id.into(),
+        change: change(),
+        event_head: rev("head-1"),
+        resolved_head: Some(rev("head-1")),
+        source: ArmSource::Webhook,
+        author: Some("human-author".into()),
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: Some("work/x".into()),
+        target_branch: Some("main".into()),
+        base: None,
+        target_revision: None,
+        state: ArmState::Armed,
+        hold_reason: None,
+        bound_work_id: Some(work.clone()),
+        bound_execution_id: Some(execution.clone()),
+        deferred_since_unix_seconds: None,
+        revisit_count: 0,
+        next_revisit_unix_seconds: None,
+        last_head_update_unix_seconds: NOW,
+        recorded_seq: 0,
+        armed_seq: None,
+        armed_execution_id: Some(execution.clone()),
+        armed_request_id: Some(request.clone()),
+        closed_reason: None,
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertReviewArm {
+                arm: retry_arm,
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+    let invocation_id = format!("inv-{arm_id}");
+    insert_invocation(
+        store,
+        execution,
+        &invocation_id,
+        &request,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    let from = store
+        .transact(|tx| Ok(tx.execution(execution)?.unwrap().state))
+        .unwrap();
+    if from != ExecutionState::Ready {
+        set_execution_state(store, execution, from, ExecutionState::Ready);
+    }
+    emit_scoped(
+        store,
+        work,
+        execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId(invocation_id),
+            process_identity: "pid:8".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+    request
+}
+
+#[test]
+fn identical_clean_pass_re_review_after_in_progress_resettles_status() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-shadow-clean-pass-resettle");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("clean pass publication");
+
+    let request =
+        start_same_head_review_attempt(&store, &work, &execution, "arm-clean-resettle", "2");
+    let running = signal_for(
+        &signals(&store, &work),
+        &format!("status:running:{request}"),
+    )
+    .clone();
+    assert!(
+        running
+            .body
+            .contains("**⏳ Review in progress on this head**")
+    );
+
+    // Identical empty pass set: seal_round takes the idempotent early
+    // return, yet the status comment must re-settle to Clean.
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let resettled = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.artifact
+                .starts_with(&format!("status:settled:{}:", publication.publication_id))
+        })
+        .expect("identical clean pass re-settles status");
+    assert_eq!(resettled.state, SignalStatus::Pending);
+    assert!(
+        resettled.body.contains("**✅ No open findings**"),
+        "{}",
+        resettled.body
+    );
+    assert!(
+        !resettled
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "{}",
+        resettled.body
+    );
+}
+
+#[test]
+fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-shadow-judgment-running");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![OccurrenceInput {
+                source_key: "f1".into(),
+                content_digest: None,
+                severity: Some("bug".into()),
+                position: Some("src/a.rs:10".into()),
+                thread_id: None,
+                summary: Some("first bug".into()),
+                disposition: None,
+            }],
+        },
+    );
+    let request =
+        start_same_head_review_attempt(&store, &work, &execution, "arm-judgment-running", "2");
+    let running = signal_for(
+        &signals(&store, &work),
+        &format!("status:running:{request}"),
+    )
+    .clone();
+    assert_eq!(running.state, SignalStatus::Pending);
+
+    let occurrence = occurrence_ids(&store, &work).remove(0);
+    let judge = handle_command(
+        &store,
+        &config(),
+        &command(
+            "judge-while-running",
+            CommandBody::JudgeFindings {
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                expected_head: rev("head-1"),
+                decisions: vec![FindingDecision {
+                    occurrence_id: occurrence,
+                    choice: FindingChoice::Dismiss,
+                    rationale: Some("not actionable".into()),
+                }],
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(judge, CommandDecision::Accepted { .. }),
+        "judgment accepted: {judge:?}"
+    );
+    let rows = signals(&store, &work);
+    let judgment_status = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact.starts_with("status:judgment:"))
+        .expect("accepted judgment status refresh");
+    assert_eq!(judgment_status.state, SignalStatus::Pending);
+    assert!(
+        judgment_status
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "judgment while a same-head review is running keeps InProgress: {}",
+        judgment_status.body
+    );
+    assert!(
+        !judgment_status.body.contains("**✅ No open findings**"),
+        "{}",
+        judgment_status.body
+    );
+    assert_eq!(
+        signal_for(&rows, &format!("status:running:{request}")).state,
+        SignalStatus::Superseded
     );
 }

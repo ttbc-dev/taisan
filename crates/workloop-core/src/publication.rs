@@ -972,6 +972,71 @@ fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execut
         .max_by_key(|e| e.ordinal))
 }
 
+/// Re-settle the shadow-status comment for an already-committed
+/// verdict publication when a later same-head review attempt moved the
+/// comment to a per-attempt in-progress status (`status:armed:*` /
+/// `status:running:*`). Mints no publication row decision or vehicle;
+/// only a fresh settled status episode (`status:settled:<pub>:<n>`)
+/// restores the verdict readout.
+pub(crate) fn resettle_status_if_in_progress(
+    tx: &mut dyn TxView,
+    work: &Work,
+    target: &DiffTarget,
+    verdict: PublicationVerdict,
+    findings_count: u32,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let change_request = target.change.change_request.as_str().to_string();
+    let publication_id = publication_id(
+        &target.change.repository,
+        &change_request,
+        &target.head,
+        verdict,
+        findings_count,
+    );
+    let existing = tx
+        .publications_for_change(&target.change.repository, &change_request)?
+        .into_iter()
+        .find(|publication| publication.publication_id == publication_id);
+    let Some(existing) = existing else {
+        return Ok(());
+    };
+    if existing.state == PublicationState::Superseded {
+        return Ok(());
+    }
+    let in_progress = tx
+        .signals_for_change(&target.change.repository, &change_request)?
+        .iter()
+        .rev()
+        .find(|signal| {
+            signal.artifact.starts_with("status:")
+                && signal.state != crate::signal::SignalStatus::Superseded
+                && signal.head == target.head
+        })
+        .is_some_and(|signal| crate::signal::is_in_progress_status_artifact(&signal.artifact));
+    if !in_progress {
+        return Ok(());
+    }
+    let settle_run_id =
+        crate::signal::signal_run_id(tx, work, &target.change, &target.head, &existing.run_id)?;
+    crate::signal::commit_lifecycle(
+        tx,
+        work,
+        &target.change,
+        &target.head,
+        crate::signal::SignalState::Settled,
+        &settle_run_id,
+        existing
+            .round_id
+            .as_deref()
+            .map(|id| format!("round: {id}")),
+        None,
+        now_unix_seconds,
+        Some(&publication_id),
+    )?;
+    Ok(())
+}
+
 /// Commit the durable publication obligation for a terminal review
 /// verdict, in the same transaction that recorded the verdict. This
 /// is the seam every verdict-commit path shares so identical verdicts
@@ -1014,56 +1079,19 @@ pub(crate) fn commit_publication(
     );
     let siblings = tx.publications_for_change(&target.change.repository, &change_request)?;
     if let Some(existing) = siblings.iter().find(|p| p.publication_id == publication_id) {
-        // The identical verdict publication is already committed. If a
+        // The identical verdict publication is already committed; if a
         // later same-head review attempt moved the status comment to a
-        // per-attempt in-progress artifact, re-settle the status
-        // comment for this verdict (the publication obligation itself
-        // still mints nothing and supersedes nothing). Without this a
-        // repeated inconclusive/failure verdict on the same head leaves
-        // the single shadow-status comment stuck InProgress.
-        let in_progress = existing.state != PublicationState::Superseded
-            && tx
-                .signals_for_change(&target.change.repository, change_request.as_str())?
-                .iter()
-                .rev()
-                .find(|signal| {
-                    signal.artifact.starts_with("status:")
-                        && signal.state != crate::signal::SignalStatus::Superseded
-                })
-                .is_some_and(|signal| {
-                    signal.artifact == "status:armed"
-                        || signal.artifact.starts_with("status:armed:")
-                        || signal.artifact == "status:running"
-                        || signal.artifact.starts_with("status:running:")
-                });
-        if in_progress {
-            let execution = match execution {
-                Some(execution) => Some(execution.clone()),
-                None => latest_live_execution(tx, work)?,
-            };
-            let settle_run_id = crate::signal::signal_run_id(
-                tx,
-                work,
-                &target.change,
-                &target.head,
-                &existing.run_id,
-            )?;
-            crate::signal::commit_lifecycle(
-                tx,
-                work,
-                &target.change,
-                &target.head,
-                crate::signal::SignalState::Settled,
-                &settle_run_id,
-                existing
-                    .round_id
-                    .as_deref()
-                    .map(|id| format!("round: {id}")),
-                execution.as_ref(),
-                now_unix_seconds,
-                Some(&publication_id),
-            )?;
-        }
+        // per-attempt in-progress artifact, re-settle the status comment
+        // for this verdict. The publication obligation itself still
+        // mints nothing and supersedes nothing.
+        resettle_status_if_in_progress(
+            tx,
+            work,
+            target,
+            verdict,
+            findings_count,
+            now_unix_seconds,
+        )?;
         return Ok(existing.clone());
     }
     let execution = match execution {

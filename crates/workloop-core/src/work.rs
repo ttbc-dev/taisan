@@ -9669,12 +9669,30 @@ fn seal_round(
         }))
         .as_slice(),
     );
+    let publication_verdict = if occurrences.is_empty() {
+        crate::publication::PublicationVerdict::Pass
+    } else {
+        crate::publication::PublicationVerdict::Findings
+    };
+    let finding_count = occurrences.len() as u32;
     if let Some(latest) = latest_round_for_target(tx, work_id, target)?
         && latest.set_digest == set_digest
         && latest.completeness == "complete"
     {
-        // Idempotent redelivery of the identical set for this target;
-        // an unrelated newer round must not force a duplicate seal.
+        // Idempotent redelivery of the identical set for this target; an
+        // unrelated newer round must not force a duplicate seal. A
+        // same-head re-review that returned the identical set still
+        // re-settles an in-progress shadow-status comment.
+        if let Some(work) = tx.work(work_id)? {
+            crate::publication::resettle_status_if_in_progress(
+                tx,
+                &work,
+                target,
+                publication_verdict,
+                finding_count,
+                now_unix_seconds,
+            )?;
+        }
         return Ok(());
     }
     let seq = tx.alloc_seq()?;
@@ -9717,12 +9735,6 @@ fn seal_round(
     // on an empty set, `findings` otherwise — an artifact the run can
     // never complete without at least recording, and whose delivery
     // retries survive this Execution.
-    let publication_verdict = if occurrences.is_empty() {
-        crate::publication::PublicationVerdict::Pass
-    } else {
-        crate::publication::PublicationVerdict::Findings
-    };
-    let finding_count = occurrences.len() as u32;
     let round_id = round.id.clone();
     // Insert the round first, preserving the pre-#845 effect/sequence
     // order (round + occurrences allocate before the publication

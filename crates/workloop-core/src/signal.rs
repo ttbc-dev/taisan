@@ -287,6 +287,15 @@ fn open_status_rows(
     Ok(rows)
 }
 
+/// Whether a status artifact tag represents an in-flight review
+/// attempt (`status:armed[:...]` / `status:running[:...]`).
+pub(crate) fn is_in_progress_status_artifact(artifact: &str) -> bool {
+    artifact == "status:armed"
+        || artifact.starts_with("status:armed:")
+        || artifact == "status:running"
+        || artifact.starts_with("status:running:")
+}
+
 /// Render the one upserted status artifact body in the hermes
 /// shadow-status format (#902). The body is derived from the recorded
 /// transition and latest verdict publication in this same transaction
@@ -302,10 +311,35 @@ fn shadow_status_body(
     let open = open_status_rows(tx, publication.as_ref())?;
     let result = publication.as_ref().map(|p| p.verdict);
     let head_moved = publication.as_ref().is_some_and(|p| p.head != *head);
-    let in_flight = artifact == "status:armed"
-        || artifact.starts_with("status:armed:")
-        || artifact == "status:running"
-        || artifact.starts_with("status:running:");
+    // A judgment refresh does not change the current review lifecycle:
+    // if the latest live status on this same head is an in-flight review
+    // attempt, preserve InProgress rather than letting the judgment's
+    // Clean/Open body supersede the running status.
+    let mut judgment_while_running = false;
+    if artifact.starts_with("status:judgment:") {
+        for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
+            if arm.state == crate::arm::ArmState::Armed
+                && arm.resolved_head.as_ref() == Some(head)
+                && crate::arm::armed_review_outstanding(tx, &arm, head)?
+            {
+                judgment_while_running = true;
+                break;
+            }
+        }
+        if !judgment_while_running {
+            judgment_while_running = tx
+                .signals_for_change(&change.repository, change.change_request.as_str())?
+                .iter()
+                .rev()
+                .find(|signal| {
+                    signal.artifact.starts_with("status:")
+                        && signal.state != SignalStatus::Superseded
+                        && signal.head == *head
+                })
+                .is_some_and(|signal| is_in_progress_status_artifact(&signal.artifact));
+        }
+    }
+    let in_flight = is_in_progress_status_artifact(artifact) || judgment_while_running;
     let reported = publication.as_ref().map(|p| p.findings_count).unwrap_or(0);
     let state = derive_state(result, head_moved, in_flight, open.len(), reported);
     let verdict_digest = publication.as_ref().map(|p| {
