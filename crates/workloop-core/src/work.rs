@@ -336,7 +336,7 @@ fn decide_attempts(
                     // revert rolls the obligation back with the
                     // decision, so a retried attempt emits under its
                     // own command id.
-                    if let Err(e) = emit_resolution_signal(tx, req, &decision) {
+                    if let Err(e) = emit_resolution_signal(tx, req, &decision, now_unix_seconds) {
                         tx.revert_attempt()?;
                         return Err(e);
                     }
@@ -395,6 +395,7 @@ fn emit_resolution_signal(
     tx: &mut dyn TxView,
     req: &CommandRequest,
     decision: &CommandDecision,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let CommandDecision::Accepted { command_id, .. } = decision else {
         return Ok(());
@@ -517,6 +518,7 @@ fn emit_resolution_signal(
             command_id.0
         )),
         None,
+        now_unix_seconds,
     )?;
     Ok(())
 }
@@ -9588,7 +9590,7 @@ fn seal_round(
     tx: &mut dyn TxView,
     obs: &Observation,
     work_id: &WorkId,
-    _now: i64,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let ObservationFact::Review {
         target,
@@ -9714,6 +9716,7 @@ fn seal_round(
                 .as_str(),
             Some(&round_id),
             None,
+            now_unix_seconds,
         )?;
     }
     // Evidence for the CURRENT diff target changed: bump the Work
@@ -9944,7 +9947,7 @@ fn assess_process(
                 // transaction as the transition. A re-reported
                 // `Running` (uncertain recovery) finds the row
                 // already committed and mints nothing.
-                emit_launch_signal(tx, &next, invocation_id)
+                emit_launch_signal(tx, &next, invocation_id, now_unix_seconds)
             }
             // A writer re-confirmed alive resolves `uncertain(continue)`.
             ExecutionState::Uncertain
@@ -9959,7 +9962,7 @@ fn assess_process(
                     execution: next.clone(),
                     expected_state: execution.state.clone(),
                 })?;
-                emit_launch_signal(tx, &next, invocation_id)
+                emit_launch_signal(tx, &next, invocation_id, now_unix_seconds)
             }
             _ => Ok(()),
         },
@@ -10039,6 +10042,7 @@ fn emit_launch_signal(
     tx: &mut dyn TxView,
     execution: &Execution,
     invocation_id: &InvocationId,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let Some(invocation) = tx
         .invocations_for_execution(&execution.id)?
@@ -10078,6 +10082,7 @@ fn emit_launch_signal(
         &invocation.request_id,
         None,
         Some(execution),
+        now_unix_seconds,
     )
 }
 
@@ -14728,6 +14733,7 @@ fn park_review_failure(
         &execution.id.0,
         None,
         Some(execution),
+        now_unix_seconds,
     )?;
     let classification = match class {
         ReviewFailureClass::Transient => "review_transient_exhausted",
@@ -15706,6 +15712,7 @@ fn assess_completion(
             &execution.id.0,
             None,
             Some(execution),
+            now_unix_seconds,
         )?;
         if defer_terminal_while_outstanding(
             tx,
@@ -16163,6 +16170,7 @@ fn assess_review_arm_discharge(
             &execution.id.0,
             None,
             Some(execution),
+            now_unix_seconds,
         )?;
         if defer_terminal_while_outstanding(
             tx,

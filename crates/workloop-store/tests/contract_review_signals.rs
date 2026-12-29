@@ -525,8 +525,8 @@ fn service(
     service_review_signals(store, &config(), NOW, &mut clock, None, scope).unwrap()
 }
 
-/// The field presence every artifact body owes (#334 §3): the
-/// `head:`/`run:`/`work:` identity lines.
+/// The field presence every non-status artifact body owes (#334 §3):
+/// the `head:`/`run:`/`work:` identity lines.
 fn assert_identity_fields(
     row: &workloop_core::signal::ReviewSignal,
     head: &CommitRevision,
@@ -537,6 +537,55 @@ fn assert_identity_fields(
     assert!(row.body.contains(&format!("run: {run}")), "{}", row.body);
     assert!(
         row.body.contains(&format!("work: {}", work.0)),
+        "{}",
+        row.body
+    );
+}
+
+/// The hermes shadow-status body shape (#902): the public marker, the
+/// hidden heads marker, the status header, a headline/explanation/Next,
+/// the open-findings table and the verdict/snapshot/evidence footer.
+fn assert_shadow_status_body(
+    row: &workloop_core::signal::ReviewSignal,
+    head: &CommitRevision,
+    verdict_head: Option<&CommitRevision>,
+) {
+    assert_eq!(row.marker, "shadow-status", "{row:?}");
+    let mut lines = row.body.lines();
+    assert_eq!(lines.next(), Some("<!-- shadow-status -->"), "{}", row.body);
+    let heads_line = lines.next().expect("heads marker line");
+    let payload = heads_line
+        .strip_prefix("<!-- shadow-status ")
+        .and_then(|rest| rest.strip_suffix(" -->"))
+        .unwrap_or_else(|| panic!("heads marker shape: {heads_line}"));
+    let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(parsed["current_head"], head.object.as_str());
+    match verdict_head {
+        Some(verdict_head) => assert_eq!(parsed["verdict_head"], verdict_head.object.as_str()),
+        None => assert!(parsed.get("verdict_head").is_none(), "{parsed}"),
+    }
+    let short = |value: &str| value.chars().take(12).collect::<String>();
+    assert!(
+        row.body.contains(&format!(
+            "🤖 **Shadow review status** — head `{}` · updated ",
+            short(&head.object)
+        )),
+        "{}",
+        row.body
+    );
+    assert!(row.body.contains("\n**"), "{}", row.body);
+    assert!(row.body.contains("\nNext: "), "{}", row.body);
+    assert!(
+        row.body.contains("| Severity | Finding | Thread |"),
+        "{}",
+        row.body
+    );
+    assert!(row.body.contains("|---|---|---|"), "{}", row.body);
+    assert!(
+        row.body.contains(&format!(
+            "latest evidence head `{}`</sub>",
+            short(&head.object)
+        )),
         "{}",
         row.body
     );
@@ -599,7 +648,14 @@ fn an_armed_review_commits_the_armed_and_status_obligations() {
     assert_identity_fields(armed, &rev("head-1"), &armed.run_id.clone(), &work);
     let status = signal_for(&rows, "status:armed");
     assert_eq!(status.state, SignalStatus::Pending);
-    assert_identity_fields(status, &rev("head-1"), &status.run_id.clone(), &work);
+    assert_shadow_status_body(status, &rev("head-1"), None);
+    assert!(
+        status
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "{}",
+        status.body
+    );
 
     // The append-only artifact posts a fresh comment; the status
     // artifact upserts under the shared per-change marker.
@@ -618,7 +674,7 @@ fn an_armed_review_commits_the_armed_and_status_obligations() {
         panic!("the status vehicle is an UpsertComment: {status_intent:?}")
     };
     assert_eq!(*marker, status.marker);
-    assert!(marker.starts_with("wl-review-status-"));
+    assert_eq!(marker, "shadow-status");
     assert_eq!(*expected_head, rev("head-1"));
 }
 
@@ -664,7 +720,8 @@ fn a_running_review_invocation_commits_the_running_obligations() {
     assert_identity_fields(running, &rev("head-1"), &request_id, &work);
     let status = signal_for(&rows, "status:running");
     assert_eq!(status.state, SignalStatus::Pending);
-    assert_identity_fields(status, &rev("head-1"), &request_id, &work);
+    assert_shadow_status_body(status, &rev("head-1"), None);
+    assert_eq!(status.marker, "shadow-status");
     // The one upserted comment may only ever show the latest state —
     // the pending `status:armed` row retired `state_moved`.
     let armed_status = signal_for(&rows, "status:armed");
@@ -767,7 +824,8 @@ fn a_paused_arm_launch_commits_the_running_obligations_on_resume() {
     assert_identity_fields(running, &rev("head-1"), &request_id, &work);
     let status = signal_for(&rows, "status:running");
     assert_eq!(status.state, SignalStatus::Pending);
-    assert_identity_fields(status, &rev("head-1"), &request_id, &work);
+    assert_shadow_status_body(status, &rev("head-1"), None);
+    assert_eq!(status.run_id, request_id);
 }
 
 #[test]
@@ -795,12 +853,17 @@ fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
     );
     assert_identity_fields(settled, &rev("head-1"), &execution.0, &work);
     let status = signal_for(&rows, "status:settled");
-    assert_identity_fields(status, &rev("head-1"), &execution.0, &work);
+    assert_shadow_status_body(status, &rev("head-1"), Some(&rev("head-1")));
+    assert!(
+        status.body.contains("**✅ No open findings**"),
+        "{}",
+        status.body
+    );
     let status_intent = intent(&store, status.action_id.as_deref().unwrap());
-    assert!(matches!(
-        status_intent.action,
-        HostAction::UpsertComment { .. }
-    ));
+    let HostAction::UpsertComment { marker, .. } = &status_intent.action else {
+        panic!("the status vehicle is an UpsertComment: {status_intent:?}");
+    };
+    assert_eq!(marker, "shadow-status");
 }
 
 #[test]
@@ -1693,5 +1756,314 @@ fn accepted_budget_extensions_commit_resolution_obligations_naming_the_work() {
         row.body.contains("decision: +2 fix invocations"),
         "{}",
         row.body
+    );
+}
+
+// --- shadow status comment (#902) ---------------------------------------
+
+#[test]
+fn shadow_status_upsert_uses_the_shadow_status_marker_and_one_comment() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-shadow-status-key");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+    let request_id = arm.armed_request_id.clone().unwrap();
+
+    let armed_status = signal_for(&signals(&store, &work), "status:armed").clone();
+    assert_eq!(armed_status.marker, "shadow-status");
+    let HostAction::UpsertComment {
+        marker: armed_marker,
+        expected_head: armed_head,
+        ..
+    } = &intent(&store, armed_status.action_id.as_deref().unwrap()).action
+    else {
+        panic!("status vehicle must be UpsertComment");
+    };
+    assert_eq!(armed_marker, "shadow-status");
+    assert_eq!(*armed_head, rev("head-1"));
+
+    insert_invocation(
+        &store,
+        &execution,
+        "inv-shadow-status",
+        &request_id,
+        InvocationRole::Review,
+        InvocationState::Prepared,
+    );
+    emit_scoped(
+        &store,
+        &work,
+        &execution,
+        ObservationFact::ProcessState {
+            invocation_id: InvocationId("inv-shadow-status".into()),
+            process_identity: "pid:7".into(),
+            state: ProcessStateFact::Running,
+            exit_code: None,
+        },
+    );
+
+    let rows = signals(&store, &work);
+    let armed_status = signal_for(&rows, "status:armed");
+    assert_eq!(armed_status.state, SignalStatus::Superseded);
+    let running_status = signal_for(&rows, "status:running");
+    assert_eq!(running_status.marker, "shadow-status");
+    let HostAction::UpsertComment { marker, .. } =
+        &intent(&store, running_status.action_id.as_deref().unwrap()).action
+    else {
+        panic!("status vehicle must be UpsertComment");
+    };
+    assert_eq!(
+        marker, armed_marker,
+        "every status state upserts through the same one marker/comment key"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.artifact.starts_with("status:") && row.state == SignalStatus::Pending)
+            .count(),
+        1,
+        "only one status artifact may remain pending for the change: {rows:?}"
+    );
+}
+
+#[test]
+fn lifecycle_and_resolution_signal_comments_stay_unchanged() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-shadow-lifecycle");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+
+    let rows = signals(&store, &work);
+    let armed = signal_for(&rows, "armed");
+    assert!(
+        armed
+            .body
+            .starts_with(&format!("review armed on head {}", rev("head-1"))),
+        "{}",
+        armed.body
+    );
+    assert_identity_fields(
+        armed,
+        &rev("head-1"),
+        arm.armed_request_id.as_deref().unwrap(),
+        &work,
+    );
+    let status = signal_for(&rows, "status:armed");
+    assert_eq!(status.marker, "shadow-status");
+    assert!(status.body.starts_with("<!-- shadow-status -->"));
+
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled");
+    assert!(
+        settled
+            .body
+            .starts_with(&format!("review settled on head {}", rev("head-1"))),
+        "{}",
+        settled.body
+    );
+    assert_identity_fields(settled, &rev("head-1"), &settled.run_id.clone(), &work);
+    let settled_status = signal_for(&rows, "status:settled");
+    assert_eq!(settled_status.marker, "shadow-status");
+    assert!(settled_status.body.starts_with("<!-- shadow-status -->"));
+    let HostAction::PostComment { marker, .. } =
+        &intent(&store, settled.action_id.as_deref().unwrap()).action
+    else {
+        panic!("lifecycle signals stay PostComment");
+    };
+    assert!(marker.starts_with("wl-review-signal-"));
+}
+
+#[test]
+fn status_body_is_stored_once_and_reused_across_retries() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-shadow-retry");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let rows = signals(&store, &work);
+    let original = signal_for(&rows, "status:settled").clone();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.artifact == "status:settled")
+            .count(),
+        1
+    );
+
+    // Recommitting the identical transition addresses the existing row
+    // with the stored body and mints no new vehicle.
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let recommitted = signal_for(&rows, "status:settled");
+    assert_eq!(recommitted.signal_id, original.signal_id);
+    assert_eq!(recommitted.body, original.body);
+    assert_eq!(recommitted.attempts, original.attempts);
+
+    // A dead status vehicle is reissued by the bounded service pass with
+    // the stored body unchanged — timestamps and ordering never churn on
+    // retry.
+    let vehicle = original.action_id.clone().unwrap();
+    fail_delivery(&store, &work, &vehicle, "rate limited");
+    let rows = signals(&store, &work);
+    let failed = signal_for(&rows, "status:settled");
+    assert_eq!(failed.state, SignalStatus::Pending);
+    assert_eq!(failed.body, original.body);
+    assert!(failed.action_id.is_none());
+
+    let report = service(&store, Some(&work));
+    assert_eq!(report.reissued, 1, "{report:?}");
+    let rows = signals(&store, &work);
+    let reissued = signal_for(&rows, "status:settled");
+    assert_eq!(reissued.body, original.body);
+    assert!(reissued.action_id.is_some());
+    assert_ne!(reissued.action_id, original.action_id);
+    assert_eq!(reissued.attempts, 2);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.artifact == "status:settled")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn shadow_status_lists_open_findings_and_omits_accept_dismiss_decisions() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-open");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![
+                OccurrenceInput {
+                    source_key: "f1".into(),
+                    content_digest: None,
+                    severity: Some("high".into()),
+                    position: Some("src/a.rs:10".into()),
+                    thread_id: Some("thr-42".into()),
+                    summary: Some("first bug".into()),
+                    disposition: None,
+                },
+                OccurrenceInput {
+                    source_key: "f2".into(),
+                    content_digest: None,
+                    severity: Some("low".into()),
+                    position: Some("src/b.rs:3".into()),
+                    thread_id: None,
+                    summary: Some("second bug".into()),
+                    disposition: None,
+                },
+            ],
+        },
+    );
+
+    let rows = signals(&store, &work);
+    let settled_status = signal_for(&rows, "status:settled");
+    assert!(
+        settled_status
+            .body
+            .contains("**🔴 2 finding(s) open at this head**"),
+        "{}",
+        settled_status.body
+    );
+    assert!(
+        settled_status
+            .body
+            .contains("| 🔴 high | src/a.rs:10 — first bug | thr-42 |"),
+        "{}",
+        settled_status.body
+    );
+    assert!(
+        settled_status
+            .body
+            .contains("| 🔵 low | src/b.rs:3 — second bug | — |"),
+        "{}",
+        settled_status.body
+    );
+
+    let ids = occurrence_ids(&store, &work);
+    assert_eq!(ids.len(), 2);
+    let decisions = vec![
+        FindingDecision {
+            occurrence_id: ids[0].clone(),
+            choice: FindingChoice::Dismiss,
+            rationale: Some("not actionable".into()),
+        },
+        FindingDecision {
+            occurrence_id: ids[1].clone(),
+            choice: FindingChoice::Fix,
+            rationale: Some("repair selected".into()),
+        },
+    ];
+    let judge = handle_command(
+        &store,
+        &config(),
+        &command(
+            "judge-shadow-1",
+            CommandBody::JudgeFindings {
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                expected_head: rev("head-1"),
+                decisions,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(judge, CommandDecision::Accepted { .. }),
+        "judgment accepted: {judge:?}"
+    );
+
+    // A new head arms a fresh review: the status comment is rewritten in
+    // place for head-2 and lists only the still-open (Fix) finding from
+    // the head-1 verdict; the Dismissed occurrence is closed.
+    arm(&store, &work, "head-2");
+    let rows = signals(&store, &work);
+    let running_status = signal_for(&rows, "status:armed");
+    assert_eq!(running_status.head, rev("head-2"));
+    assert!(
+        running_status
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "{}",
+        running_status.body
+    );
+    assert!(
+        running_status.body.contains("second bug"),
+        "{}",
+        running_status.body
+    );
+    assert!(
+        !running_status.body.contains("first bug"),
+        "{}",
+        running_status.body
+    );
+    let parsed: serde_json::Value = serde_json::from_str(
+        running_status
+            .body
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("<!-- shadow-status ")
+            .unwrap()
+            .strip_suffix(" -->")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed["current_head"], "head-2");
+    assert_eq!(parsed["verdict_head"], "head-1");
+    assert!(
+        running_status
+            .body
+            .contains("_Open findings below belong to the verdict on `head-1`"),
+        "{}",
+        running_status.body
     );
 }

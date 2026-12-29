@@ -222,7 +222,7 @@ const FIRST_ENTRY_MARKER_FIELD_CAPS: [usize; 7] = [MAX_MARKER_FIELD_BYTES, 100, 
 /// visible text while breaking the pattern, so field text can neither
 /// link to arbitrary URLs/issues nor mention-notify users through the
 /// posted comment.
-fn sanitize_finding_field(value: &str) -> String {
+pub(crate) fn sanitize_finding_field(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     let mut cleaned = String::with_capacity(value.len());
     for (i, &ch) in chars.iter().enumerate() {
@@ -275,7 +275,7 @@ fn sanitize_finding_field(value: &str) -> String {
 
 /// Truncate one field to the per-field char bound, keeping the
 /// ellipsis inside the bound and never splitting a UTF-8 scalar.
-fn truncate_finding_field(value: &str) -> String {
+pub(crate) fn truncate_finding_field(value: &str) -> String {
     let sanitized = sanitize_finding_field(value.trim());
     if sanitized.chars().count() <= MAX_FINDING_FIELD_CHARS {
         return sanitized;
@@ -289,7 +289,7 @@ fn truncate_finding_field(value: &str) -> String {
 }
 
 /// Severity/category icon matching the shadow-review comment vocabulary.
-fn severity_icon(severity: &str) -> &'static str {
+pub(crate) fn severity_icon(severity: &str) -> &'static str {
     match severity.trim().to_ascii_lowercase().as_str() {
         "critical" | "high" | "blocker" | "error" => "🔴",
         "medium" | "moderate" | "warning" | "warn" => "🟡",
@@ -312,7 +312,7 @@ fn advisory_field(value: Option<&str>, placeholder: &str) -> String {
 /// literal `--` sequence, which CommonMark rejects inside an HTML
 /// comment and could otherwise make the supposedly hidden marker
 /// render visibly.
-fn escape_marker_json_text(json: &str) -> String {
+pub(crate) fn escape_marker_json_text(json: &str) -> String {
     json.replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('@', "\\u0040")
@@ -338,7 +338,7 @@ fn marker_escaped_field_len(value: &str) -> usize {
 /// hyphens). Measuring the emitted encoding keeps the per-field bound
 /// and lets the first finding entry shrink its marker fields if needed
 /// to stay under the 4000-byte findings-block cap.
-fn truncate_marker_field_to(value: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_marker_field_to(value: &str, max_bytes: usize) -> String {
     if marker_escaped_field_len(value) <= max_bytes {
         return value.to_string();
     }
@@ -656,6 +656,7 @@ pub(crate) fn commit_publication(
     run_id: &str,
     round_id: Option<&str>,
     execution: Option<&Execution>,
+    now_unix_seconds: i64,
 ) -> Result<ReviewPublication, StoreError> {
     let change_request = target.change.change_request.as_str().to_string();
     let publication_id = publication_id(
@@ -751,6 +752,7 @@ pub(crate) fn commit_publication(
         &settle_run_id,
         round_id.map(|id| format!("round: {id}")),
         execution.as_ref(),
+        now_unix_seconds,
     )?;
     if stale_head {
         // The recorded head already moved past this verdict — the

@@ -47,6 +47,15 @@ marker remains `wl-review-verdict-<publication_id>` — the dedup envelope
 is never replaced by the advisory markers; see
 [review-publication](review-publication.md) §3.
 
+The upserted review status comment (`HostAction::UpsertComment`,
+#334/#902) uses the transport marker `shadow-status` and its body starts
+with the locating `<!-- shadow-status -->` line plus the hidden
+`<!-- shadow-status {...} -->` heads marker. The transport appends its
+own trailing `<!-- shadow-status -->` envelope; `logical_comment_body`
+strips that tail, so the body's leading locating marker keeps
+`find_comment`/`update_comment` patching the one status comment per PR in
+place; see [review-signals](review-signals.md) §3.1.
+
 ## Change-request payload derivation (#702)
 
 The stage-2 `open_change_request` mint derives `title` and `body`

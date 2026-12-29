@@ -2,8 +2,9 @@
 //! every head-bound review lifecycle transition — arm, launch, settle
 //! — commits a durable signal obligation in the same transaction as
 //! the transition, so a running or armed review is visible on the PR
-//! itself. One upserted status comment per change request tracks the
-//! current-head state; accepted halt/judgment resolution Commands
+//! itself. One upserted status comment per change request, rendered in
+//! the hermes shadow-status format (#902), tracks the current-head
+//! state; accepted halt/judgment resolution Commands
 //! publish a comment carrying the decision and its evidence ref.
 //! The ledger row outlives the outbox intent that is its current
 //! delivery vehicle, the same contract `review_publications` (#312)
@@ -14,9 +15,14 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::command::FindingChoice;
 use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
 use crate::identity::{ActorRole, ChangeRequestRef, CommitRevision, HostCapability, RepositoryRef};
-use crate::observation::HostActionStatus;
+use crate::observation::{HostActionStatus, ObservationFact};
+use crate::publication::{PublicationState, ReviewPublication};
+use crate::shadow_status::{
+    SHADOW_STATUS_MARKER, ShadowStatusRow, ShadowStatusView, derive_state, render_status,
+};
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
 use crate::work::WorkloopConfig;
 
@@ -92,8 +98,8 @@ pub struct ReviewSignal {
     pub detail: Option<String>,
     /// The idempotency marker the artifact carries. Signal and
     /// resolution artifacts name a per-obligation marker; status
-    /// artifacts share the per-change `wl-review-status-<key>` marker
-    /// that names the one upserted comment.
+    /// artifacts carry the hermes `shadow-status` marker that locates
+    /// the one upserted status comment per change request (#902).
     pub marker: String,
     /// The exact artifact body the vehicle writes.
     pub body: String,
@@ -149,19 +155,12 @@ fn marker_for(signal_id: &str, artifact: &str) -> String {
     }
 }
 
-/// The marker the upserted status comment carries — stable per
-/// change, so every status artifact names the same remote comment.
-fn status_marker_for(repository: &RepositoryRef, change_request: &str) -> String {
-    format!(
-        "wl-review-status-{}",
-        &sha256_hex(
-            "wl-status-v1",
-            &canonical_json(&serde_json::json!({
-                "repository": repository,
-                "change_request": change_request,
-            })),
-        )[..16]
-    )
+/// The marker the upserted status comment carries — the hermes
+/// `<!-- shadow-status -->` marker (#902), scoped to the change by the
+/// adapter's per-change comment listing so every status artifact names
+/// the same remote comment.
+fn status_marker_for(_repository: &RepositoryRef, _change_request: &str) -> String {
+    SHADOW_STATUS_MARKER.to_string()
 }
 
 /// Whether the artifact tag names the upserted status comment — the
@@ -199,9 +198,7 @@ fn signal_id(
 /// the acceptance criteria require; resolutions add the decision and
 /// evidence lines inside `detail`.
 fn artifact_body(signal: &ReviewSignal) -> String {
-    let title = if is_status_artifact(&signal.artifact) {
-        format!("review status: {}", &signal.artifact["status:".len()..])
-    } else if let Some(resolution) = signal.artifact.strip_prefix("resolution:") {
+    let title = if let Some(resolution) = signal.artifact.strip_prefix("resolution:") {
         let kind = resolution.split(':').next().unwrap_or(resolution);
         format!("resolution: {kind}")
     } else {
@@ -215,6 +212,148 @@ fn artifact_body(signal: &ReviewSignal) -> String {
         body.push_str(&format!("\n{detail}"));
     }
     body
+}
+
+/// The latest committed verdict publication relevant to a status
+/// render. A settled transition prefers the verdict just committed for
+/// the current head (its fresh `recorded_seq` is the newest); an armed
+/// or running transition prefers a verdict on the same head when one
+/// exists, otherwise ranks the older heads by recorded `ChangeHead`
+/// evidence and sealed round order.
+fn latest_verdict_publication(
+    tx: &dyn ReadView,
+    work: &Work,
+    change: &ChangeRequestRef,
+    current_head: &CommitRevision,
+    settled: bool,
+) -> Result<Option<ReviewPublication>, StoreError> {
+    let publications: Vec<ReviewPublication> = tx
+        .publications_for_change(&change.repository, change.change_request.as_str())?
+        .into_iter()
+        .filter(|p| p.state != PublicationState::Superseded)
+        .collect();
+    if publications.is_empty() {
+        return Ok(None);
+    }
+    let same_head: Vec<&ReviewPublication> = publications
+        .iter()
+        .filter(|p| p.head == *current_head)
+        .collect();
+    let pool: Vec<&ReviewPublication> = if same_head.is_empty() {
+        publications.iter().collect()
+    } else {
+        same_head
+    };
+    if settled {
+        return Ok(pool.into_iter().max_by_key(|p| p.recorded_seq).cloned());
+    }
+    let mut head_positions: std::collections::HashMap<String, (i64, usize)> =
+        std::collections::HashMap::new();
+    for (index, observation) in tx.observations_for_change(change)?.iter().enumerate() {
+        if let ObservationFact::ChangeHead {
+            change: observed,
+            head,
+        } = &observation.fact
+            && observed == change
+        {
+            let key = (observation.observed_unix_seconds, index);
+            head_positions
+                .entry(head.object.clone())
+                .and_modify(|current| {
+                    if key > *current {
+                        *current = key;
+                    }
+                })
+                .or_insert(key);
+        }
+    }
+    let rounds = tx.rounds_for_work(&work.id)?;
+    let round_seqs: std::collections::HashMap<&str, i64> =
+        rounds.iter().map(|r| (r.id.as_str(), r.seq)).collect();
+    Ok(pool
+        .into_iter()
+        .max_by_key(|p| {
+            let head_pos = head_positions
+                .get(&p.head.object)
+                .copied()
+                .unwrap_or((i64::MIN, 0));
+            let round_seq = p
+                .round_id
+                .as_deref()
+                .and_then(|id| round_seqs.get(id).copied())
+                .unwrap_or(i64::MIN);
+            (head_pos, round_seq, p.recorded_seq)
+        })
+        .cloned())
+}
+
+/// The open findings of the latest verdict's sealed round: an
+/// occurrence whose newest recorded decision is `accept` or `dismiss`
+/// is closed; `fix`, `wait`, and undispositioned occurrences stay open.
+fn open_status_rows(
+    tx: &dyn ReadView,
+    publication: Option<&ReviewPublication>,
+) -> Result<Vec<ShadowStatusRow>, StoreError> {
+    let Some(round_id) = publication.and_then(|p| p.round_id.as_deref()) else {
+        return Ok(vec![]);
+    };
+    let mut latest_choice = std::collections::HashMap::new();
+    for decision in tx.finding_decisions(round_id)? {
+        latest_choice.insert(decision.occurrence_id, decision.choice);
+    }
+    let mut rows = vec![];
+    for occurrence in tx.occurrences(round_id)? {
+        if matches!(
+            latest_choice.get(&occurrence.id),
+            Some(FindingChoice::Accept | FindingChoice::Dismiss)
+        ) {
+            continue;
+        }
+        rows.push(ShadowStatusRow {
+            severity: occurrence.severity,
+            position: occurrence.position,
+            summary: occurrence.summary,
+            thread_id: occurrence.thread_id,
+        });
+    }
+    Ok(rows)
+}
+
+/// Render the one upserted status artifact body in the hermes
+/// shadow-status format (#902). The body is derived from the recorded
+/// transition and latest verdict publication in this same transaction
+/// and stored on the signal row, so retries reuse identical bytes.
+fn shadow_status_body(
+    tx: &dyn ReadView,
+    work: &Work,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    artifact: &str,
+    now_unix_seconds: i64,
+) -> Result<String, StoreError> {
+    let settled = artifact == "status:settled";
+    let publication = latest_verdict_publication(tx, work, change, head, settled)?;
+    let open = open_status_rows(tx, publication.as_ref())?;
+    let result = publication.as_ref().map(|p| p.verdict);
+    let head_moved = publication.as_ref().is_some_and(|p| p.head != *head);
+    let in_flight = matches!(artifact, "status:armed" | "status:running");
+    let reported = publication.as_ref().map(|p| p.findings_count).unwrap_or(0);
+    let state = derive_state(result, head_moved, in_flight, open.len(), reported);
+    let verdict_digest = publication
+        .as_ref()
+        .map(|p| sha256_hex("wl-shadow-verdict-v1", p.body.as_bytes()));
+    let snapshot_id = publication.as_ref().and_then(|p| p.round_id.clone());
+    let verdict_head = publication.as_ref().map(|p| p.head.object.clone());
+    Ok(render_status(&ShadowStatusView {
+        state,
+        current_head: head.object.clone(),
+        verdict_head,
+        verdict_digest,
+        snapshot_id,
+        open,
+        note: None,
+        updated_unix_seconds: now_unix_seconds,
+    }))
 }
 
 fn record_decision(
@@ -325,6 +464,7 @@ pub(crate) fn commit_signal(
     run_id: &str,
     detail: Option<String>,
     execution: Option<&Execution>,
+    now_unix_seconds: i64,
 ) -> Result<ReviewSignal, StoreError> {
     let change_request = change.change_request.as_str().to_string();
     let signal_id = signal_id(&change.repository, &change_request, head, artifact);
@@ -402,7 +542,11 @@ pub(crate) fn commit_signal(
         recorded_seq: 0,
         delivered_seq: None,
     };
-    signal.body = artifact_body(&signal);
+    signal.body = if is_status_artifact(artifact) {
+        shadow_status_body(tx, work, change, head, artifact, now_unix_seconds)?
+    } else {
+        artifact_body(&signal)
+    };
     upsert_signal(tx, &mut signal, 0)?;
     record_decision(tx, &signal_id, "committed", None)?;
     if stale_head {
@@ -453,6 +597,7 @@ pub(crate) fn commit_lifecycle(
     run_id: &str,
     detail: Option<String>,
     execution: Option<&Execution>,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     commit_signal(
         tx,
@@ -463,6 +608,7 @@ pub(crate) fn commit_lifecycle(
         run_id,
         detail.clone(),
         execution,
+        now_unix_seconds,
     )?;
     commit_signal(
         tx,
@@ -473,6 +619,7 @@ pub(crate) fn commit_lifecycle(
         run_id,
         detail,
         execution,
+        now_unix_seconds,
     )?;
     Ok(())
 }

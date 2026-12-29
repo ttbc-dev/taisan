@@ -887,6 +887,7 @@ fn evaluate(
                     arm.armed_request_id.as_deref().unwrap_or_default(),
                     None,
                     execution.as_ref(),
+                    now_unix_seconds,
                 )?;
             }
         }
