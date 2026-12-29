@@ -442,7 +442,13 @@ fn verdict_marker(publication: &ReviewPublication) -> String {
 /// grammar is unanchored rather than sanitized — sanitizing would
 /// corrupt the path so it no longer resolves to the reviewed file.
 fn is_safe_anchor_path(path: &str) -> bool {
-    if path.is_empty() {
+    if path.is_empty() || path.starts_with('/') {
+        return false;
+    }
+    if path
+        .split('/')
+        .any(|component| component.is_empty() || component == "." || component == "..")
+    {
         return false;
     }
     let lower = path.to_ascii_lowercase();
@@ -1979,10 +1985,14 @@ mod tests {
             ),
             occurrence(Some("bug"), Some("docs/www.example.md:3"), Some("www path")),
             occurrence(Some("bug"), Some("notes/_draft_.md:4"), Some("em path")),
+            occurrence(Some("bug"), Some("/abs/file.rs:1"), Some("absolute path")),
+            occurrence(Some("bug"), Some("../../outside.rs:1"), Some("traversal")),
+            occurrence(Some("bug"), Some("src//./a.rs:1"), Some("empty dot")),
+            occurrence(Some("bug"), Some("src/../a.rs:1"), Some("dot dot")),
         ];
-        let p = recorded(publication(PublicationVerdict::Findings, 5), &findings);
+        let p = recorded(publication(PublicationVerdict::Findings, 9), &findings);
         let markers = finding_markers(&artifact_body(&p, &findings));
-        assert_eq!(markers.len(), 5);
+        assert_eq!(markers.len(), 9);
         assert_eq!(markers[0]["path"], "src/issue_901_agent.rs");
         assert_eq!(markers[0]["line"], 12);
         for marker in &markers[1..] {

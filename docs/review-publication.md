@@ -170,10 +170,11 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   under domain `wl-shadow-finding-v1`), `category` (the rendered
   category), `head_sha` (the examined head's object id), `path` and
   `line` only when the occurrence position is a resolvable `path:line`
-  anchor: a safe repository path (ASCII path characters `/ . - + ,`
-  and `_` only between alphanumerics; no markup, mention, or autolink
-  triggers such as `<`, `>`, `@`, `#`, `:`, `www.`, or `gh-<digit>`)
-  followed by `:` and a positive decimal line number, and the exact
+  anchor: a safe relative repository path (non-empty components, never
+  absolute, `.`, or `..`; ASCII path characters `/ . - + ,` and `_`
+  only between alphanumerics; no markup, mention, or autolink triggers
+  such as `<`, `>`, `@`, `#`, `:`, `www.`, or `gh-<digit>`) followed by
+  `:` and a positive decimal line number, and the exact
   path fits the marker field bound. The path is emitted verbatim
   (JSON-escaped, never Markdown-sanitized) so it still resolves to the
   reviewed file; unanchored occurrences, unsafe path text, and paths
