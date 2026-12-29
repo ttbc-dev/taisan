@@ -1343,6 +1343,29 @@ fn record_target_observation_resolved(
     Ok(())
 }
 
+/// Rebind armed review arms on the Execution to the freshly admitted
+/// Review request, so coverage and launch-signal correlation follow the
+/// live request instead of the refused request id that armed the arm
+/// originally.
+fn rebind_armed_review_request(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+) -> Result<(), StoreError> {
+    for mut arm in tx.arms_for_work(work_id)? {
+        if arm.state == crate::arm::ArmState::Armed
+            && arm.armed_execution_id.as_ref() == Some(execution_id)
+            && arm.armed_request_id.as_deref() != Some(request_id)
+        {
+            let expected_seq = arm.recorded_seq;
+            arm.armed_request_id = Some(request_id.to_string());
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })?;
+        }
+    }
+    Ok(())
+}
+
 /// Resolve or expire one waiting Review whose target-branch revision was
 /// unobserved at dispatch. A fresh `BranchState::At` observation makes
 /// `current_target` carry a revision and releases the Review through the
@@ -7014,6 +7037,7 @@ fn admit_queued_role_with_review_credit(
         execution_id: execution_id.clone(),
     })?;
     if execution.waiting_reason == Some(WaitingReason::TargetObservation) {
+        rebind_armed_review_request(tx, &work.id, &execution.id, &request_id)?;
         record_target_observation_resolved(
             tx,
             &work.id,

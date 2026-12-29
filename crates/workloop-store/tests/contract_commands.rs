@@ -9102,6 +9102,66 @@ fn armed_review_stays_outstanding_after_target_observation_resolution() {
     );
 }
 
+/// Once the freshly admitted Review request is consumed and its
+/// Invocation runs, the arm points at that request so coverage still
+/// treats the review as outstanding rather than re-arming a duplicate.
+#[test]
+fn armed_review_stays_outstanding_while_fresh_review_invocation_runs() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "running-arm");
+    emit_branch_state(&store, &w, "r-target", NOW + 2);
+    let fresh = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("resolved wait admitted fresh Review");
+    apply_effects(
+        &store,
+        &[
+            Effect::MarkRequestConsumed {
+                request_id: fresh.request_id.clone(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-fresh-review".into()),
+                    request_id: fresh.request_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Running,
+                    process_identity: None,
+                    descendants: vec![],
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                },
+            },
+        ],
+    );
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    assert_eq!(
+        arms[0].armed_request_id.as_deref(),
+        Some(fresh.request_id.as_str()),
+        "the arm follows the freshly admitted Review request"
+    );
+    let coverage = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 3,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
+        "the running fresh Review still covers the head: {coverage:?}"
+    );
+}
+
 /// The dispatch-refusal twin: the durable request row outlives its
 /// attempt, so a stale re-delivery naming the old request id must not
 /// refund the live attempt's charge.
