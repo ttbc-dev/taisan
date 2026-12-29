@@ -41,9 +41,10 @@ The `post_comment` body and its marker are separate layers: the body is
 opaque to the transport, which appends the intent's marker as a trailing
 `<!-- <marker> -->` envelope for reconciliation (`logical_comment_body`
 strips exactly that tail before comparing the stored body). A
-review-verdict publication body uses the shadow-review comment format
-with advisory `<!-- shadow-review {...} -->` markers while its transport
-marker remains `wl-review-verdict-<publication_id>` — the dedup envelope
+review-verdict publication body uses the hermes shadow-review summary
+format (state/verdict/reconciled/snapshot lines) with advisory
+`<!-- shadow-review {...} -->` markers while its transport marker
+remains `wl-review-verdict-<publication_id>` — the dedup envelope
 is never replaced by the advisory markers; see
 [review-publication](review-publication.md) §3.
 

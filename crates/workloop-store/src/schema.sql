@@ -1,6 +1,6 @@
--- workloop v43 store: current-state tables enforcing structural
+-- workloop v44 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 43` marks the format; a stamped older file with
+-- `PRAGMA user_version = 44` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -92,7 +92,11 @@
 -- executions.paused_waiting_reason, the Waiting lane reason a
 -- source-gate repair pause interrupted so requeue admission restores
 -- the pending verification/publication lane instead of minting a
--- default Coding Invocation (#892).
+-- default Coding Invocation (#892); v44 adds the review_publications
+-- summary-body metadata columns (verdict_sha256, snapshot_id,
+-- snapshot_sha256, category_counts, reconciled_counts) so the hermes
+-- shadow-review summary body is derived from durable obligation fields
+-- (#900).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -1076,7 +1080,15 @@ CREATE TABLE IF NOT EXISTS review_publications (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_failure TEXT,
     recorded_seq INTEGER NOT NULL,
-    delivered_seq INTEGER
+    delivered_seq INTEGER,
+    -- Hermes shadow-review summary-body metadata (#900): the verdict
+    -- content digest, reviewed snapshot identity/digest, rendered
+    -- category buckets (JSON), and reconciliation recap counts (JSON).
+    verdict_sha256 TEXT NOT NULL DEFAULT '',
+    snapshot_id TEXT NOT NULL DEFAULT '',
+    snapshot_sha256 TEXT NOT NULL DEFAULT '',
+    category_counts TEXT NOT NULL DEFAULT '[]',
+    reconciled_counts TEXT NOT NULL DEFAULT '{}'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_publication_per_verdict
     ON review_publications (repository, change_request, head, verdict, findings_count);

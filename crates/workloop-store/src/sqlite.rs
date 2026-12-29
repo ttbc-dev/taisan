@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `43` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `42`
+//! `PRAGMA user_version` is the format gate: `44` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `43`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -169,8 +169,12 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// reason a source-gate repair pause interrupted, which requeue
 /// admission restores instead of minting a default Coding Invocation
 /// (#892).
+/// `44` adds the `review_publications` summary-body metadata columns
+/// (`verdict_sha256`, `snapshot_id`, `snapshot_sha256`,
+/// `category_counts`, `reconciled_counts`) so the hermes summary body
+/// (#900) is derived from fields recorded on the durable obligation.
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 43;
+pub(crate) const FORMAT_VERSION: i64 = 44;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -1352,7 +1356,7 @@ impl SqliteStore {
                     .all(|t| present.contains(*t))
             } else {
                 // A v40+ file holds the full table set — v41 through
-                // v43 add columns, not tables.
+                // v44 add columns, not tables.
                 EXPECTED_TABLES.iter().all(|t| present.contains(*t))
             };
             if !required_complete {
@@ -1676,6 +1680,44 @@ impl SqliteStore {
             if !has_paused_waiting_reason {
                 tx.execute_batch("ALTER TABLE executions ADD COLUMN paused_waiting_reason TEXT")
                     .map_err(internal)?;
+            }
+            // v43 → v44: the review-publication summary-body metadata
+            // (#900). Existing rows written before the columns existed
+            // decode to empty/default metadata; their already-rendered
+            // bodies stay untouched.
+            for (column, definition) in [
+                (
+                    "verdict_sha256",
+                    "ALTER TABLE review_publications ADD COLUMN verdict_sha256 TEXT NOT NULL DEFAULT ''",
+                ),
+                (
+                    "snapshot_id",
+                    "ALTER TABLE review_publications ADD COLUMN snapshot_id TEXT NOT NULL DEFAULT ''",
+                ),
+                (
+                    "snapshot_sha256",
+                    "ALTER TABLE review_publications ADD COLUMN snapshot_sha256 TEXT NOT NULL DEFAULT ''",
+                ),
+                (
+                    "category_counts",
+                    "ALTER TABLE review_publications ADD COLUMN category_counts TEXT NOT NULL DEFAULT '[]'",
+                ),
+                (
+                    "reconciled_counts",
+                    "ALTER TABLE review_publications ADD COLUMN reconciled_counts TEXT NOT NULL DEFAULT '{}'",
+                ),
+            ] {
+                let present: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_publications') \
+                         WHERE name=?1)",
+                        params![column],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
+                if !present {
+                    tx.execute_batch(definition).map_err(internal)?;
+                }
             }
             let has_placement_binding: bool = tx
                 .query_row(
@@ -3342,7 +3384,8 @@ fn arm_decision_from_row(row: &rusqlite::Row<'_>) -> Result<ArmDecision, rusqlit
 
 const PUB_COLS: &str = "publication_id, work_id, repository, change_request, \
     \"change\", head, verdict, findings_count, run_id, round_id, marker, body, \
-    action_id, state, attempts, last_failure, recorded_seq, delivered_seq";
+    action_id, state, attempts, last_failure, recorded_seq, delivered_seq, \
+    verdict_sha256, snapshot_id, snapshot_sha256, category_counts, reconciled_counts";
 
 fn publication_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewPublication, rusqlite::Error> {
     Ok(ReviewPublication {
@@ -3372,6 +3415,11 @@ fn publication_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewPublication, ru
         last_failure: row.get(15)?,
         recorded_seq: row.get(16)?,
         delivered_seq: row.get(17)?,
+        verdict_sha256: row.get(18)?,
+        snapshot_id: row.get(19)?,
+        snapshot_sha256: row.get(20)?,
+        category_counts: de_row(&row.get::<_, String>(21)?)?,
+        reconciled_counts: de_row(&row.get::<_, String>(22)?)?,
     })
 }
 
@@ -3409,9 +3457,11 @@ fn upsert_review_publication(
             "INSERT INTO review_publications (publication_id, work_id, \
              repository, change_request, \"change\", head, verdict, \
              findings_count, run_id, round_id, marker, body, action_id, \
-             state, attempts, last_failure, recorded_seq, delivered_seq) \
+             state, attempts, last_failure, recorded_seq, delivered_seq, \
+             verdict_sha256, snapshot_id, snapshot_sha256, category_counts, \
+             reconciled_counts) \
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,\
-             ?16,?17,?18)",
+             ?16,?17,?18,?19,?20,?21,?22,?23)",
             params![
                 publication.publication_id,
                 publication.work_id.0,
@@ -3431,6 +3481,11 @@ fn upsert_review_publication(
                 publication.last_failure,
                 publication.recorded_seq,
                 publication.delivered_seq,
+                publication.verdict_sha256,
+                publication.snapshot_id,
+                publication.snapshot_sha256,
+                json(&publication.category_counts)?,
+                json(&publication.reconciled_counts)?,
             ],
         )?;
         return Ok(());
@@ -3440,8 +3495,10 @@ fn upsert_review_publication(
          change_request=?4, \"change\"=?5, head=?6, verdict=?7, \
          findings_count=?8, run_id=?9, round_id=?10, marker=?11, body=?12, \
          action_id=?13, state=?14, attempts=?15, last_failure=?16, \
-         recorded_seq=?17, delivered_seq=?18 \
-         WHERE publication_id=?1 AND recorded_seq=?19",
+         recorded_seq=?17, delivered_seq=?18, verdict_sha256=?19, \
+         snapshot_id=?20, snapshot_sha256=?21, category_counts=?22, \
+         reconciled_counts=?23 \
+         WHERE publication_id=?1 AND recorded_seq=?24",
         params![
             publication.publication_id,
             publication.work_id.0,
@@ -3461,6 +3518,11 @@ fn upsert_review_publication(
             publication.last_failure,
             publication.recorded_seq,
             publication.delivered_seq,
+            publication.verdict_sha256,
+            publication.snapshot_id,
+            publication.snapshot_sha256,
+            json(&publication.category_counts)?,
+            json(&publication.reconciled_counts)?,
             expected_seq,
         ],
     )?;

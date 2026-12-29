@@ -1,15 +1,17 @@
 # Review-verdict publication: the durable obligation ledger
 
 Status: normative design for #312 (comment format aligned with the
-hermes-setup shadow-review comment format for #882), implemented in
-`crates/workloop-core/src/publication.rs` (schema v39). Every terminal
+hermes-setup shadow-review comment format for #882, summary body
+aligned for #900), implemented in
+`crates/workloop-core/src/publication.rs` (schema v44). Every terminal
 review verdict commits a durable publication obligation in the same
 transaction as the verdict itself; delivery is a bounded retried
 `HostAction`, never an inline best-effort post the Execution's
 termination can lose.
 
 Date: 2026-12-20 (comment format aligned with the hermes-setup
-shadow-review comment format for #882 on 2026-12-26)
+shadow-review comment format for #882 on 2026-12-26; verdict comment
+body aligned to the hermes summary shape for #900 on 2026-12-29)
 
 ## 1. Terms
 
@@ -78,41 +80,75 @@ casualty of a stale verdict, and an unproven head's vehicle lets its
 
 ## 3. The artifact and its vehicle
 
-The artifact body uses the hermes-setup shadow-review comment format
-(#882) so the same comment stream is readable by the hermes
+The artifact body uses the hermes-setup shadow-review summary format
+(#882/#900) so the same comment stream is readable by the hermes
 shadow-verdict consumers:
 
 ```text
 🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).
 
-review verdict: <pass (no findings) | findings: N | inconclusive>
-head: <repository>@<sha>
-run: <run id>
-work: w-N
-round: <round id>                (when the verdict came from a round)
+✅ clean — reviewed `<head12>`, no findings, nothing to converge
+verdict `<verdict_sha12>` on `<head_sha12>` — 🔴 bug×2  🔵 docs×1.
+✅ No new findings — every detected candidate was already reported or withheld as inconclusive.
+<n> inconclusive candidate(s) withheld from inline output.
+reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 1 inconclusive withheld
 
 🔴 **<severity>** — <summary>
 
 evidence: <position>
 
 <!-- shadow-review {...} -->
+
+snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
+
+<!-- shadow-review {"category":"findings","claim":"findings: N",...,"snapshot_sha256":"<full>","verdict_sha256":"<full>"} -->
 ```
 
 - The heading marks the comment as machine-generated candidate findings
   — advisory content, never a merge gate.
-- The verdict metadata lines carry the verdict spelling
-  (`pass (no findings)` / `findings: N` / `inconclusive`), the examined
-  head SHA, the run identity (the Execution whose verdict this is), the
-  Work id, and the sealed round id when the verdict came from a round.
+- The **state line** names the verdict class:
+  ``✅ clean — reviewed `<head12>`, no findings, nothing to converge``
+  for `pass`; `🔍 <N> finding(s) posted — converge loop running` for
+  `findings`; and
+  `⚠️ inconclusive verdict — no completed review verdict covers this head`
+  for `inconclusive`.
+- The **verdict line** carries the verdict content digest's first 12
+  hex characters, the examined head's first 12 characters, and the
+  category counts (`<icon> <category>×<count>` joined by two spaces, or
+  `no findings`). Category icons follow the shadow-review vocabulary:
+  `critical`/`high`/`blocker`/`error`/`bug`/`security` → 🔴,
+  `medium`/`moderate`/`warning`/`warn`/`data`/`concurrency` → 🟡,
+  `low`/`minor`/`info`/`nit`/`style`/`docs` → 🔵, any other value → 🔍.
+  Buckets are ordered by category name and the whole count segment is
+  bounded to 1000 bytes; overflow buckets collapse to
+  `+<n> more category(ies)`.
+- **Optional lines** render only when they apply: a `pass` verdict (no
+  findings posted) prints the hermes no-new-findings line — vacuously
+  true when zero candidates were detected — and a non-zero withheld
+  count prints
+  `<n> inconclusive candidate(s) withheld from inline output.`. The
+  partial-coverage and moved-head lines are not rendered: taisan
+  publication obligations exist only for complete sealed verdicts whose
+  target is the head they name, and a moved head retires the obligation
+  `superseded` instead of posting a moved-head narration.
+- The **reconciled line** prints the six recorded counts in the order
+  `still-open · regressed · verified-fixed · kept-open ·
+  already-reported · inconclusive withheld`. Taisan does not run the
+  hermes cross-round finding reconciliation, so the first five counts
+  stay `0` for a fresh verdict; `inconclusive withheld` counts the
+  occurrences the reviewer expressly marked
+  `FindingDecidability::Inconclusive`. Those occurrences still appear in
+  taisan's bounded findings block (taisan posts no separate inline
+  finding comments; that channel is a follow-up), so the withheld count
+  reports the producer's inconclusive claim rather than hiding the
+  entry. These are recorded facts from the obligation, never invented
+  reconciliation state.
 - For a `findings` verdict with occurrences, the body carries a
-  **bounded findings block** (#845): one entry per finding occurrence in
-  the round's recorded order in the
+  **bounded findings block** (#845/#882): one entry per finding
+  occurrence in the round's recorded order in the
   `<severity icon> **<severity>** — <summary>` + `evidence: <position>`
   shape, with explicit placeholders (`unspecified`, `(no position)`,
-  `(no summary)`) when the occurrence recorded none. The icon maps
-  `critical`/`high`/`blocker`/`error` → 🔴,
-  `medium`/`moderate`/`warning`/`warn` → 🟡,
-  `low`/`minor`/`info`/`nit`/`style` → 🔵, and any other value → 🔍.
+  `(no summary)`) when the occurrence recorded none.
 - At most 20 findings are listed, each rendered visible field
   truncated to 200 chars (an ellipsis is included in the bound), and
   the whole findings block capped at 4000 bytes. Each entry carries its
@@ -145,13 +181,36 @@ evidence: <position>
   expose the marker body as visible Markdown; the escapes also keep
   marker data from forging markup or mention-notifying on any surface
   that reads it.
-- A `pass` or `inconclusive` verdict (and a `findings` verdict handed no
-  occurrences) carries the same heading, verdict metadata, and one
-  comment-level `<!-- shadow-review {...} -->` marker carrying
-  `category` (the verdict tag: `pass`/`findings`/`inconclusive`),
-  `claim` (the rendered verdict spelling), `severity: "none"`, and the
-  shared obligation fields; it carries no `finding_key`, so a finding
-  inventory skips it while still reading the verdict identity.
+- The **snapshot line** prints
+  ``snapshot `<snapshot_id>` · snapshot_sha256 `<snapshot_sha16>` ``.
+  `snapshot_sha256` is `sha256("review-snapshot-v1", canonical_json(target))`
+  over the exact `DiffTarget` (`change`, `head`, `base`,
+  `target_revision`), and `snapshot_id` is
+  `review-snapshot-<snapshot_sha12>`.
+- Every verdict body ends with one verdict-level hidden
+  `<!-- shadow-review {...} -->` marker after the snapshot line,
+  carrying `category` (the verdict tag: `pass`/`findings`/`inconclusive`),
+  `claim` (the rendered verdict spelling), `severity: "none"`,
+  `verdict_sha256` (a 64-hex digest over the verdict's snapshot
+  binding, verclass, count, and ordered occurrence content under
+  domain `review-verdict-v1`), `snapshot_sha256` (the full digest), and
+  the shared obligation fields. It carries no `finding_key`, so a
+  finding inventory skips it while still reading the verdict identity.
+  A `pass` or `inconclusive` verdict body carries only this marker;
+  a `findings` verdict body carries its finding markers plus this
+  verdict marker.
+- All summary-body data — `verdict_sha256`, `snapshot_id`,
+  `snapshot_sha256`, the sorted `category_counts` buckets, and the
+  `reconciled_counts` recap — is recorded on the durable
+  `review_publications` obligation row (schema v44 columns) and the
+  rendered body is derived from those recorded fields, so the posted
+  body and the queryable obligation never disagree. Rows written before
+  v44 decode to empty/default metadata and keep their already-rendered
+  body untouched. The visible summary lines and code-span tokens are
+  sanitized and bounded the same way as finding fields; category text
+  in the counts line is the same display-sanitized value the finding
+  entries use, so untrusted severities cannot inject markers, raw HTML,
+  autolinks, or mentions there either.
 - finding text is host/user content rendered as plain text: newlines,
   control characters, Unicode line/paragraph separators (U+2028 /
   U+2029), and the Unicode format (`Cf`) characters — bidi marks,
@@ -200,13 +259,14 @@ field text cannot emit the `<!--`/`-->` delimiters that would forge it.
 
 The dedup key `(repository, change_request, head, verdict,
 findings_count)` and its `publication_id` are unchanged — the
-shadow-review rendering is derived from the same sealed round at commit
-time, never part of the key. Because the key carries the count and not
-the finding text, a same-head, same-count re-seal with different finding
-content addresses the existing row and keeps the first committed body;
-publishing changed finding content needs a changed count or head. A
-`pass` or `inconclusive` verdict body carries no findings block, only
-the heading, verdict metadata, and its verdict-level marker.
+shadow-review summary rendering is derived from the same sealed round
+at commit time and recorded on the obligation, never part of the key.
+Because the key carries the count and not the finding text, a
+same-head, same-count re-seal with different finding content addresses
+the existing row and keeps the first committed body; publishing changed
+finding content needs a changed count or head. A `pass` or
+`inconclusive` verdict body carries no findings block, only the summary
+lines, snapshot line, and its verdict-level marker.
 
 **Author identity (cross-repo follow-up).** taisan posts the artifact
 as the publication actor bound in the Work's binding (for example
@@ -216,7 +276,7 @@ uses. The hermes watcher (`shadow_verdict_watch_lib.py`) filters
 candidate comments by that bot author, so this format alignment alone
 does not make the taisan-posted verdict visible to the watcher.
 Accepting the taisan actor/marker in the hermes watcher is a
-hermes-setup cross-repo follow-up, out of scope for #882.
+hermes-setup cross-repo follow-up, out of scope for #882/#900.
 
 The vehicle is minted through `record_intent` under
 `ActorRole::Publication`, gated by the binding's publication actor and
