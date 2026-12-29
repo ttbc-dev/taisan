@@ -300,7 +300,14 @@ change is skipped by `ingest_review_state` (a genuine review by the
 same actor with different content is still ingested). Without that
 exclusion, the findings-free verdict review body would be read as a
 complete clean review on the same head and could seal a pass round that
-supersedes an inconclusive or findings verdict.
+supersedes an inconclusive or findings verdict. When the remote stream
+holds only own verdict-publication reviews from a prior head and the
+current poll head has no independent review, the poll still records the
+complete-empty stream round for the current head; an own review sitting
+on the poll head itself never produces a complete-empty round. The
+adapter-generated `github.reviews` complete-empty stream fact seals for
+a bound reviewer identity as well, while foreign non-empty review
+sources never seal.
 
 The dedup key `(repository, change_request, head, verdict,
 findings_count)` and its `publication_id` are unchanged — the

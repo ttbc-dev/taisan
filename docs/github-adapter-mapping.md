@@ -55,7 +55,10 @@ author equals the bound review actor (a foreign author records
 the applied receipt's body digest must match the recorded body. The
 review-state poll skips a remote review that matches a recorded
 publication obligation's exact body, bound head, and review actor: it
-is taisan's own verdict artifact, not independent review evidence. See
+is taisan's own verdict artifact, not independent review evidence. When
+only own prior-head publication reviews remain, the poll still records
+the complete-empty stream fact for the current head; an own review on
+the poll head itself records nothing. See
 [review-publication](review-publication.md) §3.
 
 ## Change-request payload derivation (#702)

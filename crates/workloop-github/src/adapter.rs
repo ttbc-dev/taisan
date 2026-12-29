@@ -3507,12 +3507,33 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let findings = self
             .client
             .review_findings(&change.repository, &change.change_request);
-        if reviews.is_empty() {
-            // The stream answered with no reviews: one fact for the
-            // stream itself, bound to the head GitHub reports now —
-            // the caller's fresh pull read when it has one, otherwise
-            // a pull read of our own. With no head the empty state
-            // binds to nothing and records nothing.
+        let (publications, bound_review_actor) = store.transact(|tx| {
+            Ok((
+                tx.publications_for_change(&change.repository, change.change_request.as_str())?,
+                tx.work(work_id)?.and_then(|work| {
+                    work.binding
+                        .actor_for(ActorRole::Review)
+                        .map(|actor| actor.actor.as_str().to_string())
+                }),
+            ))
+        })?;
+        let is_own_verdict_publication = |review: &RemoteReview| {
+            bound_review_actor.as_deref() == Some(review.author.as_str())
+                && publications.iter().any(|publication| {
+                    publication.head.object == review.commit_sha && publication.body == review.body
+                })
+        };
+        let has_independent_review = reviews
+            .iter()
+            .any(|review| !is_own_verdict_publication(review));
+        if !has_independent_review {
+            // The stream answered with no independent reviews (either
+            // zero remote reviews, or only taisan's own posted
+            // verdict-publication reviews): one fact for the stream
+            // itself, bound to the head GitHub reports now — the
+            // caller's fresh pull read when it has one, otherwise a
+            // pull read of our own. With no head the empty state binds
+            // to nothing and records nothing.
             let head = match poll_head {
                 Some(head) => head.clone(),
                 None => {
@@ -3547,6 +3568,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         .map_err(|detail| StoreError::Internal { detail })?
                 }
             };
+            // An own verdict-publication review sitting on this head is
+            // the artifact itself, not an independent empty stream:
+            // never record a complete-empty round for that head (it
+            // would re-ingest the artifact as a clean review and could
+            // supersede its own inconclusive/findings verdict). When
+            // the own reviews sit only on prior heads, this head still
+            // gets its empty-stream fact.
+            if reviews.iter().any(|review| {
+                is_own_verdict_publication(review) && review.commit_sha == head.object
+            }) {
+                return Ok(());
+            }
             let (completeness, occurrences) = match &findings {
                 Ok(findings) => (
                     Completeness::Complete,
@@ -3608,22 +3641,6 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             }
             return Ok(());
         }
-        let (publications, bound_review_actor) = store.transact(|tx| {
-            Ok((
-                tx.publications_for_change(&change.repository, change.change_request.as_str())?,
-                tx.work(work_id)?.and_then(|work| {
-                    work.binding
-                        .actor_for(ActorRole::Review)
-                        .map(|actor| actor.actor.as_str().to_string())
-                }),
-            ))
-        })?;
-        let is_own_verdict_publication = |review: &RemoteReview| {
-            bound_review_actor.as_deref() == Some(review.author.as_str())
-                && publications.iter().any(|publication| {
-                    publication.head.object == review.commit_sha && publication.body == review.body
-                })
-        };
         for review in &reviews {
             if is_own_verdict_publication(review) {
                 continue;

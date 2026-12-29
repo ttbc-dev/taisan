@@ -2385,6 +2385,41 @@ fn config_with_reviewer() -> WorkloopConfig {
 /// identity's review stays recorded as an observation but never becomes
 /// authoritative review evidence, and the sealed round carries the App
 /// slug, never `github-actions[bot]`.
+/// The adapter-generated complete-empty stream fact
+/// (`source = "github.reviews"`, zero occurrences) is the complete-empty
+/// round for the examined head even with a bound reviewer identity;
+/// foreign non-empty review sources still never seal.
+#[test]
+fn an_empty_review_stream_round_seals_for_the_bound_reviewer_actor() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config_with_reviewer();
+    let (w, _e) =
+        accepted_with_execution(&handle_command(&store, &cfg, &submit("revempty"), NOW).unwrap());
+    workloop_core::work::handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target("head-1"),
+                source: "github.reviews".into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let rounds = store.transact(|tx| tx.rounds_for_work(&w)).unwrap();
+    assert_eq!(rounds.len(), 1, "the complete-empty stream seals the round");
+    assert_eq!(rounds[0].completeness, "complete");
+    assert_eq!(rounds[0].source, "github.reviews");
+}
+
 #[test]
 fn review_rounds_seal_only_for_the_bound_reviewer_actor() {
     let store = SqliteStore::in_memory(1).unwrap();

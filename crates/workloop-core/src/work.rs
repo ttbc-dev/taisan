@@ -9621,6 +9621,11 @@ fn seal_round(
     if let Some(work) = tx.work(work_id)?
         && let Some(bound) = work.binding.actor_for(ActorRole::Review)
         && source.as_str() != bound.actor.as_str()
+        // The adapter-generated empty-review-stream fact is the
+        // complete-empty round for the head it examined (no submitted
+        // review): it seals even with a bound reviewer identity, while
+        // any foreign non-empty review source still never seals.
+        && !(source.as_str() == "github.reviews" && occurrences.is_empty())
     {
         return Ok(());
     }

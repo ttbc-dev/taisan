@@ -5794,6 +5794,119 @@ fn a_new_heads_review_inherits_no_finding_from_a_previous_head() {
     );
 }
 
+/// #903 shadow-review round 2: when the remote stream holds only
+/// taisan's own verdict-publication reviews from a prior head and the
+/// current head has no independent review, the poll still records the
+/// complete-empty stream round for the current head (the exclusion of
+/// own reviews must not suppress the empty-stream branch).
+#[test]
+fn own_verdict_review_on_a_prior_head_records_the_empty_stream_round_for_the_new_head() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "prior-own-review");
+    let eid = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .map(|e| e.id))
+        })
+        .unwrap()
+        .unwrap();
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &work_id,
+                &eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: DiffTarget {
+                        change: change.clone(),
+                        head: head.clone(),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-genuine".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-1".into(),
+                        content_digest: None,
+                        severity: None,
+                        position: None,
+                        thread_id: None,
+                        summary: Some("prior finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+
+    // A new head arrives with no independent review on it: the remote
+    // stream contains only the prior head's own verdict-publication
+    // review.
+    adapter
+        .client_mut()
+        .set_pull_head(&repo(), change.change_request.as_str(), "head-2");
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+
+    let recorded = observations(&store, &work_id);
+    assert!(
+        recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                target,
+                completeness: Completeness::Complete,
+                occurrences,
+                source,
+                ..
+            } if target.head.object == "head-2"
+                && occurrences.is_empty()
+                && source == "github.reviews"
+        )),
+        "the current head records its complete-empty stream round"
+    );
+    let rounds = store.transact(|tx| tx.rounds_for_work(&work_id)).unwrap();
+    let current = rounds
+        .iter()
+        .find(|round| round.target.head.object == "head-2")
+        .expect("the empty stream seals a round for the new head");
+    assert_eq!(current.completeness, "complete");
+    assert!(
+        store
+            .transact(|tx| tx.occurrences(&current.id))
+            .unwrap()
+            .is_empty(),
+        "the current-head round is the complete-empty round"
+    );
+}
+
 /// #903 shadow-review FIND-003: taisan's own posted verdict review is
 /// never ingested as review evidence. The production review poll reads
 /// every remote review; a review authored by the bound review actor
