@@ -5834,10 +5834,14 @@ impl ReadView for Tx<'_> {
         repository: &RepositoryRef,
         change_request: &str,
     ) -> Result<Vec<ReviewSignal>, StoreError> {
+        // Commit/insertion order (implicit rowid), not the mutable
+        // optimistic version `recorded_seq`: delivery/reissue updates
+        // bump recorded_seq, while status refresh selection needs the
+        // latest committed status artifact.
         self.query_all(
             &format!(
                 "SELECT {SIG_COLS} FROM review_signals \
-                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+                 WHERE repository=?1 AND change_request=?2 ORDER BY rowid"
             ),
             params![json(repository)?, change_request],
             signal_from_row,

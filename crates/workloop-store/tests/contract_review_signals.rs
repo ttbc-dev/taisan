@@ -2627,3 +2627,101 @@ fn publications_for_change_preserves_commit_order_after_delivery_bump() {
         "the bumped version now exceeds the newer publication's commit seq, so an ORDER BY recorded_seq query would reorder"
     );
 }
+
+#[test]
+fn head_revert_after_tracked_move_refreshes_status_head() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-head-revert");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let settled = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver(
+        &store,
+        &work,
+        settled.action_id.as_deref().unwrap(),
+        &settled.change,
+        &settled.marker,
+        &settled.body,
+    );
+    assert_eq!(
+        signal_for(&signals(&store, &work), &settled.artifact).state,
+        SignalStatus::Delivered
+    );
+
+    observe_head(&store, &work, "head-2");
+    assert!(
+        signals(&store, &work)
+            .iter()
+            .any(|row| row.artifact == "status:head" && row.head == rev("head-2")),
+        "head-2 move refreshes status"
+    );
+
+    // Revert to head-1: the old Delivered status row on head-1 is
+    // historical, not a live tracking row, so the reverted head still
+    // gets its own status:head refresh.
+    observe_head(&store, &work, "head-1");
+    let rows = signals(&store, &work);
+    let reverted = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact == "status:head" && row.head == rev("head-1"))
+        .expect("reverting to a previously observed head refreshes status:head");
+    assert_eq!(reverted.state, SignalStatus::Pending);
+    assert_eq!(reverted.marker, "shadow-status");
+    assert!(reverted.body.contains("head `head-1`"), "{}", reverted.body);
+    assert!(!reverted.body.contains("`head-2`"), "{}", reverted.body);
+}
+
+#[test]
+fn head_revert_revisit_mints_distinct_status_head_artifacts() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-head-revisit");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let settled = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver(
+        &store,
+        &work,
+        settled.action_id.as_deref().unwrap(),
+        &settled.change,
+        &settled.marker,
+        &settled.body,
+    );
+
+    observe_head(&store, &work, "head-2");
+    observe_head(&store, &work, "head-1");
+    observe_head(&store, &work, "head-2");
+    observe_head(&store, &work, "head-1");
+
+    let rows = signals(&store, &work);
+    let head_with = |head: &CommitRevision| -> Vec<String> {
+        rows.iter()
+            .filter(|row| {
+                row.head == *head
+                    && (row.artifact == "status:head" || row.artifact.starts_with("status:head:"))
+            })
+            .map(|row| row.artifact.clone())
+            .collect()
+    };
+    // Each visit (including revisits) names a distinct artifact, so no
+    // revisit replays an earlier visit's stored body via dedup.
+    assert_eq!(
+        head_with(&rev("head-1")),
+        vec!["status:head".to_string(), "status:head:2".to_string()]
+    );
+    assert_eq!(
+        head_with(&rev("head-2")),
+        vec!["status:head".to_string(), "status:head:2".to_string()]
+    );
+    let latest = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact.starts_with("status:head"))
+        .expect("latest status head refresh");
+    assert_eq!(latest.head, rev("head-1"));
+    assert_eq!(latest.artifact, "status:head:2");
+    assert_eq!(latest.state, SignalStatus::Pending);
+    assert!(latest.body.contains("head `head-1`"), "{}", latest.body);
+}

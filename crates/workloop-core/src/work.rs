@@ -7793,16 +7793,40 @@ fn assess(
             let tracked = status_signals
                 .iter()
                 .any(|signal| signal.artifact.starts_with("status:"));
-            let head_tracked = status_signals.iter().any(|signal| {
-                signal.artifact.starts_with("status:")
-                    && signal.head == *head
-                    && signal.state != crate::signal::SignalStatus::Superseded
-            });
+            // Only the latest committed status artifact counts as
+            // tracking a head: historical Delivered rows left behind
+            // after the single upserted comment moved to a newer head
+            // must not suppress a revert's status:head refresh.
+            let head_tracked = status_signals
+                .iter()
+                .rev()
+                .find(|signal| signal.artifact.starts_with("status:"))
+                .is_some_and(|signal| {
+                    signal.head == *head && signal.state != crate::signal::SignalStatus::Superseded
+                });
             let work_live = tx
                 .executions_for_work(&work.id)?
                 .iter()
                 .any(|execution| !execution.state.is_terminal());
             if tracked && !head_tracked && work_live {
+                // Each revisit episode gets a distinct artifact key:
+                // the signal ledger dedups on `(change, head, artifact)`,
+                // so a plain `status:head` would replay the row from an
+                // earlier visit to this head and never refresh the
+                // comment on A->B->A reverts.
+                let head_visits = status_signals
+                    .iter()
+                    .filter(|signal| {
+                        signal.head == *head
+                            && (signal.artifact == "status:head"
+                                || signal.artifact.starts_with("status:head:"))
+                    })
+                    .count();
+                let artifact = if head_visits == 0 {
+                    "status:head".to_string()
+                } else {
+                    format!("status:head:{}", head_visits + 1)
+                };
                 let run_id = tx
                     .executions_for_work(&work.id)?
                     .into_iter()
@@ -7814,7 +7838,7 @@ fn assess(
                     &work,
                     change,
                     head,
-                    "status:head",
+                    &artifact,
                     &run_id,
                     None,
                     None,

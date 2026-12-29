@@ -29,7 +29,7 @@ shadow-status comment format for #902 on 2026-12-29)
 - **Artifact tag** — the `artifact` column and idempotency key:
   `armed` | `running` | `settled` for the lifecycle signals,
   `status:armed` | `status:running` | `status:settled:<publication_id>`
-  | `status:judgment:<command_id>` | `status:head` for the upserted
+  | `status:judgment:<command_id>` | `status:head[:<n>]` for the upserted
   status comment, `resolution:<kind>:<command_id>` for a halt/judgment
   resolution comment. The settled status key includes the verdict
   publication id so a same-head verdict publication change (for
@@ -39,7 +39,7 @@ shadow-status comment format for #902 on 2026-12-29)
   `judge-findings` decision commits `status:judgment:<command_id>` so
   the open-findings table closes dismissed/accepted rows immediately
   (a later re-decision is another command id and refreshes again). An
-  observed `ChangeHead` for a tracked change commits `status:head` when
+  observed `ChangeHead` for a tracked change commits `status:head[:<n>]` when
   no live status artifact already tracks that head, giving the
   new-head `Stale`/`FixPending` states a concrete emit point. A same-head
   re-seal whose verdict and findings_count are unchanged hits the
@@ -69,7 +69,7 @@ shadow-status comment format for #902 on 2026-12-29)
 | Review Invocation reports `Running` (vehicle `ready` → `running`) | `work.rs::assess_process` | `running`, `status:running` |
 | Terminal review verdict commits (#312 `commit_publication`) | `publication.rs::commit_publication` | `settled`, `status:settled:<publication_id>` |
 | Accepted `judge-findings` Command | `work.rs::emit_resolution_signal` post-apply | `resolution:judge_findings:<cmd>`, `status:judgment:<cmd>` |
-| Observed `ChangeHead` while status tracking exists, no live status tracks that head, and the Work has a nonterminal Execution | `work.rs::assess` | `status:head` |
+| Observed `ChangeHead` while status tracking exists, the latest committed status does not track that head, and the Work has a nonterminal Execution | `work.rs::assess` | `status:head[:<n>]` |
 | Accepted halt resolution Command | `work.rs::decide_attempts` post-apply | `resolution:<kind>:<cmd>` |
 
 Dedup is on `(repository, change_request, head, artifact)`, enforced
@@ -260,10 +260,16 @@ the status comment.
 
 Signals on superseded heads therefore remain in history as delivered
 comments; pending ones close `superseded` — bounded and recorded,
-never a silent gap. A head evidenced as moved-past stays stale by that
-rule even if a later observation reports the same revision again:
-reverting to a previously observed moved-past head does not re-open its
-cleared `status:head` artifact.
+never a silent gap. `head_moved_past` treats the latest recorded
+`ChangeHead` as current, so re-observing a previously moved-past
+revision and making it the latest head is not stale: its history
+includes older status rows, but only the latest committed status
+artifact counts as tracking a head, so `status:head` refreshes the
+single comment for the reverted head rather than leaving the
+intermediate head rendered. Each revisit episode names a distinct
+`status:head[:<n>]` artifact (`status:head` first, `status:head:2`,
+`status:head:3`, … on later visits) so the `(change, head, artifact)`
+dedup never replays an earlier visit's stored body.
 
 ## 5. Receipts, retry, exhaustion
 
@@ -349,6 +355,6 @@ Contract cases the tests pin:
   comments keep their pre-#902 body and markers;
 - an accepted `judge-findings` command commits a
   `status:judgment:<command_id>` refresh whose table closes the judged
-  occurrences; an observed new head commits `status:head`, reaching
+  occurrences; an observed new head commits `status:head[:<n>]`, reaching
   the `Stale` and `FixPending` headlines, while a head already tracked
   by a live status artifact does not mint a duplicate refresh.

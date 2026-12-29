@@ -1608,9 +1608,11 @@ pub trait ReadView {
         Ok(Vec::new())
     }
 
-    /// Every signal obligation for the pair, oldest first — signal
-    /// commit dedup and supersede history (#334). Stores without the
-    /// ledger return none.
+    /// Every signal obligation for the pair, oldest first by
+    /// insertion/commit order — not by the mutable optimistic version
+    /// `recorded_seq` (which bumps on delivery/reissue updates). The
+    /// newest entry is the latest committed status/lifecycle
+    /// obligation (#334). Stores without the ledger return none.
     fn signals_for_change(
         &self,
         _repository: &RepositoryRef,
