@@ -1013,7 +1013,7 @@ pub(crate) fn resettle_status_if_in_progress(
                 && signal.state != crate::signal::SignalStatus::Superseded
                 && signal.head == target.head
         })
-        .is_some_and(|signal| crate::signal::is_in_progress_status_artifact(&signal.artifact));
+        .is_some_and(crate::signal::status_signal_shows_in_progress);
     if !in_progress {
         return Ok(());
     }

@@ -296,6 +296,18 @@ pub(crate) fn is_in_progress_status_artifact(artifact: &str) -> bool {
         || artifact.starts_with("status:running:")
 }
 
+/// Whether a stored status signal currently renders the InProgress
+/// headline — either by its per-attempt armed/running artifact tag or
+/// by a judgment refresh whose body preserved InProgress while the
+/// review was still outstanding.
+pub(crate) fn status_signal_shows_in_progress(signal: &ReviewSignal) -> bool {
+    is_in_progress_status_artifact(&signal.artifact)
+        || signal
+            .body
+            .lines()
+            .any(|line| line == format!("**{}**", crate::shadow_status::IN_PROGRESS_HEADLINE))
+}
+
 /// Render the one upserted status artifact body in the hermes
 /// shadow-status format (#902). The body is derived from the recorded
 /// transition and latest verdict publication in this same transaction

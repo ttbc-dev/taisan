@@ -22,6 +22,11 @@ use crate::text::forges_line_shape;
 /// The public marker locating the one shadow status comment. The
 /// adapter wraps this as `<!-- shadow-status -->` for the upsert key.
 pub(crate) const SHADOW_STATUS_MARKER: &str = "shadow-status";
+/// The InProgress headline text, shared with the resettle check so a
+/// stored judgment row rendered while a review was running can be
+/// recognized as in-progress even after the per-attempt armed/running
+/// artifact was superseded.
+pub(crate) const IN_PROGRESS_HEADLINE: &str = "⏳ Review in progress on this head";
 /// The hidden heads marker line prefix.
 const STATUS_HEADS_PREFIX: &str = "<!-- shadow-status ";
 /// At most 20 open-finding rows are listed (the same bound as the
@@ -351,7 +356,7 @@ pub(crate) fn render_status(view: &ShadowStatusView) -> String {
                 _ => format!("A review of {head} is dispatched and has not concluded."),
             };
             (
-                "⏳ Review in progress on this head".to_string(),
+                IN_PROGRESS_HEADLINE.to_string(),
                 explanation,
                 "wait for the in-flight review — its verdict replaces this state.".to_string(),
             )

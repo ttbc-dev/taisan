@@ -3361,4 +3361,35 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
         signal_for(&rows, &format!("status:running:{request}")).state,
         SignalStatus::Superseded
     );
+
+    // The review then completes with the identical finding set: the
+    // duplicate verdict re-settles the judgment-rendered InProgress
+    // row so the comment no longer stays stuck InProgress.
+    seal_review(&store, &work, "head-1", &["f1"]);
+    let rows = signals(&store, &work);
+    let settled = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact.starts_with("status:settled:"))
+        .expect("duplicate verdict settles after judgment-in-progress");
+    assert_eq!(settled.state, SignalStatus::Pending);
+    assert!(
+        settled.body.contains("**✅ No open findings**"),
+        "{}",
+        settled.body
+    );
+    assert!(
+        !settled
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "{}",
+        settled.body
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.artifact == judgment_status.artifact)
+            .expect("judgment status row")
+            .state,
+        SignalStatus::Superseded
+    );
 }
