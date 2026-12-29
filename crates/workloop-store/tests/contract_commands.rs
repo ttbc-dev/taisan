@@ -9758,6 +9758,143 @@ fn armed_review_rebind_targets_only_the_refused_opener_arm() {
     assert_eq!(older.recorded_seq, 0);
 }
 
+/// A wait-preserving source/spec pause on a TargetObservation wait
+/// requeues back into Waiting(TargetObservation) rather than minting
+/// the stale Review continuation, and the expired wait still escalates.
+#[test]
+fn wait_preserving_pause_requeue_restores_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("wait-preserve-requeue"), NOW).unwrap(),
+    );
+    // Reuse the armed-wait seed with this config's work; create the
+    // wait with a refused Review on the new Work directly.
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    // The wait-preserving pause shape (source/spec pause on a waiting
+    // TargetObservation row keeps next_role = Review).
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.waiting_reason = None;
+            e.paused_waiting_reason = Some(WaitingReason::TargetObservation);
+            e.pause_reason = Some("source_unavailable".into());
+            e.paused_since_unix_seconds = Some(NOW + 1);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let d = handle_command(
+        &store,
+        &config,
+        &req(
+            "wait-preserve-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 31,
+    )
+    .unwrap();
+    accepted(&d);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(
+        queued.next_role, None,
+        "the wait, not the stale Review role, is the requeued continuation"
+    );
+    assert_eq!(
+        queued.paused_waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 31)?.is_some(),
+                "admission restores the waiting target-observation row"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let restored = read_execution(&store, &e1);
+    assert_eq!(restored.state, ExecutionState::Waiting, "{restored:?}");
+    assert_eq!(
+        restored.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no doomed Review request is minted before the observation"
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "the expired wait still escalates to timeout: {decisions:?}"
+    );
+}
+
 /// A non-Review admission (e.g. InvariantCheck) cannot resolve or
 /// bypass the target-observation Review wait: it defers, leaves the
 /// wait and arm binding intact, and mints no request.

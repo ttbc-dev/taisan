@@ -4273,7 +4273,12 @@ fn paused_requeue_effects(
     // lane; only the unarmed source-gate continuation restores it
     // (#892). A default Coding mint never silently replaces a
     // preserved verification/publication obligation.
-    if next.next_role.is_some() {
+    if next.paused_waiting_reason == Some(WaitingReason::TargetObservation) {
+        // The target-observation wait is the continuation: requeue
+        // restores Waiting(TargetObservation) instead of minting the
+        // Review recorded before the wait-preserving pause.
+        next.next_role = None;
+    } else if next.next_role.is_some() {
         next.paused_waiting_reason = None;
     }
     // An operator decision releasing a target-move Review continuation is
