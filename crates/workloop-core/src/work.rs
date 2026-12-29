@@ -6836,7 +6836,7 @@ fn admit_queued_role_with_review_credit(
         && execution.waiting_reason == Some(WaitingReason::TargetObservation)
     {
         let target_unobserved =
-            current_target(tx, &work.id)?.map_or(true, |target| target.target_revision.is_none());
+            current_target(tx, &work.id)?.is_none_or(|target| target.target_revision.is_none());
         let deadline_elapsed = active_target_observation_wait(tx, &work.id, &execution.id)?
             .is_some_and(|(deadline, _)| now_unix_seconds >= deadline);
         if role != InvocationRole::Review || target_unobserved || deadline_elapsed {
