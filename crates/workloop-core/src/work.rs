@@ -1222,6 +1222,7 @@ const TARGET_OBSERVATION_WAIT: &str = "target_observation_wait";
 const TARGET_OBSERVATION_RESOLVED: &str = "target_observation_resolved";
 const TARGET_OBSERVATION_TIMEOUT: &str = "target_observation_timeout";
 const TARGET_OBSERVATION_SUPERSEDED: &str = "target_observation_superseded";
+const REVIEW_REASSESSMENT_REFUNDED: &str = "review_target_moved_reassessment_refunded";
 
 /// What `settle_target_observation_wait` decided for one Execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8491,6 +8492,12 @@ fn assess(
                         ),
                         now_unix_seconds,
                     )?;
+                    refund_target_move_reassessment_for_request(
+                        tx,
+                        &work.id,
+                        &execution.id,
+                        request_id,
+                    )?;
                     return Ok(());
                 }
                 next.state = ExecutionState::Paused;
@@ -8540,7 +8547,10 @@ fn assess(
                 .is_some_and(|i| is_verdict_post_effect(&i.action));
             // The intent status was already updated above; only the
             // execution-facing transitions remain.
-            if status == &HostActionStatus::Applied && execution.state == ExecutionState::Waiting {
+            if status == &HostActionStatus::Applied
+                && execution.state == ExecutionState::Waiting
+                && execution.waiting_reason != Some(WaitingReason::TargetObservation)
+            {
                 let mut next = execution.clone();
                 next.waiting_reason = Some(WaitingReason::Ci);
                 tx.apply(&Effect::UpdateExecution {
@@ -10795,7 +10805,9 @@ fn assess_artifact(
             }
             let mut next = execution.clone();
             next.state = ExecutionState::Waiting;
-            next.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+            if execution.waiting_reason != Some(WaitingReason::TargetObservation) {
+                next.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+            }
             if next.recovery_deadline_unix_seconds.is_none() {
                 next.recovery_deadline_unix_seconds =
                     Some(now_unix_seconds + execution.budget.artifact_recovery_seconds as i64);
@@ -14004,12 +14016,16 @@ pub(crate) fn record_intent(
             created_seq: seq,
         },
     })?;
-    let mut next = execution.clone();
-    next.waiting_reason = Some(WaitingReason::HostWrite);
-    tx.apply(&Effect::UpdateExecution {
-        execution: next,
-        expected_state: execution.state.clone(),
-    })?;
+    if execution.waiting_reason != Some(WaitingReason::TargetObservation)
+        && execution.paused_waiting_reason != Some(WaitingReason::TargetObservation)
+    {
+        let mut next = execution.clone();
+        next.waiting_reason = Some(WaitingReason::HostWrite);
+        tx.apply(&Effect::UpdateExecution {
+            execution: next,
+            expected_state: execution.state.clone(),
+        })?;
+    }
     Ok(Some(action_id))
 }
 
@@ -14976,6 +14992,63 @@ fn review_target_move_reassessment_change(decision: &RecoveryDecision) -> Option
     })
 }
 
+fn recovery_decision_request_id(decision: &RecoveryDecision) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(decision.signature.as_deref()?).ok()?;
+    value
+        .get("request_id")
+        .and_then(|id| id.as_str())
+        .map(str::to_string)
+}
+
+/// A target-move reassessment admission that is refused before spawn
+/// (`request.target_unobserved`) never ran; refund its automatic
+/// reassessment slot so the wait-resolution re-admission does not trip
+/// the per-change bound or consume a second slot.
+fn refund_target_move_reassessment_for_request(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+) -> Result<(), StoreError> {
+    let decisions = tx.recovery_decisions(work_id)?;
+    let reassessed = decisions.iter().any(|d| {
+        d.execution_id.as_ref() == Some(execution_id)
+            && d.classification == "review_target_moved_reassessment"
+            && recovery_decision_request_id(d).as_deref() == Some(request_id)
+    });
+    if !reassessed {
+        return Ok(());
+    }
+    if decisions.iter().any(|d| {
+        d.execution_id.as_ref() == Some(execution_id)
+            && d.classification == REVIEW_REASSESSMENT_REFUNDED
+            && recovery_decision_request_id(d).as_deref() == Some(request_id)
+    }) {
+        return Ok(());
+    }
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work_id.clone(),
+            execution_id: Some(execution_id.clone()),
+            classification: REVIEW_REASSESSMENT_REFUNDED.into(),
+            signature: Some(serde_json::json!({"request_id": request_id}).to_string()),
+            prerequisites: vec![],
+            detail: format!(
+                "target-move reassessment for refused request {request_id} refunded: \
+                 the Review waits for the target-branch observation"
+            ),
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
+}
+
 /// The automatic target-move reassessments recorded for one exact
 /// `(repository, change_request)` change on this Work. The bound is per
 /// change request, matching the review-arm bound `max_review_arms_per_change`
@@ -14987,8 +15060,13 @@ fn review_target_move_reassessment_count(
     work_id: &WorkId,
     change: &ChangeRequestRef,
 ) -> Result<u32, StoreError> {
-    Ok(tx
-        .recovery_decisions(work_id)?
+    let decisions = tx.recovery_decisions(work_id)?;
+    let refunded: std::collections::BTreeSet<String> = decisions
+        .iter()
+        .filter(|d| d.classification == REVIEW_REASSESSMENT_REFUNDED)
+        .filter_map(recovery_decision_request_id)
+        .collect();
+    Ok(decisions
         .iter()
         .filter(|d| {
             d.classification == "review_target_moved_reassessment"
@@ -14996,6 +15074,8 @@ fn review_target_move_reassessment_count(
                     .prerequisites
                     .iter()
                     .any(|p| matches!(p, RepairPrerequisite::OperatorDecision))
+                && recovery_decision_request_id(d)
+                    .is_none_or(|request_id| !refunded.contains(&request_id))
                 && review_target_move_reassessment_change(d)
                     .is_some_and(|recorded| recorded == *change)
         })

@@ -10353,6 +10353,306 @@ fn release_judgment_queued_rewrite_supersedes_target_observation_wait() {
     assert_superseded_wait_does_not_leak_to_next_episode(&store, &config, &w, &e1);
 }
 
+/// A target-move reassessment refused before dispatch with
+/// `request.target_unobserved` refunds its automatic reassessment slot
+/// so the wait-resolution admission does not trip max_review_arms_per_change.
+#[test]
+fn refused_target_move_reassessment_does_not_consume_wait_resolution_bound() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 1);
+    config.policy.max_review_arms_per_change = 1;
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("reassess-wait-bound"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_for_target(&store, &config, &w, &moved_target("h1", "r1"), &[]);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW + 1,
+                )?
+                .is_some(),
+                "the first target-move reassessment admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("reassessment Review request")
+        .request_id;
+    assert_eq!(refused_rid, format!("{}:inv:0", e1.0));
+    assert_eq!(read_execution(&store, &e1).review_rounds_used, 1);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+    let waiting = read_execution(&store, &e1);
+    assert_eq!(waiting.state, ExecutionState::Waiting);
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let refund = decisions
+        .iter()
+        .find(|d| d.classification == "review_target_moved_reassessment_refunded")
+        .unwrap_or_else(|| panic!("the refused reassessment slot is refunded: {decisions:?}"));
+    let signature: serde_json::Value =
+        serde_json::from_str(refund.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature.get("request_id").and_then(|v| v.as_str()),
+        Some(refused_rid.as_str()),
+        "the refund binds exactly the refused request"
+    );
+
+    emit_branch_state(&store, &w, "r2", NOW + 2);
+    let resumed = read_execution(&store, &e1);
+    assert_eq!(
+        resumed.state,
+        ExecutionState::Ready,
+        "the wait-resolution admission is not blocked by max_review_arms_per_change=1: {resumed:?}"
+    );
+    assert_eq!(resumed.terminal_code, None);
+    assert_eq!(resumed.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending.iter().any(|r| {
+            r.execution_id == e1
+                && r.role == InvocationRole::Review
+                && r.request_id == format!("{}:inv:1", e1.0)
+        }),
+        "a fresh Review request is minted after the refund: {pending:?}"
+    );
+    // A stale redelivery naming the refused old request cannot refund
+    // again or pause the fresh Ready attempt.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    let refunds = store
+        .transact(|tx| tx.recovery_decisions(&w))
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.classification == "review_target_moved_reassessment_refunded")
+        .count();
+    assert_eq!(refunds, 1, "stale refusal never records a second refund");
+}
+
+/// Existing overlay waiting-reason writers (applied host result, missing
+/// artifact recovery) must not overwrite a TargetObservation wait.
+#[test]
+fn overlay_wait_reason_writers_preserve_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "overlay-wait-reason");
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-overlay-missing".into(),
+                authenticated_actor: None,
+                status: HostActionStatus::Applied,
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(
+        read_execution(&store, &e1).waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "an applied host result must not replace the TargetObservation wait"
+    );
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: InvocationId("inv-overlay".into()),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Missing,
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e1);
+    assert_eq!(after.state, ExecutionState::Waiting, "{after:?}");
+    assert_eq!(
+        after.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "an artifact-recovery observation must not replace the TargetObservation wait"
+    );
+    assert!(
+        after.recovery_deadline_unix_seconds.is_some(),
+        "the artifact-recovery side effect still records its recovery deadline"
+    );
+    emit_branch_state(&store, &w, "r-target", NOW + 3);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Ready,
+        "the preserved wait still resolves on the next BranchState observation"
+    );
+}
+
+/// A host-write intent recorded while the Execution waits on
+/// TargetObservation preserves the wait reason instead of replacing it
+/// with HostWrite.
+#[test]
+fn record_intent_during_target_observation_wait_preserves_reason() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.lanes = LanePolicy {
+        invariant_check: false,
+        code_review: true,
+    };
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "record-intent-wait");
+    let mut invocation = recorded_invocation(&e1, "recording-writer");
+    invocation.state = InvocationState::Done;
+    invocation.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: invocation.clone(),
+            },
+            Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: format!("{}/artifact.json", invocation.id.0),
+                    invocation_id: invocation.id.clone(),
+                    request_id: invocation.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e1.clone(),
+                    base: "base-sha".into(),
+                    produced: Some("produced-commit".into()),
+                    manifest_digest: Some("manifest-digest".into()),
+                    state: HandoffState::Acknowledged,
+                    invalid_reason: None,
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
+            },
+        ],
+    );
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: vec![
+                    CapabilityEntry {
+                        capability: HostCapability::PushRef,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    },
+                    CapabilityEntry {
+                        capability: HostCapability::ChangeRequestCreate,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    },
+                ],
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: invocation.id.clone(),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Present {
+                    digest: "artifact-digest".into(),
+                },
+            },
+            observed_unix_seconds: NOW + 2,
+        },
+        NOW + 2,
+    )
+    .unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "record_intent must not replace the TargetObservation wait with HostWrite: {e:?}"
+    );
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    assert!(
+        intents
+            .iter()
+            .any(|i| i.work_id == w && matches!(i.action, HostAction::PushRef { .. })),
+        "the host-write intent is still recorded: {intents:?}"
+    );
+}
+
 /// The dispatch-refusal twin: the durable request row outlives its
 /// attempt, so a stale re-delivery naming the old request id must not
 /// refund the live attempt's charge.
