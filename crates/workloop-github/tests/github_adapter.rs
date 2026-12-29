@@ -107,9 +107,13 @@ fn artifact(kind: &str) -> RequiredArtifact {
 }
 
 fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    submit_with(store, &config(), key)
+}
+
+fn submit_with(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
     let d = handle_command(
         store,
-        &config(),
+        config,
         &CommandRequest {
             actor: Actor {
                 kind: ActorKind::Human,
@@ -328,7 +332,7 @@ fn push_and_open(
     // so host-reported write attribution matches the bound actor.
     adapter.client_mut().set_host_instance("test-host");
     adapter.client_mut().set_viewer("pub-agent");
-    let (work_id, _eid) = submit(store, key);
+    let (work_id, _eid) = submit_with(store, config, key);
     let branch = format!("work/{key}");
     insert_intent(
         store,
@@ -5787,6 +5791,158 @@ fn a_new_heads_review_inherits_no_finding_from_a_previous_head() {
                     && occurrences.iter().any(|occ| occ.source_key == "rf-rev-1-1")
         )),
         "the superseded head keeps its own finding evidence"
+    );
+}
+
+/// #903 shadow-review FIND-003: taisan's own posted verdict review is
+/// never ingested as review evidence. The production review poll reads
+/// every remote review; a review authored by the bound review actor
+/// whose exact body and commit match a recorded publication obligation
+/// is taisan's own artifact, not an independent review — letting it
+/// through would seal a clean empty round from the findings-free review
+/// body and could supersede an inconclusive/findings verdict.
+#[test]
+fn own_verdict_publication_review_is_never_ingested_as_review_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "self-ingest");
+    let eid = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .map(|e| e.id))
+        })
+        .unwrap()
+        .unwrap();
+    let target = DiffTarget {
+        change: change.clone(),
+        head: head.clone(),
+        base: None,
+        target_revision: None,
+    };
+    // A genuine review fact seals a findings round and commits a
+    // publication obligation for this exact head.
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &work_id,
+                &eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: target.clone(),
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-genuine".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-1".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:1".into()),
+                        thread_id: None,
+                        summary: Some("real finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        publication.verdict,
+        workloop_core::publication::PublicationVerdict::Findings
+    );
+    let round_before = store
+        .transact(|tx| tx.latest_round(&work_id))
+        .unwrap()
+        .expect("findings round sealed")
+        .set_digest;
+    // The remote now carries taisan's own posted verdict review: exact
+    // recorded body, bound head, bound review actor.
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+    let publications_before = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .len();
+
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+
+    let recorded = observations(&store, &work_id);
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source,
+                source_revision: Some(id),
+                ..
+            } if source == "review-agent" && id == "rv-publication"
+        )),
+        "taisan's own posted verdict review must not become review evidence"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.latest_round(&work_id))
+            .unwrap()
+            .expect("round remains")
+            .set_digest,
+        round_before,
+        "the own verdict review cannot seal a new clean pass round"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.publications_for_work(&work_id))
+            .unwrap()
+            .len(),
+        publications_before,
+        "no pass publication supersedes the findings obligation"
+    );
+
+    // A genuine review by the same actor with a different body is still
+    // ingested: the exclusion keys on the recorded publication body.
+    adapter.client_mut().seed_changes_requested_review(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-real",
+        &head.object,
+        "review-agent",
+        "real reviewer findings",
+    );
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 20)
+        .unwrap();
+    let recorded = observations(&store, &work_id);
+    assert!(
+        recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source_revision: Some(id),
+                ..
+            } if id == "rv-real"
+        )),
+        "a genuine review by the same actor remains review evidence"
     );
 }
 

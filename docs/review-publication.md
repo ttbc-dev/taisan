@@ -283,12 +283,24 @@ no transport marker envelope is appended and the renderer never embeds
 matches the recorded body on the bound head and then binds the
 host-reported review author: a review is adopted as this row's own only
 when body, `commit_id`, and author all match the obligation's recorded
-artifact and bound review actor. A foreign-authored review with the
-same body/head never settles `applied` (the durable ingest records
-`reviewer_actor_mismatch`), multiple matching reviews stay
+artifact and bound review actor, and the receipt's `body_digest` equals
+the recorded body digest (a receipt with the right change/head but a
+different body never matches the intent). A foreign-authored review
+with the same body/head never settles `applied` (the durable ingest
+records `reviewer_actor_mismatch`), multiple matching reviews stay
 indeterminate and authorize no second write, and a body-identical
 review on another head is not this obligation's effect. A retried
 vehicle's own review is therefore adopted without a duplicate post.
+
+The production review poll never ingests taisan's own posted
+verdict-publication review as independent review evidence: a remote
+review authored by the Work's bound review actor whose exact body and
+bound `commit_id` match a recorded publication obligation for the
+change is skipped by `ingest_review_state` (a genuine review by the
+same actor with different content is still ingested). Without that
+exclusion, the findings-free verdict review body would be read as a
+complete clean review on the same head and could seal a pass round that
+supersedes an inconclusive or findings verdict.
 
 The dedup key `(repository, change_request, head, verdict,
 findings_count)` and its `publication_id` are unchanged — the

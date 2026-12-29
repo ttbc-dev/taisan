@@ -781,6 +781,68 @@ fn sealed_round_keeps_round_seq_before_publication_seq() {
     );
 }
 
+/// #903 shadow-review FIND-004: a `ReviewPublished` receipt carrying
+/// the right change and bound head but a different body digest never
+/// matches the review intent — the recorded body is the publication's
+/// identity, so a forged/mutated receipt cannot mark the obligation
+/// delivered.
+#[test]
+fn an_applied_review_receipt_with_a_different_body_digest_is_not_delivery() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-903-digest");
+    grant_publication_capabilities(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    let action_id = row.action_id.clone().unwrap();
+    let wrong_digest = sha256_hex(
+        "review-v1",
+        &canonical_json(&serde_json::json!({ "body": "a different review body" })),
+    );
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: action_id.clone(),
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: row.change.clone(),
+                review_id: "rv-forged".into(),
+                head: row.head.clone(),
+                body_digest: wrong_digest,
+            }],
+        },
+    );
+
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(
+        row.state,
+        PublicationState::Pending,
+        "a mismatched body digest never settles the obligation delivered"
+    );
+    assert_eq!(row.action_id.as_deref(), Some(action_id.as_str()));
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id))
+        })
+        .unwrap()
+        .expect("vehicle intent");
+    assert_eq!(
+        intent.status,
+        HostActionStatus::Unknown {
+            reason: "applied claim carried no matching effect fact".into()
+        }
+    );
+
+    // The matching receipt for the recorded body still settles it.
+    deliver_review(&store, &work, &action_id, &row.change, &row.head, &row.body);
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.state, PublicationState::Delivered);
+}
+
 #[test]
 fn an_applied_receipt_marks_the_obligation_delivered() {
     let store = store();

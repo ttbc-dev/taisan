@@ -51,7 +51,11 @@ marker `wl-review-verdict-<publication_id>` stays on the ledger row and
 is never appended to the review body. The review reconcile path matches
 the exact recorded body on the bound head and verifies the host-reported
 author equals the bound review actor (a foreign author records
-`reviewer_actor_mismatch`; multiple matches stay indeterminate). See
+`reviewer_actor_mismatch`; multiple matches stay indeterminate), and
+the applied receipt's body digest must match the recorded body. The
+review-state poll skips a remote review that matches a recorded
+publication obligation's exact body, bound head, and review actor: it
+is taisan's own verdict artifact, not independent review evidence. See
 [review-publication](review-publication.md) §3.
 
 ## Change-request payload derivation (#702)

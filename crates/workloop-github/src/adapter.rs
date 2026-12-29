@@ -3458,6 +3458,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// change with zero submitted reviews still seals the
     /// complete-empty round the enabled review lane needs instead of
     /// showing the review source unavailable with no round at all.
+    ///
+    /// Taisan's own posted verdict-publication reviews are never
+    /// ingested as review evidence (#903): a review authored by the
+    /// Work's bound review actor whose exact body and bound commit
+    /// match a recorded `review_publications` obligation is the
+    /// artifact the obligation itself posted, not an independent review.
+    /// Letting it through would seal a clean empty round from the
+    /// artifact body (which carries no inline findings) and could
+    /// supersede an inconclusive obligation or mask findings.
     #[allow(clippy::too_many_arguments)]
     fn ingest_review_state(
         &mut self,
@@ -3599,7 +3608,26 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             }
             return Ok(());
         }
+        let (publications, bound_review_actor) = store.transact(|tx| {
+            Ok((
+                tx.publications_for_change(&change.repository, change.change_request.as_str())?,
+                tx.work(work_id)?.and_then(|work| {
+                    work.binding
+                        .actor_for(ActorRole::Review)
+                        .map(|actor| actor.actor.as_str().to_string())
+                }),
+            ))
+        })?;
+        let is_own_verdict_publication = |review: &RemoteReview| {
+            bound_review_actor.as_deref() == Some(review.author.as_str())
+                && publications.iter().any(|publication| {
+                    publication.head.object == review.commit_sha && publication.body == review.body
+                })
+        };
         for review in &reviews {
+            if is_own_verdict_publication(review) {
+                continue;
+            }
             let review_head =
                 CommitRevision::new(change.repository.clone(), review.commit_sha.clone())
                     .map_err(|detail| StoreError::Internal { detail })?;

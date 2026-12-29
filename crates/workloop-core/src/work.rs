@@ -9192,13 +9192,25 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
                 && target.as_ref().is_none_or(|t| &t.head == expected_head)
         }
         (
-            HostAction::PublishReviewFeedback { change, head, .. },
+            HostAction::PublishReviewFeedback { change, head, body },
             NormalizedEffectFact::ReviewPublished {
                 change: reviewed,
                 head: reviewed_head,
+                body_digest,
                 ..
             },
-        ) => reviewed == change && reviewed_head == head,
+        ) => {
+            // The recorded body is the review's identity: a receipt
+            // carrying the right change/head but a different stored
+            // body never matches the intent.
+            reviewed == change
+                && reviewed_head == head
+                && *body_digest
+                    == sha256_hex(
+                        "review-v1",
+                        &canonical_json(&serde_json::json!({ "body": body })),
+                    )
+        }
         (
             HostAction::ReplyToThread {
                 change,
