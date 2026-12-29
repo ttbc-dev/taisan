@@ -1566,9 +1566,11 @@ pub trait ReadView {
         Ok(None)
     }
 
-    /// Every publication obligation for the pair, oldest first —
-    /// verdict-commit dedup and supersede history. Stores without the
-    /// ledger return none.
+    /// Every publication obligation for the pair, oldest first by
+    /// insertion/commit order — not by the mutable optimistic version
+    /// `recorded_seq` (which bumps on delivery/reissue updates). The
+    /// newest non-superseded entry is the latest committed verdict
+    /// publication. Stores without the ledger return none.
     fn publications_for_change(
         &self,
         _repository: &RepositoryRef,

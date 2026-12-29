@@ -7803,13 +7803,19 @@ fn assess(
                 .iter()
                 .any(|execution| !execution.state.is_terminal());
             if tracked && !head_tracked && work_live {
+                let run_id = tx
+                    .executions_for_work(&work.id)?
+                    .into_iter()
+                    .max_by_key(|execution| execution.ordinal)
+                    .map(|execution| execution.id.0)
+                    .unwrap_or_else(|| work.id.0.clone());
                 crate::signal::commit_signal(
                     tx,
                     &work,
                     change,
                     head,
                     "status:head",
-                    &work.id.0,
+                    &run_id,
                     None,
                     None,
                     now_unix_seconds,

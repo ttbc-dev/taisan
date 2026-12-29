@@ -5765,10 +5765,16 @@ impl ReadView for Tx<'_> {
         repository: &RepositoryRef,
         change_request: &str,
     ) -> Result<Vec<ReviewPublication>, StoreError> {
+        // `recorded_seq` is the optimistic version and bumps on every
+        // delivery/reissue update, so it is not commit order. The
+        // implicit rowid preserves insert order across those updates
+        // (the table is a rowid table with a TEXT primary key) and
+        // satisfies the ReadView "oldest first" contract the status
+        // selection depends on.
         self.query_all(
             &format!(
                 "SELECT {PUB_COLS} FROM review_publications \
-                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+                 WHERE repository=?1 AND change_request=?2 ORDER BY rowid"
             ),
             params![json(repository)?, change_request],
             publication_from_row,

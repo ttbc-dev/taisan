@@ -2553,3 +2553,77 @@ fn terminal_work_does_not_refresh_status_on_head_move() {
         "a terminal Work's later head observation must not open a new-head status: {rows:?}"
     );
 }
+
+#[test]
+fn publications_for_change_preserves_commit_order_after_delivery_bump() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-shadow-pub-order");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let pub1 = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("head-1 publication");
+    // A head-2 verdict commits while the head-1 verdict is pending and
+    // head-2 is not yet observed, so head-1 is left pending rather than
+    // superseded.
+    seal_review(&store, &work, "head-2", &[]);
+    let pubs = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .len();
+    assert_eq!(pubs, 2);
+
+    // Deliver head-1 late: its recorded_seq (optimistic version) bumps
+    // above head-2's commit seq, while the ReadView contract keeps
+    // oldest-first commit (insertion) order.
+    deliver(
+        &store,
+        &work,
+        pub1.action_id.as_deref().unwrap(),
+        &pub1.change,
+        &pub1.marker,
+        &pub1.body,
+    );
+    let ordered: Vec<String> = store
+        .transact(|tx| {
+            Ok(tx
+                .publications_for_change(&repo(), change().change_request.as_str())?
+                .into_iter()
+                .map(|p| p.publication_id)
+                .collect())
+        })
+        .unwrap();
+    assert_eq!(ordered.len(), 2);
+    let pub2 = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.publication_id != pub1.publication_id)
+        .expect("head-2 publication");
+    assert_eq!(
+        ordered,
+        vec![pub1.publication_id.clone(), pub2.publication_id.clone()],
+        "publications_for_change is oldest-first by insertion/commit order"
+    );
+    let bumped_pub1 = store
+        .transact(|tx| {
+            Ok(tx
+                .publications_for_work(&work)?
+                .into_iter()
+                .find(|p| p.publication_id == pub1.publication_id)
+                .unwrap())
+        })
+        .unwrap();
+    assert!(
+        bumped_pub1.recorded_seq > pub1.recorded_seq,
+        "delivery/receipt updates the optimistic version"
+    );
+    assert!(
+        bumped_pub1.recorded_seq > pub2.recorded_seq,
+        "the bumped version now exceeds the newer publication's commit seq, so an ORDER BY recorded_seq query would reorder"
+    );
+}

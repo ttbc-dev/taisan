@@ -48,7 +48,7 @@ shadow-status comment format for #902 on 2026-12-29)
   [review-publication](review-publication.md) §3).
 - **Vehicle** — the outbox intent the obligation currently delivers
   through: `HostAction::PostComment` for signal and resolution
-  artifacts, `HostAction::UpsertComment` (new, #334) for the status
+  artifacts, `HostAction::UpsertComment` (#334/#902) for the status
   artifact — find the marker comment, patch it when the body differs,
   create it when absent.
 - **Upserted status comment** — one issue comment per change request,
@@ -187,10 +187,15 @@ Next: <next>
   refreshed events make all six states reachable: a judged finding
   updates open/clean immediately; a moved head refreshes `Stale` (or
   `FixPending` when the prior verdict's findings are all closed).
+- The displayed verdict is the newest non-superseded verdict
+  publication in commit/insertion order (never ranked by the mutable
+  `recorded_seq` or by round presence, so a newer round-less
+  `inconclusive` publication or a publication on a not-yet-observed
+  head wins over older publications).
 - The open-findings table lists the latest verdict publication's
   sealed-round occurrences whose newest recorded decision is not
   `accept` or `dismiss` (`fix`, `wait`, and undispositioned
-  occurrences stay open), in recorded order. Each row renders exit
+  occurrences stay open), in recorded order. Each row renders its
   severity icon + text, `position — summary`, and the recorded
   `thread_id` (never a fabricated URL). Untrusted fields use the
   same plain-text sanitization as the verdict artifact (line-shape

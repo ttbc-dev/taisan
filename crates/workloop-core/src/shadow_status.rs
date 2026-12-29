@@ -302,7 +302,7 @@ pub(crate) fn render_status(view: &ShadowStatusView) -> String {
             let explanation = match &reference {
                 Some(reference) => format!(
                     "The last verdict ({reference}) reported findings; all are \
-                     verified-fixed or withheld. A review of the current head has not \
+                     accepted or dismissed. A review of the current head has not \
                      completed yet."
                 ),
                 None => "Findings were reported earlier and a review of the current head has \

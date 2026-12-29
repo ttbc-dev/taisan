@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::command::FindingChoice;
 use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
 use crate::identity::{ActorRole, ChangeRequestRef, CommitRevision, HostCapability, RepositoryRef};
-use crate::observation::{HostActionStatus, ObservationFact};
+use crate::observation::HostActionStatus;
 use crate::publication::{PublicationState, ReviewPublication};
 use crate::shadow_status::{
     SHADOW_STATUS_MARKER, ShadowStatusRow, ShadowStatusView, derive_state, render_status,
@@ -211,76 +211,27 @@ fn artifact_body(signal: &ReviewSignal) -> String {
 }
 
 /// The latest committed verdict publication relevant to a status
-/// render. A settled transition prefers the verdict just committed for
-/// the current head (its fresh `recorded_seq` is the newest); an armed
-/// or running transition prefers a verdict on the same head when one
-/// exists, otherwise ranks the older heads by recorded `ChangeHead`
-/// evidence and sealed round order.
+/// render: the newest non-superseded publication in the store's
+/// insertion order (`publications_for_change` returns oldest-first by
+/// commit, independent of `recorded_seq` updates from delivery/reissue).
+/// That order is the verdict-publication commit order, so a newer
+/// round-less `inconclusive` publication or a publication on a head not
+/// yet observed in `ChangeHead` evidence still wins over an older
+/// round-backed/observed publication.
+fn newest_verdict_publication(publications: &[ReviewPublication]) -> Option<&ReviewPublication> {
+    publications
+        .iter()
+        .rev()
+        .find(|publication| publication.state != PublicationState::Superseded)
+}
+
 fn latest_verdict_publication(
     tx: &dyn ReadView,
-    work: &Work,
     change: &ChangeRequestRef,
-    current_head: &CommitRevision,
-    settled: bool,
 ) -> Result<Option<ReviewPublication>, StoreError> {
-    let publications: Vec<ReviewPublication> = tx
-        .publications_for_change(&change.repository, change.change_request.as_str())?
-        .into_iter()
-        .filter(|p| p.state != PublicationState::Superseded)
-        .collect();
-    if publications.is_empty() {
-        return Ok(None);
-    }
-    let same_head: Vec<&ReviewPublication> = publications
-        .iter()
-        .filter(|p| p.head == *current_head)
-        .collect();
-    let pool: Vec<&ReviewPublication> = if same_head.is_empty() {
-        publications.iter().collect()
-    } else {
-        same_head
-    };
-    if settled {
-        return Ok(pool.into_iter().max_by_key(|p| p.recorded_seq).cloned());
-    }
-    let mut head_positions: std::collections::HashMap<String, (i64, usize)> =
-        std::collections::HashMap::new();
-    for (index, observation) in tx.observations_for_change(change)?.iter().enumerate() {
-        if let ObservationFact::ChangeHead {
-            change: observed,
-            head,
-        } = &observation.fact
-            && observed == change
-        {
-            let key = (observation.observed_unix_seconds, index);
-            head_positions
-                .entry(head.object.clone())
-                .and_modify(|current| {
-                    if key > *current {
-                        *current = key;
-                    }
-                })
-                .or_insert(key);
-        }
-    }
-    let rounds = tx.rounds_for_work(&work.id)?;
-    let round_seqs: std::collections::HashMap<&str, i64> =
-        rounds.iter().map(|r| (r.id.as_str(), r.seq)).collect();
-    Ok(pool
-        .into_iter()
-        .max_by_key(|p| {
-            let head_pos = head_positions
-                .get(&p.head.object)
-                .copied()
-                .unwrap_or((i64::MIN, 0));
-            let round_seq = p
-                .round_id
-                .as_deref()
-                .and_then(|id| round_seqs.get(id).copied())
-                .unwrap_or(i64::MIN);
-            (head_pos, round_seq, p.recorded_seq)
-        })
-        .cloned())
+    let publications =
+        tx.publications_for_change(&change.repository, change.change_request.as_str())?;
+    Ok(newest_verdict_publication(&publications).cloned())
 }
 
 /// The open findings of the latest verdict's sealed round: an
@@ -330,14 +281,12 @@ fn open_status_rows(
 /// and stored on the signal row, so retries reuse identical bytes.
 fn shadow_status_body(
     tx: &dyn ReadView,
-    work: &Work,
     change: &ChangeRequestRef,
     head: &CommitRevision,
     artifact: &str,
     now_unix_seconds: i64,
 ) -> Result<String, StoreError> {
-    let settled = artifact == "status:settled" || artifact.starts_with("status:settled:");
-    let publication = latest_verdict_publication(tx, work, change, head, settled)?;
+    let publication = latest_verdict_publication(tx, change)?;
     let open = open_status_rows(tx, publication.as_ref())?;
     let result = publication.as_ref().map(|p| p.verdict);
     let head_moved = publication.as_ref().is_some_and(|p| p.head != *head);
@@ -549,7 +498,7 @@ pub(crate) fn commit_signal(
         delivered_seq: None,
     };
     signal.body = if is_status_artifact(artifact) {
-        shadow_status_body(tx, work, change, head, artifact, now_unix_seconds)?
+        shadow_status_body(tx, change, head, artifact, now_unix_seconds)?
     } else {
         artifact_body(&signal)
     };
@@ -1029,5 +978,104 @@ fn service_one(tx: &mut dyn TxView, signal: &ReviewSignal) -> Result<ServiceOutc
             }
             Ok(ServiceOutcome::Unchanged)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{ChangeRequestId, HostInstanceId, RepositoryId};
+    use crate::publication::PublicationVerdict;
+
+    fn publication(
+        id: &str,
+        state: PublicationState,
+        verdict: PublicationVerdict,
+        round_id: Option<&str>,
+        recorded_seq: i64,
+    ) -> ReviewPublication {
+        let repository = RepositoryRef::new(
+            HostInstanceId::trusted("test-host"),
+            RepositoryId::trusted("test-repo"),
+        );
+        let change = ChangeRequestRef {
+            repository: repository.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        ReviewPublication {
+            publication_id: id.into(),
+            work_id: WorkId("work-1".into()),
+            repository,
+            change_request: "cr-1".into(),
+            change,
+            head: CommitRevision::new(
+                RepositoryRef::new(
+                    HostInstanceId::trusted("test-host"),
+                    RepositoryId::trusted("test-repo"),
+                ),
+                "head-1",
+            )
+            .unwrap(),
+            verdict,
+            findings_count: 0,
+            run_id: "run-1".into(),
+            round_id: round_id.map(str::to_string),
+            marker: format!("wl-review-verdict-{id}"),
+            body: format!("body-{id}"),
+            action_id: None,
+            state,
+            attempts: 1,
+            last_failure: None,
+            recorded_seq,
+            delivered_seq: None,
+        }
+    }
+
+    #[test]
+    fn newest_publication_uses_commit_insertion_order_not_recorded_seq_or_round() {
+        // Insertion order is combines commit order: old round-backed
+        // delivered pub first (recorded_seq bumped high by delivery),
+        // new round-less inconclusive pub last (lower recorded_seq).
+        let old = publication(
+            "old-round",
+            PublicationState::Delivered,
+            PublicationVerdict::Pass,
+            Some("round-1"),
+            999,
+        );
+        let new = publication(
+            "new-inconclusive",
+            PublicationState::Pending,
+            PublicationVerdict::Inconclusive,
+            None,
+            5,
+        );
+        assert_eq!(
+            newest_verdict_publication(&[old.clone(), new.clone()])
+                .map(|p| p.publication_id.as_str()),
+            Some("new-inconclusive")
+        );
+        // A newer-head publication not seen in ChangeHead evidence still
+        // wins by insertion order; a trailing superseded row is ignored.
+        let newer_head = publication(
+            "newer-head",
+            PublicationState::Pending,
+            PublicationVerdict::Pass,
+            None,
+            1,
+        );
+        let superseded = publication(
+            "superseded",
+            PublicationState::Superseded,
+            PublicationVerdict::Pass,
+            Some("round-2"),
+            1000,
+        );
+        assert_eq!(
+            newest_verdict_publication(&[old, new, newer_head, superseded])
+                .map(|p| p.publication_id.as_str()),
+            Some("newer-head")
+        );
     }
 }
