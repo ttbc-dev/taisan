@@ -245,8 +245,8 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   case-insensitively) — keeping the visible text while
   breaking the pattern, so field text can neither link to arbitrary
   URLs or issues nor mention-notify users through the posted comment.
-  The visible shape uses a bold severity label, never a `- [ ]`
-  wrapper, so no severity value — a lone `x`/`X`, `x] foo`, or any
+  The visible shape uses a bold category label, never a `- [ ]`
+  wrapper, so no category value — a lone `x`/`X`, `x] foo`, or any
   other shape — can compose a GFM task-list checkbox, and the escaped
   `[`/`]` fields keep a position value from composing a GFM link
   reference definition or reference link. Each field falls back to its

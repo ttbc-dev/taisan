@@ -46,17 +46,6 @@ impl PublicationVerdict {
             Self::Inconclusive => "inconclusive",
         }
     }
-
-    /// The verdict spelling the artifact body carries (#312: the
-    /// artifact distinguishes `pass (no findings)`, `findings: N`,
-    /// and `inconclusive`).
-    pub fn rendered(&self, findings_count: u32) -> String {
-        match self {
-            Self::Pass => "pass (no findings)".to_string(),
-            Self::Findings => format!("findings: {findings_count}"),
-            Self::Inconclusive => "inconclusive".to_string(),
-        }
-    }
 }
 
 /// One rendered category bucket the verdict artifact's count line
@@ -334,7 +323,7 @@ fn truncate_finding_field(value: &str) -> String {
 /// data/concurrency → 🟡, style/docs → 🔵, other (and any value outside
 /// the hermes closed vocabulary) → 🔍.
 fn category_icon(category: &str) -> &'static str {
-    match category.trim().to_ascii_lowercase().as_str() {
+    match category {
         "bug" | "security" => "🔴",
         "data" | "concurrency" => "🟡",
         "style" | "docs" => "🔵",
@@ -2544,6 +2533,7 @@ mod tests {
             ("docs", "🔵"),
             ("other", "🔍"),
             ("high", "🔍"),
+            ("BUG", "🔍"),
         ] {
             let findings = vec![occurrence(Some(category), Some("a.rs:1"), Some("claim"))];
             let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
