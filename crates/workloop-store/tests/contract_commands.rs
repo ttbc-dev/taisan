@@ -25843,6 +25843,98 @@ fn cancelled_work_legacy_paused_execution_derives_no_actionable_attention() {
     assert!(detail.attention.is_empty(), "{:?}", detail.attention);
 }
 
+/// Finding (work.rs:18646/11281): the sweep bounds and ProcessState
+/// transitions do not mutate or terminally fail a durably cancelled
+/// Work's legacy nonterminal Execution.
+#[test]
+fn cancelled_work_legacy_execution_ignores_sweep_bounds_and_process_state() {
+    // (a) Sweep: over-limit artifact recovery/runtime/automatic-time
+    // bounds leave the legacy Waiting Execution untouched.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("cw-sweep"), NOW).unwrap(),
+    );
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Waiting;
+            execution.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+            execution.recovery_attempts_used = 99;
+            execution.recovery_deadline_unix_seconds = Some(NOW - 10);
+            execution.started_unix_seconds = Some(NOW - 100_000);
+            execution.budget.runtime_limit_seconds = 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })?;
+            let mut usage = tx.work_usage(&w)?.unwrap_or_else(|| WorkUsage::new(&w));
+            usage.first_dispatch_unix_seconds = Some(NOW - 100_000);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    mark_work_cancelled(&store, &w);
+    sweep(&store, &config(), NOW + 100_000).unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting, "{after:?}");
+    assert_eq!(
+        after.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the cancelled Work's legacy wait is not re-reasoned or failed"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "budget"
+                && d.classification != "artifact_recovery_exhausted"),
+        "no protective bound decision lands on the cancelled Work"
+    );
+
+    // (b) ProcessState facts do not move the legacy Execution between
+    // active states.
+    for (state, fact) in [
+        (ExecutionState::Ready, ProcessStateFact::Running),
+        (ExecutionState::Running, ProcessStateFact::Exited),
+        (ExecutionState::Running, ProcessStateFact::Unknown),
+        (ExecutionState::Waiting, ProcessStateFact::Exited),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (w, e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("cw-proc"), NOW).unwrap(),
+        );
+        force_state(&store, &e, state.clone());
+        mark_work_cancelled(&store, &w);
+        handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e.clone()),
+                fact: ObservationFact::ProcessState {
+                    invocation_id: InvocationId("inv-cw-proc".into()),
+                    process_identity: "1@1".into(),
+                    state: fact.clone(),
+                    exit_code: match fact {
+                        ProcessStateFact::Exited => Some(0),
+                        _ => None,
+                    },
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+        let after = read_execution(&store, &e);
+        assert_eq!(
+            after.state, state,
+            "the cancelled Work's legacy Execution is not moved by {fact:?}"
+        );
+    }
+}
+
 /// Regression: `display_number` is presentation metadata — a source read
 /// that omits or renumbers it still identifies the same issue and
 /// resolves the gate.

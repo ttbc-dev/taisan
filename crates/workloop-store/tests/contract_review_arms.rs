@@ -6951,6 +6951,48 @@ fn late_open_receipt_from_cancelled_work_cannot_steal_recovered_binding() {
     );
 }
 
+/// Finding (arm.rs:336): observation ingest rejects delivery identities
+/// carrying control characters, so untrusted observations cannot enter
+/// the reserved internal skip-marker namespace.
+#[test]
+fn observation_ingest_rejects_control_characters_in_delivery_identity() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, _e1) = submit_work(&store, "k-bad-delivery");
+    let cr = change("cr-bad-delivery", 73);
+    let head = rev(&"e".repeat(40));
+    let receipt = workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: Some(DeliveryId {
+                scope: DeliveryScope::Host { host: host() },
+                source: "\u{1}arm-skipped".into(),
+                event_id: "attacker".into(),
+            }),
+            subject_work_id: Some(work),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: cr.clone(),
+                head,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(&receipt, workloop_core::work::IngestReceipt::Rejected(reason) if reason.contains("delivery identity")),
+        "the reserved delivery namespace is refused at ingest: {receipt:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observations_for_change(&cr))
+            .unwrap()
+            .is_empty(),
+        "the rejected observation is not stored"
+    );
+}
+
 /// Finding (work.rs:2262): attribution through observations/intents
 /// alone keeps a cancelled lane Work with a nonterminal stop as the
 /// change's live owner, refusing adoption until it settles.

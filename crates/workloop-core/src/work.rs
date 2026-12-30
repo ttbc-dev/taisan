@@ -8570,6 +8570,17 @@ pub fn handle_observation(
             "stage evidence is Core-authored; ingest cannot write pipeline records".into(),
         ));
     }
+    // Delivery identities are bounded opaque transport ids. Rejecting
+    // invalid bytes at ingest keeps untrusted observations out of the
+    // reserved internal namespaces and bounds the durable dedupe key.
+    if let Some(delivery) = &obs.delivery
+        && (crate::identity::check_opaque("delivery source", &delivery.source).is_err()
+            || crate::identity::check_opaque("delivery event_id", &delivery.event_id).is_err())
+    {
+        return Ok(IngestReceipt::Rejected(
+            "delivery identity is empty, oversized, or contains control characters".into(),
+        ));
+    }
     // The merge-check service record is a position, not history: each
     // service overwrites the pair's durable least-recently-serviced key
     // on the Work's usage row. Appending one observation per pair per
@@ -11287,7 +11298,11 @@ fn assess_process(
     state: &ProcessStateFact,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    let work_cancelled = tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     match state {
+        ProcessStateFact::Running if work_cancelled => Ok(()),
         ProcessStateFact::Running => match execution.state {
             ExecutionState::Ready => {
                 let mut next = execution.clone();
@@ -11340,6 +11355,7 @@ fn assess_process(
                 // lost-Running-report case: the writer ran and is gone,
                 // so it follows the same reconciliation path instead of
                 // holding the slot until a sweep fails the completed work.
+                ExecutionState::Ready | ExecutionState::Running if work_cancelled => Ok(()),
                 ExecutionState::Ready | ExecutionState::Running => {
                     let mut next = execution.clone();
                     next.state = ExecutionState::Waiting;
@@ -11358,6 +11374,11 @@ fn assess_process(
             }
         }
         ProcessStateFact::Unknown => match execution.state {
+            ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting
+                if work_cancelled =>
+            {
+                Ok(())
+            }
             ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
                 let mut next = execution.clone();
                 next.state = ExecutionState::Uncertain;
@@ -18665,8 +18686,13 @@ fn sweep_one(
             _ => SweepOutcome::Unchanged,
         });
     }
+    let work_cancelled = tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     match execution.state {
-        ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
+        ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting
+            if !work_cancelled =>
+        {
             // Recovery bound is separate from the runtime budget.
             if matches!(
                 execution.waiting_reason,
@@ -18757,7 +18783,7 @@ fn sweep_one(
             // An absolute deadline would be checked here; v0.1 has
             // none configured. Queue time never consumes runtime.
         }
-        ExecutionState::Paused => {
+        ExecutionState::Paused if !work_cancelled => {
             // The runtime deadline is an active-time bound: paused wall
             // time never consumes it (#710), so it binds a `paused`
             // Execution only when the active clock was already spent
@@ -18800,13 +18826,15 @@ fn sweep_one(
     // seconds across the whole Execution chain. It supplements
     // the per-Execution runtime bound and prohibits new attempts;
     // it does not itself establish termination.
-    if matches!(
-        execution.state,
-        ExecutionState::Queued
-            | ExecutionState::Ready
-            | ExecutionState::Running
-            | ExecutionState::Waiting
-    ) {
+    if !work_cancelled
+        && matches!(
+            execution.state,
+            ExecutionState::Queued
+                | ExecutionState::Ready
+                | ExecutionState::Running
+                | ExecutionState::Waiting
+        )
+    {
         let work = tx.work(&execution.work_id)?;
         let usage = tx.work_usage(&execution.work_id)?;
         if let (Some(work), Some(usage)) = (work, usage)
