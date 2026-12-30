@@ -100,6 +100,18 @@ pub fn failure_identities(output: &str) -> Vec<String> {
     collector.finish()
 }
 
+/// Merge identity lists from multiple bounded sources (for example a
+/// bounded prefix scan and the already-captured output tail) into one
+/// priority-ordered, deduplicated list that still respects every
+/// collector bucket and total cap.
+pub fn merge_failure_identities(first: &[String], second: &[String]) -> Vec<String> {
+    let mut collector = FailureIdentityCollector::default();
+    for line in first.iter().chain(second.iter()) {
+        collector.push_line(line);
+    }
+    collector.finish()
+}
+
 fn push_unique(bucket: &mut Vec<String>, line: String, cap: usize) {
     if bucket.len() < cap && !bucket.contains(&line) {
         bucket.push(line);
@@ -609,6 +621,24 @@ mod tests {
         let (prefix, body) = split_synthetic_diagnostic(not_digits);
         assert_eq!(prefix, "");
         assert_eq!(body, not_digits);
+    }
+
+    #[test]
+    fn merged_identities_keep_an_identity_found_only_in_the_tail() {
+        let prefix = failure_identities("not ok 1 - early failure\n");
+        let tail =
+            failure_identities("not ok 2 - tail-only failure\n# tests 2\n# pass 1\n# fail 1\n");
+        let merged = merge_failure_identities(&prefix, &tail);
+        assert!(
+            merged.iter().any(|id| id.contains("early failure")),
+            "{merged:?}"
+        );
+        assert!(
+            merged.iter().any(|id| id.contains("tail-only failure")),
+            "{merged:?}"
+        );
+        assert!(merged.iter().any(|id| id == "# fail 1"), "{merged:?}");
+        assert!(merged.len() <= MAX_FAILURE_IDENTITIES, "{merged:?}");
     }
 
     #[test]

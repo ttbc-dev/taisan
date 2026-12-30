@@ -20,7 +20,9 @@ use workloop_core::executor::{
     verify_environment_digest, verify_result_set_digest,
 };
 use workloop_core::ports::WorkerEnv;
-use workloop_core::verification_output::retained_excerpt;
+use workloop_core::verification_output::{
+    failure_identities, merge_failure_identities, retained_excerpt,
+};
 use workloop_exec::verify_cmd::{
     VerificationRun, read_log_failure_identities, read_log_tail, run_verification_command,
     verification_path_digest,
@@ -600,7 +602,14 @@ pub fn run(params: &VerifyRun) -> i32 {
             let identities = if outcome == "pass" || !log_produced {
                 Vec::new()
             } else {
-                read_log_failure_identities(&log_path, task.bounds.output_cap_bytes)
+                // The prefix scan covers an early failing test; the
+                // already-captured tail may carry a diagnostic past the
+                // scan cap. Merge both so `render_body`'s equal-share
+                // trim never drops a failure identity the capture
+                // already held.
+                let scanned = read_log_failure_identities(&log_path, task.bounds.output_cap_bytes);
+                let captured = failure_identities(&output_tail);
+                merge_failure_identities(&scanned, &captured)
             };
             identity_lists.push(identities);
             results.push(VerifyCommandEvidence {
@@ -1213,6 +1222,64 @@ mod tests {
             !entry.output_tail.contains("previous attempt failure"),
             "stale output is never attributed to the failed spawn: {:?}",
             entry.output_tail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tail_only_failure_identity_survives_the_result_share_trim() {
+        // #917 shadow verdict: a failure identity inside the captured
+        // tail but outside the prefix scan must still be retained when
+        // `render_body` shrinks each command's `output_tail` to its
+        // equal share of the 1 MiB result bound.
+        let dir = fixture_dir("tail-only-identity");
+        let script = "head -c 80000 /dev/zero | tr '\\0' x; \
+            printf '\\nnot ok 1 - tail-only failure\\n'; \
+            head -c 30000 /dev/zero | tr '\\0' y; \
+            printf '\\n# tests 2\\n# pass 1\\n# fail 1\\n'; exit 1";
+        let padding = "p".repeat(3000);
+        let mut argvs = vec![vec![
+            "sh".into(),
+            "-c".into(),
+            script.into(),
+            padding.clone(),
+        ]];
+        for _ in 1..64 {
+            argvs.push(vec![
+                "sh".into(),
+                "-c".into(),
+                "exit 0".into(),
+                padding.clone(),
+            ]);
+        }
+        let task = task(argvs);
+        assert_eq!(task.bounds.output_cap_bytes, 64 * 1024);
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let bytes = std::fs::read(dir.join("out").join("verification.json")).unwrap();
+        assert!(
+            bytes.len() as u64 <= MAX_VERIFY_RESULT_BYTES,
+            "the collected member fits the wire result bound: {} bytes",
+            bytes.len()
+        );
+        let result = VerifyResultV1::parse(&bytes, 64).unwrap();
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "fail");
+        assert!(
+            entry.output_bytes > 100_000,
+            "the identity sits past the prefix scan: {}",
+            entry.output_bytes
+        );
+        assert!(
+            entry.output_tail.contains("not ok 1 - tail-only failure"),
+            "an identity captured in the tail survives the share trim: {:?}",
+            &entry.output_tail[..entry.output_tail.len().min(400)]
+        );
+        assert!(
+            entry.output_tail.contains("# fail 1"),
+            "the summary identity survives too: {:?}",
+            &entry.output_tail[..entry.output_tail.len().min(400)]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

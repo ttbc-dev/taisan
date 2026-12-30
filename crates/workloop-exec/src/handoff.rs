@@ -14,7 +14,9 @@ use workloop_core::domain::*;
 use workloop_core::placement::PlacementTarget;
 use workloop_core::ports::{ProcessControlPort, WorkerEnv};
 use workloop_core::store::{Effect, Store, StoreError};
-use workloop_core::verification_output::retained_excerpt;
+use workloop_core::verification_output::{
+    failure_identities, merge_failure_identities, retained_excerpt,
+};
 use workloop_core::worker::IsolationProfile;
 use workloop_core::worker_v2::WorkerRequestV2;
 
@@ -2885,7 +2887,12 @@ fn execute_verification_command(
             let identities = if outcome == VerificationOutcome::Pass || !log_produced {
                 Vec::new()
             } else {
-                read_log_failure_identities(&log_path, output_cap)
+                // Merge the bounded prefix scan with identities already
+                // present in the captured tail so a diagnostic past the
+                // scan cap is never trimmed away by the output budget.
+                let scanned = read_log_failure_identities(&log_path, output_cap);
+                let captured_identities = failure_identities(&captured);
+                merge_failure_identities(&scanned, &captured_identities)
             };
             // `settle_outcome` may prepend a synthetic diagnostic
             // (timeout, out-of-contract exit) ahead of the captured
