@@ -1808,14 +1808,22 @@ fn is_work_cancelled(tx: &dyn ReadView, work_id: &WorkId) -> Result<bool, StoreE
         .is_some_and(|work| work.terminal_intent.is_some()))
 }
 
-/// Whether this arm's bound Work — the recorded bound id first, else
-/// the change's live Work resolution — was operator-cancelled.
+/// Whether this arm's bound Work was operator-cancelled. A recorded
+/// `bound_work_id` naming a cancelled Work stays cancelled-bound even
+/// after the change re-binds to a new live Work (#910: an armed row
+/// bound to a cancelled Work is ledger history, not coverage or a D7
+/// charge for the recovered Work). The change's live Work resolution
+/// is also consulted, so an arm whose stale recorded bound id names a
+/// live superseded Work cannot satisfy coverage or charge D7 for a
+/// live Work that is itself cancelled.
 pub(crate) fn arm_bound_to_cancelled_work(
     tx: &dyn ReadView,
     arm: &ReviewArm,
 ) -> Result<bool, StoreError> {
-    if let Some(work_id) = &arm.bound_work_id {
-        return is_work_cancelled(tx, work_id);
+    if let Some(work_id) = &arm.bound_work_id
+        && is_work_cancelled(tx, work_id)?
+    {
+        return Ok(true);
     }
     Ok(cancelled_work_for_change(tx, &arm.change)?.is_some())
 }
@@ -1883,14 +1891,19 @@ fn close_open_arm_cancelled(
     Ok(())
 }
 
-/// Close every open (`pending`/`deferred`) arm bound to `work` when the
-/// operator cancels it (#910). Armed rows stay in the ledger as history
-/// but are excluded from D7 and coverage by `arm_bound_to_cancelled_work`
-/// and `is_work_cancelled`; arms of other live-bound or unowned changes
+/// Close every open (`pending`/`deferred`) arm linked to `work` when
+/// the operator cancels it (#910). The change's live `change_bindings`
+/// row decides the current linkage (the same currency rule
+/// `wait_linked_works` applies); a recorded `bound_work_id` is
+/// consulted only when no live row exists, so a stale bound id naming
+/// the cancelled Work never closes an arm owned by another live-bound
+/// Work. Armed rows stay in the ledger as history but are excluded
+/// from D7 and coverage by `arm_bound_to_cancelled_work` and
+/// `is_work_cancelled`; arms of other live-bound or unowned changes
 /// are untouched. Each closed arm re-settles every Work it links to
-/// (`settle_linked_works`), so a live-bound Work whose wait the arm was
-/// holding closed opens in the same commit — not only the cancelled
-/// Work the caller also settles.
+/// (`settle_linked_works`), so a linked Work whose wait the arm was
+/// holding closed opens in the same commit — including the stale
+/// bound Work whose only evidence the close erases.
 pub(crate) fn close_arms_for_cancelled_work(
     tx: &mut dyn TxView,
     work: &Work,
@@ -1929,19 +1942,17 @@ pub(crate) fn close_arms_for_cancelled_work(
         if !arm.state.is_open() {
             continue;
         }
-        let linked = if arm.bound_work_id.as_ref() == Some(&work.id) {
-            true
-        } else if arm.bound_work_id.is_some() {
-            false
-        } else {
+        let linked =
             match tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())? {
                 Some(live) => live.work_id == work.id,
-                None => work
-                    .change_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.change == arm.change),
-            }
-        };
+                None => match &arm.bound_work_id {
+                    Some(bound) => *bound == work.id,
+                    None => work
+                        .change_binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.change == arm.change),
+                },
+            };
         if !linked {
             continue;
         }

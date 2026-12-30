@@ -3030,39 +3030,27 @@ fn an_older_bindings_open_arm_keeps_the_wait_closed() {
     );
 }
 
-/// Finding (arm.rs:1892): an operator cancellation that closes a stale
-/// open arm bound to the cancelled Work re-settles the execution-less
-/// wait of every Work the arm links to — including the change's live
-/// `change_bindings` Work — so its marker opens in the same commit
-/// instead of waiting on an unrelated transition.
+/// Finding (arm.rs:1892): an operator cancellation that closes an
+/// open arm re-settles the execution-less wait of every Work the arm
+/// links to — including a stale recorded bound Work whose only
+/// evidence the close erases — in the same commit.
 #[test]
-fn cancelling_a_work_settles_the_live_bound_works_wait_after_closing_a_stale_arm() {
+fn cancelling_a_work_settles_the_stale_bound_works_wait_after_closing_its_arm() {
     let store = SqliteStore::in_memory(1).unwrap();
-    let (cancelled_work, cancelled_exec) = submit_work(&store, "k-cancel-live-wait");
-    let (live_work, live_exec) = submit_work(&store, "k-live-wait");
-    let cr = change("cr-live-wait", 60);
-    bind_change(&store, &live_work, &cr);
-    let mut stale = arm_row(
-        "arm-stale-bound-cancelled",
-        &cr,
-        &rev("h-1"),
-        ArmState::Pending,
-    );
-    stale.bound_work_id = Some(cancelled_work.clone());
-    insert_arm(&store, stale);
-    fail_execution(&store, &live_exec);
+    let (cancelled_work, cancelled_exec) = submit_work(&store, "k-cancel-own-wait");
+    let (stale_work, stale_exec) = submit_work(&store, "k-stale-bound-wait");
+    let cr = change("cr-stale-bound-wait", 60);
+    bind_change(&store, &cancelled_work, &cr);
+    let mut arm = arm_row("arm-stale-bound-wait", &cr, &rev("h-1"), ArmState::Pending);
+    arm.bound_work_id = Some(stale_work.clone());
+    insert_arm(&store, arm);
+    fail_execution(&store, &stale_exec);
     assert_eq!(
-        read_execution_state(&store, &live_exec),
+        read_execution_state(&store, &stale_exec),
         ExecutionState::Failed
     );
-    assert!(
-        !store
-            .transact(|tx| workloop_core::work::execution_less_wait_opens(tx, &live_work, None))
-            .unwrap(),
-        "the stale open arm holds the live-bound Work's wait closed"
-    );
     let usage = store
-        .transact(|tx| tx.work_usage(&live_work))
+        .transact(|tx| tx.work_usage(&stale_work))
         .unwrap()
         .expect("usage row exists");
     assert_eq!(usage.human_wait_open_since_unix_seconds, None);
@@ -3076,7 +3064,7 @@ fn cancelling_a_work_settles_the_live_bound_works_wait_after_closing_a_stale_arm
                 external_id: "operator".into(),
             },
             origin: Origin("cli".into()),
-            idempotency_key: "cancel-live-wait".into(),
+            idempotency_key: "cancel-own-wait".into(),
             body: CommandBody::Cancel {
                 work_id: cancelled_work.clone(),
                 expected_work_version: 1,
@@ -3099,19 +3087,134 @@ fn cancelling_a_work_settles_the_live_bound_works_wait_after_closing_a_stale_arm
     );
     let closed = arms_of(&store, &cr)
         .into_iter()
-        .find(|a| a.arm_id.as_str() == "arm-stale-bound-cancelled")
-        .expect("the stale arm remains as history");
+        .find(|a| a.arm_id.as_str() == "arm-stale-bound-wait")
+        .expect("the arm remains as history");
     assert_eq!(closed.state, ArmState::Skipped);
     assert_eq!(closed.closed_reason.as_deref(), Some("work_cancelled"));
     let usage = store
-        .transact(|tx| tx.work_usage(&live_work))
+        .transact(|tx| tx.work_usage(&stale_work))
         .unwrap()
         .expect("usage row exists");
     assert_eq!(
         usage.human_wait_open_since_unix_seconds,
         Some(NOW),
-        "closing the arm in the cancel commit re-settles the live-bound Work's wait"
+        "closing the arm re-settles the stale bound Work's wait in the same commit"
     );
+}
+
+/// Finding (arm.rs:1932): the live `change_bindings` row outranks a
+/// recorded stale `bound_work_id` when cancelling a superseded Work:
+/// the open arm now belongs to the live rebound Work and stays open.
+#[test]
+fn cancelling_a_superseded_work_leaves_the_live_bound_works_open_arm_untouched() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (superseded, _superseded_exec) = submit_work(&store, "k-superseded");
+    let (live_work, _live_exec) = submit_work(&store, "k-live-owner");
+    let cr = change("cr-live-owner", 61);
+    bind_change(&store, &live_work, &cr);
+    let mut stale = arm_row(
+        "arm-owned-by-live-work",
+        &cr,
+        &rev("h-1"),
+        ArmState::Pending,
+    );
+    stale.bound_work_id = Some(superseded.clone());
+    insert_arm(&store, stale);
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "cancel-superseded".into(),
+            body: CommandBody::Cancel {
+                work_id: superseded.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match decision {
+        CommandDecision::Accepted {
+            work_version: Some(2),
+            ..
+        } => {}
+        other => panic!("cancel commits: {other:?}"),
+    }
+    let arm = arms_of(&store, &cr)
+        .into_iter()
+        .find(|a| a.arm_id.as_str() == "arm-owned-by-live-work")
+        .expect("the arm remains");
+    assert_eq!(
+        arm.state,
+        ArmState::Pending,
+        "cancelling the superseded Work must not close the live-bound Work's arm: {arm:?}"
+    );
+    assert_eq!(arm.closed_reason, None);
+    assert!(
+        !store
+            .transact(|tx| tx.arm_decisions("arm-owned-by-live-work"))
+            .unwrap()
+            .iter()
+            .any(|d| d.decision == "skipped" && d.reason.as_deref() == Some("work_cancelled")),
+        "no work_cancelled close decision may be recorded for the live-bound Work's arm"
+    );
+}
+
+/// Finding (arm.rs:1817): an armed arm bound to a live superseded
+/// Work no longer satisfies coverage for the live Work that is itself
+/// cancelled — the live Work's cancellation is consulted even though
+/// the stale recorded bound id names a live Work.
+#[test]
+fn armed_arm_bound_to_a_live_superseded_work_does_not_cover_a_cancelled_live_work() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (stale_work, stale_exec) = submit_work(&store, "k-stale-live");
+    let (live_work, _live_exec) = submit_work(&store, "k-cancelled-live");
+    let cr = change("cr-cancelled-live", 63);
+    bind_change(&store, &live_work, &cr);
+    let head = rev("h-cancelled-live");
+    insert_arm(
+        &store,
+        armed_row("arm-stale-live-armed", &cr, &head, &stale_work, &stale_exec),
+    );
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "cancel-live-owner".into(),
+            body: CommandBody::Cancel {
+                work_id: live_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    let class = store
+        .transact(|tx| classify_coverage(tx, &cr, &head, Some(&stale_work), &config(), NOW))
+        .unwrap();
+    assert_ne!(
+        class,
+        CoverageClass::Covered,
+        "the stale live Work's armed arm must not cover the cancelled live Work"
+    );
+    assert_eq!(class, CoverageClass::NeverRun);
 }
 
 /// #910: operator cancellation is a durable Work-level terminal intent.
