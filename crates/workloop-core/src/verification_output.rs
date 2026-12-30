@@ -150,7 +150,15 @@ pub fn retained_excerpt(
     raw_budget: usize,
     cost: impl Fn(&str) -> u64,
 ) -> String {
-    let all_identities_present = identities.iter().all(|id| output.contains(id.as_str()));
+    // A bounded identity may end with the truncation ellipsis; the
+    // full line in `output` does not. Match the retained prefix so a
+    // fitting output carrying a long failure line takes the verbatim
+    // fast path instead of being needlessly rewritten.
+    let all_identities_present = identities.iter().all(|id| {
+        let id = id.trim();
+        let probe = id.strip_suffix('…').unwrap_or(id);
+        probe.is_empty() || output.contains(probe)
+    });
     if all_identities_present && output.len() <= raw_budget && cost(output) <= cost_budget {
         return output.to_string();
     }
@@ -360,6 +368,29 @@ mod tests {
         assert_eq!(retained_suffix("ああ", 2, usize::MAX, cost), "");
         // Raw byte budget participates in the same monotone predicate.
         assert_eq!(retained_suffix("a€", 10, 3, cost), "€");
+    }
+
+    #[test]
+    fn retained_excerpt_keeps_a_fitting_output_verbatim_with_a_long_failure_line() {
+        let long_name = "x".repeat(MAX_FAILURE_IDENTITY_CHARS + 80);
+        let output = format!("not ok 1 - {long_name}\n# fail 1\n");
+        let identities = failure_identities(&output);
+        assert!(
+            identities[0].ends_with('…'),
+            "the extracted identity is bounded: {:?}",
+            identities[0]
+        );
+        // Canonical JSON escapes newlines to 6 bytes; the output fits
+        // both bounds exactly and must not be rewritten with a
+        // prepended duplicate identity and separator.
+        let cost = |s: &str| {
+            s.chars()
+                .map(|c| if c == '\n' { 6 } else { c.len_utf8() as u64 })
+                .sum::<u64>()
+        };
+        let output_cost = cost(&output);
+        let kept = retained_excerpt(&output, &identities, output_cost, output.len(), cost);
+        assert_eq!(kept, output);
     }
 
     #[test]

@@ -459,7 +459,11 @@ pub fn run(params: &VerifyRun) -> i32 {
                 Duration::from_millis(task.bounds.per_command_timeout_ms),
             );
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            let output_bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            let output_bytes = std::fs::symlink_metadata(&log_path)
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             // A retained window can never outsize the wire result
             // bound the body answers to, so the capture is capped by
             // it even when the task negotiates a larger output cap.

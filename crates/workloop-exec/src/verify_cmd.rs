@@ -99,43 +99,75 @@ pub fn run_verification_command(
     }
 }
 
+/// The maximum prefix of a verification log scanned for failure
+/// identities. The scan is deliberately bounded: the log is written
+/// by artifact-controlled process output, so a huge or sparse file
+/// must not hold the verifier outside the command's own timeout.
+pub const MAX_FAILURE_IDENTITY_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+/// Wall-clock bound for the identity scan, independent of the byte cap
+/// (a slow or hostile filesystem must not stall evidence collection).
+const MAX_FAILURE_IDENTITY_SCAN_TIME: Duration = Duration::from_secs(2);
+
+/// Open the verification log as one regular file without following a
+/// link and without blocking on a swapped-in FIFO. The verifier owns
+/// the log path, but the command inherits its descriptor and may race
+/// the path on an uncontained run; every read path uses this gate.
+fn open_log_regular(log_path: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(log_path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(file)
+}
+
 /// Read back only the bounded tail of a verification log — never the
 /// whole file: a large writer must not size the caller's memory.
 pub fn read_log_tail(log_path: &Path, output_cap: u64) -> String {
-    match std::fs::File::open(log_path) {
-        Ok(f) => {
-            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            let mut r = std::io::BufReader::new(f);
-            let _ = r.seek(SeekFrom::Start(len.saturating_sub(output_cap)));
-            let mut bytes = Vec::new();
-            let _ = r.take(output_cap).read_to_end(&mut bytes);
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
-        Err(_) => String::new(),
-    }
+    let Some(f) = open_log_regular(log_path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut r = std::io::BufReader::new(f);
+    let _ = r.seek(SeekFrom::Start(len.saturating_sub(output_cap)));
+    let mut bytes = Vec::new();
+    let _ = r.take(output_cap).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Read the whole verification log in bounded chunks and collect its
-/// bounded failure identities. Unlike [`read_log_tail`], this scans
-/// the head too — a failing test can sit megabytes before the final
-/// summary — while keeping memory bounded by a fixed line cap.
+/// Read a bounded prefix of the verification log in bounded chunks
+/// and collect its bounded failure identities. Unlike [`read_log_tail`],
+/// this scans the head too — a failing test can sit megabytes before
+/// the final summary — while keeping memory, bytes read and elapsed
+/// time bounded.
 pub fn read_log_failure_identities(log_path: &Path) -> Vec<String> {
     const CHUNK: usize = 8 * 1024;
     const MAX_LINE_BYTES: usize = 8 * 1024;
-    let Ok(file) = std::fs::File::open(log_path) else {
+    let Some(file) = open_log_regular(log_path) else {
         return Vec::new();
     };
+    let deadline = Instant::now() + MAX_FAILURE_IDENTITY_SCAN_TIME;
     let mut reader = std::io::BufReader::new(file);
     let mut collector = FailureIdentityCollector::default();
     let mut chunk = [0u8; CHUNK];
     let mut line = Vec::with_capacity(256);
     let mut line_overflow = false;
+    let mut scanned = 0u64;
     loop {
-        let n = match reader.read(&mut chunk) {
+        if scanned >= MAX_FAILURE_IDENTITY_SCAN_BYTES || Instant::now() >= deadline {
+            break;
+        }
+        let remaining = (MAX_FAILURE_IDENTITY_SCAN_BYTES - scanned).min(CHUNK as u64) as usize;
+        let n = match reader.read(&mut chunk[..remaining]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(_) => break,
         };
+        scanned += n as u64;
         for &byte in &chunk[..n] {
             if byte == b'\n' {
                 let text = String::from_utf8_lossy(&line);
@@ -496,6 +528,57 @@ mod tests {
         assert!(
             refused < ETXTBSY_RETRIES * ETXTBSY_RETRY_DELAY,
             "the retry stopped at the runner's timeout, not at the retry count: {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_identity_scan_refuses_symlinks_and_non_regular_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "verify-cmd-identities-unsafe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.log");
+        std::fs::write(&target, "not ok 1 - symlinked failure\n# fail 1\n").unwrap();
+        let link = dir.join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_log_failure_identities(&link).is_empty());
+        assert!(read_log_failure_identities(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_identity_scan_stops_at_its_byte_cap_even_on_a_sparse_file() {
+        use std::io::{Seek, Write};
+        let dir = std::env::temp_dir().join(format!(
+            "verify-cmd-identities-sparse-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("verify.log");
+        let mut file = std::fs::File::create(&log).unwrap();
+        file.write_all(b"not ok 1 - early failure\n").unwrap();
+        // Extend the file far past the scan cap, with a late failure
+        // identity beyond it. The scan returns the early identity and
+        // never reads the late bytes, even though the file is huge.
+        file.seek(SeekFrom::Start(MAX_FAILURE_IDENTITY_SCAN_BYTES + 4096))
+            .unwrap();
+        file.write_all(b"not ok 2 - late failure\n# fail 1\n")
+            .unwrap();
+        drop(file);
+        let identities = read_log_failure_identities(&log);
+        assert!(
+            identities
+                .iter()
+                .any(|line| line == "not ok 1 - early failure"),
+            "{identities:?}"
+        );
+        assert!(
+            !identities.iter().any(|line| line.contains("late failure")),
+            "bytes past the cap are never scanned: {identities:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
