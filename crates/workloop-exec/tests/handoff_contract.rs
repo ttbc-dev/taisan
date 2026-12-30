@@ -862,6 +862,55 @@ fn local_verification_keeps_failure_identity_beyond_the_retained_tail() {
     );
 }
 
+#[test]
+fn local_inconclusive_verification_keeps_its_synthetic_diagnostic_in_the_excerpt() {
+    let root = tmp_root("verify-timeout-diagnostic");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-timeout-diagnostic");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-timeout-diagnostic");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let noise = "head -c 70000 /dev/zero | tr '\\0' x";
+    let command = format!("printf 'not ok 1 - timed out local failure\\n'; {noise}; sleep 5");
+    let res = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command],
+        &scratch,
+        Duration::from_millis(500),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Inconclusive, "{res:?}");
+    assert!(
+        res.output.starts_with("runner exceeded "),
+        "the synthetic diagnostic stays ahead of the excerpt: {:?}",
+        &res.output[..res.output.len().min(120)]
+    );
+    assert!(
+        res.output.contains("not ok 1 - timed out local failure"),
+        "the early failure identity survives: {:?}",
+        &res.output[..res.output.len().min(240)]
+    );
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the excerpt including the diagnostic stays inside the cap: {} bytes",
+        res.output.len()
+    );
+}
+
 /// #854: the typed exit-code contract opt-in is honored by the local
 /// runner — the reserved marker is stripped before execution, exits
 /// 0/1/2/3/4 record Pass/Fail/Insufficient/InfrastructureError/

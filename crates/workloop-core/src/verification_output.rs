@@ -44,17 +44,28 @@ impl FailureIdentityCollector {
         if trimmed.is_empty() {
             return;
         }
-        let normalized = bound_identity(trimmed);
-        if is_tap_not_ok(&normalized) {
-            push_unique(&mut self.tap_not_ok, normalized, MAX_TAP_NOT_OK_IDENTITIES);
-        } else if is_fail_summary(&normalized) {
+        // Classify the trimmed line before bounding it: a long
+        // diagnostic's marker (`error TS`, `  error  `) can sit past
+        // the character bound, and the bounded identity must still be
+        // retained.
+        if is_tap_not_ok(trimmed) {
+            push_unique(
+                &mut self.tap_not_ok,
+                bound_identity(trimmed),
+                MAX_TAP_NOT_OK_IDENTITIES,
+            );
+        } else if is_fail_summary(trimmed) {
             push_unique(
                 &mut self.fail_summary,
-                normalized,
+                bound_identity(trimmed),
                 MAX_FAIL_SUMMARY_IDENTITIES,
             );
-        } else if is_diagnostic(&normalized) {
-            push_unique(&mut self.diagnostics, normalized, MAX_DIAGNOSTIC_IDENTITIES);
+        } else if is_diagnostic(trimmed) {
+            push_unique(
+                &mut self.diagnostics,
+                bound_identity(trimmed),
+                MAX_DIAGNOSTIC_IDENTITIES,
+            );
         }
     }
 
@@ -99,12 +110,107 @@ fn bound_identity(line: &str) -> String {
     if line.chars().count() <= MAX_FAILURE_IDENTITY_CHARS {
         return line.to_string();
     }
-    let cut = line
+    let prefix_cut = line
         .char_indices()
-        .nth(MAX_FAILURE_IDENTITY_CHARS)
+        .nth(MAX_FAILURE_IDENTITY_CHARS - 1)
         .map(|(i, _)| i)
         .unwrap_or(line.len());
-    format!("{}…", &line[..cut])
+    // A TAP/summary identity carries its marker at the start; a
+    // long diagnostic's marker (`error TS`, `  error  `) can sit past
+    // or straddle the prefix window. Keep a bounded path head plus a
+    // bounded window starting at the marker so the retained identity
+    // still identifies the file and re-classifies on a later trim
+    // (evidence body -> prompt) instead of silently disappearing.
+    const DIAGNOSTIC_HEAD_CHARS: usize = 80;
+    if !is_tap_not_ok(line) && !is_fail_summary(line) {
+        let prefix_identity = format!("{}…", &line[..prefix_cut]);
+        if !is_diagnostic(&prefix_identity)
+            && let Some(marker) = diagnostic_marker_start(line)
+        {
+            let head_cut = line
+                .char_indices()
+                .nth(DIAGNOSTIC_HEAD_CHARS)
+                .map(|(i, _)| i)
+                .unwrap_or(line.len());
+            let head = &line[..head_cut];
+            let head_chars = head.chars().count();
+            let window_chars = MAX_FAILURE_IDENTITY_CHARS
+                .saturating_sub(head_chars)
+                .saturating_sub(2);
+            let window = line[marker..]
+                .char_indices()
+                .nth(window_chars)
+                .map(|(i, _)| &line[marker..marker + i])
+                .unwrap_or(&line[marker..]);
+            return format!("{head}…{window}…");
+        }
+    }
+    format!("{}…", &line[..prefix_cut])
+}
+
+/// Byte offset of the earliest diagnostic marker `is_diagnostic`
+/// recognises, if any.
+fn diagnostic_marker_start(line: &str) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    let mut record = |pos: usize| {
+        earliest = Some(match earliest {
+            Some(current) => current.min(pos),
+            None => pos,
+        });
+    };
+    if let Some(pos) = line.find("error TS")
+        && line[pos + "error TS".len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        record(pos);
+    }
+    if let Some(pos) = line.find("  error  ") {
+        record(pos);
+    }
+    if let Some(pos) = line.find(" [Error/") {
+        record(pos);
+    }
+    if line.starts_with("error[") {
+        record(0);
+    }
+    earliest
+}
+
+/// Split the short synthetic diagnostic `settle_outcome` prepends ahead
+/// of captured output (`runner exceeded <seconds>s` or an
+/// out-of-contract exit code line) from the captured body. Only the
+/// exact short forms are recognised so artifact output that merely
+/// looks like a diagnostic can never escape excerpt bounds. The
+/// returned prefix includes its trailing newline and is empty when
+/// `output` carries only captured bytes.
+pub fn split_synthetic_diagnostic(output: &str) -> (&str, &str) {
+    const MAX_SYNTHETIC_DIAGNOSTIC_BYTES: usize = 128;
+    let Some((first, rest)) = output.split_once('\n') else {
+        return ("", output);
+    };
+    if first.len() > MAX_SYNTHETIC_DIAGNOSTIC_BYTES || !is_synthetic_diagnostic_line(first) {
+        return ("", output);
+    }
+    (output.split_at(first.len() + 1).0, rest)
+}
+
+fn is_synthetic_diagnostic_line(line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix("runner exceeded ") {
+        let Some(seconds) = rest.strip_suffix('s') else {
+            return false;
+        };
+        return !seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = line.strip_prefix("exit code ") {
+        let Some(code) = rest.strip_suffix(" is outside the typed verification exit contract")
+        else {
+            return false;
+        };
+        return !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn is_tap_not_ok(line: &str) -> bool {
@@ -156,8 +262,15 @@ pub fn retained_excerpt(
     // fast path instead of being needlessly rewritten.
     let all_identities_present = identities.iter().all(|id| {
         let id = id.trim();
+        let id = id.strip_prefix('…').unwrap_or(id);
         let probe = id.strip_suffix('…').unwrap_or(id);
-        probe.is_empty() || output.contains(probe)
+        probe.is_empty()
+            || output.contains(probe)
+            || (probe.contains('…')
+                && probe
+                    .split('…')
+                    .filter(|part| !part.is_empty())
+                    .all(|part| output.contains(part)))
     });
     if all_identities_present && output.len() <= raw_budget && cost(output) <= cost_budget {
         return output.to_string();
@@ -314,6 +427,179 @@ mod tests {
         assert_eq!(identities.len(), 2, "{identities:?}");
         assert!(identities[0].contains("error TS6133"), "{identities:?}");
         assert!(identities[1].contains("no-unused-vars"), "{identities:?}");
+    }
+
+    #[test]
+    fn recognizes_a_long_diagnostics_marker_beyond_the_character_bound() {
+        let long_path = format!("src/{}/{}", "deep/".repeat(60), "worker.ts");
+        let ts = format!(
+            "{long_path}(42,7): error TS6133: 'outDir' is declared but its value is never read."
+        );
+        assert!(
+            ts.find("error TS").unwrap() > MAX_FAILURE_IDENTITY_CHARS,
+            "the marker sits past the bounded prefix"
+        );
+        let eslint = format!(
+            "{}  error  'x' is assigned a value but never used  no-unused-vars",
+            "context ".repeat(40)
+        );
+        assert!(
+            eslint.find("  error  ").unwrap() > MAX_FAILURE_IDENTITY_CHARS,
+            "the lint marker sits past the bounded prefix"
+        );
+        let identities = failure_identities(&format!("{ts}\n{eslint}\n"));
+        assert_eq!(identities.len(), 2, "{identities:?}");
+        assert!(
+            identities
+                .iter()
+                .all(|line| line.chars().count() <= MAX_FAILURE_IDENTITY_CHARS),
+            "retained identities stay bounded: {identities:?}"
+        );
+        assert!(
+            identities.iter().all(|line| line.ends_with('…')),
+            "the bounded identities are truncated, not dropped: {identities:?}"
+        );
+        assert!(
+            identities.iter().any(|line| line.contains("error TS6133")),
+            "the TS marker survives the bound: {identities:?}"
+        );
+        assert!(
+            identities.iter().any(|line| line.contains("  error  ")),
+            "the lint marker survives the bound: {identities:?}"
+        );
+        assert!(
+            identities.iter().any(|line| line.starts_with("src/")),
+            "the long diagnostic keeps a bounded path hint: {identities:?}"
+        );
+        // The bounded identity is idempotent and re-classifies when a
+        // downstream consumer scans the excerpt again.
+        let again = failure_identities(&identities.join("\n"));
+        assert_eq!(again, identities);
+    }
+
+    #[test]
+    fn long_diag_marker_straddling_the_prefix_cut_survives_bounding_and_reclassification() {
+        for k in 1..=8usize {
+            let before = MAX_FAILURE_IDENTITY_CHARS - 1 - k;
+            let rest = before - "src/".len();
+            let line = format!(
+                "src/{}{}error TS6133: 'x' is declared but never read",
+                "d/".repeat(rest / 2),
+                "p".repeat(rest - (rest / 2) * 2)
+            );
+            assert_eq!(line[..before].chars().count(), before);
+            assert!(
+                line.chars().count() > MAX_FAILURE_IDENTITY_CHARS,
+                "the line exceeds the bound: {}",
+                line.chars().count()
+            );
+            let identities = failure_identities(&line);
+            assert_eq!(identities.len(), 1, "{identities:?}");
+            assert!(
+                identities[0].contains("error TS6133"),
+                "marker straddling the cut is retained: {:?}",
+                identities[0]
+            );
+            assert!(
+                identities[0].starts_with("src/"),
+                "path hint is retained: {:?}",
+                identities[0]
+            );
+            let again = failure_identities(&identities[0]);
+            assert_eq!(again, identities, "bounded identity re-classifies");
+            let output = format!("{line}\n{}\n# fail 1\n", "noise line\n".repeat(200));
+            let cost = |s: &str| s.len() as u64;
+            let kept = retained_excerpt(&output, &identities, 1024, 1024, cost);
+            let reextracted = failure_identities(&kept);
+            assert!(
+                reextracted.iter().any(|id| id.contains("error TS6133")),
+                "the straddling identity survives excerpt re-extraction: {reextracted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_diagnostic_identity_keeps_a_bounded_path_hint() {
+        let long_path = format!("src/{}/{}", "deep/".repeat(60), "worker.ts");
+        let line = format!(
+            "{long_path}(42,7): error TS6133: 'outDir' is declared but its value is never read."
+        );
+        let identities = failure_identities(&line);
+        assert_eq!(identities.len(), 1, "{identities:?}");
+        let identity = &identities[0];
+        assert!(
+            identity.starts_with("src/"),
+            "path prefix kept: {identity:?}"
+        );
+        assert!(identity.contains("…"), "bounded: {identity:?}");
+        assert!(
+            identity.chars().count() <= MAX_FAILURE_IDENTITY_CHARS,
+            "{} chars",
+            identity.chars().count()
+        );
+        assert!(
+            identity.contains("error TS6133"),
+            "marker kept: {identity:?}"
+        );
+    }
+
+    #[test]
+    fn long_diagnostic_identity_survives_a_second_excerpt_trim() {
+        let long_path = format!("src/{}/{}", "deep/".repeat(60), "worker.ts");
+        let ts = format!(
+            "{long_path}(42,7): error TS6133: 'outDir' is declared but its value is never read."
+        );
+        let output = format!(
+            "{ts}\n{}\n# tests 1\n# pass 0\n# fail 1\n",
+            "noise line\n".repeat(20_000)
+        );
+        let cost = |s: &str| s.len() as u64;
+        let first = retained_excerpt(
+            &output,
+            &failure_identities(&output),
+            64 * 1024,
+            64 * 1024,
+            cost,
+        );
+        assert!(first.len() <= 64 * 1024);
+        let second = retained_excerpt(
+            &first,
+            &failure_identities(&first),
+            64 * 1024,
+            64 * 1024,
+            cost,
+        );
+        assert!(second.len() <= 64 * 1024);
+        assert!(
+            second.contains("error TS6133"),
+            "the long diagnostic identity survives a second trim: {:?}",
+            &second[..second.len().min(400)]
+        );
+        assert!(second.contains("# fail 1"), "the summary survives");
+    }
+
+    #[test]
+    fn synthetic_diagnostic_split_accepts_only_short_exact_forms() {
+        let output = "runner exceeded 5s\nnot ok 1 - x\n";
+        let (prefix, body) = split_synthetic_diagnostic(output);
+        assert_eq!(prefix, "runner exceeded 5s\n");
+        assert_eq!(body, "not ok 1 - x\n");
+        let output = "exit code 7 is outside the typed verification exit contract\nbody\n";
+        let (prefix, body) = split_synthetic_diagnostic(output);
+        assert!(prefix.starts_with("exit code 7 is outside"));
+        assert_eq!(body, "body\n");
+        let output = "not ok 1 - x\nrunner exceeded 5s\n";
+        let (prefix, body) = split_synthetic_diagnostic(output);
+        assert_eq!(prefix, "");
+        assert_eq!(body, output);
+        let lookalike = format!("runner exceeded {}s\nbody\n", "9".repeat(200));
+        let (prefix, body) = split_synthetic_diagnostic(&lookalike);
+        assert_eq!(prefix, "");
+        assert_eq!(body, lookalike);
+        let not_digits = "runner exceeded 5x\nbody\n";
+        let (prefix, body) = split_synthetic_diagnostic(not_digits);
+        assert_eq!(prefix, "");
+        assert_eq!(body, not_digits);
     }
 
     #[test]

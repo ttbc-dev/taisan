@@ -33,7 +33,9 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{IssueState, ObservationFact};
 use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
-use workloop_core::verification_output::{failure_identities, retained_excerpt};
+use workloop_core::verification_output::{
+    failure_identities, retained_excerpt, split_synthetic_diagnostic,
+};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
     FixOrigin, GoalRef, GroupedIssue, InvariantItem, InvariantSetBody, InvariantSetRef,
@@ -84,14 +86,17 @@ fn verification_outcome_token(outcome: &VerificationOutcome) -> String {
 /// `output`: failure identities plus the trailing window, cut on char
 /// boundaries inside the raw byte budget.
 fn evidence_output_tail(output: &str) -> String {
-    let identities = failure_identities(output);
-    retained_excerpt(
-        output,
-        &identities,
-        VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES as u64,
-        VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
-        |s| s.len() as u64,
-    )
+    // A local inconclusive run carries a synthetic diagnostic line
+    // (timeout, out-of-contract exit) ahead of the captured output.
+    // That line is evidence metadata — keep it ahead of the excerpt
+    // within the same budget rather than trimming it off the head.
+    let (prefix, body) = split_synthetic_diagnostic(output);
+    let identities = failure_identities(body);
+    let remaining = VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES.saturating_sub(prefix.len());
+    let excerpt = retained_excerpt(body, &identities, remaining as u64, remaining, |s| {
+        s.len() as u64
+    });
+    format!("{prefix}{excerpt}")
 }
 
 /// The static budget bounds every v2 request carries; the deadline
@@ -2559,5 +2564,75 @@ mod tests {
             "identity survives the evidence-body trim"
         );
         assert!(kept.contains("# fail 2"), "summary survives: {kept:?}");
+    }
+
+    #[test]
+    fn evidence_output_tail_keeps_a_local_synthetic_diagnostic_ahead_of_the_trim() {
+        let output = format!(
+            "runner exceeded 5s\nnot ok 1 - noisy local failure\n{}\n# fail 1\n",
+            "noise line\n".repeat(20_000)
+        );
+        let kept = evidence_output_tail(&output);
+        assert!(
+            kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+            "{} bytes",
+            kept.len()
+        );
+        assert!(
+            kept.starts_with("runner exceeded 5s\n"),
+            "the synthetic diagnostic stays ahead of the excerpt: {:?}",
+            &kept[..kept.len().min(120)]
+        );
+        assert!(
+            kept.contains("not ok 1 - noisy local failure"),
+            "identity survives: {kept:?}"
+        );
+        assert!(kept.contains("# fail 1"), "summary survives: {kept:?}");
+    }
+
+    #[test]
+    fn evidence_output_tail_bounds_a_long_artifact_synthetic_lookalike_first_line() {
+        for first in [
+            format!("runner exceeded {}s", "9".repeat(70_000)),
+            format!(
+                "exit code {} is outside the typed verification exit contract",
+                "9".repeat(70_000)
+            ),
+        ] {
+            let output = format!(
+                "{first}\nnot ok 1 - after lookalike\n{}\n# fail 1\n",
+                "noise line\n".repeat(20_000)
+            );
+            let kept = evidence_output_tail(&output);
+            assert!(
+                kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+                "{} bytes",
+                kept.len()
+            );
+            assert!(
+                kept.contains("not ok 1 - after lookalike"),
+                "the failure identity still survives"
+            );
+        }
+    }
+
+    #[test]
+    fn evidence_output_tail_preserves_a_long_diagnostic_identity() {
+        let long_path = format!("src/{}/{}", "deep/".repeat(60), "worker.ts");
+        let output = format!(
+            "{long_path}(42,7): error TS6133: 'outDir' is declared but its value is never read.\n{}\n# fail 1\n",
+            "noise line\n".repeat(20_000)
+        );
+        let kept = evidence_output_tail(&output);
+        assert!(
+            kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+            "{} bytes",
+            kept.len()
+        );
+        assert!(
+            kept.contains("error TS6133"),
+            "the long diagnostic marker survives the excerpt: {:?}",
+            &kept[..kept.len().min(300)]
+        );
     }
 }

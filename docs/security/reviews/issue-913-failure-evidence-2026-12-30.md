@@ -1,14 +1,16 @@
 # Per-change security review — PR #917 / issue #913 (bounded failure-identity evidence)
 
-- **Reviewed head**: `233568e832f7d595eae09a17a4f2ccb3c7a76b5a` plus the
-  working-tree corrections for shadow verdict `0a255b908786` recorded below.
+- **Reviewed head**: `c748d160124d27877dc20f5f410b320bf8353991` plus the
+  working-tree corrections for shadow verdict `98167c23eaad` and pi review
+  rounds 1–2 recorded below.
 - **Verdict**: **pass after in-change corrections** — self-review against
-  `docs/security/audit-checklist.md` found one surviving trust-boundary
-  defect (unbounded log scan over untrusted verification output),
-  resolved in this change with bounded, no-follow regular-file reads and
-  regression tests.
-- **Reviewer**: implementer self-review (independent pi review timed out and
-  was recorded as blocked; local invariant/manifest self-check completed).
+  `docs/security/audit-checklist.md` and independent pi invariant reviews
+  found trust-boundary defects (unbounded log scan, per-command cap bypass,
+  artifact synthetic-diagnostic lookalike escaping the excerpt bound),
+  resolved in this change with bounded, no-follow regular-file reads,
+  strict synthetic-diagnostic forms and regression tests.
+- **Reviewer**: implementer self-review + independent pi manifest review
+  (3 rounds; final round reported no findings).
 - **Scope**: `crates/workloop-core/src/verification_output.rs`,
   `crates/workloop-core/src/executor.rs`,
   `crates/workloop-exec/src/verify_cmd.rs`,
@@ -43,8 +45,9 @@ prompt tail. Proof-bound gate semantics are unchanged: only `Pass` satisfies
   written by the command's inherited descriptor and is artifact-controlled;
   `read_log_failure_identities` opens it with `O_NOFOLLOW | O_NONBLOCK`,
   rejects non-regular files, and scans at most
-  `MAX_FAILURE_IDENTITY_SCAN_BYTES` (8 MiB) within a 2-second wall-clock
-  bound (`crates/workloop-exec/src/verify_cmd.rs:106-190`). The retained
+  `min(negotiated output_cap, MAX_FAILURE_IDENTITY_SCAN_BYTES)` — at
+  most 8 MiB — within a 2-second wall-clock bound
+  (`crates/workloop-exec/src/verify_cmd.rs`). The retained
   tail uses the same no-follow regular-file gate
   (`crates/workloop-exec/src/verify_cmd.rs:115-140`), and `verify_run`'s
   honest `output_bytes` reads `symlink_metadata` as a regular file only
@@ -128,3 +131,72 @@ prompt tail. Proof-bound gate semantics are unchanged: only `Pass` satisfies
   the scan at an 8 MiB prefix under a wall-clock bound. **Resolved in-change**
   by updating `docs/executor-transport-contract.md`, `executor.rs` and
   `verify_run.rs` wording, and this record.
+- **Long diagnostics classified after truncation** (shadow verdict
+  `98167c23eaad`, 🔴 bug): `FailureIdentityCollector::push_line` bounded the
+  line before classifying it, so a TypeScript/ESLint/compiler marker past the
+  240-character prefix was never recognised. **Resolved in-change**: classify
+  the trimmed line first and bound only the retained identity, with regression
+  test `recognizes_a_long_diagnostics_marker_beyond_the_character_bound`
+  (`crates/workloop-core/src/verification_output.rs`).
+- **Local inconclusive output lost its synthetic diagnostic** (shadow verdict
+  `98167c23eaad`, 🔴 bug): `handoff::execute_verification_command` applied
+  `retained_excerpt` to the already-prefixed `settle_outcome` string, so
+  trimming the head could drop `runner exceeded …` or the out-of-contract exit
+  line. **Resolved in-change**: split the synthetic diagnostic ahead of the
+  captured body in local verification and in `request_v2`'s evidence trim,
+  keeping it inside the same output budget, with regression tests
+  `local_inconclusive_verification_keeps_its_synthetic_diagnostic_in_the_excerpt`
+  (`crates/workloop-exec/tests/handoff_contract.rs`) and
+  `evidence_output_tail_keeps_a_local_synthetic_diagnostic_ahead_of_the_trim`
+  (`crates/workloop-exec/src/request_v2.rs`).
+- **Identity scan ignored the negotiated output cap** (shadow verdict
+  `98167c23eaad`, 🔴 security): the endpoint verifier called
+  `read_log_failure_identities` without its `output_cap_bytes` and the helper
+  hardcoded an 8 MiB scan, letting a 64 KiB-cap task read and inject
+  identities from up to 8 MiB per command. **Resolved in-change**: the scanner
+  takes the caller's cap and reads at most
+  `min(scan_cap, MAX_FAILURE_IDENTITY_SCAN_BYTES)`; both endpoint and local
+  callers pass their output cap, with regression tests
+  `failure_identity_scan_honors_a_smaller_caller_output_cap`
+  (`crates/workloop-exec/src/verify_cmd.rs`) and
+  `failure_identity_scan_stays_inside_the_negotiated_output_cap`
+  (`crates/workloop-executor/src/verify_run.rs`).
+- **Remaining whole-log wording** (shadow verdict `98167c23eaad`, 🔵 docs):
+  the `identity_lists` comment still said `full log` while the scan is a
+  bounded prefix, and the contract wording did not tie the cap to the
+  negotiated `output_cap`. **Resolved in-change** by updating the comment,
+  `docs/executor-transport-contract.md` §6, `executor.rs`, and this record.
+- **Artifact lookalike escaped the excerpt bound via the synthetic-diagnostic
+  splitter** (pi review FIND-001, high): the loose prefix sniff could treat a
+  long artifact-controlled first line as a preserved synthetic diagnostic and
+  return it outside the 64 KiB evidence bound. **Resolved in-change**: the
+  splitter accepts only the exact short settle forms
+  (`runner exceeded <digits>s` / out-of-contract exit line, <=128 bytes) and
+  the evidence budget subtracts the prefix, with regression tests
+  `synthetic_diagnostic_split_accepts_only_short_exact_forms` and
+  `evidence_output_tail_bounds_a_long_artifact_synthetic_lookalike_first_line`.
+- **Long diagnostic marker lost on re-extraction** (pi review FIND-002,
+  medium): bounding took the first 240 characters, dropping a marker past the
+  window so downstream re-classification lost the identity. **Resolved
+  in-change**: `bound_identity` keeps a bounded window starting at the
+  diagnostic marker (idempotent, marker retained), with regression tests
+  `long_diagnostic_identity_survives_a_second_excerpt_trim` and
+  `evidence_output_tail_preserves_a_long_diagnostic_identity`.
+- **Synthetic diagnostic not rendered in the fix prompt** (pi review FIND-003,
+  low): the prompt only drew failure identities and the 2,000-char tail.
+  **Resolved in-change**: `push_recorded_output` renders the fence-neutralized
+  run diagnostic ahead of identities and tail, covered by
+  `fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail`.
+- **Diagnostic marker straddling the bound and losing its path hint**
+  (pi review round 2 FIND-001/FIND-003): `bound_identity` only shifted the
+  window when the marker started past the cut, and the shifted identity
+  dropped the file path. **Resolved in-change**: the bound keeps an 80-char
+  path head plus the marker window within 240 chars, and switches windows
+  whenever the prefix-cut rendering no longer classifies as a diagnostic,
+  with regression tests `long_diag_marker_straddling_the_prefix_cut_survives_bounding_and_reclassification`
+  and `long_diagnostic_identity_keeps_a_bounded_path_hint`.
+- **Streaming line cap hid late markers** (pi review round 2 FIND-002): the
+  8 KiB per-line buffer dropped a marker later in a long log line.
+  **Resolved in-change**: the line buffer is bounded by the scan cap
+  (<=8 MiB) so the whole scanned prefix is classified, covered by
+  `streaming_scan_keeps_a_diagnostic_marker_beyond_a_long_line`.

@@ -699,7 +699,8 @@ endpoint's verifier bounds its own write to that limit: the negotiated
 the retained `output_tail` excerpts share the slack the tail-less members
 leave — each command keeps a bounded failure-identity list (TAP `not ok`
 lines, a nonzero `# fail` summary, and lint/compiler diagnostics scanned
-from a bounded prefix of the log: at most 8 MiB under a wall-clock bound)
+from a bounded prefix of the log: no larger than the negotiated
+`output_cap` and at most 8 MiB, under a wall-clock bound)
 ahead of the largest trailing window its equal share of the declared
 command set's budget buys, measured on the canonical wire rendering. `output_bytes` stays the honest total and `output_digest`
 covers the retained excerpt, so a trimmed tail is recorded, never silent.

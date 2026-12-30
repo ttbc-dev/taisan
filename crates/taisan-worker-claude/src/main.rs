@@ -862,12 +862,19 @@ fn output_tail(output: &str) -> &str {
     &output[start..]
 }
 
-/// Append one recorded verification output to a prompt: the bounded
-/// failure identities extracted from the whole recorded output, then
-/// the trailing 2,000-char window. Both are artifact-controlled text,
-/// so every rendered line is fence-neutralized.
+/// Append one recorded verification output to a prompt: the short
+/// synthetic settle diagnostic (timeout / out-of-contract exit) when
+/// present, the bounded failure identities extracted from the
+/// recorded body, then the trailing 2,000-char window. Every rendered
+/// line is artifact-controlled text and fence-neutralized.
 fn push_recorded_output(p: &mut String, output: &str) {
-    let identities = workloop_core::verification_output::failure_identities(output);
+    let (diagnostic, body) = workloop_core::verification_output::split_synthetic_diagnostic(output);
+    if !diagnostic.is_empty() {
+        p.push_str("  run diagnostic:\n    ");
+        p.push_str(&neutralize_fences(diagnostic.trim_end_matches('\n')));
+        p.push('\n');
+    }
+    let identities = workloop_core::verification_output::failure_identities(body);
     if !identities.is_empty() {
         p.push_str("  failure identities:\n");
         for line in identities {
@@ -878,7 +885,7 @@ fn push_recorded_output(p: &mut String, output: &str) {
         p.push_str("  output tail:\n");
     }
     p.push_str("  ");
-    p.push_str(&neutralize_fences(output_tail(output)));
+    p.push_str(&neutralize_fences(output_tail(body)));
     p.push('\n');
 }
 

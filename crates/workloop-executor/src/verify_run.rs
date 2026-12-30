@@ -350,9 +350,11 @@ pub fn run(params: &VerifyRun) -> i32 {
     }
 
     let mut results: Vec<VerifyCommandEvidence> = Vec::new();
-    // Failure identities per command, extracted from the full log
-    // (`read_log_tail` keeps only the end, so an early failing test
-    // is otherwise out of reach for every later consumer).
+    // Failure identities per command, extracted from a bounded
+    // prefix of the log — no larger than the negotiated output cap
+    // and the scanner's 8 MiB ceiling (`read_log_tail` keeps only the
+    // end, so an early failing test is otherwise out of reach for
+    // every later consumer).
     let mut identity_lists: Vec<Vec<String>> = Vec::new();
     let mut status = "complete";
     let mut refusal_reason = refusal;
@@ -566,7 +568,7 @@ pub fn run(params: &VerifyRun) -> i32 {
             let identities = if outcome == "pass" {
                 Vec::new()
             } else {
-                read_log_failure_identities(&log_path)
+                read_log_failure_identities(&log_path, task.bounds.output_cap_bytes)
             };
             identity_lists.push(identities);
             results.push(VerifyCommandEvidence {
@@ -648,8 +650,9 @@ fn commit(
 /// bounds each command's *capture*, not the collected body: the
 /// retained excerpts are the slack — the tail-less body is measured
 /// first, then every command keeps bounded failure-identity lines
-/// scanned from a bounded prefix of its log ahead of the largest
-/// trailing window its equal share of the remaining budget buys. `output_bytes` stays the
+/// scanned from a bounded prefix of its log (within the negotiated
+/// per-command output cap) ahead of the largest trailing window its
+/// equal share of the remaining budget buys. `output_bytes` stays the
 /// honest total and `output_digest` covers the retained excerpt, so a
 /// trimmed tail is recorded, never silent, and the incremental commits
 /// divide the same declared-command budget rather than drifting with
@@ -1083,6 +1086,41 @@ mod tests {
             "excerpt stays inside the command's honest output byte count"
         );
         assert_eq!(result.results[1].outcome, "pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_identity_scan_stays_inside_the_negotiated_output_cap() {
+        // #917 shadow verdict: a task that negotiated a 64 KiB output
+        // cap must not make the verifier scan up to the 8 MiB ceiling
+        // or inject identities from beyond the declared capture.
+        let dir = fixture_dir("identity-cap");
+        let script = "printf 'not ok 1 - early within cap\\n'; \
+            head -c 65536 /dev/zero | tr '\\0' a; \
+            printf '\\nnot ok 2 - beyond scan cap\\n'; \
+            head -c 131072 /dev/zero | tr '\\0' b; exit 1";
+        let task = task(vec![vec!["sh".into(), "-c".into(), script.into()]]);
+        assert_eq!(task.bounds.output_cap_bytes, 64 * 1024);
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "fail");
+        assert!(
+            entry.output_bytes > 2 * 65536,
+            "the log spans past the scan cap: {}",
+            entry.output_bytes
+        );
+        assert!(
+            entry.output_tail.contains("not ok 1 - early within cap"),
+            "an identity inside the negotiated cap is retained: {:?}",
+            &entry.output_tail[..entry.output_tail.len().min(200)]
+        );
+        assert!(
+            !entry.output_tail.contains("beyond scan cap"),
+            "an identity past the negotiated cap is never injected"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -99,10 +99,12 @@ pub fn run_verification_command(
     }
 }
 
-/// The maximum prefix of a verification log scanned for failure
-/// identities. The scan is deliberately bounded: the log is written
-/// by artifact-controlled process output, so a huge or sparse file
-/// must not hold the verifier outside the command's own timeout.
+/// Ceiling for the prefix of a verification log scanned for failure
+/// identities. Callers pass their negotiated `output_cap`, and the
+/// scan reads at most `min(output_cap, MAX_FAILURE_IDENTITY_SCAN_BYTES)`:
+/// the log is written by artifact-controlled process output, so a
+/// huge or sparse file must neither hold the verifier outside the
+/// command's own timeout nor widen the declared per-command capture.
 pub const MAX_FAILURE_IDENTITY_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 /// Wall-clock bound for the identity scan, independent of the byte cap
 /// (a slow or hostile filesystem must not stall evidence collection).
@@ -143,25 +145,29 @@ pub fn read_log_tail(log_path: &Path, output_cap: u64) -> String {
 /// and collect its bounded failure identities. Unlike [`read_log_tail`],
 /// this scans the head too — a failing test can sit megabytes before
 /// the final summary — while keeping memory, bytes read and elapsed
-/// time bounded.
-pub fn read_log_failure_identities(log_path: &Path) -> Vec<String> {
+/// time bounded. The prefix is capped by `scan_cap` (the caller's
+/// negotiated output cap) and never exceeds
+/// [`MAX_FAILURE_IDENTITY_SCAN_BYTES`].
+pub fn read_log_failure_identities(log_path: &Path, scan_cap: u64) -> Vec<String> {
     const CHUNK: usize = 8 * 1024;
-    const MAX_LINE_BYTES: usize = 8 * 1024;
     let Some(file) = open_log_regular(log_path) else {
         return Vec::new();
     };
+    let max_scan = scan_cap.min(MAX_FAILURE_IDENTITY_SCAN_BYTES);
     let deadline = Instant::now() + MAX_FAILURE_IDENTITY_SCAN_TIME;
     let mut reader = std::io::BufReader::new(file);
     let mut collector = FailureIdentityCollector::default();
     let mut chunk = [0u8; CHUNK];
+    // One line may span the whole scan prefix; its buffer is bounded
+    // by `max_scan` (at most 8 MiB) rather than a smaller per-line
+    // cap so a diagnostic marker late in a long line is still found.
     let mut line = Vec::with_capacity(256);
-    let mut line_overflow = false;
     let mut scanned = 0u64;
     loop {
-        if scanned >= MAX_FAILURE_IDENTITY_SCAN_BYTES || Instant::now() >= deadline {
+        if scanned >= max_scan || Instant::now() >= deadline {
             break;
         }
-        let remaining = (MAX_FAILURE_IDENTITY_SCAN_BYTES - scanned).min(CHUNK as u64) as usize;
+        let remaining = (max_scan - scanned).min(CHUNK as u64) as usize;
         let n = match reader.read(&mut chunk[..remaining]) {
             Ok(0) => break,
             Ok(n) => n,
@@ -173,13 +179,8 @@ pub fn read_log_failure_identities(log_path: &Path) -> Vec<String> {
                 let text = String::from_utf8_lossy(&line);
                 collector.push_line(&text);
                 line.clear();
-                line_overflow = false;
-            } else if !line_overflow {
-                if line.len() < MAX_LINE_BYTES {
-                    line.push(byte);
-                } else {
-                    line_overflow = true;
-                }
+            } else {
+                line.push(byte);
             }
         }
     }
@@ -196,7 +197,10 @@ pub fn read_log_failure_identities(log_path: &Path) -> Vec<String> {
 /// the bounded captured tail as evidence. Under the typed exit-code
 /// contract (#854), exit 2 is `Insufficient` and exit 3 is
 /// `InfrastructureError`; an exit outside the declared contract is
-/// `Inconclusive` rather than a fabricated `Fail`.
+/// `Inconclusive` rather than a fabricated `Fail`. A timeout or an
+/// out-of-contract exit prepends the short synthetic diagnostic that
+/// [`workloop_core::verification_output::split_synthetic_diagnostic`]
+/// recognises ahead of the captured body.
 pub fn settle_outcome(
     run: VerificationRun,
     captured: &str,
@@ -544,8 +548,8 @@ mod tests {
         std::fs::write(&target, "not ok 1 - symlinked failure\n# fail 1\n").unwrap();
         let link = dir.join("link.log");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(read_log_failure_identities(&link).is_empty());
-        assert!(read_log_failure_identities(&dir).is_empty());
+        assert!(read_log_failure_identities(&link, MAX_FAILURE_IDENTITY_SCAN_BYTES).is_empty());
+        assert!(read_log_failure_identities(&dir, MAX_FAILURE_IDENTITY_SCAN_BYTES).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -569,7 +573,7 @@ mod tests {
         file.write_all(b"not ok 2 - late failure\n# fail 1\n")
             .unwrap();
         drop(file);
-        let identities = read_log_failure_identities(&log);
+        let identities = read_log_failure_identities(&log, MAX_FAILURE_IDENTITY_SCAN_BYTES);
         assert!(
             identities
                 .iter()
@@ -579,6 +583,67 @@ mod tests {
         assert!(
             !identities.iter().any(|line| line.contains("late failure")),
             "bytes past the cap are never scanned: {identities:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_scan_keeps_a_diagnostic_marker_beyond_a_long_line() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "verify-cmd-identities-long-line-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("verify.log");
+        let mut file = std::fs::File::create(&log).unwrap();
+        let mut line = String::from("src/");
+        line.push_str(&"a/".repeat(5000));
+        line.push_str("worker.ts(42,7): error TS6133: 'outDir' is never read\n");
+        assert!(line.len() > 8 * 1024);
+        file.write_all(line.as_bytes()).unwrap();
+        drop(file);
+        let identities = read_log_failure_identities(&log, 64 * 1024);
+        assert!(
+            identities
+                .iter()
+                .any(|id| id.contains("error TS6133") && id.starts_with("src/")),
+            "a marker past the old 8 KiB line cap is still found: {identities:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_identity_scan_honors_a_smaller_caller_output_cap() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "verify-cmd-identities-caller-cap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("verify.log");
+        let mut file = std::fs::File::create(&log).unwrap();
+        file.write_all(b"not ok 1 - inside cap\n").unwrap();
+        // Pad the identity beyond a small negotiated cap but well
+        // inside the 8 MiB ceiling.
+        file.write_all(&vec![b'x'; 4096]).unwrap();
+        file.write_all(b"\nnot ok 2 - beyond cap\n").unwrap();
+        drop(file);
+        let capped = read_log_failure_identities(&log, 1024);
+        assert!(
+            capped.iter().any(|line| line == "not ok 1 - inside cap"),
+            "{capped:?}"
+        );
+        assert!(
+            !capped.iter().any(|line| line.contains("beyond cap")),
+            "an identity past the negotiated output cap is not injected: {capped:?}"
+        );
+        let wider = read_log_failure_identities(&log, 8192);
+        assert!(
+            wider.iter().any(|line| line == "not ok 2 - beyond cap"),
+            "a wider cap includes it again: {wider:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

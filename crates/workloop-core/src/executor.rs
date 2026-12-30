@@ -1675,8 +1675,9 @@ pub struct VerifyCommandEvidence {
     /// `item_content_digest` over `output_tail`'s captured bytes.
     pub output_digest: String,
     /// The bounded captured excerpt — failure identities extracted
-    /// from a bounded log scan ahead of the retained trailing window
-    /// (#913).
+    /// from a bounded prefix of the log (within the negotiated
+    /// per-command output cap and an 8 MiB ceiling) ahead of the
+    /// retained trailing window (#913).
     pub output_tail: String,
 }
 

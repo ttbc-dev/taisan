@@ -2859,17 +2859,31 @@ fn execute_verification_command(
             let output = if outcome == VerificationOutcome::Pass {
                 output
             } else {
-                let identities = read_log_failure_identities(&log_path);
+                let identities = read_log_failure_identities(&log_path, output_cap);
                 if identities.is_empty() {
                     output
                 } else {
-                    retained_excerpt(
-                        &output,
+                    // `settle_outcome` may prepend a synthetic
+                    // diagnostic (timeout, out-of-contract exit)
+                    // ahead of the captured output. That line is
+                    // evidence metadata, not captured bytes: keep it
+                    // ahead of the excerpt so trimming the captured
+                    // tail never drops why the run was inconclusive.
+                    let (prefix, body) = match output.strip_suffix(captured.as_str()) {
+                        Some(prefix) if prefix.is_empty() || prefix.ends_with('\n') => {
+                            (prefix, captured.as_str())
+                        }
+                        _ => ("", output.as_str()),
+                    };
+                    let remaining = output_cap.saturating_sub(prefix.len() as u64);
+                    let excerpt = retained_excerpt(
+                        body,
                         &identities,
-                        output_cap,
-                        usize::try_from(output_cap).unwrap_or(usize::MAX),
+                        remaining,
+                        usize::try_from(remaining).unwrap_or(usize::MAX),
                         |s| s.len() as u64,
-                    )
+                    );
+                    format!("{prefix}{excerpt}")
                 }
             };
             (outcome, output, operational)
