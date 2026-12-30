@@ -1000,6 +1000,19 @@ fn required_check_failure_counts_only_new_failed_validation() {
         Some("checks:ci+sec:failure")
     );
     assert!(equivalent_failure_decisions(&rig).is_empty());
+
+    // A failure after another required check's intervening failure is
+    // a new failed validation even from the same producer.
+    post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 20);
+    let recurring = usage(&rig);
+    assert_eq!(
+        recurring.equivalent_failure_streak, 2,
+        "an intervening other-check failure makes this a new failed validation"
+    );
+    assert_eq!(
+        recurring.equivalent_signature.as_deref(),
+        Some("checks:ci+sec:failure")
+    );
 }
 
 #[test]

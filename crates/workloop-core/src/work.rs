@@ -10989,12 +10989,13 @@ fn assess_check_failure(
         return Ok(());
     };
     let current_key = (obs.observed_unix_seconds, current);
-    let mut prior_latest: Option<(i64, usize, &CheckConclusion)> = None;
+    let mut prior_latest: Option<(i64, usize, &CheckConclusion, &HostActorRef)> = None;
     for (index, o) in observations[..current].iter().enumerate() {
         if let ObservationFact::Check {
             change: c,
             head: h,
             check_id: id,
+            producer: p,
             conclusion,
             ..
         } = &o.fact
@@ -11006,15 +11007,10 @@ fn assess_check_failure(
             if key > current_key {
                 return Ok(());
             }
-            if prior_latest.is_none_or(|(t, i, _)| (t, i) < key) {
-                prior_latest = Some((key.0, key.1, conclusion));
+            if prior_latest.is_none_or(|(t, i, _, _)| (t, i) < key) {
+                prior_latest = Some((key.0, key.1, conclusion, p));
             }
         }
-    }
-    // Only a new failed validation counts: an unchanged still-failing
-    // check re-read is not another failed validation.
-    if prior_latest.is_some_and(|(_, _, conclusion)| conclusion == &CheckConclusion::Failure) {
-        return Ok(());
     }
     // The latest conclusion per named check on the current head.
     let mut latest: BTreeMap<&str, (i64, usize, CheckConclusion)> = BTreeMap::new();
@@ -11058,9 +11054,37 @@ fn assess_check_failure(
     }
     let signature = FailureSignature::required_checks(failing.iter().cloned())
         .expect("a non-empty failing set is a valid signature");
+    let signature_key = signature.canonical_key();
     let mut usage = tx
         .work_usage(&work.id)?
         .unwrap_or_else(|| WorkUsage::new(&work.id));
+    // Only a duplicate re-read of the same unchanged still-failing check
+    // from the same producer is not a new failed validation. A distinct
+    // producer's recurring failure, or a failure after another required
+    // check's intervening failure, is a new failed validation and counts.
+    let duplicate_reread = usage.equivalent_signature.as_deref() == Some(signature_key.as_str())
+        && prior_latest.is_some_and(|(_, prior_index, conclusion, prior_producer)| {
+            conclusion == &CheckConclusion::Failure
+                && prior_producer == producer
+                && !observations[(prior_index + 1)..current].iter().any(|o| {
+                    matches!(
+                        &o.fact,
+                        ObservationFact::Check {
+                            change: c,
+                            head: h,
+                            check_id: id,
+                            conclusion: CheckConclusion::Failure,
+                            ..
+                        } if c == &target.change
+                            && h == &target.head
+                            && id != check_id
+                            && spec.payload.required_checks.iter().any(|required| required == id)
+                    )
+                })
+        });
+    if duplicate_reread {
+        return Ok(());
+    }
     let over = record_failure_observation(
         &mut usage,
         FailureObservation::Known(signature),
