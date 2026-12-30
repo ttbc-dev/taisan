@@ -4887,3 +4887,373 @@ fn an_arm_write_converges_open_rows_across_spellings() {
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Finding (projection.rs:462): a Work cancelled after its last Execution
+/// already settled still projects as stopped, derives no retryable
+/// `confirmed_failure`, and retires arm-drop Attention recorded before the
+/// terminal outcome.
+#[test]
+fn cancelled_terminal_work_projects_stopped_and_retires_terminal_attention() {
+    for (label, terminal) in [
+        ("failed", ExecutionState::Failed),
+        ("succeeded", ExecutionState::Succeeded),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work, e1) = submit_work(&store, &format!("k-cancel-proj-{label}"));
+        let decision_seq = store
+            .transact(|tx| {
+                let decision_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryDecision {
+                    decision: RecoveryDecision {
+                        id: format!("rd-proj-{label}"),
+                        work_id: work.clone(),
+                        execution_id: Some(e1.clone()),
+                        classification: "review_arm_dropped:arm_bound".into(),
+                        signature: None,
+                        prerequisites: vec![],
+                        detail: "arm dropped before the terminal outcome".into(),
+                        usage_after: serde_json::to_value(WorkUsage::new(&work))
+                            .unwrap_or_default(),
+                        seq: decision_seq,
+                    },
+                })?;
+                let mut execution = tx.execution(&e1)?.unwrap();
+                let from = execution.state.clone();
+                let recorded_seq = tx.alloc_seq()?;
+                execution.state = terminal.clone();
+                execution.terminal_code = Some(label.into());
+                execution.outcome = Some(Outcome {
+                    state: terminal.clone(),
+                    code: Some(label.into()),
+                    detail: Some("terminal".into()),
+                    evidence_refs: vec![],
+                    recorded_seq,
+                });
+                tx.apply(&Effect::UpdateExecution {
+                    execution,
+                    expected_state: from,
+                })?;
+                Ok(decision_seq)
+            })
+            .unwrap();
+        let _ = decision_seq;
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: format!("ck-proj-{label}"),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CommandDecision::Accepted { .. }),
+            "{label}: cancel records the terminal intent: {decision:?}"
+        );
+        let result = store
+            .transact(|tx| workloop_core::projection::work_list(tx, NOW))
+            .unwrap();
+        let workloop_core::projection::QueryResult::Found { value, .. } = result else {
+            panic!("work_list resolves")
+        };
+        let item = value
+            .items
+            .iter()
+            .find(|i| i.work_id == work)
+            .expect("the cancelled Work is listed");
+        assert_eq!(
+            item.phase,
+            workloop_core::projection::WorkPhase::Stopped,
+            "{label}: a cancelled terminal Work is stopped, not completed/failed: {item:?}"
+        );
+        assert_eq!(
+            item.outcome.as_ref().map(|o| &o.state),
+            Some(&ExecutionState::Cancelled),
+            "{label}: the projected outcome reflects the Work cancellation"
+        );
+        assert_eq!(
+            item.attention_count, 0,
+            "{label}: a cancelled Work owes no actionable Attention: {item:?}"
+        );
+
+        let detail = store
+            .transact(|tx| workloop_core::projection::work_detail(tx, &work, NOW))
+            .unwrap();
+        let workloop_core::projection::QueryResult::Found { value: detail, .. } = detail else {
+            panic!("work_detail resolves")
+        };
+        assert!(
+            detail
+                .attention
+                .iter()
+                .all(|a| a.reason != "confirmed_failure" && a.reason != "review_arm_dropped"),
+            "{label}: cancelled Work derives neither retry nor arm-drop Attention: {:?}",
+            detail.attention
+        );
+        let attention = store
+            .transact(|tx| workloop_core::projection::attention(tx, Some(&work), NOW))
+            .unwrap();
+        let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+            panic!("attention resolves")
+        };
+        assert!(
+            views
+                .iter()
+                .all(|v| v.reason != "confirmed_failure" && v.reason != "review_arm_dropped"),
+            "{label}: cancelled Work leaves no open Attention: {views:?}"
+        );
+    }
+}
+
+/// Finding (work.rs:4978): cancel on a Work with no active Execution still
+/// validates a supplied target Execution — a mismatched id is refused
+/// before any intent, version bump, or arm close commits.
+#[test]
+fn cancel_on_terminal_work_rejects_a_mismatched_execution_id() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-cancel-target");
+    let cr = change("cr-cancel-target", 61);
+    bind_change(&store, &work, &cr);
+    let mut arm = arm_row("arm-cancel-target", &cr, &rev("h-1"), ArmState::Pending);
+    arm.bound_work_id = Some(work.clone());
+    insert_arm(&store, arm);
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e1)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Failed;
+            execution.terminal_code = Some("failed".into());
+            execution.outcome = Some(Outcome {
+                state: ExecutionState::Failed,
+                code: Some("failed".into()),
+                detail: Some("terminal".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let mismatch = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-target-mismatch".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: Some(ExecutionId("e-not-current".into())),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match mismatch {
+        CommandDecision::Rejected {
+            reason, evidence, ..
+        } => {
+            assert_eq!(reason, RejectionCode::Ineligible);
+            assert!(
+                evidence
+                    .iter()
+                    .any(|e| e.contains("execution_id is not the active Execution")),
+                "the refusal names the target mismatch: {evidence:?}"
+            );
+        }
+        other => panic!("a mismatched Execution id is refused: {other:?}"),
+    }
+    let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+    assert_eq!(
+        stored.version, 1,
+        "a refused cancel does not advance the Work version"
+    );
+    assert_eq!(
+        stored.terminal_intent, None,
+        "a refused cancel records no terminal intent"
+    );
+    let arm = arms_of(&store, &cr)
+        .into_iter()
+        .find(|a| a.arm_id == "arm-cancel-target")
+        .expect("the pending arm remains");
+    assert_eq!(
+        arm.state,
+        ArmState::Pending,
+        "a refused cancel closes no review arm"
+    );
+
+    // Naming the Work's current settled Execution is accepted.
+    let matched = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-target-match".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: Some(e1.clone()),
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            matched,
+            CommandDecision::Accepted {
+                work_version: Some(2),
+                ..
+            }
+        ),
+        "the matching current Execution is accepted: {matched:?}"
+    );
+    let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+    assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
+}
+
+/// Finding (work.rs:2150): a cancelled Work with an in-flight, nonterminal
+/// Execution is still a live owner, so adopting the same change refuses
+/// until that writer is proven stopped.
+#[test]
+fn adopt_waits_for_an_in_flight_cancel_execution_to_settle() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cr = change("cr-adopt-inflight", 62);
+    let head = rev(&"a".repeat(40));
+    let base = rev(&"b".repeat(40));
+    let adopt_request = |key: &str| CommandRequest {
+        actor: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        origin: Origin("cli".into()),
+        idempotency_key: key.into(),
+        body: CommandBody::Adopt {
+            intent: "converge the existing change".into(),
+            sources: vec![],
+            constraints: vec![],
+            verification_argv: vec![],
+            verification_writable_paths: vec![],
+            invariant_set: None,
+            binding: Box::new(AdoptBinding {
+                change: cr.clone(),
+                source_branch: "contrib/feature".into(),
+                target_branch: "main".into(),
+                head: head.clone(),
+                base: base.clone(),
+            }),
+        },
+    };
+    let first = handle_command(&store, &config(), &adopt_request("adopt-inflight-1"), NOW).unwrap();
+    let (work, execution) = match first {
+        CommandDecision::Accepted {
+            work_id: Some(w),
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } => (w, execution_id),
+        other => panic!("the first adoption succeeds: {other:?}"),
+    };
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&execution)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Running;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let cancelled = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "cancel-inflight-1".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancelled, CommandDecision::Accepted { .. }));
+    assert_eq!(
+        read_execution_state(&store, &execution),
+        ExecutionState::Stopping,
+        "the cancel stop is in flight, not proven stopped"
+    );
+
+    let blocked =
+        handle_command(&store, &config(), &adopt_request("adopt-inflight-2"), NOW).unwrap();
+    assert!(
+        matches!(
+            &blocked,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                current_work_id: Some(id),
+                ..
+            } if *id == work
+        ),
+        "the in-flight cancel Work stays a live owner: {blocked:?}"
+    );
+
+    // Once the writer is proven stopped the cancelled Work is terminal and
+    // explicit adoption recovery proceeds.
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&execution)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Cancelled;
+            execution.desired_action = None;
+            execution.terminal_code = Some("cancelled".into());
+            execution.outcome = Some(Outcome {
+                state: ExecutionState::Cancelled,
+                code: Some("cancelled".into()),
+                detail: Some("stopped".into()),
+                evidence_refs: vec![],
+                recorded_seq: 0,
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let recovered =
+        handle_command(&store, &config(), &adopt_request("adopt-inflight-3"), NOW).unwrap();
+    let new_work = match recovered {
+        CommandDecision::Accepted {
+            work_id: Some(w), ..
+        } => w,
+        other => panic!("adoption recovers once the writer is terminal: {other:?}"),
+    };
+    assert_ne!(new_work, work);
+}

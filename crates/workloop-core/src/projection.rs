@@ -452,19 +452,45 @@ pub(crate) fn current_execution(
     if let Some(active) = tx.active_execution(work_id)? {
         return Ok(Some(active));
     }
-    let executions = tx.executions_for_work(work_id)?;
-    // Once no Execution is active, a durable Work terminal intent keeps
-    // a legacy later terminal successor from reading as the Work's
-    // current outcome: the cancelled record stays authoritative.
-    if tx
+    let terminal_intent = tx
         .work(work_id)?
-        .is_some_and(|work| work.terminal_intent.is_some())
-        && let Some(cancelled) = executions
+        .is_some_and(|work| work.terminal_intent.is_some());
+    let executions = tx.executions_for_work(work_id)?;
+    if terminal_intent {
+        // Once no Execution is active, a durable Work terminal intent keeps
+        // a legacy later terminal successor from reading as the Work's
+        // current outcome: the cancelled record stays authoritative.
+        if let Some(cancelled) = executions
             .iter()
             .rev()
             .find(|e| e.state == ExecutionState::Cancelled)
-    {
-        return Ok(Some(cancelled.clone()));
+        {
+            return Ok(Some(cancelled.clone()));
+        }
+        // A Work cancelled after its last Execution already settled has no
+        // Cancelled Execution row to point at. Project that terminal outcome
+        // as cancelled anyway: the Work-level intent is the authoritative
+        // current state, so it reports `Stopped` and derives no actionable
+        // retry/failure Attention the cancelled Work would reject.
+        if let Some(mut latest) = executions.into_iter().last() {
+            let recorded_seq = latest
+                .outcome
+                .as_ref()
+                .map(|outcome| outcome.recorded_seq)
+                .unwrap_or_default();
+            latest.state = ExecutionState::Cancelled;
+            latest.desired_action = None;
+            latest.terminal_code = Some("cancelled".into());
+            latest.outcome = Some(Outcome {
+                state: ExecutionState::Cancelled,
+                code: Some("cancelled".into()),
+                detail: Some("cancelled by operator".into()),
+                evidence_refs: vec![],
+                recorded_seq,
+            });
+            return Ok(Some(latest));
+        }
+        return Ok(None);
     }
     Ok(executions.into_iter().last())
 }

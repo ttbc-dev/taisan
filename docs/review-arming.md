@@ -546,8 +546,9 @@ rather than duplicates.
 Review admission is implemented on current main, and the `#893` reassessment
 path is on the PR #897 working tree); `paused` gets a
 durable `next_role = Review` dispatched by the next accepted `resume`;
-a terminal bound Execution gets a successor Execution — unless the
-Work-wide automatic-time ceiling is already spent, which settles the
+a terminal bound Execution that is `succeeded` or `failed` gets a
+successor Execution — a `cancelled` Execution never mints one (#910) —
+unless the Work-wide automatic-time ceiling is already spent, which settles the
 arm `dropped{automatic_time_exhausted}` instead of minting a vehicle
 that could only fail at admission (#694). Always-successor
 was rejected: a waiting Execution already holds its slot across

@@ -2147,17 +2147,13 @@ fn decide_adopt(
     // live conflict is a re-checkable condition (#326), never a
     // replayable decision: once the bound Work settles the same
     // adoption re-decides fresh.
-    let cancelled_works: Vec<WorkId> = tx
-        .works()?
-        .into_iter()
-        .filter(|w| w.terminal_intent.is_some())
-        .map(|w| w.id)
-        .collect();
+    // A cancelled Work with a still-nonterminal Execution (an in-flight
+    // cancel stop or a legacy successor) is not proven stopped, so it stays
+    // a live owner and refuses adoption until its writer settles (#910).
     let live: Vec<WorkId> = tx
         .nonterminal_executions()?
         .iter()
         .map(|e| e.work_id.clone())
-        .filter(|id| !cancelled_works.contains(id))
         .collect();
     for other in tx.works()? {
         let Some(binding) = &other.change_binding else {
@@ -4975,6 +4971,23 @@ fn decide_cancel(
             return Ok((d, vec![]));
         }
     };
+    // A supplied target Execution must be the Work's current one — active
+    // while a live Execution exists, or the last settled Execution when the
+    // Work is terminal — before either branch below commits any effect (#910).
+    if let Some(named) = execution_id {
+        let current = crate::projection::current_execution(tx, work_id)?;
+        if current.as_ref().map(|e| &e.id) != Some(named) {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::Ineligible,
+                    Some(work_id.clone()),
+                    vec!["execution_id is not the active Execution".into()],
+                ),
+                vec![],
+            ));
+        }
+    }
     let Some(execution) = tx.active_execution(work_id)? else {
         // A second cancel against a Work already carrying the durable
         // terminal intent is the documented accepted no-op with no new
@@ -5031,19 +5044,6 @@ fn decide_cancel(
             effects,
         ));
     };
-    if let Some(named) = execution_id
-        && named != &execution.id
-    {
-        return Ok((
-            rejected_now(
-                tx,
-                RejectionCode::Ineligible,
-                Some(work_id.clone()),
-                vec!["execution_id is not the active Execution".into()],
-            ),
-            vec![],
-        ));
-    }
     // A stop already in flight under cancel/fail keeps its recorded
     // cause: the contract's idempotent no-op, no Work version bump and
     // no terminal intent (a fail stop is not an operator cancellation).
