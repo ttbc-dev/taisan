@@ -192,37 +192,59 @@ pub fn classify_coverage(
 ) -> Result<CoverageClass, StoreError> {
     let arms = tx.arms_for_change(&change.repository, change.change_request.as_str())?;
     let open = arms.iter().find(|a| a.state.is_open());
-    if open.is_some_and(|arm| &arm.event_head == head) {
+    let effective_work_id = match work_id {
+        Some(id) => Some(id.clone()),
+        None => resolve_change_work(tx, change)?,
+    };
+    // Durable Work terminal intent (#910): an operator-cancelled Work
+    // owes no automatic review arm, successor, or re-arm. A sealed
+    // complete round (below) remains truthful evidence; otherwise the
+    // head is `declined`, never `covered` off a leftover open arm and
+    // never re-armed by the scan.
+    let cancelled_work = match &effective_work_id {
+        Some(id) => tx
+            .work(id)?
+            .is_some_and(|work| work.terminal_intent.is_some()),
+        None => crate::arm::cancelled_work_for_change(tx, change)?.is_some(),
+    };
+    if !cancelled_work && open.is_some_and(|arm| &arm.event_head == head) {
         return Ok(CoverageClass::Covered);
     }
     let mut incomplete_round = false;
-    if let Some(work_id) = work_id {
+    if let Some(work_id) = &effective_work_id {
         for round in tx.rounds_for_work(work_id)? {
             if round.target.change == *change && &round.target.head == head {
                 if round.completeness == "complete" {
                     return Ok(CoverageClass::Covered);
                 }
-                incomplete_round = true;
+                if !cancelled_work {
+                    incomplete_round = true;
+                }
             }
         }
-        // `seal_round` persists only `complete` reviews, so round rows
-        // alone cannot express `incomplete`: the durable signal is the
-        // Review observation itself — recorded evidence that never
-        // sealed. A partial or unavailable read for this exact target
-        // marks the head's coverage incomplete (bounded re-arm).
-        for observation in tx.observations_for_work(work_id)? {
-            if let ObservationFact::Review {
-                target,
-                completeness,
-                ..
-            } = &observation.fact
-                && target.change == *change
-                && &target.head == head
-                && !completeness.is_complete()
-            {
-                incomplete_round = true;
+        if !cancelled_work {
+            // `seal_round` persists only `complete` reviews, so round rows
+            // alone cannot express `incomplete`: the durable signal is the
+            // Review observation itself — recorded evidence that never
+            // sealed. A partial or unavailable read for this exact target
+            // marks the head's coverage incomplete (bounded re-arm).
+            for observation in tx.observations_for_work(work_id)? {
+                if let ObservationFact::Review {
+                    target,
+                    completeness,
+                    ..
+                } = &observation.fact
+                    && target.change == *change
+                    && &target.head == head
+                    && !completeness.is_complete()
+                {
+                    incomplete_round = true;
+                }
             }
         }
+    }
+    if cancelled_work {
+        return Ok(CoverageClass::Declined);
     }
     // An `armed` arm that resolved this head owns its dispatch while
     // the review it dispatched is still outstanding — covered
@@ -267,7 +289,7 @@ pub fn classify_coverage(
             Some("automatic_time_exhausted") => {
                 automatic_ceiling_still_spent(tx, arm, now_unix_seconds)?
             }
-            Some("arm_bound") => arm_bound_still_exhausted(&arms, config),
+            Some("arm_bound") => arm_bound_still_exhausted(tx, &arms, config)?,
             Some("binding_unresolvable") => crate::arm::binding_unresolvable_still_holds(tx, arm)?,
             _ => false,
         };
@@ -312,9 +334,22 @@ fn automatic_ceiling_still_spent(
 /// ledger (`armed` is terminal, so the count falls only when the
 /// operator raises `policy.max_review_arms_per_change`). Re-evaluated
 /// each scan so a raised bound un-declines the head (#815).
-fn arm_bound_still_exhausted(arms: &[ReviewArm], config: &WorkloopConfig) -> bool {
-    arms.iter().filter(|a| a.state == ArmState::Armed).count() as u32
-        >= config.policy.max_review_arms_per_change
+fn arm_bound_still_exhausted(
+    tx: &mut dyn TxView,
+    arms: &[ReviewArm],
+    config: &WorkloopConfig,
+) -> Result<bool, StoreError> {
+    let mut armed = 0u32;
+    for arm in arms {
+        if arm.state != ArmState::Armed {
+            continue;
+        }
+        if crate::arm::arm_bound_to_cancelled_work(tx, arm)? {
+            continue;
+        }
+        armed += 1;
+    }
+    Ok(armed >= config.policy.max_review_arms_per_change)
 }
 
 /// One open pull the host's enumeration returned — the reconciler's

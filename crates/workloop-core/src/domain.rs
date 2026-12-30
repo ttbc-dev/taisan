@@ -1275,6 +1275,25 @@ pub enum WorkProvenance {
     Adopted,
 }
 
+/// A durable operator terminal intent for the Work itself. Recorded on
+/// the Work row so a later-created Execution can never infer the Work
+/// back to a live state; `cancel` writes `cancelled`, and no automatic
+/// reconciler path may reopen the Work without an explicit operator
+/// recovery command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkTerminalIntent {
+    Cancelled,
+}
+
+impl WorkTerminalIntent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// The immutable adoption record for a Work that converges an
 /// already-open change request (#382): recorded at acceptance from the
 /// `adopt` Command, never derived from remote evidence — the binding is
@@ -1332,6 +1351,10 @@ pub struct Work {
     /// absent from pre-v23 rows and decodes as `None`.
     #[serde(default)]
     pub change_binding: Option<Box<ChangeBinding>>,
+    /// Durable operator terminal intent (`cancel` writes `cancelled`).
+    /// Absent from pre-v45 rows and decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_intent: Option<WorkTerminalIntent>,
 }
 
 /// The `artifact_id` prefix every adopted-head provenance row carries

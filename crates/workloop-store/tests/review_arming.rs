@@ -1174,7 +1174,7 @@ fn an_arm_open_does_not_close_a_stale_linked_works_wait() {
         ExecutionState::Queued,
         ExecutionState::Cancelled,
     );
-    let (w2, _e2, _seq2) = adopt(&store, "adopt-2", &head);
+    let (w2, e2, _seq2) = adopt(&store, "adopt-2", &head);
     assert_eq!(bound_row(&store).work_id, w2);
     assert_eq!(
         store
@@ -1184,39 +1184,16 @@ fn an_arm_open_does_not_close_a_stale_linked_works_wait() {
         Some(NOW),
         "the re-bind opens the superseded Work's wait marker"
     );
-    // The bound Work's own wait opens too once its Execution goes
-    // terminal — the fresh arm is its machinery continuation.
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "w2-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: w2.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "w-2's cancel commits: {decision:?}"
-    );
-    assert_eq!(
-        store
-            .transact(|tx| tx.work_usage(&w2))
-            .unwrap()
-            .and_then(|u| u.human_wait_open_since_unix_seconds),
-        Some(NOW),
-        "w-2's execution-less wait opens with no open arm"
-    );
+    // A terminal non-cancelled Work (its `failed` Execution) opens its
+    // execution-less wait; the fresh arm is its machinery continuation.
+    set_execution_state(&store, &e2, ExecutionState::Queued, ExecutionState::Failed);
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&w2)?.expect("usage row");
+            usage.human_wait_open_since_unix_seconds = Some(NOW);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
 
     let outcome = arm_review(
         &store,
@@ -1433,14 +1410,10 @@ fn an_adopted_works_queued_producer_defers_the_arm() {
         "no review mints into a queued producer vehicle"
     );
 
-    // The producer settles terminal — the arm mints its review
-    // successor under the live adopted Work.
-    set_execution_state(
-        &store,
-        &e1,
-        ExecutionState::Queued,
-        ExecutionState::Cancelled,
-    );
+    // The producer settles terminal (contract-eligible `failed` — a
+    // `cancelled` vehicle never mints a successor, #910) — the arm
+    // mints its review successor under the live adopted Work.
+    set_execution_state(&store, &e1, ExecutionState::Queued, ExecutionState::Failed);
     let report = service(&store, NOW + DEBOUNCE as i64 + 10);
     assert_eq!(report.armed, 1);
     let requests = store.transact(|tx| tx.pending_requests()).unwrap();
@@ -2487,6 +2460,209 @@ fn an_evaluation_failure_rolls_back_only_that_arms_attempt() {
     );
 }
 
+/// #910: after cancellation, the only way back is explicit operator
+/// recovery — a new Work via `adopt`, which re-binds the change. The
+/// old armed arm stays ledger history but neither covers nor charges
+/// the D7 bound, and the new Work receives its own review vehicle.
+#[test]
+fn an_explicit_adopt_recovers_a_cancelled_work_and_reopens_review_arming() {
+    let store = store();
+    let head = hex40('a');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-recover-1", &head);
+    let mut cfg = config();
+    cfg.policy.max_review_arms_per_change = 1;
+
+    arm_review(&store, &cfg, &request(Some("contrib/feature"), &head), NOW).unwrap();
+    service_with(&store, &cfg, NOW + DEBOUNCE as i64);
+    let arm1 = arm_latest(&store, "cr-1").expect("the first arm exists");
+    assert_eq!(arm1.state, ArmState::Armed, "{arm1:?}");
+    assert_eq!(arm1.bound_work_id.as_ref(), Some(&w1));
+
+    // Park the reviewed Execution paused (the observed production shape)
+    // so the operator cancel lands it terminal and frees its slot.
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e1)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Paused;
+            execution.pause_reason = Some("operator hold".into());
+            execution.paused_since_unix_seconds = Some(NOW + 350);
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "cancel-recover-1".into(),
+            body: CommandBody::Cancel {
+                work_id: w1.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW + 400,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    let cancelled = store.transact(|tx| tx.work(&w1)).unwrap().unwrap();
+    assert_eq!(cancelled.version, 2);
+    assert_eq!(
+        cancelled.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled)
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.execution(&e1))
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Cancelled
+    );
+
+    // An automatic event after cancel writes no new arm row or decision.
+    let arms_before = arms_for_change(&store).len();
+    let decisions_before = decisions(&store, &arm1.arm_id).len();
+    let outcome = arm_review(
+        &store,
+        &cfg,
+        &request(Some("contrib/feature"), &hex40('b')),
+        NOW + 500,
+    )
+    .unwrap();
+    assert!(
+        matches!(&outcome, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+        "cancelled Work suppresses the event: {outcome:?}"
+    );
+    assert_eq!(arms_for_change(&store).len(), arms_before);
+    assert_eq!(decisions(&store, &arm1.arm_id).len(), decisions_before);
+
+    // Explicit recovery: adopt the same open change into a new Work. The
+    // old cancelled Work stays terminal and keeps its single Execution.
+    let (w2, e2, _seq2) = adopt(&store, "adopt-recover-2", &head);
+    assert_ne!(w2, w1);
+    assert_eq!(bound_row(&store).work_id, w2);
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&w1))
+            .unwrap()
+            .len(),
+        1,
+        "the cancelled Work mints no successor"
+    );
+
+    let outcome = arm_review(
+        &store,
+        &cfg,
+        &request(Some("contrib/feature"), &head),
+        NOW + 600,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            ArmOutcome::Recorded { .. } | ArmOutcome::Armed { .. }
+        ),
+        "the recovered Work's arm records/arms: {outcome:?}"
+    );
+    service_with(&store, &cfg, NOW + 600 + DEBOUNCE as i64);
+    let arm2 = arm_latest(&store, "cr-1").expect("the recovered arm exists");
+    assert_ne!(arm2.arm_id, arm1.arm_id);
+    assert_eq!(
+        arm2.state,
+        ArmState::Armed,
+        "the old cancelled Work's armed row does not saturate the D7 bound: {arm2:?}"
+    );
+    assert_eq!(arm2.bound_work_id.as_ref(), Some(&w2));
+    assert_eq!(arm2.bound_execution_id.as_ref(), Some(&e2));
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&w2))
+            .unwrap()
+            .len(),
+        1,
+        "the recovered Work reviews on its own admitted vehicle"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == w2 && r.execution_id == e2),
+        "the recovered Work mints its own Review request"
+    );
+}
+
+/// #910 migration: a v44 store has no `works.terminal_intent` column.
+/// Opening it adds the column and backfills `cancelled` for a Work that
+/// already carries durable cancellation evidence, so a later-created
+/// Execution can never infer that Work back to live.
+#[test]
+fn a_v44_store_backfills_terminal_intent_for_a_cancelled_work() {
+    let dir = std::env::temp_dir().join(format!("workloop-terminal-intent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    let work;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (w, _e) = submit(&store, "mig-910");
+        work = w;
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "mig-910-cancel".into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+        assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE works DROP COLUMN terminal_intent; \
+             PRAGMA user_version=44;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let migrated = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("the cancelled Work survives migration");
+    assert_eq!(migrated.version, 2);
+    assert_eq!(
+        migrated.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled),
+        "the v45 backfill recovers durable cancellation evidence"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // --- Schema v21 migration -------------------------------------------------
 
 /// A v20 store — `works` without `provenance`, no arm ledger — migrates
@@ -2607,7 +2783,7 @@ fn a_v21_store_carries_its_arms_into_the_gate_shape() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 44, "the v21 upgrade lands on the current format");
+    assert_eq!(version, 45, "the v21 upgrade lands on the current format");
     let deferred = store
         .transact(|tx| tx.open_arm(&repo(), "cr-1"))
         .unwrap()
@@ -2696,7 +2872,7 @@ fn a_pre_v27_store_widens_the_coverage_class_check() {
                 .unwrap()
         };
         assert_eq!(
-            version, 44,
+            version, 45,
             "the v{stamp} upgrade lands on the current format"
         );
         let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
@@ -2774,7 +2950,7 @@ fn a_v32_store_widens_the_binding_provenance_check() {
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(version, 44, "the v32 upgrade lands on the current format");
+    assert_eq!(version, 45, "the v32 upgrade lands on the current format");
     let migrated = store
         .transact(|tx| tx.change_binding(&repo(), change().change_request.as_str()))
         .unwrap()
@@ -5417,10 +5593,11 @@ fn a_discharge_over_a_succeeded_ship_preserves_the_completion() {
     assert_eq!(chained.terminal_code.as_deref(), Some("review_discharged"));
 }
 
-/// The negative half on the stopped side: a successor minted over a
-/// `Cancelled` ship discharges `Cancelled` — the Work's stopped phase
-/// is preserved without upgrading the lane's verdict to a failure and
-/// its `confirmed_failure` Attention (#618).
+/// The c10 contract (#910): a `Cancelled` ship is not a contract-
+/// eligible terminal state for a review successor (`docs/review-arming.md`
+/// D3 lists succeeded/failed only). The arm gate closes the arm with
+/// `work_cancelled`, mints no successor and no Review request, and the
+/// Work's stopped phase carries no `confirmed_failure` Attention.
 #[test]
 fn a_discharge_over_a_cancelled_ship_keeps_the_stopped_phase() {
     let store = store();
@@ -5455,25 +5632,23 @@ fn a_discharge_over_a_cancelled_ship_keeps_the_stopped_phase() {
     .unwrap();
     service(&store, NOW + 10 + DEBOUNCE as i64);
     let arm = arms_for_change(&store).into_iter().last().unwrap();
-    let e2 = arm.armed_execution_id.clone().unwrap();
-    resolve_armed_review(
-        &store,
-        &e2,
-        &arm.armed_request_id.clone().unwrap(),
-        "review-1",
-    );
-    emit_fact(&store, &work, review_fact("sha-1"), NOW + 20);
-
-    let report = workloop_core::work::sweep(&store, &config(), NOW + 30).unwrap();
-    let settled = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    assert_eq!(arm.state, ArmState::Skipped, "{arm:?}");
+    assert_eq!(arm.closed_reason.as_deref(), Some("work_cancelled"));
+    let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
     assert_eq!(
-        settled.state,
-        ExecutionState::Cancelled,
-        "the discharge preserves the cancelled ship's outcome: {settled:?} {report:?}"
+        executions.len(),
+        1,
+        "a cancelled ship never mints a review successor: {executions:?}"
     );
-    assert_eq!(settled.terminal_code.as_deref(), Some("review_discharged"));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no review request mints for the cancelled ship"
+    );
     assert_eq!(
-        workloop_core::projection::phase_of(&settled, &[]),
+        workloop_core::projection::phase_of(&executions[0], &[]),
         workloop_core::projection::WorkPhase::Stopped,
         "the Work's stopped phase is preserved"
     );

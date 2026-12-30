@@ -863,6 +863,7 @@ fn a_bound_drop_on_a_dead_subject_supersedes() {
                     provenance: WorkProvenance::Lane,
                     created_seq: 0,
                     change_binding: None,
+                    terminal_intent: None,
                 },
                 spec: SpecSnapshot {
                     work_id: dead.clone(),

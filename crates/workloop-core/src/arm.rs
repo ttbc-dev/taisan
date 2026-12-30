@@ -376,6 +376,41 @@ pub(crate) fn arm_review_tx(
             arm_id: existing.arm_id,
         });
     }
+    // Durable Work terminal intent (#910): a change whose live bound
+    // Work was operator-cancelled records no open/re-armed request —
+    // the cancel closed its open arms, and a fresh event for the pair
+    // is a terminal skip with the recorded reason. No automatic path
+    // resurrects the Work; explicit operator recovery is a new Work
+    // (`adopt`/`submit`), which re-binds the change.
+    if cancelled_work_for_change(tx, &req.change)?.is_some() {
+        if let Some(mut open) =
+            tx.open_arm(&req.change.repository, req.change.change_request.as_str())?
+        {
+            close_open_arm_cancelled(tx, &mut open, now_unix_seconds)?;
+            return Ok(ArmOutcome::Skipped {
+                arm_id: open.arm_id,
+                reason: "work_cancelled".into(),
+            });
+        }
+        // No open arm to close: a fresh automatic event for the
+        // cancelled Work writes no arm row and no decision — the
+        // terminal Work is not an arming obligation. The outcome still
+        // names the reason; the id is the newest ledger row for
+        // provenance when one exists, else a fresh opaque id that
+        // mints no row.
+        let arm_id = match tx
+            .arms_for_change(&req.change.repository, req.change.change_request.as_str())?
+            .into_iter()
+            .last()
+        {
+            Some(arm) => arm.arm_id,
+            None => tx.alloc_id("arm")?,
+        };
+        return Ok(ArmOutcome::Skipped {
+            arm_id,
+            reason: "work_cancelled".into(),
+        });
+    }
     // The producer's head claim is host-attested evidence: record it
     // at its claim time so the dispatch side's `current_target` (the
     // newest `ChangeHead` observation) derives the same head this arm
@@ -1085,6 +1120,17 @@ fn gate(
         _ => arm.event_head.clone(),
     });
 
+    // A Work-level operator cancellation is durable and outranks every
+    // automatic reconciliation path (#910): no open arm bound to the
+    // cancelled Work may arm, defer, or keep coverage, and the gate
+    // closes it with the recorded reason.
+    if let Some(work_id) = cancelled_work_for_change(tx, &arm.change)? {
+        arm.bound_work_id = Some(work_id);
+        return Ok(Eval::Skipped {
+            reason: "work_cancelled".into(),
+        });
+    }
+
     // Decision-time coverage re-check (#626): the record-time dedup in
     // `arm_review_tx` sees only what existed when the event landed.
     // Coverage that lands while the arm holds open — a sibling
@@ -1202,6 +1248,11 @@ fn gate(
             });
         }
     };
+    if work.terminal_intent.is_some() {
+        return Ok(Eval::Skipped {
+            reason: "work_cancelled".into(),
+        });
+    }
     let Some(execution) = current_bound_execution(tx, &work.id)? else {
         return Ok(Eval::Deferred {
             hold: ArmHold::BindingUnresolvable,
@@ -1214,11 +1265,21 @@ fn gate(
     // pending/deferred/dropped/skipped arms do not. Checked after the
     // binding resolves so a bound-hit drop anchors the bound Work for
     // Attention.
-    let armed_count = tx
-        .arms_for_change(&arm.change.repository, arm.change.change_request.as_str())?
-        .iter()
-        .filter(|a| a.state == ArmState::Armed)
-        .count() as u32;
+    let mut armed_count = 0u32;
+    for candidate in
+        tx.arms_for_change(&arm.change.repository, arm.change.change_request.as_str())?
+    {
+        if candidate.state != ArmState::Armed {
+            continue;
+        }
+        // An armed row bound to an operator-cancelled Work no longer
+        // charges the change's D7 bound (#910): its obligation was
+        // closed with that Work, not with a live review lane.
+        if arm_bound_to_cancelled_work(tx, &candidate)? {
+            continue;
+        }
+        armed_count += 1;
+    }
     if armed_count >= config.policy.max_review_arms_per_change {
         return Ok(Eval::Dropped {
             reason: "arm_bound".into(),
@@ -1368,9 +1429,16 @@ fn dispatch(
                 request_id: None,
             })
         }
-        // A terminal bound Execution gets a successor Execution whose
-        // only role is Review.
-        s if s.is_terminal() => {
+        // A cancelled bound Execution never mints a successor (#910):
+        // the Work's terminal intent is operator cancellation, not a
+        // contract-eligible terminal state for a review successor.
+        ExecutionState::Cancelled => Ok(Eval::Skipped {
+            reason: "work_cancelled".into(),
+        }),
+        // A succeeded or failed terminal bound Execution gets a
+        // successor Execution whose only role is Review (docs/review-arming.md
+        // §4.1 D3 — Cancelled is deliberately not in this set).
+        ExecutionState::Succeeded | ExecutionState::Failed => {
             // The Work-wide automatic-time ceiling gates the mint
             // itself: past it the successor could only fail
             // `automatic_time_exhausted` at admission while the arm
@@ -1680,6 +1748,7 @@ fn adopt_change(
         provenance: WorkProvenance::Adopted,
         created_seq: seq,
         change_binding: None,
+        terminal_intent: None,
     };
     let mut execution = new_execution(
         tx,
@@ -1730,6 +1799,149 @@ fn adopt_change(
         now_unix_seconds,
     )?;
     Ok(Some(binding))
+}
+
+/// Whether the Work carries a durable operator terminal intent (#910).
+fn is_work_cancelled(tx: &dyn ReadView, work_id: &WorkId) -> Result<bool, StoreError> {
+    Ok(tx
+        .work(work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some()))
+}
+
+/// Whether this arm's bound Work — the recorded bound id first, else
+/// the change's live Work resolution — was operator-cancelled.
+pub(crate) fn arm_bound_to_cancelled_work(
+    tx: &dyn ReadView,
+    arm: &ReviewArm,
+) -> Result<bool, StoreError> {
+    if let Some(work_id) = &arm.bound_work_id {
+        return is_work_cancelled(tx, work_id);
+    }
+    Ok(cancelled_work_for_change(tx, &arm.change)?.is_some())
+}
+
+/// The live Work a change resolves to, if that Work carries durable
+/// operator terminal intent. The durable `change_bindings` row and the
+/// attribute fallback answer first (a rebind to a new live Work wins);
+/// an embedded `works.change_binding` adoption record is the fallback
+/// only when neither names a Work (#910).
+pub(crate) fn cancelled_work_for_change(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Option<WorkId>, StoreError> {
+    if let Some(work_id) = resolve_change_work(tx, change)? {
+        return Ok(is_work_cancelled(tx, &work_id)?.then_some(work_id));
+    }
+    for work_id in crate::work::adoption_record_works(tx, change)? {
+        if is_work_cancelled(tx, &work_id)? {
+            return Ok(Some(work_id));
+        }
+    }
+    Ok(None)
+}
+
+/// Close one open arm because its bound Work was operator-cancelled:
+/// `skipped{work_cancelled}` with a decision row and the linked-work
+/// wait re-checked. `skipped` carries no Attention or recovery drop —
+/// the cancellation is the decided terminal intent.
+fn close_open_arm_cancelled(
+    tx: &mut dyn TxView,
+    arm: &mut ReviewArm,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let expected = arm.recorded_seq;
+    arm.state = ArmState::Skipped;
+    arm.closed_reason = Some("work_cancelled".into());
+    arm.hold_reason = None;
+    arm.next_revisit_unix_seconds = None;
+    arm.deferred_since_unix_seconds = None;
+    upsert_arm(tx, arm, Some(expected))?;
+    record_decision(
+        tx,
+        &arm.arm_id,
+        arm.source,
+        "skipped",
+        Some("work_cancelled"),
+    )?;
+    settle_linked_works(tx, arm, now_unix_seconds)?;
+    Ok(())
+}
+
+/// Close every open (`pending`/`deferred`) arm bound to `work` when the
+/// operator cancels it (#910). Armed rows stay in the ledger as history
+/// but are excluded from D7 and coverage by `arm_bound_to_cancelled_work`
+/// and `is_work_cancelled`; arms of other live-bound or unowned changes
+/// are untouched. The caller's same-transaction settles open the Work's
+/// execution-less wait once the arms close.
+pub(crate) fn close_arms_for_cancelled_work(
+    tx: &mut dyn TxView,
+    work: &Work,
+) -> Result<(), StoreError> {
+    let mut candidates: Vec<ReviewArm> = Vec::new();
+    let mut push = |arm: ReviewArm| {
+        if !candidates.iter().any(|a| a.arm_id == arm.arm_id) {
+            candidates.push(arm);
+        }
+    };
+    for arm in tx.arms_for_work(&work.id)? {
+        push(arm);
+    }
+    let mut changes: Vec<(crate::identity::RepositoryRef, String)> = Vec::new();
+    let mut push_change = |repo: crate::identity::RepositoryRef, cr: String| {
+        if !changes.iter().any(|(r, c)| *r == repo && *c == cr) {
+            changes.push((repo, cr));
+        }
+    };
+    for binding in tx.change_bindings_for_work(&work.id)? {
+        push_change(binding.repository, binding.change_request);
+    }
+    if let Some(binding) = &work.change_binding {
+        push_change(
+            binding.change.repository.clone(),
+            binding.change.change_request.as_str().to_string(),
+        );
+    }
+    for (repository, change_request) in changes {
+        for arm in tx.arms_for_change(&repository, &change_request)? {
+            push(arm);
+        }
+    }
+    for mut arm in candidates {
+        if !arm.state.is_open() {
+            continue;
+        }
+        let linked = if arm.bound_work_id.as_ref() == Some(&work.id) {
+            true
+        } else if arm.bound_work_id.is_some() {
+            false
+        } else {
+            match tx.change_binding(&arm.change.repository, arm.change.change_request.as_str())? {
+                Some(live) => live.work_id == work.id,
+                None => work
+                    .change_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.change == arm.change),
+            }
+        };
+        if !linked {
+            continue;
+        }
+        let expected = arm.recorded_seq;
+        arm.state = ArmState::Skipped;
+        arm.closed_reason = Some("work_cancelled".into());
+        arm.hold_reason = None;
+        arm.next_revisit_unix_seconds = None;
+        arm.deferred_since_unix_seconds = None;
+        upsert_arm(tx, &mut arm, Some(expected))?;
+        record_decision(
+            tx,
+            &arm.arm_id,
+            arm.source,
+            "skipped",
+            Some("work_cancelled"),
+        )?;
+    }
+    Ok(())
 }
 
 fn current_bound_execution(
@@ -1812,6 +2024,12 @@ pub(crate) fn armed_review_outstanding(
     arm: &ReviewArm,
     head: &CommitRevision,
 ) -> Result<bool, StoreError> {
+    // An arm bound to an operator-cancelled Work is closed by Work
+    // terminal intent (#910): it never holds coverage `covered` and
+    // cannot mint a successor, regardless of a legacy vehicle row.
+    if arm_bound_to_cancelled_work(tx, arm)? {
+        return Ok(false);
+    }
     // The recorded vehicle must still be able to deliver — a terminal
     // or missing Execution orphans whatever it was carrying.
     if let Some(execution_id) = &arm.armed_execution_id {

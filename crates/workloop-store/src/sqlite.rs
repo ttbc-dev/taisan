@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `44` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `43`
+//! `PRAGMA user_version` is the format gate: `45` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `44`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -174,7 +174,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `category_counts`, `reconciled_counts`) so the hermes summary body
 /// (#900) is derived from fields recorded on the durable obligation.
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 44;
+pub(crate) const FORMAT_VERSION: i64 = 45;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -1719,6 +1719,30 @@ impl SqliteStore {
                     tx.execute_batch(definition).map_err(internal)?;
                 }
             }
+            // v44 → v45: the durable Work-level operator terminal intent
+            // (#910). Existing cancelled Works are backfilled from the
+            // durable cancellation evidence (`executions.state='cancelled'`)
+            // so an already-observed cancelled Work cannot be re-opened by
+            // a later-created successor row. Rows written before the column
+            // that never carried a cancelled Execution stay NULL.
+            let has_work_terminal_intent: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('works') \
+                     WHERE name='terminal_intent')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_work_terminal_intent {
+                tx.execute_batch("ALTER TABLE works ADD COLUMN terminal_intent TEXT")
+                    .map_err(internal)?;
+                tx.execute_batch(
+                    "UPDATE works SET terminal_intent='cancelled' \
+                     WHERE EXISTS (SELECT 1 FROM executions e \
+                                   WHERE e.work_id = works.id AND e.state='cancelled')",
+                )
+                .map_err(internal)?;
+            }
             let has_placement_binding: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('invocation_requests') \
@@ -3232,11 +3256,12 @@ fn work_from_row(row: &rusqlite::Row<'_>) -> Result<Work, rusqlite::Error> {
         },
         created_seq: row.get(7)?,
         change_binding: opt_de_row(row.get::<_, Option<String>>(9)?)?,
+        terminal_intent: opt_untag(row.get::<_, Option<String>>(10)?)?,
     })
 }
 
 const WORK_COLS: &str = "id, version, binding, spec, approved_spec, source_gate, policy, \
-    created_seq, provenance, change_binding";
+    created_seq, provenance, change_binding, terminal_intent";
 
 const ADOPTED_ARTIFACT_COLS: &str = "artifact_id, work_id, produced, base, manifest_digest, \
      verification_placement, recorded_seq";
@@ -4356,7 +4381,8 @@ fn claim_free_slot(tx: &Tx<'_>, execution_id: &ExecutionId) -> Result<(), StoreE
 fn update_work(tx: &Tx<'_>, work: &Work, expected: u64) -> Result<(), StoreError> {
     let n = tx.exec(
         "UPDATE works SET version=?2, binding=?3, spec=?4, approved_spec=?5, \
-         source_gate=?6, policy=?7, change_binding=?8 WHERE id=?1 AND version=?9",
+         source_gate=?6, policy=?7, change_binding=?8, terminal_intent=?10 \
+         WHERE id=?1 AND version=?9",
         params![
             work.id.0,
             work.version as i64,
@@ -4367,6 +4393,7 @@ fn update_work(tx: &Tx<'_>, work: &Work, expected: u64) -> Result<(), StoreError
             json(&work.policy)?,
             opt_json(&work.change_binding)?,
             expected as i64,
+            work.terminal_intent.as_ref().map(tag),
         ],
     )?;
     if n == 0 {
@@ -6603,8 +6630,8 @@ impl TxView for Tx<'_> {
                 self.exec(
                     "INSERT INTO works (id, version, binding, spec, \
                      approved_spec, source_gate, policy, created_seq, provenance, \
-                     change_binding) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                     change_binding, terminal_intent) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                     params![
                         work.id.0,
                         work.version as i64,
@@ -6616,6 +6643,7 @@ impl TxView for Tx<'_> {
                         work.created_seq,
                         tag(&work.provenance),
                         opt_json(&work.change_binding)?,
+                        work.terminal_intent.as_ref().map(tag),
                     ],
                 )?;
                 insert_spec(self, spec)?;
