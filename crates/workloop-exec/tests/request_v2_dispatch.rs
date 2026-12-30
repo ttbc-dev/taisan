@@ -10543,7 +10543,7 @@ fn pending_v2_fix_produced(rig: &AssessRig, invocation_id: &str, produced: &str)
 /// `Present` artifact fact, but no acknowledged handoff row yet —
 /// `lane_assessed_artifact` reads `PendingNewest` for that in-flight
 /// production shape (#915).
-fn pending_handoff_v2_fix(rig: &AssessRig, invocation_id: &str, produced: &str) {
+fn pending_handoff_v2_fix(rig: &AssessRig, invocation_id: &str) {
     let request_id = format!("req-{invocation_id}");
     insert_request(
         &rig.store,
@@ -10559,7 +10559,7 @@ fn pending_handoff_v2_fix(rig: &AssessRig, invocation_id: &str, produced: &str) 
         &rig.execution_id,
         &request_id,
         invocation_id,
-        produced,
+        &rig.base,
     );
     rig.store
         .transact(|tx| {
@@ -10621,7 +10621,7 @@ fn pending_newest_with_produced_revision(rig: &AssessRig, invocation_id: &str, p
         &rig.execution_id,
         &request_id,
         invocation_id,
-        produced,
+        &rig.base,
     );
     rig.store
         .transact(|tx| {
@@ -11123,7 +11123,7 @@ fn pending_newer_produced_verification_never_mints_publish_intent() {
     let rig = assess_rig_full("ic-915-pending-newest", ic_argv("[]"), true, &cfg, items);
     reopen_waiting_without_hold(&rig.store, &rig.execution_id);
     authorize_push(&rig.store);
-    pending_handoff_v2_fix(&rig, "inv-fix-915-pending", &rig.produced);
+    pending_handoff_v2_fix(&rig, "inv-fix-915-pending");
     let old_target = workloop_core::identity::DiffTarget {
         change: rig.change.clone(),
         head: rig.head.clone(),
