@@ -7806,11 +7806,29 @@ fn pause_for_repair_continuation(
     // A non-preserving pause abandons the active target-observation wait:
     // close its decision so a later wait episode starts with a fresh
     // deadline and opener request instead of inheriting the stale one.
-    // The timeout path records its own closing decision below.
-    if execution.state == ExecutionState::Waiting
-        && execution.waiting_reason == Some(WaitingReason::TargetObservation)
-        && !continuation.as_ref().is_some_and(|c| c.preserve_waiting)
-        && classification != TARGET_OBSERVATION_TIMEOUT
+    // The timeout path records its own closing decision below. An
+    // `uncertain` Execution can still carry the wait it entered before
+    // liveness became unverifiable, and a requeued preserved wait sits in
+    // `queued`, so the same abandonment rule covers these states.
+    let carries_target_wait = match execution.state {
+        ExecutionState::Waiting => {
+            execution.waiting_reason == Some(WaitingReason::TargetObservation)
+        }
+        ExecutionState::Uncertain => {
+            execution.waiting_reason == Some(WaitingReason::TargetObservation)
+                || execution.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+        }
+        ExecutionState::Queued => {
+            execution.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+        }
+        _ => false,
+    };
+    let preserves_target_wait = continuation.as_ref().is_some_and(|c| c.preserve_waiting)
+        && matches!(
+            execution.state,
+            ExecutionState::Waiting | ExecutionState::Uncertain | ExecutionState::Queued
+        );
+    if carries_target_wait && !preserves_target_wait && classification != TARGET_OBSERVATION_TIMEOUT
     {
         supersede_target_observation_wait(
             tx,
