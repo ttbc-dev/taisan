@@ -279,9 +279,9 @@ enum Commands {
     /// operator answer to a `transport_exhausted` pause (#579/#911).
     /// Consumed usage stays cumulative; the widened bound lets a later
     /// resume/republish proceed instead of instantly re-parking on the
-    /// unchanged bound, so an extension that does not lift the bound
-    /// above consumed transport retries is `invalid_request` naming
-    /// that figure.
+    /// unchanged bound, so an extension that leaves the bound below
+    /// consumed transport retries is `invalid_request` naming that
+    /// figure (an equal bound already clears the `>` gates).
     ExtendTransportBudget {
         #[command(flatten)]
         target: WorkTarget,

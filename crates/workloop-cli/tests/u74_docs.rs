@@ -50,6 +50,7 @@ const MATRIX_ROWS: &[&str] = &[
     "resume",
     "extend-budget",
     "extend-fix-budget",
+    "extend-transport-budget",
     "cancel",
     "acknowledge",
     "judge-findings",

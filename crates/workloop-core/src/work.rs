@@ -5529,6 +5529,11 @@ fn decide_extend_fix_budget(
 /// recorded `transport_max_retries` under the Work-version
 /// precondition, actor/old/new/rationale on the recovery ledger,
 /// consumed `transport_retries_used` untouched.
+///
+/// The sufficiency check mirrors the publication gates, which refuse
+/// only when `transport_retries_used > transport_max_retries`: a
+/// widened bound equal to the consumed count already clears the gate,
+/// so only `new_limit < transport_retries_used` is refused.
 fn decide_extend_transport_budget(
     tx: &mut dyn TxView,
     req: &CommandRequest,
@@ -5599,13 +5604,14 @@ fn decide_extend_transport_budget(
     let usage = tx
         .work_usage(work_id)?
         .unwrap_or_else(|| WorkUsage::new(work_id));
-    // Sufficiency against the same bound the publish gates read: a
-    // widened bound at-or-below the transport retries already consumed
-    // leaves the next publication gate instantly re-parking —
-    // the documented outcome needs the new bound strictly above it.
-    // The refusal names the consumed figure so the operator can size
-    // the next delta.
-    if new_limit <= usage.transport_retries_used {
+    // Sufficiency against the same bound the publish gates read: every
+    // gate pauses only when `transport_retries_used >
+    // transport_max_retries`, so a widened bound equal to the consumed
+    // count already clears it (`max + 1` with one added retry). Only a
+    // bound still below the consumed count cannot deliver the recorded
+    // outcome. The refusal names the consumed figure so the operator
+    // can size the next delta.
+    if new_limit < usage.transport_retries_used {
         return Ok((
             rejected_now(
                 tx,
@@ -5613,7 +5619,7 @@ fn decide_extend_transport_budget(
                 Some(work_id.clone()),
                 vec![format!(
                     "extend-transport-budget insufficient: transport_retries_used {} \
-                     already meets the widened limit {new_limit}",
+                     exceeds the widened limit {new_limit}",
                     usage.transport_retries_used
                 )],
             ),
@@ -10168,10 +10174,18 @@ pub fn reviewer_actor_mismatch_reason(intent: &HostActionIntent) -> &'static str
 /// review lanes only (`review`/`discussion` role bindings): the same
 /// action kinds recorded under the publication role are required
 /// writes — `comment_create` covers ordinary comments the accepted
-/// profile requires — and keep the authorization pause, refusal
-/// pause, and transport accounting of every other required effect.
-/// Verdict posting (`publish_review_feedback`) and the delivery
-/// effects keep the required mandatory-receipt semantics.
+/// profile requires — and keep the authorization pause and refusal
+/// pause of every other required effect. Verdict posting
+/// (`publish_review_feedback`) and the delivery effects keep the
+/// required mandatory-receipt semantics.
+///
+/// Transport accounting is classified separately at receipt time
+/// (`review_delivery_action` in `assess`): obligation-linked
+/// review-delivery vehicles (`review_signals` / `review_publications`
+/// `PostComment`/`UpsertComment`), review-lane effects, and
+/// `UpsertComment` charge the advisory account, while an ordinary
+/// publication-role write with no review-delivery obligation keeps
+/// the publication-gating `transport_retries_used` account (#911).
 pub(crate) fn is_advisory_review_effect(intent: &HostActionIntent) -> bool {
     matches!(intent.role, ActorRole::Review | ActorRole::Discussion)
         && matches!(

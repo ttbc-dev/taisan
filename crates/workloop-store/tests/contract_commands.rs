@@ -29976,8 +29976,9 @@ fn extend_transport_budget_replays_and_validates_its_boundary() {
         .transact(|tx| tx.work_usage(&work_id))
         .unwrap()
         .expect("usage row exists");
-    // The accepted extension left the recorded bound at 5; seed the
-    // consumed account above it so a +1 delta still cannot clear it.
+    // The accepted extension left the recorded bound at 5. The publish
+    // gates pause only when used > max, so a +1 delta reaching
+    // new_limit == used (6) already clears them and must be accepted.
     usage.transport_retries_used = 6;
     apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
     let current = store
@@ -29986,7 +29987,30 @@ fn extend_transport_budget_replays_and_validates_its_boundary() {
     let d = handle_command(
         &store,
         &config(),
-        &extend_transport_budget("tv-insufficient", &work_id, current, 1, "still short"),
+        &extend_transport_budget("tv-equal", &work_id, current, 1, "equal clears the gate"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.transport_max_retries, 6);
+    assert_eq!(work.version, 3);
+
+    // A bound still below the consumed figure cannot clear the gate and
+    // is refused naming the consumed count.
+    let mut usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    usage.transport_retries_used = 8;
+    apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_transport_budget("tv-insufficient", &work_id, 3, 1, "still short"),
         NOW,
     )
     .unwrap();
@@ -29994,10 +30018,19 @@ fn extend_transport_budget_replays_and_validates_its_boundary() {
     assert!(
         rejection_evidence(&d)
             .iter()
-            .any(|e| e.contains("transport_retries_used 6")),
+            .any(|e| e.contains("transport_retries_used 8")),
         "consumed figure named: {:?}",
         rejection_evidence(&d)
     );
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.transport_max_retries, 6,
+        "the refused extension writes nothing"
+    );
+    assert_eq!(work.version, 3);
 }
 
 /// #579/#911: the recorded extension lets a paused verified produced
@@ -30076,8 +30109,8 @@ fn an_extended_transport_budget_lets_resume_republish_without_rerunning_the_fix(
                 "tr3",
                 &w,
                 work_version(&store, &w),
-                2,
-                "operator raised the publish retry bound",
+                1,
+                "operator raised the publish retry bound by one",
             ),
             NOW,
         )

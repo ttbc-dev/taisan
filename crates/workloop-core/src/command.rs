@@ -180,10 +180,11 @@ pub enum CommandBody {
     /// `additional_retries` adds to the recorded bound so the
     /// decision never needs to restate a counter the operator cannot
     /// read off the ledger; it must be positive and the sum must fit
-    /// `u32`. The widened bound must exceed `transport_retries_used`
-    /// at decision time — an extension that cannot lift the bound the
-    /// publish gates re-read is `invalid_request`, naming the
-    /// consumed figure in the refusal evidence. `rationale` is the
+    /// `u32`. The widened bound must be at least
+    /// `transport_retries_used` at decision time — the publish gates
+    /// pause only when used > max, so an equal bound clears them and a
+    /// bound still below the consumed figure is `invalid_request`,
+    /// naming the consumed figure in the refusal evidence. `rationale` is the
     /// human justification recorded with the decision — non-blank and
     /// at most `MAX_EXTEND_BUDGET_RATIONALE_BYTES` UTF-8 bytes.
     /// Consumed `transport_retries_used` is preserved untouched.
