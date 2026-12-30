@@ -114,6 +114,23 @@ pub fn is_bound_verification_signature_key(key: &str) -> bool {
     key.starts_with('{') && key.contains("\"kind\":\"bound_verification_failure\"")
 }
 
+/// Whether a stored required-checks canonical key names this check in
+/// its failing set. Bound-verification keys and malformed keys answer
+/// false.
+pub fn required_checks_signature_contains(key: &str, check_id: &str) -> bool {
+    if let Some(json) = key.strip_prefix("checks-json:") {
+        return serde_json::from_str::<Vec<String>>(json)
+            .is_ok_and(|ids| ids.iter().any(|id| id == check_id));
+    }
+    if let Some(checks) = key
+        .strip_prefix("checks:")
+        .and_then(|rest| rest.strip_suffix(":failure"))
+    {
+        return checks.split('+').any(|id| id == check_id);
+    }
+    false
+}
+
 /// What one observed failure contributes to the equivalent-failure
 /// streak. `Unknown` is a real observation — it never increments and it
 /// breaks continuity so identical failures separated by an unknown

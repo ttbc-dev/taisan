@@ -16,7 +16,7 @@ use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
 use crate::failure_signature::{
     FailureObservation, FailureSignature, is_bound_verification_signature_key,
-    record_failure_observation, resets_equivalent_failure,
+    record_failure_observation, required_checks_signature_contains, resets_equivalent_failure,
 };
 use crate::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef,
@@ -9230,7 +9230,7 @@ fn assess(
         // increment the equivalent-failure streak.
         ObservationFact::Check { conclusion, .. } => {
             if conclusion == &CheckConclusion::Failure {
-                assess_check_failure(tx, &execution, now_unix_seconds)
+                assess_check_failure(tx, &execution, obs, now_unix_seconds)
             } else {
                 Ok(())
             }
@@ -10498,6 +10498,12 @@ fn check_success_resets_equivalent_failure(
     if !spec.payload.required_checks.iter().any(|id| id == check_id) {
         return Ok(false);
     }
+    let Some(signature_key) = usage.equivalent_signature.as_deref() else {
+        return Ok(false);
+    };
+    if !required_checks_signature_contains(signature_key, check_id) {
+        return Ok(false);
+    }
     let observations = tx.observations_for_work(work_id)?;
     let Some(current) = observations.iter().rposition(|o| {
         matches!(
@@ -10530,13 +10536,12 @@ fn check_success_resets_equivalent_failure(
             ..
         } = &o.fact
             && c == change
-            && h == head
             && id == check_id
         {
             let key = (o.observed_unix_seconds, index);
-            if key > current_key {
-                // A newer observation for this check already exists; a
-                // delayed older Success cannot clear the newer state.
+            if h == head && key > current_key {
+                // A newer observation for this check on the current head
+                // already exists; a delayed older Success cannot clear it.
                 return Ok(false);
             }
             if matches!(
@@ -10549,7 +10554,8 @@ fn check_success_resets_equivalent_failure(
         }
     }
     // Only a decisive prior Failure counts; a Pending re-run between the
-    // failure and this success does not erase that the check was failing.
+    // failure and this success does not erase that the check was failing,
+    // and a failure on an earlier target head still turned passing here.
     Ok(prior_decisive.is_some_and(|(_, _, conclusion)| conclusion == &CheckConclusion::Failure))
 }
 
@@ -10932,8 +10938,19 @@ fn seal_round(
 fn assess_check_failure(
     tx: &mut dyn TxView,
     execution: &Execution,
+    obs: &Observation,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    let ObservationFact::Check {
+        change,
+        head,
+        check_id,
+        producer,
+        conclusion: CheckConclusion::Failure,
+    } = &obs.fact
+    else {
+        return Ok(());
+    };
     let work = tx
         .work(&execution.work_id)?
         .ok_or_else(|| StoreError::Internal {
@@ -10942,7 +10959,63 @@ fn assess_check_failure(
     let Some(target) = current_target(tx, &work.id)? else {
         return Ok(());
     };
+    if change != &target.change || head != &target.head {
+        return Ok(());
+    }
+    let spec = tx.spec(&work.id, Some(work.approved_spec))?;
+    let Some(spec) = spec else { return Ok(()) };
+    if !spec.payload.required_checks.iter().any(|id| id == check_id) {
+        return Ok(());
+    }
     let observations = tx.observations_for_work(&work.id)?;
+    let Some(current) = observations.iter().rposition(|o| {
+        matches!(
+            &o.fact,
+            ObservationFact::Check {
+                change: c,
+                head: h,
+                check_id: id,
+                producer: p,
+                conclusion,
+            } if c == change
+                && h == head
+                && id == check_id
+                && p == producer
+                && conclusion == &CheckConclusion::Failure
+        ) && o.subject_work_id == obs.subject_work_id
+            && o.subject_execution_id == obs.subject_execution_id
+            && o.observed_unix_seconds == obs.observed_unix_seconds
+    }) else {
+        return Ok(());
+    };
+    let current_key = (obs.observed_unix_seconds, current);
+    let mut prior_latest: Option<(i64, usize, &CheckConclusion)> = None;
+    for (index, o) in observations[..current].iter().enumerate() {
+        if let ObservationFact::Check {
+            change: c,
+            head: h,
+            check_id: id,
+            conclusion,
+            ..
+        } = &o.fact
+            && c == change
+            && h == head
+            && id == check_id
+        {
+            let key = (o.observed_unix_seconds, index);
+            if key > current_key {
+                return Ok(());
+            }
+            if prior_latest.is_none_or(|(t, i, _)| (t, i) < key) {
+                prior_latest = Some((key.0, key.1, conclusion));
+            }
+        }
+    }
+    // Only a new failed validation counts: an unchanged still-failing
+    // check re-read is not another failed validation.
+    if prior_latest.is_some_and(|(_, _, conclusion)| conclusion == &CheckConclusion::Failure) {
+        return Ok(());
+    }
     // The latest conclusion per named check on the current head.
     let mut latest: BTreeMap<&str, (i64, usize, CheckConclusion)> = BTreeMap::new();
     for (index, o) in observations.iter().enumerate() {
@@ -10967,12 +11040,6 @@ fn assess_check_failure(
             }
         }
     }
-    // Equivalent-failure signature: stage + stable criterion + category.
-    // The streak tracks ONE failure shape — the whole set of failing
-    // required checks. Signing each check separately would alternate the
-    // stored signature under multiple failures and never reach the limit.
-    let spec = tx.spec(&work.id, Some(work.approved_spec))?;
-    let Some(spec) = spec else { return Ok(()) };
     let mut failing: Vec<String> = spec
         .payload
         .required_checks
@@ -13311,7 +13378,7 @@ fn mechanical_lane_settle(
         None => return Ok(MechanicalSettle::Checker),
     };
     if resolution.all_positive {
-        let new_positive_assessment = mint_mechanical_assessment(
+        let _ = mint_mechanical_assessment(
             tx,
             work,
             execution,
@@ -13319,24 +13386,19 @@ fn mechanical_lane_settle(
             &artifact.produced,
             now_unix_seconds,
         )?;
-        // A newly recorded passing bound validation ends the
-        // consecutive equivalent-failure streak just like a passing
-        // required check: failures separated by a pass are not
-        // consecutive. A re-driven all-positive assessment also ends
-        // a still-standing bound-verification failure streak, but never
-        // clears a later unrelated required-check failure streak.
+        // A passing bound validation only clears a still-standing
+        // bound-verification failure streak — never a required-check
+        // failure streak (a lazily minted all-positive assessment can
+        // be older than a check failure observed after the pass result).
         let mut usage = tx
             .work_usage(&work.id)?
             .unwrap_or_else(|| WorkUsage::new(&work.id));
-        let resets_streak = new_positive_assessment
-            || (usage.equivalent_failure_streak != 0
-                && usage
-                    .equivalent_signature
-                    .as_deref()
-                    .is_some_and(is_bound_verification_signature_key));
-        if resets_streak
-            && (usage.equivalent_failure_streak != 0 || usage.equivalent_signature.is_some())
-        {
+        let resets_streak = usage.equivalent_failure_streak != 0
+            && usage
+                .equivalent_signature
+                .as_deref()
+                .is_some_and(is_bound_verification_signature_key);
+        if resets_streak {
             usage.equivalent_failure_streak = 0;
             usage.equivalent_signature = None;
             tx.apply(&Effect::UpdateWorkUsage { usage })?;

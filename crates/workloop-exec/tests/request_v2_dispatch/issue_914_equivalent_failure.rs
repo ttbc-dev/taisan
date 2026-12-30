@@ -919,3 +919,216 @@ fn required_check_reset_ignores_pending_in_between_and_delayed_success() {
     post(CheckConclusion::Success, NOW + 40);
     assert_eq!(usage(&rig).equivalent_failure_streak, 0);
 }
+
+#[test]
+fn required_check_failure_counts_only_new_failed_validation() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into(), "sec".into()];
+    let rig = assess_rig_full(
+        "ic-914-check-failure-dedupe",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+    );
+    let post = |check_id: &str, head: CommitRevision, conclusion: CheckConclusion, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head,
+                    check_id: check_id.into(),
+                    producer: cfg.host.actors[0].actor.clone(),
+                    conclusion,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+
+    post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 10);
+    let first = usage(&rig);
+    assert_eq!(first.equivalent_failure_streak, 1);
+    assert_eq!(
+        first.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+
+    // A duplicate failure conclusion for the same check/head is not a
+    // new failed validation.
+    post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 12);
+    let duplicate = usage(&rig);
+    assert_eq!(duplicate.equivalent_failure_streak, 1);
+    assert_eq!(
+        duplicate.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+
+    // A non-required check failure does not re-record the required set.
+    post(
+        "probe",
+        rig.head.clone(),
+        CheckConclusion::Failure,
+        NOW + 14,
+    );
+    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
+
+    // A failure on a stale head is ignored.
+    let stale_head = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
+    post("ci", stale_head, CheckConclusion::Failure, NOW + 16);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
+
+    // A new required-check failure changes the failing set.
+    post("sec", rig.head.clone(), CheckConclusion::Failure, NOW + 18);
+    let expanded = usage(&rig);
+    assert_eq!(expanded.equivalent_failure_streak, 1);
+    assert_eq!(
+        expanded.equivalent_signature.as_deref(),
+        Some("checks:ci+sec:failure")
+    );
+    assert!(equivalent_failure_decisions(&rig).is_empty());
+}
+
+#[test]
+fn required_check_success_resets_across_earlier_head_failure() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into()];
+    let rig = assess_rig_full(
+        "ic-914-check-earlier-head",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+    );
+    let post = |head: CommitRevision, conclusion: CheckConclusion, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head,
+                    check_id: "ci".into(),
+                    producer: cfg.host.actors[0].actor.clone(),
+                    conclusion,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+
+    let prior_head = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
+    post(prior_head, CheckConclusion::Failure, NOW + 10);
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 1;
+            u.equivalent_signature = Some("checks:ci:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    post(rig.head.clone(), CheckConclusion::Success, NOW + 20);
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_failure_streak, 0,
+        "a required check passing on the new head resets its earlier-head failure streak"
+    );
+    assert!(after.equivalent_signature.is_none());
+}
+
+#[test]
+fn older_bound_pass_does_not_clear_newer_required_check_failure() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into()];
+    let rig = assess_rig_full("ic-914-older-bound-pass", ic_argv("[]"), true, &cfg, items);
+    // The bound verification passes first; the mechanical assessment is
+    // minted lazily on the next sweep.
+    seed_bound_result_on(
+        &rig.store,
+        "vr-914-older-pass",
+        &rig.artifact_id,
+        &rig.produced,
+        VerificationOutcome::Pass,
+        "test result: ok. 1 passed; 0 failed\n",
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::Check {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+                check_id: "ci".into(),
+                producer: cfg.host.actors[0].actor.clone(),
+                conclusion: CheckConclusion::Failure,
+            },
+            observed_unix_seconds: NOW + 5,
+        },
+        NOW + 5,
+    )
+    .unwrap();
+    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if matches!(
+            execution(&rig.store, &rig.execution_id).state,
+            ExecutionState::Paused | ExecutionState::Succeeded
+        ) {
+            break;
+        }
+    }
+    let assessments = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        assessments.iter().any(|(complete, items)| {
+            *complete
+                && items.iter().any(|(id, verdict)| {
+                    id == "tests-pass" && *verdict == AssessmentVerdict::Positive
+                })
+        }),
+        "the bound pass minted its all-positive assessment: {assessments:?}"
+    );
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_failure_streak, 1,
+        "the lazily minted older bound pass must not clear the newer required-check failure streak"
+    );
+    assert_eq!(
+        after.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+}
