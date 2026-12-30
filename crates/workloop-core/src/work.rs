@@ -11195,6 +11195,16 @@ fn newest_producing_artifact(
     tx: &dyn ReadView,
     work_id: &WorkId,
 ) -> Result<ProducingArtifactState, StoreError> {
+    Ok(newest_producing_artifact_with_writer(tx, work_id)?.0)
+}
+
+/// The newest producing writer's artifact state plus that writer's
+/// Invocation id — the identity direction evidence needs to compare
+/// the produced artifact against the accepted head claim.
+fn newest_producing_artifact_with_writer(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<(ProducingArtifactState, Option<InvocationId>), StoreError> {
     for execution in tx.executions_for_work(work_id)?.iter().rev() {
         for writer in tx.invocations_for_execution(&execution.id)?.iter().rev() {
             if !matches!(writer.role, InvocationRole::Coding | InvocationRole::Fix)
@@ -11204,11 +11214,11 @@ fn newest_producing_artifact(
             }
             match producing_artifact_state(tx, &execution.id, writer)? {
                 ProducingArtifactState::Absent => continue,
-                state => return Ok(state),
+                state => return Ok((state, Some(writer.id.clone()))),
             }
         }
     }
-    Ok(ProducingArtifactState::Absent)
+    Ok((ProducingArtifactState::Absent, None))
 }
 
 /// What the lane can assess (Stage C, M01): `PendingNewest` while the
@@ -11284,10 +11294,10 @@ fn lane_assessed_artifact(
 }
 
 /// Whether `produced` was ever a revision this Work's own producing
-/// writers handed off or adopted. This is the direction evidence that
-/// separates a newer produced artifact superseding an older accepted
-/// head from an external push moving the accepted head past the Work's
-/// newest produced commit.
+/// writers handed off or adopted. Direction normally comes from the
+/// observation order between the accepted head claim and the newest
+/// produced writer's evidence; this ownership predicate is the
+/// fallback for a target with no comparable ordering evidence.
 fn work_owned_produced_revision(
     tx: &dyn ReadView,
     work: &Work,
@@ -11327,16 +11337,139 @@ fn work_owned_produced_revision(
     Ok(false)
 }
 
+/// The position where `target.head` became the accepted head in the
+/// Work's ordered observation stream — the last `ChangeHead`
+/// transition into that head using the same
+/// `(observed_unix_seconds, index)` ordering `current_target` applies.
+/// A repeated observation of the same head is not a new transition:
+/// anchoring at the transition keeps a later re-observation of an
+/// older external head from overtaking a newer produced revision.
+fn target_head_observation_position(
+    observations: &[Observation],
+    target: &DiffTarget,
+) -> Option<(i64, usize)> {
+    let mut heads: Vec<(i64, usize, &crate::identity::CommitRevision)> = observations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, o)| match &o.fact {
+            ObservationFact::ChangeHead { change, head } if change == &target.change => {
+                Some((o.observed_unix_seconds, index, head))
+            }
+            _ => None,
+        })
+        .collect();
+    heads.sort_by_key(|(t, i, _)| (*t, *i));
+    let mut anchor = None;
+    let mut previous: Option<&crate::identity::CommitRevision> = None;
+    for (observed_unix, index, head) in heads {
+        if previous != Some(head) && head == &target.head {
+            anchor = Some((observed_unix, index));
+        }
+        previous = Some(head);
+    }
+    anchor
+}
+
+/// Pure direction decision over already-extracted positions: ordered
+/// evidence (same stream) wins; otherwise a distinct global head
+/// timestamp can decide; `None` leaves the ownership fallback to the
+/// caller.
+fn classify_produced_direction(
+    head_position: Option<(i64, usize)>,
+    produced_position: Option<(i64, usize)>,
+    global_head_unix: Option<i64>,
+) -> Option<bool> {
+    if let (Some(head), Some(produced)) = (head_position, produced_position) {
+        return Some(produced > head);
+    }
+    match (global_head_unix, produced_position) {
+        (Some(head_unix), Some((produced_unix, _))) if produced_unix != head_unix => {
+            Some(produced_unix > head_unix)
+        }
+        _ => None,
+    }
+}
+
+/// The earliest `Artifact` fact position for `invocation` in the
+/// Work's ordered observation stream — the point the revision's
+/// production was first observed. Later artifacts of a multi-artifact
+/// writer, re-observations, and ProcessState exits never move this
+/// anchor: they can land after a later external head push even though
+/// the produced revision (the thing direction compares) predates it.
+fn invocation_evidence_position(
+    observations: &[Observation],
+    invocation: &InvocationId,
+) -> Option<(i64, usize)> {
+    observations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, o)| match &o.fact {
+            ObservationFact::Artifact { invocation_id, .. } if invocation_id == invocation => {
+                Some((o.observed_unix_seconds, index))
+            }
+            _ => None,
+        })
+        .min_by_key(|(t, i)| (*t, *i))
+}
+
+/// Whether the newest produced artifact (`writer`) actually supersedes
+/// the accepted target head: its own produce evidence was recorded
+/// after the `ChangeHead` observation that established that head. The
+/// comparison uses the Work's observation stream ordering (timestamp
+/// then insertion order, the same rule `current_target` applies), with
+/// a cross-stream timestamp fallback for a head claim outside that
+/// stream and an ownership fallback only when no ordering evidence
+/// exists. This keeps a later produced revision superseding an
+/// externally pushed head, while an external push that lands after the
+/// produced revision leaves the current head's assessment live.
+fn produced_artifact_supersedes_target(
+    tx: &dyn ReadView,
+    work: &Work,
+    target: &DiffTarget,
+    writer: &InvocationId,
+) -> Result<bool, StoreError> {
+    let observations = tx.observations_for_work(&work.id)?;
+    let head_position = target_head_observation_position(&observations, target);
+    let produced_position = invocation_evidence_position(&observations, writer);
+    let ordered = classify_produced_direction(head_position, produced_position, None);
+    if let Some(direction) = ordered {
+        return Ok(direction);
+    }
+    // Adopted/global head claims may sit outside the Work's subject-
+    // scoped stream: compare the claimed head time with the writer's
+    // own evidence time when both are recorded and distinct.
+    let change_observations = tx.observations_for_change(&target.change)?;
+    let global_head =
+        target_head_observation_position(&change_observations, target).map(|(t, _)| t);
+    let evidence = classify_produced_direction(head_position, produced_position, global_head);
+    resolve_produced_direction(evidence, || {
+        work_owned_produced_revision(tx, work, &target.head.object)
+    })
+}
+
+/// Apply the ownership fallback only when ordering/timestamp evidence
+/// left the direction unresolved.
+fn resolve_produced_direction(
+    evidence: Option<bool>,
+    ownership_fallback: impl FnOnce() -> Result<bool, StoreError>,
+) -> Result<bool, StoreError> {
+    match evidence {
+        Some(direction) => Ok(direction),
+        None => ownership_fallback(),
+    }
+}
+
 /// The accepted target assessment reads settle on: the current diff
 /// target only while the newest produced artifact is that revision (or
 /// a legacy fixture whose artifact token is not a v2 produced commit).
 /// A newer produced revision supersedes the target's assessment — an
 /// old negative or incomplete verdict bound to the displaced head must
 /// never pause or terminal the lane while the newer revision's evidence
-/// is still being judged (#915). The direction matters: when an
-/// external push moves the accepted head past the Work's newest
-/// produced commit, the current head's assessment remains live and
-/// must keep deciding the lane (#915 shadow review).
+/// is still being judged (#915). The direction matters: a produced
+/// revision recorded after an externally pushed head supersedes that
+/// head, while an external push recorded after the newest produced
+/// revision leaves the current head's assessment live (#915 shadow
+/// review).
 fn lane_assessment_target(
     tx: &dyn ReadView,
     work: &Work,
@@ -11346,14 +11479,17 @@ fn lane_assessment_target(
     };
     match lane_assessed_artifact(tx, work)? {
         None => Ok(Some(target)),
-        // An in-flight newer production supersedes only a head this Work
-        // itself produced. A current head moved externally past the Work's
-        // production keeps its assessment reads live. `lane_assessed_artifact`
-        // reports `PendingNewest` only for v2 production whose handoff/body is
-        // in flight — a legacy file-only producer reads `Absent` — so no
-        // request-body check is owed here.
+        // `lane_assessed_artifact` reports `PendingNewest` only for v2
+        // production whose handoff/body is in flight — a legacy
+        // file-only producer reads `Absent` — so no request-body check
+        // is owed here. Direction compares the pending writer's own
+        // evidence against the accepted head claim.
         Some(LaneArtifactReadiness::PendingNewest) => {
-            if work_owned_produced_revision(tx, work, &target.head.object)? {
+            let supersedes = match newest_producing_artifact_with_writer(tx, &work.id)?.1 {
+                Some(writer) => produced_artifact_supersedes_target(tx, work, &target, &writer)?,
+                None => work_owned_produced_revision(tx, work, &target.head.object)?,
+            };
+            if supersedes {
                 Ok(None)
             } else {
                 Ok(Some(target))
@@ -11365,11 +11501,11 @@ fn lane_assessment_target(
             }
             // Legacy v1/fixture rows carry a payload/digest token as their
             // produced revision while the accepted head is a separate
-            // observed token; only a durable v2 produced handoff can
-            // supersede an older Work-produced head.
+            // observed token; only a durable v2 produced handoff proves
+            // which revision is newer.
             let supersedes = match tx.artifact_handoff(&artifact.artifact_id)? {
                 Some(row) if tx.worker_request_body(&row.request_id)?.is_some() => {
-                    work_owned_produced_revision(tx, work, &target.head.object)?
+                    produced_artifact_supersedes_target(tx, work, &target, &row.invocation_id)?
                 }
                 _ => false,
             };
@@ -18084,6 +18220,176 @@ mod lifecycle_tests {
             output: format!("deferred ({class})"),
             recorded_seq: 1,
         }
+    }
+
+    /// #915 shadow review round 4 FIND-005: when the accepted head
+    /// claim is outside the Work stream, a distinct global head
+    /// timestamp decides direction; a same-second tie leaves the
+    /// ownership fallback unresolved.
+    #[test]
+    fn direction_falls_back_to_change_head_timestamp_for_global_head_claim() {
+        assert_eq!(
+            classify_produced_direction(None, Some((200, 3)), Some(100)),
+            Some(true),
+            "produced evidence later than the global head claim supersedes it"
+        );
+        assert_eq!(
+            classify_produced_direction(None, Some((100, 3)), Some(200)),
+            Some(false),
+            "global head claim later than produced evidence keeps the head live"
+        );
+        assert_eq!(
+            classify_produced_direction(None, Some((100, 3)), Some(100)),
+            None,
+            "same-second timestamps defer to the ownership fallback"
+        );
+    }
+
+    /// #915 shadow review round 5 FIND-001: the global/change-scoped
+    /// head fallback anchors at the last transition into target.head
+    /// too, so re-observing the same external head after a newer
+    /// produced revision keeps the supersession direction.
+    #[test]
+    fn global_head_reobservation_after_produced_revision_still_supersedes() {
+        let host = HostInstanceId::trusted("h");
+        let repository =
+            RepositoryRef::new(host.clone(), crate::identity::RepositoryId::trusted("r"));
+        let change = ChangeRequestRef {
+            repository: repository.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        let head = |s: &str| CommitRevision::new(repository.clone(), s).unwrap();
+        let observations = vec![
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("h0"),
+                },
+                observed_unix_seconds: 10,
+            },
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("hext"),
+                },
+                observed_unix_seconds: 20,
+            },
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("hext"),
+                },
+                observed_unix_seconds: 40,
+            },
+        ];
+        let target = DiffTarget {
+            change,
+            head: head("hext"),
+            base: None,
+            target_revision: None,
+        };
+        let global_head = target_head_observation_position(&observations, &target).map(|(t, _)| t);
+        assert_eq!(
+            global_head,
+            Some(20),
+            "re-observation keeps the transition anchor"
+        );
+        assert_eq!(
+            classify_produced_direction(None, Some((30, 5)), global_head),
+            Some(true),
+            "produced after the anchored external head transition still supersedes"
+        );
+    }
+
+    /// #915 shadow review round 4 FIND-005: with no Artifact fact for
+    /// the producing writer the direction evidence stays unresolved
+    /// and the ownership predicate decides.
+    #[test]
+    fn direction_falls_back_to_ownership_when_writer_has_no_artifact_fact() {
+        let unresolved = classify_produced_direction(Some((100, 1)), None, Some(100));
+        assert_eq!(unresolved, None);
+        assert!(
+            resolve_produced_direction(unresolved, || Ok(true)).unwrap(),
+            "an owned target head supersedes when ordering evidence is unavailable"
+        );
+        assert!(
+            !resolve_produced_direction(unresolved, || Ok(false)).unwrap(),
+            "an external target head keeps its assessment when ordering evidence is unavailable"
+        );
+        assert!(
+            resolve_produced_direction(Some(true), || Ok(false)).unwrap(),
+            "resolved ordering evidence never consults the ownership fallback"
+        );
+    }
+
+    /// #915 shadow review round 4 FIND-001: a repeated ChangeHead of
+    /// the same head is not a new transition — the anchor stays at the
+    /// first observation of the transition into that head.
+    #[test]
+    fn repeated_same_head_observation_keeps_transition_anchor() {
+        let host = HostInstanceId::trusted("h");
+        let repository =
+            RepositoryRef::new(host.clone(), crate::identity::RepositoryId::trusted("r"));
+        let change = ChangeRequestRef {
+            repository,
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        let repository = change.repository.clone();
+        let head = |s: &str| CommitRevision::new(repository.clone(), s).unwrap();
+        let observations = vec![
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("h0"),
+                },
+                observed_unix_seconds: 10,
+            },
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("hext"),
+                },
+                observed_unix_seconds: 20,
+            },
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("hext"),
+                },
+                observed_unix_seconds: 40,
+            },
+        ];
+        let target = DiffTarget {
+            change,
+            head: head("hext"),
+            base: None,
+            target_revision: None,
+        };
+        assert_eq!(
+            target_head_observation_position(&observations, &target),
+            Some((20, 1)),
+            "the repeated same-head observation at index 2 does not move the anchor"
+        );
     }
 
     /// #831: the pause anchor helper keeps an existing anchor when a

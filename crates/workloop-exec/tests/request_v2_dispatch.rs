@@ -11832,6 +11832,14 @@ fn external_head_move_past_pending_produced_keeps_current_head_violation_hold() 
         code_review: false,
     };
     let rig = assess_rig_full("ic-915-external-pending", ic_argv("[]"), true, &cfg, items);
+    // The pending production is recorded first: the external push moves
+    // the accepted head past it afterwards, so the pending revision is
+    // older than the current head and must not supersede it.
+    pending_newest_with_produced_revision(
+        &rig,
+        "inv-fix-915-pending-ext",
+        "internal-pending-produced-915",
+    );
     let external_head = CommitRevision::new(repo(), "external-head-pending-915").unwrap();
     handle_observation(
         &rig.store,
@@ -11849,11 +11857,6 @@ fn external_head_move_past_pending_produced_keeps_current_head_violation_hold() 
         NOW,
     )
     .unwrap();
-    pending_newest_with_produced_revision(
-        &rig,
-        "inv-fix-915-pending-ext",
-        "internal-pending-produced-915",
-    );
     reopen_waiting_without_hold(&rig.store, &rig.execution_id);
     let target = workloop_core::identity::DiffTarget {
         change: rig.change.clone(),
@@ -11892,6 +11895,534 @@ fn external_head_move_past_pending_produced_keeps_current_head_violation_hold() 
     assert_eq!(
         decisions[0].detail, "invariant assessment recorded a violation",
         "{decisions:?}"
+    );
+}
+
+/// #915 shadow review round 3 FIND-001: when an external push first
+/// moves the accepted head and a later Coding/Fix produces a newer
+/// artifact (durable Ready or PendingNewest), the produced revision
+/// supersedes that external head; the stale external-head negative
+/// assessment must not trigger the operator `invariant_violation`
+/// pause while the newer revision's evidence is awaited.
+#[test]
+fn external_head_move_then_newer_produced_revision_drops_stale_external_assessment() {
+    for kind in ["durable", "pending"] {
+        let items = vec![
+            InvariantItem::Id("no-todo".into()),
+            InvariantItem::Id("tests-pass".into()),
+        ];
+        let mut cfg = stamped_cfg(&items);
+        cfg.lanes = LanePolicy {
+            invariant_check: true,
+            code_review: false,
+        };
+        let rig = assess_rig_full(
+            &format!("ic-915-external-then-produced-{kind}"),
+            ic_argv("[]"),
+            true,
+            &cfg,
+            items,
+        );
+        let external_head =
+            CommitRevision::new(repo(), format!("external-head-before-produced-{kind}")).unwrap();
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: rig.change.clone(),
+                    head: external_head.clone(),
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+        match kind {
+            "durable" => {
+                pending_v2_fix_produced(&rig, "inv-fix-915-after-ext", "head-produced-after-ext")
+                    .to_string();
+            }
+            _ => pending_newest_with_produced_revision(
+                &rig,
+                "inv-fix-915-after-ext-pending",
+                "head-produced-after-ext-pending",
+            ),
+        }
+        reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+        let target = workloop_core::identity::DiffTarget {
+            change: rig.change.clone(),
+            head: external_head,
+            base: None,
+            target_revision: Some(fixture_target_revision()),
+        };
+        rig.store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: None,
+                        subject_work_id: Some(rig.work_id.clone()),
+                        subject_execution_id: None,
+                        fact: ObservationFact::Assessment {
+                            invocation_id: None,
+                            target,
+                            set_digest: "invariants-1".into(),
+                            complete: false,
+                            items: vec![AssessmentItem {
+                                id: "no-todo".into(),
+                                verdict: AssessmentVerdict::Negative,
+                                refs: vec![],
+                            }],
+                        },
+                        observed_unix_seconds: NOW,
+                    },
+                })
+            })
+            .unwrap();
+        for _ in 0..3 {
+            sweep(&rig.store, &cfg, NOW).unwrap();
+        }
+        let decisions = invariant_violation_decisions(&rig);
+        assert!(
+            decisions
+                .iter()
+                .all(|d| d.detail != "invariant assessment recorded a violation"),
+            "{kind}: the stale external-head negative is superseded by the later produced revision: {decisions:?}"
+        );
+        let e = execution(&rig.store, &rig.execution_id);
+        assert!(
+            !e.repair_prerequisites
+                .contains(&RepairPrerequisite::OperatorDecision),
+            "{kind}: the superseded external negative must not operator-pause: {e:?}"
+        );
+    }
+}
+
+/// #915 shadow review round 5 FIND-001: a late second Artifact fact
+/// for a multi-artifact writer never moves the production anchor past
+/// a later external head push, so the external current head's negative
+/// assessment keeps its operator hold.
+#[test]
+fn external_head_after_produced_then_late_artifact_fact_keeps_current_head_violation_hold() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "ic-915-external-late-artifact",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+    );
+    pending_v2_fix_produced(
+        &rig,
+        "inv-fix-915-late-artifact",
+        "produced-before-external",
+    );
+    let external_head = CommitRevision::new(repo(), "external-head-late-artifact-915").unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: external_head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    // A second artifact fact for the same producing invocation lands
+    // after the external head push.
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId("inv-fix-915-late-artifact".into()),
+                        required_artifact: "manifest.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "ef".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: external_head,
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "the late artifact fact never flips direction past the external head: {decisions:?}"
+    );
+}
+
+/// #915 pi review round 13 FIND-001: an `adopted_artifact` provenance
+/// row for the accepted head never proves Work ownership when the
+/// direction check falls back to the ownership predicate, so the
+/// external head's negative assessment keeps its operator hold.
+#[test]
+fn adopted_artifact_row_never_proves_ownership_in_direction_fallback() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "ic-915-adopted-row-ownership-fallback",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+    );
+    pending_v2_fix_produced(
+        &rig,
+        "inv-fix-915-owned-handoff",
+        "produced-before-external",
+    );
+    // Point the producing handoff row at an invocation with no Artifact
+    // facts so direction ordering has no production position and falls
+    // back to the ownership predicate.
+    let artifact_id = "inv-fix-915-owned-handoff/artifact.json";
+    rig.store
+        .transact(|tx| {
+            let mut row = tx
+                .artifact_handoff(artifact_id)?
+                .expect("producing handoff row exists");
+            let expected_seq = row.recorded_seq;
+            row.invocation_id = InvocationId("inv-ownerless-fallback".into());
+            row.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff: row,
+                expected_seq,
+            })
+        })
+        .unwrap();
+    let external_head =
+        CommitRevision::new(repo(), "external-head-ownership-fallback-915").unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: external_head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let adopted_id = format!(
+        "{ADOPTED_ARTIFACT_PREFIX}{}/{}",
+        rig.work_id.0, external_head.object
+    );
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: AdoptedArtifact {
+                    artifact_id: adopted_id,
+                    work_id: rig.work_id.clone(),
+                    produced: external_head.object.clone(),
+                    base: rig.base.clone(),
+                    verification_placement: None,
+                    manifest_digest: "ef".repeat(32),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: external_head,
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "the adopted_artifact row never proves ownership in the fallback: {decisions:?}"
+    );
+}
+
+/// #915 shadow review round 4 FIND-001: re-observing the same
+/// external head after a newer produced revision does not move the
+/// direction anchor from the transition observation, so the produced
+/// revision still supersedes the external head.
+#[test]
+fn external_head_reobserved_after_produced_revision_still_supersedes() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "ic-915-external-reobserved",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+    );
+    let external_head = CommitRevision::new(repo(), "external-head-reobserved-915").unwrap();
+    let observe_head = |store: &SqliteStore| {
+        handle_observation(
+            store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: rig.change.clone(),
+                    head: external_head.clone(),
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    observe_head(&rig.store);
+    pending_v2_fix_produced(&rig, "inv-fix-915-reobserved", "produced-before-reobserve");
+    // The poller re-reports the same external head after the newer
+    // produced revision landed.
+    observe_head(&rig.store);
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: external_head,
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    for _ in 0..3 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let decisions = invariant_violation_decisions(&rig);
+    assert!(
+        decisions
+            .iter()
+            .all(|d| d.detail != "invariant assessment recorded a violation"),
+        "the repeated head observation never flips direction: {decisions:?}"
+    );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert!(
+        !e.repair_prerequisites
+            .contains(&RepairPrerequisite::OperatorDecision),
+        "the superseded external negative must not operator-pause: {e:?}"
+    );
+}
+
+/// #915 shadow review round 4 FIND-001: a producing writer's exit
+/// observation recorded after a later external head push never flips
+/// direction — the Artifact fact alone is the produce evidence, so the
+/// external head's negative assessment keeps its operator hold.
+#[test]
+fn external_head_after_produced_then_writer_exit_keeps_current_head_violation_hold() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "ic-915-external-late-exit",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+    );
+    pending_v2_fix_produced(&rig, "inv-fix-915-late-exit", "produced-before-external");
+    let external_head = CommitRevision::new(repo(), "external-head-late-exit-915").unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: external_head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    // The writer's exit observation lands after the external head push;
+    // it is not produce-direction evidence.
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::ProcessState {
+                        invocation_id: InvocationId("inv-fix-915-late-exit".into()),
+                        process_identity: "pid-late-exit".into(),
+                        state: ProcessStateFact::Exited,
+                        exit_code: Some(0),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: external_head,
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "the late writer exit never flips direction past the external head: {decisions:?}"
     );
 }
 
