@@ -11320,10 +11320,14 @@ fn rearm_with_existing_pending_requeue_keeps_single_pending_intent() {
     );
 }
 
-/// #915 pi review FIND-002: a complete all-positive Assessment bound
-/// to the old accepted head never satisfies the invariant lane once a
-/// newer produced revision is pending; the gate owes the pending
-/// revision its own check and never mints a publish over it.
+/// #915 shadow verdict e9fbdb3e998f: stale complete-positive
+/// Assessment bound to the old accepted head must not satisfy the
+/// invariant lane while a newer produced revision is pending. The
+/// trailing v2 InvariantCheck is recorded *after* the newer producing
+/// writer so `maybe_publish` reaches `invariant_lane_gate` with a real
+/// check (not the missing-check recheck path); `check_subject` must
+/// report the pending revision as superseding the old head before the
+/// positive-assessment read can authorize publication.
 #[test]
 fn stale_positive_assessment_on_superseded_produced_revision_never_satisfies_gate() {
     let items = vec![
@@ -11342,26 +11346,117 @@ fn stale_positive_assessment_on_superseded_produced_revision_never_satisfies_gat
         &cfg,
         items,
     );
-    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
-    rig.sup.run_once(&rig.store, NOW).unwrap();
-    let facts = assessment_facts(&rig.store, &rig.work_id);
-    assert!(
-        facts.iter().any(|(complete, items)| {
-            *complete
-                && !items.is_empty()
-                && items
-                    .iter()
-                    .all(|(_, verdict)| *verdict == AssessmentVerdict::Positive)
-        }),
-        "the old head carries a complete positive assessment: {facts:?}"
-    );
-    // A newer v2 produced revision awaits publication while push is authorized.
+    // A newer produced revision supersedes the accepted head while the
+    // old head's positive assessment stays bound to the old head.
     pending_v2_fix_produced(&rig, "inv-fix-915-positive", "head-fix-915-positive");
+    let check_request = "req-check-915-stale-positive".to_string();
+    let check_invocation = "inv-check-915-stale-positive".to_string();
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &check_request,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    save_v2_invariant_check_body(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &check_request,
+        &check_invocation,
+        &rig.base,
+        &rig.artifact_id,
+        &rig.head.object,
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(check_invocation.clone()),
+                    request_id: check_request.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: check_request.clone(),
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::ProcessState {
+                        invocation_id: InvocationId(check_invocation.clone()),
+                        process_identity: "pid-check".into(),
+                        state: ProcessStateFact::Exited,
+                        exit_code: Some(0),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::WorkerReport {
+                        invocation_id: InvocationId(check_invocation.clone()),
+                        request_id: check_request.clone(),
+                        classification: ReportClassification::Success,
+                        reason_code: None,
+                        detail: None,
+                        report: None,
+                        log: None,
+                        violated_ids: vec![],
+                        inconclusive_ids: vec![],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            let old_target = workloop_core::identity::DiffTarget {
+                change: rig.change.clone(),
+                head: rig.head.clone(),
+                base: None,
+                target_revision: Some(fixture_target_revision()),
+            };
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: Some(InvocationId(check_invocation.clone())),
+                        target: old_target,
+                        set_digest: "invariants-1".into(),
+                        complete: true,
+                        items: vec![
+                            AssessmentItem {
+                                id: "no-todo".into(),
+                                verdict: AssessmentVerdict::Positive,
+                                refs: vec![],
+                            },
+                            AssessmentItem {
+                                id: "tests-pass".into(),
+                                verdict: AssessmentVerdict::Positive,
+                                refs: vec![],
+                            },
+                        ],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
     reopen_waiting_without_hold(&rig.store, &rig.execution_id);
     authorize_push(&rig.store);
-    for _ in 0..3 {
-        sweep(&rig.store, &cfg, NOW).unwrap();
-    }
+    sweep(&rig.store, &cfg, NOW).unwrap();
     assert!(
         work_intents(&rig)
             .iter()
@@ -11374,6 +11469,20 @@ fn stale_positive_assessment_on_superseded_produced_revision_never_satisfies_gat
         e.terminal_code.as_deref(),
         Some("succeeded"),
         "the lane never completes on the superseded positive head: {e:?}"
+    );
+    // The trailing checked invocation must be present and must have
+    // forced the superseded-head recheck rather than the missing-check
+    // path; the positive read is reached only if check_subject fails.
+    let check_requests = rig
+        .store
+        .transact(|tx| tx.requests_for_execution(&rig.execution_id))
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.role == InvocationRole::InvariantCheck)
+        .count();
+    assert_eq!(
+        check_requests, 2,
+        "the superseded-head path mints a fresh InvariantCheck recheck request"
     );
 }
 
@@ -22207,6 +22316,98 @@ fn save_v2_request_body(
             issues: vec![],
             constraints: vec![],
             verification_argv: vec![],
+        },
+    };
+    wire.request_digest = wire.digest();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody {
+                body: WorkerRequestBody {
+                    request_id: request_id.into(),
+                    format_version: WORKER_REQUEST_V2_FORMAT.into(),
+                    canonical_body: wire.to_canonical_bytes(),
+                    body_digest: wire.digest(),
+                },
+            })
+        })
+        .unwrap();
+}
+
+/// Persist a durable v2 InvariantCheck request body bound to a chosen
+/// produced revision — the synthetic trailing-check shape the stale
+/// positive gate test needs.
+#[allow(clippy::too_many_arguments)]
+fn save_v2_invariant_check_body(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    invocation_id: &str,
+    base: &str,
+    artifact_id: &str,
+    produced: &str,
+) {
+    let repository = WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let mut wire = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: request_id.into(),
+        invocation_id: invocation_id.into(),
+        request_digest: String::new(),
+        store_id: store.transact(|tx| tx.store_id()).unwrap().0,
+        work_id: work_id.0.clone(),
+        execution_id: execution_id.0.clone(),
+        role: InvocationRole::InvariantCheck,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: base.into(),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: store
+                .transact(|tx| tx.spec(work_id, Some(1)))
+                .unwrap()
+                .unwrap()
+                .digest,
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", work_id.0),
+            mount: "/workspace".into(),
+            read_only: true,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: NOW + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::InvariantCheck,
+            protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.into()],
+            capabilities: vec!["workspace_read_only".into()],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::InvariantCheck {
+            artifact: ArtifactRef {
+                artifact_id: artifact_id.into(),
+                manifest_digest: "ab".repeat(32),
+                produced: produced.into(),
+            },
+            invariant_set: InvariantSetRef {
+                id: "invariants-1".into(),
+                revision: 1,
+                digest: "0".repeat(64),
+            },
+            verification_evidence: vec![],
         },
     };
     wire.request_digest = wire.digest();

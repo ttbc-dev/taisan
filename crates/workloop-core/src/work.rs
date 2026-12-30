@@ -1584,6 +1584,7 @@ fn settle_target_observation_wait(
         Some(RepairContinuation {
             role: Some(InvocationRole::Review),
             decision_signature: None,
+            record_decision: true,
             preserve_waiting: false,
         }),
         now_unix_seconds,
