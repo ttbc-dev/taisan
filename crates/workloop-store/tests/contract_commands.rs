@@ -8569,6 +8569,83 @@ fn huge_target_observation_wait_seconds_is_clamped_not_wrapped() {
     assert_eq!(e.waiting_reason, Some(WaitingReason::TargetObservation));
 }
 
+/// An old empty-produce re-drive cannot displace a Waiting
+/// Execution's active target-observation wait: the wait and its
+/// decision stay intact instead of requeueing a producing role.
+#[test]
+fn empty_produce_requeue_does_not_displace_target_observation_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "empty-produce-wait");
+    let mut coding = recorded_invocation(&e1, "empty-produce-wait-coding");
+    coding.state = InvocationState::Done;
+    coding.required_artifacts = vec![RequiredArtifact {
+        kind: "artifact.json".into(),
+        path: "artifact.json".into(),
+        expected_digest: Some("artifact-digest".into()),
+    }];
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: coding.clone(),
+            },
+            Effect::UpsertHandoff {
+                handoff: ArtifactHandoff {
+                    artifact_id: "empty-produce-wait-coding/artifact.json".into(),
+                    invocation_id: coding.id.clone(),
+                    request_id: coding.request_id.clone(),
+                    work_id: w.clone(),
+                    execution_id: e1.clone(),
+                    base: "base-sha".into(),
+                    produced: None,
+                    manifest_digest: None,
+                    state: HandoffState::Invalid,
+                    invalid_reason: Some("nothing_produced".into()),
+                    attempt: 0,
+                    verification_placement: None,
+                    recorded_seq: 0,
+                },
+                expected_seq: 0,
+            },
+        ],
+    );
+    sweep(&store, &config, NOW + 1).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "the target-observation wait is not displaced by the empty-produce lane: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no producing request is minted past the active target-observation wait"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let latest_wait = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            matches!(
+                d.classification.as_str(),
+                "target_observation_wait"
+                    | "target_observation_resolved"
+                    | "target_observation_timeout"
+                    | "target_observation_superseded"
+            )
+        })
+        .expect("a target-observation decision exists");
+    assert_eq!(
+        latest_wait.classification, "target_observation_wait",
+        "the active wait decision remains open: {decisions:?}"
+    );
+}
+
 /// The assessment path enforces the same wait deadline as the timed
 /// sweep: a post-deadline observation with no target-branch revision
 /// still escalates to the operator pause without any sweep pass.

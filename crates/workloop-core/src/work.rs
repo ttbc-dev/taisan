@@ -1033,6 +1033,16 @@ fn requeue_empty_produce(
     role: &InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    if execution.state == ExecutionState::Waiting
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+    {
+        supersede_target_observation_wait(
+            tx,
+            &execution.work_id,
+            execution,
+            "empty-produce requeue closed the target-observation wait",
+        )?;
+    }
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Queued;
@@ -13834,9 +13844,13 @@ fn maybe_publish(
     // already owns is left to it: the durable artifact store may still
     // hold the bound copy, and exhaustion names
     // `artifact_recovery_exhausted` on its own bound (#577 names the
-    // `waiting|reconciliation` wedge, not the recovery lane).
-    if execution.waiting_reason != Some(WaitingReason::ArtifactRecovery)
-        && settled_empty_produce(tx, latest)?
+    // `waiting|reconciliation` wedge, not the recovery lane). The
+    // target-observation wait is likewise its own bounded lane and must
+    // not be displaced by an old empty-produce re-drive.
+    if !matches!(
+        execution.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery | WaitingReason::TargetObservation)
+    ) && settled_empty_produce(tx, latest)?
     {
         // A terminal report keeps its own disposition — `failure`
         // settles `failed`, `unavailable` pauses for environment
