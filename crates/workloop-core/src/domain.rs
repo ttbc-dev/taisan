@@ -373,11 +373,12 @@ impl Default for ExecutionBudget {
 /// Executions and configuration changes cannot reset these bounds;
 /// limits compose — reaching any applicable limit prohibits another
 /// automatic attempt. The only mutation paths are the explicitly
-/// authorized operator commands `extend-budget` and
-/// `extend-fix-budget`, which widen `automatic_time_limit_seconds`
-/// and `max_fix_invocations` under recorded `budget_extension` /
-/// `fix_budget_extension` decisions (#709/#769;
-/// halt-recovery-policy.md §8).
+/// authorized operator commands `extend-budget`, `extend-fix-budget`,
+/// and `extend-transport-budget`, which widen
+/// `automatic_time_limit_seconds`, `max_fix_invocations`, and
+/// `transport_max_retries` under recorded `budget_extension` /
+/// `fix_budget_extension` / `transport_budget_extension` decisions
+/// (#709/#769/#579/#911; halt-recovery-policy.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkPolicy {
     /// Bounded host-corrective dispatch: fix Invocations across the
@@ -1342,8 +1343,10 @@ pub struct Work {
     pub source_gate: SourceGate,
     /// The recovery policy recorded at acceptance; fixed against
     /// successors and config drift except the recorded `extend-budget`
-    /// widening of `automatic_time_limit_seconds` (#709) and the
-    /// `extend-fix-budget` widening of `max_fix_invocations` (#769).
+    /// widening of `automatic_time_limit_seconds` (#709), the
+    /// `extend-fix-budget` widening of `max_fix_invocations` (#769),
+    /// and the `extend-transport-budget` widening of
+    /// `transport_max_retries` (#579/#911).
     pub policy: WorkPolicy,
     /// Whether this Work produces lane changes or carries an adopted
     /// (unowned) change for review evidence. Rows written before
@@ -2270,7 +2273,8 @@ pub struct RecoveryDecision {
     /// e.g. `correction_required`, `transport`, `equivalent_failure`,
     /// `capability_repair`, `source_hold`, `budget`, `human_hold`,
     /// `automatic_time_limit`, `budget_extension`,
-    /// `fix_budget_extension`.
+    /// `fix_budget_extension`, `transport_budget_extension`,
+    /// `review_delivery_warning`.
     pub classification: String,
     pub signature: Option<String>,
     pub prerequisites: Vec<RepairPrerequisite>,

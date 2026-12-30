@@ -8493,23 +8493,41 @@ fn assess(
         // Classify before `reconcile_intent` runs its ledger hooks: a
         // failed signal/publication vehicle clears its obligation's
         // `action_id` pointer, so the reverse link must be read from
-        // the pre-receipt row. Review-delivery effects ride their own
-        // accounting class and never spend the publication-gating
-        // transport account (#911).
+        // the pre-receipt row. A duplicate/late Failed receipt for the
+        // same vehicle must keep its classification after that pointer
+        // is gone, so `PostComment` also checks the obligation decision
+        // logs, which retain every minted vehicle id. Review-delivery
+        // advisory effects ride their own accounting class and never
+        // spend the publication-gating transport account (#911); the
+        // required verdict-post and thread-delivery effects stay on
+        // the publication account.
         let linked = tx.signal_for_action(action_id)?.is_some()
             || tx.publication_for_action(action_id)?.is_some();
         let intent = tx
             .action_intents()?
             .into_iter()
             .find(|i| i.action_id == *action_id);
-        review_delivery_action = linked
+        // Only comment/upsert obligations can be review-delivery
+        // vehicles: a link lookup must never downgrade a required
+        // verdict post or thread reply. Unknown intents default to the
+        // publication account.
+        let linked_comment_vehicle = linked
+            && intent.as_ref().is_some_and(|i| {
+                matches!(
+                    i.action,
+                    HostAction::PostComment { .. } | HostAction::UpsertComment { .. }
+                )
+            });
+        let recorded_obligation_vehicle = match intent.as_ref() {
+            Some(i) if matches!(i.action, HostAction::PostComment { .. }) => {
+                review_delivery_vehicle_recorded(tx, action_id, &i.work_id)?
+            }
+            _ => false,
+        };
+        review_delivery_action = linked_comment_vehicle
+            || recorded_obligation_vehicle
             || intent.as_ref().is_some_and(|i| {
-                matches!(i.role, ActorRole::Review | ActorRole::Discussion)
-                    || matches!(i.action, HostAction::UpsertComment { .. })
-                    || matches!(
-                        i.action,
-                        HostAction::PublishReviewFeedback { .. } | HostAction::ReplyToThread { .. }
-                    )
+                is_advisory_review_effect(i) || matches!(i.action, HostAction::UpsertComment { .. })
             });
         reconcile_intent(
             tx,
@@ -10166,6 +10184,39 @@ pub fn reviewer_actor_mismatch_reason(intent: &HostActionIntent) -> &'static str
     }
 }
 
+/// Whether `action_id` is recorded as a review-delivery obligation
+/// vehicle in the durable signal/publication decision logs. The
+/// obligation rows clear `action_id` on a failed receipt to free the
+/// row for re-issue, but their append-only decision logs retain the
+/// `vehicle_minted`/`reissued` reason, so a duplicate or late Failed
+/// receipt for the same vehicle keeps its advisory accounting class
+/// (#911).
+fn review_delivery_vehicle_recorded(
+    tx: &dyn ReadView,
+    action_id: &str,
+    work_id: &WorkId,
+) -> Result<bool, StoreError> {
+    for signal in tx.signals_for_work(work_id)? {
+        if tx
+            .signal_decisions(&signal.signal_id)?
+            .iter()
+            .any(|d| d.reason.as_deref() == Some(action_id))
+        {
+            return Ok(true);
+        }
+    }
+    for publication in tx.publications_for_work(work_id)? {
+        if tx
+            .publication_decisions(&publication.publication_id)?
+            .iter()
+            .any(|d| d.reason.as_deref() == Some(action_id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the intent's effect is an advisory review side-effect —
 /// the thread bookkeeping and status comments the #320 contract
 /// degrades to a warning rather than a lane block: a failed resolve
@@ -10181,11 +10232,15 @@ pub fn reviewer_actor_mismatch_reason(intent: &HostActionIntent) -> &'static str
 ///
 /// Transport accounting is classified separately at receipt time
 /// (`review_delivery_action` in `assess`): obligation-linked
-/// review-delivery vehicles (`review_signals` / `review_publications`
-/// `PostComment`/`UpsertComment`), review-lane effects, and
-/// `UpsertComment` charge the advisory account, while an ordinary
-/// publication-role write with no review-delivery obligation keeps
-/// the publication-gating `transport_retries_used` account (#911).
+/// `PostComment`/`UpsertComment` review-delivery vehicles (durably
+/// identified through the signal/publication decision logs, so
+/// duplicate/late receipts stay classified after the obligation
+/// clears its live `action_id`), advisory review-lane effects, and any
+/// `UpsertComment` charge the advisory account; required verdict
+/// posting (`publish_review_feedback`), thread delivery
+/// (`thread_reply`), and ordinary publication-role writes with no
+/// review-delivery obligation keep the publication-gating
+/// `transport_retries_used` account (#911).
 pub(crate) fn is_advisory_review_effect(intent: &HostActionIntent) -> bool {
     matches!(intent.role, ActorRole::Review | ActorRole::Discussion)
         && matches!(

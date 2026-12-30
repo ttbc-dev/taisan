@@ -29849,6 +29849,262 @@ fn real_push_transport_failures_still_park_transport_exhausted() {
     );
 }
 
+/// #911 shadow round 2 regression: required review verdict posting and
+/// thread delivery keep publication transport accounting and the honest
+/// `transport_exhausted` pause. Only advisory review-delivery effects
+/// move to the separate account.
+#[test]
+fn required_verdict_post_and_thread_reply_keep_publication_transport_accounting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("rv1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let fail_action = |action_id: &str, role: ActorRole, action: HostAction| {
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role,
+                    actor: publisher(),
+                    action,
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::HostActionResult {
+                    action_id: action_id.into(),
+                    authenticated_actor: Some(publisher()),
+                    status: HostActionStatus::Failed {
+                        reason: "reconciled: timeout awaiting host response".into(),
+                    },
+                    effects: vec![],
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    let verdict = || HostAction::PublishReviewFeedback {
+        change: change(),
+        head: rev("h1"),
+        body: "verdict".into(),
+    };
+    let reply = || HostAction::ReplyToThread {
+        change: change(),
+        thread_id: "t-1".into(),
+        marker: "m".into(),
+        body: "reply".into(),
+    };
+    let update_transport_limit = |new_limit: u32| {
+        let current = store
+            .transact(|tx| Ok(tx.work(&w)?.expect("work exists")))
+            .unwrap();
+        let mut next = current.clone();
+        next.policy.transport_max_retries = new_limit;
+        next.version += 1;
+        apply_effects(
+            &store,
+            &[Effect::UpdateWork {
+                work: next,
+                expected: current.version,
+            }],
+        );
+    };
+    // Widen temporarily so the full role × action matrix does not pause
+    // before every role/action pair is observed.
+    update_transport_limit(10);
+    let mut used = 0;
+    for (role, action) in [
+        (ActorRole::Review, verdict()),
+        (ActorRole::Discussion, verdict()),
+        (ActorRole::Publication, verdict()),
+        (ActorRole::Review, reply()),
+        (ActorRole::Discussion, reply()),
+        (ActorRole::Publication, reply()),
+    ] {
+        used += 1;
+        fail_action(&format!("act-required-{used}"), role, action);
+        assert_eq!(
+            transport_retries_used(&store, &w),
+            used,
+            "required review effect must spend the publication account"
+        );
+        assert_eq!(
+            advisory_transport_retries_used(&store, &w),
+            0,
+            "required review effect never spends the advisory account"
+        );
+    }
+    assert_eq!(used, 6);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "review_delivery_warning"),
+        "required review effects never degrade to the advisory warning class"
+    );
+
+    // Restore a bound below consumed usage: the next required failure
+    // exhausts the publication account and pauses honestly.
+    update_transport_limit(3);
+    fail_action("act-required-over", ActorRole::Publication, verdict());
+    assert_eq!(transport_retries_used(&store, &w), 7);
+    assert_eq!(advisory_transport_retries_used(&store, &w), 0);
+    let e = read_execution(&store, &e1);
+    assert!(
+        e.desired_action == Some(DesiredAction::Pause) || e.state == ExecutionState::Paused,
+        "required-effect transport exhaustion pauses the lane: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "transport_exhausted"),
+        "the pause records transport_exhausted"
+    );
+}
+
+/// #911 shadow round 2 regression: an accidental signal/publication
+/// link on a required verdict post or thread reply must not downgrade
+/// it to the advisory transport account. Only comment/upsert vehicles
+/// can be obligation-linked review delivery.
+#[test]
+fn linked_required_review_actions_keep_publication_transport_accounting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("lr1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let signal_row =
+        |signal_id: &str, artifact: &str, action_id: &str| workloop_core::signal::ReviewSignal {
+            signal_id: signal_id.into(),
+            work_id: w.clone(),
+            repository: repo(),
+            change_request: change().change_request.as_str().to_string(),
+            change: change(),
+            head: rev("h1"),
+            artifact: artifact.into(),
+            run_id: format!("{}:inv:0", e1.0),
+            detail: None,
+            marker: "m".into(),
+            body: "b".into(),
+            action_id: Some(action_id.into()),
+            state: workloop_core::signal::SignalStatus::Pending,
+            attempts: 1,
+            last_failure: None,
+            recorded_seq: 0,
+            delivered_seq: None,
+        };
+    apply_effects(
+        &store,
+        &[
+            Effect::UpsertReviewSignal {
+                signal: signal_row("sig-linked-verdict", "armed", "act-linked-verdict"),
+                expected_seq: 0,
+            },
+            Effect::UpsertReviewSignal {
+                signal: signal_row("sig-linked-reply", "running", "act-linked-reply"),
+                expected_seq: 0,
+            },
+        ],
+    );
+    let fail = |action_id: &str, action: HostAction| {
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action,
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::HostActionResult {
+                    action_id: action_id.into(),
+                    authenticated_actor: Some(publisher()),
+                    status: HostActionStatus::Failed {
+                        reason: "reconciled: timeout awaiting host response".into(),
+                    },
+                    effects: vec![],
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    fail(
+        "act-linked-verdict",
+        HostAction::PublishReviewFeedback {
+            change: change(),
+            head: rev("h1"),
+            body: "verdict".into(),
+        },
+    );
+    fail(
+        "act-linked-reply",
+        HostAction::ReplyToThread {
+            change: change(),
+            thread_id: "t-1".into(),
+            marker: "m".into(),
+            body: "reply".into(),
+        },
+    );
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        2,
+        "linked required review effects stay on the publication account"
+    );
+    assert_eq!(advisory_transport_retries_used(&store, &w), 0);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "review_delivery_warning"),
+        "a stray obligation link never downgrades required review effects"
+    );
+}
+
 /// #579/#911: extend-transport-budget records actor, old/new bound and
 /// rationale on the recovery ledger while preserving consumed usage.
 #[test]

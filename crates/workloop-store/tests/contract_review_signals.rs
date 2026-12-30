@@ -3408,6 +3408,7 @@ fn review_delivery_failures_charge_only_the_advisory_transport_account() {
     let rows = signals(&store, &work);
     let settled = signal_for(&rows, "settled").clone();
     let mut vehicle = settled.action_id.clone().expect("commit-time vehicle");
+    let first_vehicle = vehicle.clone();
 
     for i in 0..5 {
         fail_delivery(
@@ -3434,17 +3435,28 @@ fn review_delivery_failures_charge_only_the_advisory_transport_account() {
                 .expect("reissued vehicle");
         }
     }
+    // A duplicate/late Failed receipt for the original vehicle arrives
+    // after the first failure cleared the obligation's live `action_id`
+    // and the service pass reissued. The durable decision log still
+    // identifies the vehicle as review delivery, so it never falls into
+    // the publication account (#911 shadow round 2).
+    fail_delivery(
+        &store,
+        &work,
+        &first_vehicle,
+        "reconciled: duplicate receipt after reissue (gh api POST timed out)",
+    );
     let usage = store
         .transact(|tx| tx.work_usage(&work))
         .unwrap()
         .expect("usage row exists");
     assert_eq!(
         usage.transport_retries_used, 0,
-        "review-delivery failures never consume the publication account"
+        "review-delivery failures and duplicate receipts never consume the publication account"
     );
     assert_eq!(
-        usage.advisory_transport_retries_used, 5,
-        "every failure is charged to the advisory account"
+        usage.advisory_transport_retries_used, 6,
+        "every failure, including a duplicate receipt, is charged to the advisory account"
     );
     let warnings = store
         .transact(|tx| tx.recovery_decisions(&work))
@@ -3453,8 +3465,8 @@ fn review_delivery_failures_charge_only_the_advisory_transport_account() {
         .filter(|d| d.classification == "review_delivery_warning")
         .count();
     assert_eq!(
-        warnings, 5,
-        "each failure leaves a durable warning decision"
+        warnings, 6,
+        "each failure, including a duplicate receipt, leaves a durable warning decision"
     );
     // The Work's Execution was never parked on transport_exhausted.
     let execution = store
