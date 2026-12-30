@@ -10170,6 +10170,102 @@ fn expired_target_observation_wait_settles_terminal_on_review_round_exhaustion()
     );
 }
 
+/// A credited target-move reassessment retains the stale round's
+/// `review_rounds_used` charge, so at the raw bound an expired wait must
+/// not terminally fail `review_budget_exhausted`: the effective-ledger
+/// relaxation keeps the documented operator timeout pause.
+#[test]
+fn expired_credited_reassessment_wait_pauses_instead_of_review_budget_terminal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 1);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("expired-credited-wait"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_for_target(&store, &config, &w, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Queued, 1, 1);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW + 1,
+                )?
+                .is_some(),
+                "the credited reassessment admits at max_review_rounds=1"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(
+        admitted.review_rounds_used, 1,
+        "the credited reassessment retains the stale round's charge"
+    );
+    let refused_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("the credited reassessment minted a Review request")
+        .request_id;
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    let waiting = read_execution(&store, &e1);
+    assert_eq!(waiting.state, ExecutionState::Waiting, "{waiting:?}");
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    assert_eq!(waiting.review_rounds_used, 1);
+
+    sweep(&store, &config, NOW + 31).unwrap();
+    let expired = read_execution(&store, &e1);
+    assert_eq!(expired.state, ExecutionState::Paused, "{expired:?}");
+    assert_eq!(
+        expired.terminal_code, None,
+        "the credited reassessment must not terminally exhaust the review budget on timeout: {expired:?}"
+    );
+    assert_eq!(
+        expired.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "target_observation_timeout"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+        }),
+        "the expired credited wait pauses for an operator decision: {decisions:?}"
+    );
+}
+
 /// An outstanding host write defers the terminal budget settle of an
 /// expired target-observation wait; once the write reconciles, the next
 /// sweep records the terminal budget code.

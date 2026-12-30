@@ -1498,7 +1498,16 @@ fn settle_target_observation_wait(
     // Terminal budget gates precede the operator handoff (the same
     // budget-gate-first ordering admission and the sweep apply): a
     // spent bound settles terminally instead of pausing an operator.
-    if let Some(limit) = execution.budget_exhaustion(&InvocationRole::Review) {
+    // Apply the same effective-ledger relaxation as admission: a
+    // credited target-move reassessment retains the stale round's
+    // `review_rounds_used` charge, so the raw counter at the bound must
+    // not terminally fail the expired wait. The wait's preserved
+    // operator authorization carries the same credit.
+    let review_credit = execution.review_rounds_used > 0
+        && (wait_operator_authorized
+            || review_target_move_reassessment_context(tx, &work, execution, false)?.is_some());
+    let budget_limit = admission_budget_limit(execution, &InvocationRole::Review, review_credit);
+    if let Some(limit) = budget_limit {
         if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
             return Ok(TargetObservationWaitOutcome::Pending);
         }
@@ -6587,6 +6596,27 @@ pub(crate) fn admit_queued_reassessment(
     )
 }
 
+/// The admission seam's effective budget gate: a credited target-move
+/// reassessment replaced the stale round's charge instead of adding a
+/// new one, so the `ReviewRounds` bound is evaluated against the ledger
+/// net of that retained charge. Every other bound stays authoritative.
+fn admission_budget_limit(
+    execution: &Execution,
+    role: &InvocationRole,
+    review_credit: bool,
+) -> Option<BudgetLimit> {
+    match execution.budget_exhaustion(role) {
+        Some(BudgetLimit::ReviewRounds)
+            if review_credit
+                && execution.review_rounds_used.saturating_sub(1)
+                    < execution.budget.max_review_rounds =>
+        {
+            None
+        }
+        other => other,
+    }
+}
+
 fn admit_queued_role_with_review_credit(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
@@ -6662,16 +6692,7 @@ fn admit_queued_role_with_review_credit(
     // credited reassessment relaxes only the ReviewRounds bound when the
     // effective ledger (the stale round replaced) fits. Invocations,
     // runtime, and automatic-time gates all keep their ordinary handling.
-    let budget_limit = match execution.budget_exhaustion(&role) {
-        Some(BudgetLimit::ReviewRounds)
-            if review_credit
-                && execution.review_rounds_used.saturating_sub(1)
-                    < execution.budget.max_review_rounds =>
-        {
-            None
-        }
-        other => other,
-    };
+    let budget_limit = admission_budget_limit(&execution, &role, review_credit);
     // Budget gate first, before any reservation, deferral, or slot effect:
     // a spent bound is terminal for this Execution and must not be preceded
     // by partial mutation. No counter increments and no request is emitted.
