@@ -648,8 +648,8 @@ fn commit(
 /// bounds each command's *capture*, not the collected body: the
 /// retained excerpts are the slack — the tail-less body is measured
 /// first, then every command keeps bounded failure-identity lines
-/// scanned from its whole log ahead of the largest trailing window its
-/// equal share of the remaining budget buys. `output_bytes` stays the
+/// scanned from a bounded prefix of its log ahead of the largest
+/// trailing window its equal share of the remaining budget buys. `output_bytes` stays the
 /// honest total and `output_digest` covers the retained excerpt, so a
 /// trimmed tail is recorded, never silent, and the incremental commits
 /// divide the same declared-command budget rather than drifting with

@@ -14,6 +14,7 @@ use workloop_core::domain::*;
 use workloop_core::placement::PlacementTarget;
 use workloop_core::ports::{ProcessControlPort, WorkerEnv};
 use workloop_core::store::{Effect, Store, StoreError};
+use workloop_core::verification_output::retained_excerpt;
 use workloop_core::worker::IsolationProfile;
 use workloop_core::worker_v2::WorkerRequestV2;
 
@@ -21,8 +22,8 @@ use crate::containment::{self, Gate, MountPlan};
 use crate::egress::ConnectProxy;
 use crate::isolation;
 use crate::verify_cmd::{
-    VerificationRun, read_log_tail, run_verification_command, settle_outcome,
-    verification_path_digest,
+    VerificationRun, read_log_failure_identities, read_log_tail, run_verification_command,
+    settle_outcome, verification_path_digest,
 };
 use crate::verify_mounts::{self, DependencyMountDecl};
 
@@ -2844,15 +2845,34 @@ fn execute_verification_command(
             // the remote collector records for `unavailable`
             // (#602 Stage D final, L1). A `Fail` here would mint a
             // certified negative for a command that never ran.
-            (
-                if operational {
-                    VerificationOutcome::Inconclusive
+            let outcome = if operational {
+                VerificationOutcome::Inconclusive
+            } else {
+                outcome
+            };
+            // #913: the local coordinator-side runner is a second
+            // verification consumer of the same recorded-output
+            // contract. A failing test can sit before the retained
+            // tail (v1 64 KiB / v2 8 MiB), so prepend the bounded
+            // failure identities scanned from the log within the same
+            // output cap.
+            let output = if outcome == VerificationOutcome::Pass {
+                output
+            } else {
+                let identities = read_log_failure_identities(&log_path);
+                if identities.is_empty() {
+                    output
                 } else {
-                    outcome
-                },
-                output,
-                operational,
-            )
+                    retained_excerpt(
+                        &output,
+                        &identities,
+                        output_cap,
+                        usize::try_from(output_cap).unwrap_or(usize::MAX),
+                        |s| s.len() as u64,
+                    )
+                }
+            };
+            (outcome, output, operational)
         }
     };
     let _ = git(

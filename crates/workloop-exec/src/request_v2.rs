@@ -58,11 +58,13 @@ const MAX_INPUT_BODY_BYTES: u64 = 8 * 1024 * 1024;
 /// resolved body the Invocation will read.
 const MAX_INPUT_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// The bounded excerpt of a recorded verification `output` one
-/// evidence body carries. A recorded output is already a bounded
-/// excerpt — but up to 8 MiB each — so a handful of noisy runs would
-/// push the request inputs past `MAX_INPUT_TOTAL_BYTES` and refuse the
-/// check dispatch forever. The excerpt keeps both the failure identity
-/// lines and the trailing verdict summary within this budget.
+/// evidence body carries (FailedEvidenceBody and
+/// VerificationEvidenceBody alike). A recorded output can be up to
+/// 8 MiB each, so a handful of noisy runs would push the request
+/// inputs past `MAX_INPUT_TOTAL_BYTES` — or a single canonical body
+/// past `MAX_INPUT_BODY_BYTES` — and refuse the dispatch forever. The
+/// excerpt keeps both the failure identity lines and the trailing
+/// verdict summary within this budget.
 const VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 
 /// The wire/evidence token a durable verification outcome renders as
@@ -1620,7 +1622,7 @@ pub fn build_request_body(
                                     argv: result.argv.clone(),
                                     produced: result.produced.clone(),
                                     result: verification_outcome_token(&result.result),
-                                    output: result.output.clone(),
+                                    output: evidence_output_tail(&result.output),
                                 };
                                 let bytes = body.canonical_bytes();
                                 let digest = body.wire_digest();

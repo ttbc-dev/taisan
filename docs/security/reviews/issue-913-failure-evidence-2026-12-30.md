@@ -4,7 +4,7 @@
   working-tree corrections for shadow verdict `0a255b908786` recorded below.
 - **Verdict**: **pass after in-change corrections** — self-review against
   `docs/security/audit-checklist.md` found one surviving trust-boundary
-  defect (unbounded whole-log scan over untrusted verification output),
+  defect (unbounded log scan over untrusted verification output),
   resolved in this change with bounded, no-follow regular-file reads and
   regression tests.
 - **Reviewer**: implementer self-review (independent pi review timed out and
@@ -13,6 +13,7 @@
   `crates/workloop-core/src/executor.rs`,
   `crates/workloop-exec/src/verify_cmd.rs`,
   `crates/workloop-exec/src/request_v2.rs`,
+  `crates/workloop-exec/src/handoff.rs`,
   `crates/workloop-executor/src/verify_run.rs`,
   `crates/taisan-worker-claude/src/main.rs`,
   `docs/executor-transport-contract.md` §6, and their focused tests.
@@ -61,6 +62,16 @@ prompt tail. Proof-bound gate semantics are unchanged: only `Pass` satisfies
   `neutralize_fences`, including the newly listed failure identities
   (`crates/taisan-worker-claude/src/main.rs:869-884`). Stored excerpts remain
   verbatim command data; no gate reads them as authority.
+- **Local coordinator-side verification keeps the same identity contract.**
+  `handoff::execute_verification_command` composes bounded identity lines
+  with the retained output tail inside the v1 64 KiB / v2 8 MiB cap
+  (`crates/workloop-exec/src/handoff.rs:2845-2875`), so local runs do not
+  lose an early failing identity before the request builder sees them.
+- **Failed-evidence bodies share the same bounded excerpt.** Prepublication
+  `FailedEvidenceBody.output` now applies the same identity-preserving
+  64 KiB excerpt as InvariantCheck evidence
+  (`crates/workloop-exec/src/request_v2.rs:1625`), so one noisy 8 MiB
+  result cannot permanently refuse Fix dispatch with `BodyOversize`.
 - **No credential, mount, env, containment, or transport guarantee weakens.**
   The diff adds no credential path, no mount/env passthrough, and no wire
   format member; `output_tail` remains the same bounded string field with
@@ -68,7 +79,7 @@ prompt tail. Proof-bound gate semantics are unchanged: only `Pass` satisfies
 
 ## Findings and dispositions
 
-- **Unbounded whole-log scan / path swap** (shadow verdict
+- **Unbounded log scan / path swap** (shadow verdict
   `0a255b908786`, 🔴 security): `read_log_failure_identities` scanned to EOF
   with no byte/time cap and no regular-file/symlink check, so artifact code
   could ftruncate the log sparse or swap the path and stall the verifier
@@ -93,4 +104,27 @@ prompt tail. Proof-bound gate semantics are unchanged: only `Pass` satisfies
   (`crates/workloop-core/src/verification_output.rs`).
 - **Missing per-change review record** (shadow verdict `0a255b908786`,
   🔵 docs): required tier triggered by executor/contract trust-boundary
-  surfaces and the new whole-log read. **Resolved in-change** by this record.
+  surfaces and the new log read. **Resolved in-change** by this record.
+
+- **Coordinator-side local verification lost early identities** (shadow
+  verdict `11b543d0259b`, 🔴 bug): `execute_verification_command` recorded
+  only `read_log_tail`, so a local v2 log over the 8 MiB cap (or v1 64 KiB)
+  lost the failing test before `VerificationResult.output` was stored.
+  **Resolved in-change**: scan bounded failure identities and compose within
+  `output_cap` via `retained_excerpt`, with regression test
+  `local_verification_keeps_failure_identity_beyond_the_retained_tail`
+  (`crates/workloop-exec/tests/handoff_contract.rs`).
+- **FailedEvidenceBody cloned raw 8 MiB output** (shadow verdict
+  `11b543d0259b`, 🔴 bug): the 64 KiB identity-preserving trim was applied
+  only to InvariantCheck evidence, leaving Fix/Prepublication bodies able to
+  exceed `MAX_INPUT_BODY_BYTES` / `MAX_INPUT_TOTAL_BYTES`.
+  **Resolved in-change**: prepublication bodies use `evidence_output_tail`
+  too, with regression test
+  `fix_dispatch_bounds_a_noisy_failed_evidence_body_and_keeps_its_identity`
+  (`crates/workloop-exec/tests/request_v2_dispatch.rs`).
+- **Documentation overstated the whole-log scan** (shadow verdict
+  `11b543d0259b`, 🔵 docs): the contract and `output_tail` field doc claimed
+  identities were scanned from the whole log while the security bound caps
+  the scan at an 8 MiB prefix under a wall-clock bound. **Resolved in-change**
+  by updating `docs/executor-transport-contract.md`, `executor.rs` and
+  `verify_run.rs` wording, and this record.

@@ -808,6 +808,60 @@ fn verification_runs_on_the_handed_off_commit() {
     );
 }
 
+/// #913 shadow review: coordinator-side local verification also
+/// records the failure identity for a noisy run even when the failing
+/// test precedes the 64 KiB retained tail.
+#[test]
+fn local_verification_keeps_failure_identity_beyond_the_retained_tail() {
+    let root = tmp_root("verify-identity");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-identity");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-identity");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let noise = "head -c 70000 /dev/zero | tr '\\0' x";
+    let command = format!(
+        "printf 'not ok 1 - local early failure\\n'; {noise}; printf '\\n# tests 2\\n# pass 1\\n# fail 1\\n'; exit 1"
+    );
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command],
+        &scratch,
+        &[],
+        &[],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Fail, "{res:?}");
+    assert_eq!(res.produced, produced);
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the excerpt stays inside the v1 output cap: {} bytes",
+        res.output.len()
+    );
+    assert!(
+        res.output.contains("not ok 1 - local early failure"),
+        "the early failure identity survives: {:?}",
+        res.output
+    );
+    assert!(
+        res.output.contains("# fail 1"),
+        "the trailing summary survives: {:?}",
+        res.output
+    );
+}
+
 /// #854: the typed exit-code contract opt-in is honored by the local
 /// runner — the reserved marker is stripped before execution, exits
 /// 0/1/2/3/4 record Pass/Fail/Insufficient/InfrastructureError/
