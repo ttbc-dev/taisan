@@ -1903,16 +1903,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let review_probed = review_permissions.is_some();
         let discussion_probed = discussion_permissions.is_some();
         // The scope's in-scope capability set is the Work's required
-        // set plus every review-lane capability (`ReviewFeedback`,
-        // `ThreadReply`, `ThreadResolve`): accepted Work bindings never
-        // record thread capabilities in `required_capabilities`, yet
-        // review-lane effects depend on them, so a scoped pass must
-        // re-probe and refresh them instead of carrying a stale
+        // set plus every implicit capability (`SCOPED_IMPLICIT_CAPABILITIES`:
+        // the review-lane effects `ReviewFeedback`, `ThreadReply`,
+        // `ThreadResolve` and the publication-role signal/status
+        // comment vehicle `CommentWrite`): accepted Work bindings never
+        // record these in `required_capabilities`, yet Work-driven
+        // effects depend on them, so a scoped pass must re-probe and
+        // refresh them instead of carrying a stale
         // publication-credential-derived Authorized row verbatim.
         let scoped_refresh_capability = |capability: HostCapability| match &scoped_work {
             Some(work) => {
                 work.binding.required_capabilities.contains(&capability)
-                    || capability_is_review_lane(&capability)
+                    || SCOPED_IMPLICIT_CAPABILITIES.contains(&capability)
             }
             None => true,
         };
@@ -1921,15 +1923,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // unproven required role carrying its previous authorization
         // into a newly ingested host-global report would look freshly
         // confirmed to Core's redrive and release parked writes on an
-        // unverified grant. An unproven review/discussion role
-        // therefore gates a reported review-lane row exactly like any
-        // required role.
+        // unverified grant. An unproven publication/review/discussion
+        // role therefore gates a reported row exactly like any required
+        // role.
         let scoped_required_proven = scoped_work.as_ref().is_none_or(|work| {
             work.binding
                 .required_capabilities
                 .iter()
                 .copied()
-                .chain(REVIEW_LANE_CAPABILITIES)
+                .chain(SCOPED_IMPLICIT_CAPABILITIES)
                 .all(|capability| capability_proven(&capability))
         });
         let latest = latest_capability_entries(store, &host)?;
@@ -7079,6 +7081,19 @@ pub(crate) fn capability_grant(
 /// scope even when an accepted Work's frozen `required_capabilities`
 /// set predates them.
 const REVIEW_LANE_CAPABILITIES: [HostCapability; 3] = [
+    HostCapability::ReviewFeedback,
+    HostCapability::ThreadReply,
+    HostCapability::ThreadResolve,
+];
+
+/// Capabilities a Work's frozen `required_capabilities` omits yet
+/// Work-driven effects depend on: every review-lane capability plus
+/// `CommentWrite`, which the publication-role signal/status comment
+/// vehicles require. A scoped capability refresh must re-probe and
+/// refresh these rows rather than carry a stale Authorized row
+/// verbatim under a downgraded credential.
+const SCOPED_IMPLICIT_CAPABILITIES: [HostCapability; 4] = [
+    HostCapability::CommentWrite,
     HostCapability::ReviewFeedback,
     HostCapability::ThreadReply,
     HostCapability::ThreadResolve,

@@ -716,6 +716,94 @@ fn scoped_capability_refresh_refreshes_thread_grants_under_the_discussion_role()
     );
 }
 
+/// #903 shadow-review finding: a scoped pass refreshes `CommentWrite`
+/// under the publication role too, even though accepted Work bindings
+/// never list it in their frozen `required_capabilities` yet
+/// signal/status comment vehicles depend on it. A stale Authorized row
+/// is replaced by a read-only publication probe's Denial, and a stale
+/// Denied row by a write-capable probe's Authorization.
+#[test]
+fn scoped_capability_refresh_refreshes_comment_write_under_the_publication_role() {
+    let read_only = r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    let write = r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+    let cases = [
+        (
+            "comment-write-deny",
+            read_only,
+            CapabilityState::Authorized,
+            CapabilityState::Denied,
+        ),
+        (
+            "comment-write-allow",
+            write,
+            CapabilityState::Denied,
+            CapabilityState::Authorized,
+        ),
+    ];
+    for (index, (label, publication, stale, want)) in cases.iter().enumerate() {
+        let store = SqliteStore::in_memory(index as u32 + 1).unwrap();
+        let mut cfg = config();
+        cfg.host.actors[0].actor = publisher_bot();
+        cfg.host.actors[0].credential_ref = CredentialRef::trusted("env:PUB_TOKEN");
+        let (work, _execution) = submit(&store, &cfg, label);
+        handle_observation(
+            &store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::CapabilityReport {
+                    host: host(),
+                    capabilities: cfg
+                        .declared_capabilities
+                        .iter()
+                        .map(|capability| CapabilityEntry {
+                            capability: *capability,
+                            support: CapabilityState::Supported,
+                            authorization: *stale,
+                        })
+                        .collect(),
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+        let token = format!("ghs_pub_cw_{index}");
+        let mut book = workloop_github::fixture::CredentialBook::new();
+        book.seat_env(
+            "PUB_TOKEN",
+            &installation_envelope(&token, "pub-agent[bot]", publication),
+        );
+        let mut gh = InMemoryGitHub::new();
+        gh.set_host_instance("test-host");
+        gh.seed_branch(&repo(), "main", "head-1");
+        gh.seat_credential(&token, publisher_bot());
+        let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+        adapter
+            .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work))
+            .unwrap();
+        let reports = capability_reports(&store);
+        assert_eq!(
+            reports.len(),
+            2,
+            "{label}: the scoped pass records the fresh publication result"
+        );
+        let latest = reports.last().unwrap();
+        assert_eq!(
+            entry(latest, HostCapability::CommentWrite).authorization,
+            *want,
+            "{label}: CommentWrite must take the publication probe's fresh state"
+        );
+        assert_eq!(
+            entry(latest, HostCapability::PushRef).authorization,
+            *want,
+            "{label}: PushRef shares the publication role's probe"
+        );
+    }
+}
+
 /// #903/FIND-006/FIND-008/FIND-010: a scoped refresh probes each role
 /// under its own credential and refreshes `ReviewFeedback` under the
 /// review role even when the frozen required set predates the verdict
@@ -1249,9 +1337,11 @@ fn intents(store: &SqliteStore) -> Vec<HostActionIntent> {
 /// #454: a scoped (`run --work`) pass issues a bounded
 /// `CapabilityReport` — the poisoned-ledger → `push_ref` never minted
 /// chain now recovers without an unscoped pass. The report refreshes
-/// only the scoped Work's required set — entries outside it carry the
-/// previous values — and its subject bounds the `capability_held`
-/// re-drive, so an equally-parked Work outside the scope stays parked.
+/// the scoped Work's required set plus the implicit Work capabilities
+/// (`CommentWrite` and the review lane) — other entries outside it
+/// carry the previous values — and its subject bounds the
+/// `capability_held` re-drive, so an equally-parked Work outside the
+/// scope stays parked.
 #[test]
 fn a_scoped_pass_issues_a_bounded_report_and_releases_its_waiter() {
     let store = SqliteStore::in_memory(2).unwrap();
@@ -1281,18 +1371,15 @@ fn a_scoped_pass_issues_a_bounded_report_and_releases_its_waiter() {
         HostCapability::PushRef,
         HostCapability::ChangeRequestCreate,
         HostCapability::RepositoryRead,
+        HostCapability::CommentWrite,
     ] {
         assert_eq!(
             entry(latest, capability).authorization,
             CapabilityState::Authorized,
-            "the scoped Work's required capability takes the probed grant: {capability:?}"
+            "the scoped Work's required/implicit capability takes the probed grant: {capability:?}"
         );
     }
-    for capability in [
-        HostCapability::CommentWrite,
-        HostCapability::IssueRead,
-        HostCapability::BranchRead,
-    ] {
+    for capability in [HostCapability::IssueRead, HostCapability::BranchRead] {
         assert_eq!(
             entry(latest, capability).authorization,
             CapabilityState::Unknown,
@@ -1726,7 +1813,7 @@ fn a_scoped_report_repeats_out_of_scope_rows_verbatim() {
             fact: ObservationFact::CapabilityReport {
                 host: host(),
                 capabilities: vec![CapabilityEntry {
-                    capability: HostCapability::CommentWrite,
+                    capability: HostCapability::BranchRead,
                     support: CapabilityState::Denied,
                     authorization: CapabilityState::Authorized,
                 }],
@@ -1746,14 +1833,14 @@ fn a_scoped_report_repeats_out_of_scope_rows_verbatim() {
         .unwrap();
     let reports = capability_reports(&store);
     assert_eq!(reports.len(), 2, "the scoped pass records its report");
-    let comment_write = entry(reports.last().unwrap(), HostCapability::CommentWrite);
+    let branch_read = entry(reports.last().unwrap(), HostCapability::BranchRead);
     assert_eq!(
-        (comment_write.support, comment_write.authorization),
+        (branch_read.support, branch_read.authorization),
         (CapabilityState::Denied, CapabilityState::Authorized),
         "the bounded report repeats the row verbatim — the adapter's \
          support bit cannot promote a carried grant"
     );
-    assert!(!comment_write.usable());
+    assert!(!branch_read.usable());
 }
 
 /// The `default` slot is the shared ambient login: its permission
