@@ -99,7 +99,7 @@ The run identity each artifact carries:
   the sealed round id rides `detail` when one exists.
 - `resolution:<kind>:<cmd>`: the resolved Execution id for the
   resolutions that name one (`resume`/`retry`), else the Work id
-  (`cancel`, `extend_budget`, `extend_fix_budget`, `acknowledge`,
+  (`cancel`, `extend_budget`, `extend_fix_budget`, `extend_transport_budget`, `acknowledge`,
   `acknowledge_many`, `judge_findings`, `release_judgment`); `detail`
   carries the evidence ref — the round and judgment id for
   `judge_findings`/`release_judgment`, the acknowledged Attention

@@ -1,6 +1,6 @@
--- workloop v44 store: current-state tables enforcing structural
+-- workloop v45 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 44` marks the format; a stamped older file with
+-- `PRAGMA user_version = 45` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -96,7 +96,10 @@
 -- summary-body metadata columns (verdict_sha256, snapshot_id,
 -- snapshot_sha256, category_counts, reconciled_counts) so the hermes
 -- shadow-review summary body is derived from durable obligation fields
--- (#900).
+-- (#900); v45 adds work_usage.advisory_transport_retries_used, the
+-- separate cumulative account for definite no-effect failures of
+-- advisory/review-delivery host effects so they can never exhaust the
+-- publication-gating transport retry bound (#911).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -169,6 +172,7 @@ CREATE TABLE IF NOT EXISTS work_usage (
     work_id TEXT PRIMARY KEY REFERENCES works(id),
     fix_invocations_used INTEGER NOT NULL DEFAULT 0,
     transport_retries_used INTEGER NOT NULL DEFAULT 0,
+    advisory_transport_retries_used INTEGER NOT NULL DEFAULT 0,
     equivalent_failure_streak INTEGER NOT NULL DEFAULT 0,
     equivalent_signature TEXT,
     -- Retired slot (#817): consumed automatic seconds are derived at

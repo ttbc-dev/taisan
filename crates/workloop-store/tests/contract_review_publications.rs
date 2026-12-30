@@ -1811,7 +1811,7 @@ fn a_v43_publication_row_upgrades_with_default_metadata() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the v43 upgrade lands on the current format");
+    assert_eq!(version, 45, "the v43 upgrade lands on the current format");
     drop(conn);
     let rows = publications(&store, &work);
     let [row] = &rows[..] else {

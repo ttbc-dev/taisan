@@ -458,6 +458,17 @@ fn emit_resolution_signal(
             &format!("+{additional_invocations} fix invocations"),
             &format!("work {}", work_id.0),
         )?,
+        CommandBody::ExtendTransportBudget {
+            work_id,
+            additional_retries,
+            ..
+        } => target_resolution_evidence(
+            tx,
+            work_id,
+            "extend_transport_budget",
+            &format!("+{additional_retries} transport retries"),
+            &format!("work {}", work_id.0),
+        )?,
         CommandBody::Cancel {
             work_id,
             execution_id,
@@ -1827,6 +1838,19 @@ fn decide(
             work_id,
             *expected_work_version,
             *additional_invocations,
+            rationale,
+        ),
+        CommandBody::ExtendTransportBudget {
+            work_id,
+            expected_work_version,
+            additional_retries,
+            rationale,
+        } => decide_extend_transport_budget(
+            tx,
+            req,
+            work_id,
+            *expected_work_version,
+            *additional_retries,
             rationale,
         ),
         CommandBody::Cancel {
@@ -5553,6 +5577,158 @@ fn decide_extend_fix_budget(
     ))
 }
 
+/// `extend-transport-budget` — the recorded operator answer to a
+/// `transport_exhausted` pause (#579/#911), in the same authorized
+/// policy-change class as `extend-budget` (#709) and
+/// `extend-fix-budget` (#769): additive widening of the Work's
+/// recorded `transport_max_retries` under the Work-version
+/// precondition, actor/old/new/rationale on the recovery ledger,
+/// consumed `transport_retries_used` untouched.
+///
+/// The sufficiency check mirrors the publication gates, which refuse
+/// only when `transport_retries_used > transport_max_retries`: a
+/// widened bound equal to the consumed count already clears the gate,
+/// so only `new_limit < transport_retries_used` is refused.
+fn decide_extend_transport_budget(
+    tx: &mut dyn TxView,
+    req: &CommandRequest,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    additional_retries: u32,
+    rationale: &str,
+) -> Verdict {
+    let work = match check_work(tx, work_id, expected_version)? {
+        Ok(w) => w,
+        Err(mut d) => {
+            fix_command_id(tx, &mut d);
+            return Ok((d, vec![]));
+        }
+    };
+    if additional_retries == 0 {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-transport-budget requires a positive additional_retries".into()],
+            ),
+            vec![],
+        ));
+    }
+    let previous_limit = work.policy.transport_max_retries;
+    let Some(new_limit) = previous_limit.checked_add(additional_retries) else {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-transport-budget overflows transport_max_retries".into()],
+            ),
+            vec![],
+        ));
+    };
+    if rationale.trim().is_empty() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec!["extend-transport-budget requires a rationale".into()],
+            ),
+            vec![],
+        ));
+    }
+    if rationale.len() > MAX_EXTEND_BUDGET_RATIONALE_BYTES {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-transport-budget rationale exceeds {MAX_EXTEND_BUDGET_RATIONALE_BYTES} \
+                     bytes: {} bytes, sha256:{}",
+                    rationale.len(),
+                    sha256_hex("extend-transport-budget-rationale-v1", rationale.as_bytes()),
+                )],
+            ),
+            vec![],
+        ));
+    }
+    // The usage snapshot rides the decision row for audit; nothing in
+    // it is touched — consumed transport retries stay cumulative.
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    // Sufficiency against the same bound the publish gates read: every
+    // gate pauses only when `transport_retries_used >
+    // transport_max_retries`, so a widened bound equal to the consumed
+    // count already clears it (`max + 1` with one added retry). Only a
+    // bound still below the consumed count cannot deliver the recorded
+    // outcome. The refusal names the consumed figure so the operator
+    // can size the next delta.
+    if new_limit < usage.transport_retries_used {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::InvalidRequest,
+                Some(work_id.clone()),
+                vec![format!(
+                    "extend-transport-budget insufficient: transport_retries_used {} \
+                     exceeds the widened limit {new_limit}",
+                    usage.transport_retries_used
+                )],
+            ),
+            vec![],
+        ));
+    }
+    let seq = tx.alloc_seq()?;
+    let mut next_work = work.clone();
+    next_work.policy.transport_max_retries = new_limit;
+    next_work.version += 1;
+    let next_version = next_work.version;
+    let actor_kind = match req.actor.kind {
+        ActorKind::Human => "human",
+        ActorKind::Automation => "automation",
+    };
+    let effects = vec![
+        Effect::UpdateWork {
+            work: next_work,
+            expected: work.version,
+        },
+        Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: work_id.clone(),
+                execution_id: None,
+                classification: "transport_budget_extension".into(),
+                signature: None,
+                prerequisites: vec![],
+                detail: format!(
+                    "transport_max_retries {previous_limit} -> {new_limit} \
+                     by {actor_kind} {}: {rationale}",
+                    req.actor.external_id
+                ),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        },
+    ];
+    let command_id = CommandId(tx.alloc_id("cmd")?);
+    Ok((
+        CommandDecision::Accepted {
+            command_id,
+            work_id: Some(work_id.clone()),
+            work_version: Some(next_version),
+            effect: CommandEffect::TransportRetryLimitExtended {
+                previous_retries: previous_limit,
+                new_retries: new_limit,
+            },
+            committed_at: seq,
+        },
+        effects,
+    ))
+}
+
 fn resources_keys_of(tx: &dyn ReadView, execution: &Execution) -> Result<Vec<String>, StoreError> {
     Ok(tx
         .reservations()?
@@ -8370,6 +8546,7 @@ fn assess(
     // Outbox reconciliation is delivery-bound, not execution-bound: the
     // intent's result must be recorded even when no active Execution can
     // be resolved, otherwise a pending intent blocks the outbox forever.
+    let mut review_delivery_action = false;
     if let ObservationFact::HostActionResult {
         action_id,
         authenticated_actor,
@@ -8377,6 +8554,45 @@ fn assess(
         effects,
     } = &obs.fact
     {
+        // Classify before `reconcile_intent` runs its ledger hooks: a
+        // failed signal/publication vehicle clears its obligation's
+        // `action_id` pointer, so the reverse link must be read from
+        // the pre-receipt row. A duplicate/late Failed receipt for the
+        // same vehicle must keep its classification after that pointer
+        // is gone, so `PostComment` also checks the obligation decision
+        // logs, which retain every minted vehicle id. Review-delivery
+        // advisory effects ride their own accounting class and never
+        // spend the publication-gating transport account (#911); the
+        // required verdict-post and thread-delivery effects stay on
+        // the publication account.
+        let linked = tx.signal_for_action(action_id)?.is_some()
+            || tx.publication_for_action(action_id)?.is_some();
+        let intent = tx
+            .action_intents()?
+            .into_iter()
+            .find(|i| i.action_id == *action_id);
+        // Only comment/upsert obligations can be review-delivery
+        // vehicles: a link lookup must never downgrade a required
+        // verdict post or thread reply. Unknown intents default to the
+        // publication account.
+        let linked_comment_vehicle = linked
+            && intent.as_ref().is_some_and(|i| {
+                matches!(
+                    i.action,
+                    HostAction::PostComment { .. } | HostAction::UpsertComment { .. }
+                )
+            });
+        let recorded_obligation_vehicle = match intent.as_ref() {
+            Some(i) if matches!(i.action, HostAction::PostComment { .. }) => {
+                review_delivery_vehicle_recorded(tx, action_id, &i.work_id)?
+            }
+            _ => false,
+        };
+        review_delivery_action = linked_comment_vehicle
+            || recorded_obligation_vehicle
+            || intent.as_ref().is_some_and(|i| {
+                is_advisory_review_effect(i) || matches!(i.action, HostAction::UpsertComment { .. })
+            });
         reconcile_intent(
             tx,
             action_id,
@@ -8856,6 +9072,22 @@ fn assess(
                             now_unix_seconds,
                         )?;
                     }
+                } else if review_delivery_action {
+                    // A review-delivery / review-status host effect
+                    // failed without a definite refusal: charge the
+                    // separate advisory account, keep the receipt and
+                    // a durable warning visible, and never consume the
+                    // publication-gating transport bound or pause the
+                    // lane on transport exhaustion. The obligation's
+                    // own ledger (`max_review_publication_attempts`)
+                    // bounds re-issue (#911).
+                    record_advisory_transport_failure(
+                        tx,
+                        &execution,
+                        action_id,
+                        format!("review-delivery host effect failed ({reason})"),
+                        "review_delivery_warning",
+                    )?;
                 } else {
                     // A definite no-effect failure is charged once —
                     // here, at its receipt — no matter which state the
@@ -10029,6 +10261,39 @@ pub fn reviewer_actor_mismatch_reason(intent: &HostActionIntent) -> &'static str
     }
 }
 
+/// Whether `action_id` is recorded as a review-delivery obligation
+/// vehicle in the durable signal/publication decision logs. The
+/// obligation rows clear `action_id` on a failed receipt to free the
+/// row for re-issue, but their append-only decision logs retain the
+/// `vehicle_minted`/`reissued` reason, so a duplicate or late Failed
+/// receipt for the same vehicle keeps its advisory accounting class
+/// (#911).
+fn review_delivery_vehicle_recorded(
+    tx: &dyn ReadView,
+    action_id: &str,
+    work_id: &WorkId,
+) -> Result<bool, StoreError> {
+    for signal in tx.signals_for_work(work_id)? {
+        if tx
+            .signal_decisions(&signal.signal_id)?
+            .iter()
+            .any(|d| d.reason.as_deref() == Some(action_id))
+        {
+            return Ok(true);
+        }
+    }
+    for publication in tx.publications_for_work(work_id)? {
+        if tx
+            .publication_decisions(&publication.publication_id)?
+            .iter()
+            .any(|d| d.reason.as_deref() == Some(action_id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the intent's effect is an advisory review side-effect —
 /// the thread bookkeeping and status comments the #320 contract
 /// degrades to a warning rather than a lane block: a failed resolve
@@ -10037,15 +10302,29 @@ pub fn reviewer_actor_mismatch_reason(intent: &HostActionIntent) -> &'static str
 /// review lanes only (`review`/`discussion` role bindings): the same
 /// action kinds recorded under the publication role are required
 /// writes — `comment_create` covers ordinary comments the accepted
-/// profile requires — and keep the authorization pause, refusal
-/// pause, and transport accounting of every other required effect.
-/// Verdict posting (`publish_review_feedback`) and the delivery
-/// effects keep the required mandatory-receipt semantics.
+/// profile requires — and keep the authorization pause and refusal
+/// pause of every other required effect. Verdict posting
+/// (`publish_review_feedback`) and the delivery effects keep the
+/// required mandatory-receipt semantics.
+///
+/// Transport accounting is classified separately at receipt time
+/// (`review_delivery_action` in `assess`): obligation-linked
+/// `PostComment`/`UpsertComment` review-delivery vehicles (durably
+/// identified through the signal/publication decision logs, so
+/// duplicate/late receipts stay classified after the obligation
+/// clears its live `action_id`), advisory review-lane effects, and any
+/// `UpsertComment` charge the advisory account; required verdict
+/// posting (`publish_review_feedback`), thread delivery
+/// (`thread_reply`), and ordinary publication-role writes with no
+/// review-delivery obligation keep the publication-gating
+/// `transport_retries_used` account (#911).
 pub(crate) fn is_advisory_review_effect(intent: &HostActionIntent) -> bool {
     matches!(intent.role, ActorRole::Review | ActorRole::Discussion)
         && matches!(
             intent.action,
-            HostAction::PostComment { .. } | HostAction::ResolveThread { .. }
+            HostAction::PostComment { .. }
+                | HostAction::UpsertComment { .. }
+                | HostAction::ResolveThread { .. }
         )
 }
 
@@ -10058,28 +10337,54 @@ fn is_verdict_post_effect(action: &HostAction) -> bool {
 
 /// A durable warning for a failed advisory review side effect (#320):
 /// the decision ledger records the failure class without pausing the
-/// lane or charging the transport account — the effect was never
-/// Outcome-required.
+/// lane; the failure is charged to the separate advisory transport
+/// account, never the publication-gating one (#911).
 fn record_advisory_effect_warning(
     tx: &mut dyn TxView,
     execution: &Execution,
     action_id: &str,
     detail: String,
 ) -> Result<(), StoreError> {
-    let usage = tx
+    record_advisory_transport_failure(
+        tx,
+        execution,
+        action_id,
+        detail,
+        "review_side_effect_warning",
+    )
+}
+
+/// Record a definite no-effect failure of an advisory or review-
+/// delivery host effect on its own cumulative account and durable
+/// ledger class (#911). The publication-gating `transport_retries_used`
+/// account is never touched here: a verified produced commit stays
+/// publishable when review-status delivery fails. The receipt stays
+/// `failed` in `host_action_intents` and the obligation ledger keeps
+/// its own failure/re-issue bound, so nothing is silently zeroed.
+fn record_advisory_transport_failure(
+    tx: &mut dyn TxView,
+    execution: &Execution,
+    action_id: &str,
+    detail: String,
+    classification: &str,
+) -> Result<(), StoreError> {
+    let mut usage = tx
         .work_usage(&execution.work_id)?
         .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
+    usage.advisory_transport_retries_used += 1;
+    let usage_snapshot = serde_json::to_value(&usage).unwrap_or_default();
+    tx.apply(&Effect::UpdateWorkUsage { usage })?;
     let seq = tx.alloc_seq()?;
     tx.apply(&Effect::InsertRecoveryDecision {
         decision: RecoveryDecision {
             id: new_id("rd"),
             work_id: execution.work_id.clone(),
             execution_id: Some(execution.id.clone()),
-            classification: "review_side_effect_warning".into(),
+            classification: classification.into(),
             signature: Some(action_id.to_string()),
             prerequisites: vec![],
             detail,
-            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            usage_after: usage_snapshot,
             seq,
         },
     })?;

@@ -5713,6 +5713,10 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
                 expected_work_version,
                 ..
             }
+            | CommandBody::ExtendTransportBudget {
+                expected_work_version,
+                ..
+            }
             | CommandBody::Cancel {
                 expected_work_version,
                 ..
@@ -5933,10 +5937,24 @@ fn every_command_kind_conflicts_on_a_payload_change_under_the_same_key() {
     }
     {
         let store = SqliteStore::in_memory(1).unwrap();
+        let (work_id, _) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("mx-extend-transport-seed"), NOW).unwrap(),
+        );
+        let (original, mutant) = pair(extend_transport_budget(
+            "mx-extend-transport",
+            &work_id,
+            1,
+            2,
+            "reason",
+        ));
+        cases.push(("extend_transport_budget", store, original, mutant));
+    }
+    {
+        let store = SqliteStore::in_memory(1).unwrap();
         let (original, mutant) = pair(adopt("mx-adopt", 'a', "cr-1"));
         cases.push(("adopt", store, original, mutant));
     }
-    assert_eq!(cases.len(), 13, "one case per CommandBody kind");
+    assert_eq!(cases.len(), 14, "one case per CommandBody kind");
 
     for (label, store, original, mutant) in cases {
         let first = handle_command(&store, &config(), &original, NOW).unwrap();
@@ -19637,7 +19655,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -19702,7 +19720,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -19754,7 +19772,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -19847,7 +19865,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -19945,7 +19963,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -20054,7 +20072,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -20114,7 +20132,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -20250,7 +20268,7 @@ fn a_v41_store_anchors_the_wait_marker_on_already_dead_works() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -20722,7 +20740,7 @@ fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -20862,7 +20880,7 @@ fn a_staged_arm_and_binding_still_hold_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -20948,7 +20966,7 @@ fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -21092,7 +21110,7 @@ fn a_v41_store_tolerates_malformed_repository_json() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -21563,7 +21581,7 @@ fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -22516,7 +22534,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -27028,7 +27046,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -27134,7 +27152,7 @@ fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
         let parked: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
@@ -29174,6 +29192,24 @@ fn extend_fix_budget(
     )
 }
 
+fn extend_transport_budget(
+    key: &str,
+    work_id: &WorkId,
+    expected_version: WorkVersion,
+    retries: u32,
+    rationale: &str,
+) -> CommandRequest {
+    req(
+        key,
+        CommandBody::ExtendTransportBudget {
+            work_id: work_id.clone(),
+            expected_work_version: expected_version,
+            additional_retries: retries,
+            rationale: rationale.into(),
+        },
+    )
+}
+
 fn resume_execution(
     key: &str,
     work_id: &WorkId,
@@ -29677,6 +29713,858 @@ fn extend_fix_budget_applies_to_a_work_that_is_not_exhausted() {
         .expect("work exists");
     assert_eq!(work.policy.max_fix_invocations, bound + 1);
     assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+}
+
+// ---- #579/#911: extend-transport-budget — the recorded operator answer to transport_exhausted ----
+
+fn advisory_transport_retries_used(store: &SqliteStore, work_id: &WorkId) -> u32 {
+    store
+        .transact(|tx| tx.work_usage(work_id))
+        .unwrap()
+        .map(|u| u.advisory_transport_retries_used)
+        .unwrap_or(0)
+}
+
+/// #911 regression: advisory review-status (upsert) failures charge only
+/// the advisory account and never exhaust the publication-gating bound.
+/// A verified produced commit then remains publishable: one ordinary
+/// push transport failure still stays inside the unchanged publication
+/// budget and its retry delivers the commit.
+#[test]
+fn advisory_host_effect_failures_do_not_exhaust_the_publication_transport_account() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("adv1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "adv2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "adv1-fix", "p2");
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertInvocation {
+                invocation: recorded_check_invocation(&e1, "adv1-check"),
+            },
+            Effect::InsertObservation {
+                observation: check_exit_observation(&e1, "adv1-check"),
+            },
+        ],
+    );
+    authorize_push_ref(&store, &w, &e1);
+
+    let emit = |fact: ObservationFact| {
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact,
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    // The verified artifact evidence the publish chain reads: the
+    // acknowledged handoff names the produced commit `p2`.
+    emit(ObservationFact::Artifact {
+        invocation_id: InvocationId("adv1-fix".into()),
+        required_artifact: "artifact.json".into(),
+        state: ArtifactFact::Present {
+            digest: "artifact-digest".into(),
+        },
+    });
+
+    // Five advisory review-status upsert failures — past the policy
+    // bound `transport_max_retries = 3` if they had been charged to the
+    // publication account. Each receipt keeps its timeout/reconcile
+    // failure visible and charges only the advisory class.
+    for i in 1..=5 {
+        let action_id = format!("act-advisory-{i}");
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.clone(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::UpsertComment {
+                        change: change(),
+                        expected_head: rev("p2"),
+                        marker: "wl-review-signal-status".into(),
+                        body: "status".into(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        emit(ObservationFact::HostActionResult {
+            action_id,
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Failed {
+                reason: "reconciled: the recorded marker's stored body differs from the payload \
+                         (gh api PATCH timed out)"
+                    .into(),
+            },
+            effects: vec![],
+        });
+    }
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        0,
+        "advisory review-delivery failures never touch the publication account"
+    );
+    assert_eq!(
+        advisory_transport_retries_used(&store, &w),
+        5,
+        "advisory failures are charged to their own cumulative account"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Queued,
+        "advisory failures never park the lane on transport_exhausted"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .filter(|d| d.classification == "review_delivery_warning")
+            .count()
+            >= 5,
+        "every advisory failure leaves a durable warning decision"
+    );
+
+    // One real push_ref transport failure charges the publication
+    // account exactly once — far below the unchanged bound of 3 — and
+    // the due retry reissues when the backoff elapses, so the verified
+    // produced commit becomes publishable.
+    force_state(&store, &e1, ExecutionState::Waiting);
+    fail_push_ref(&store, &w, &e1, "act-push-f1", "p2");
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        1,
+        "the publication account holds only the real push failure"
+    );
+    assert_eq!(
+        advisory_transport_retries_used(&store, &w),
+        5,
+        "the push failure does not disturb the advisory account"
+    );
+    fire_due_recovery(&store, NOW + 600);
+    if !push_ref_intents(&store)
+        .iter()
+        .any(|i| i.status == HostActionStatus::Pending)
+    {
+        // A waiting-lane retry re-drives `maybe_publish`; when the
+        // admission-side hold owns the reissue, drive that seam too.
+        let _ = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    }
+    let pushes = push_ref_intents(&store);
+    let repush = pushes
+        .iter()
+        .find(|i| i.status == HostActionStatus::Pending)
+        .expect("the publication retry reissues the verified produced commit");
+    // The applied retry publishes p2 and advances the chain: the open
+    // change request is minted on the next observation.
+    workloop_core::work::handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: repush.action_id.clone(),
+                authenticated_actor: Some(publisher()),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::RefPublished {
+                    repository: repo(),
+                    branch: format!("work/{}", w.0),
+                    produced: rev("p2"),
+                    observed: rev("p2"),
+                    relation: RefRelation::Equal,
+                }],
+            },
+            observed_unix_seconds: NOW + 600,
+        },
+        NOW + 600,
+    )
+    .unwrap();
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        1,
+        "the applied receipt adds no transport charge"
+    );
+}
+
+/// #911 regression: actual publication transport failures still exhaust
+/// the publication bound and pause honestly with `transport_exhausted`.
+#[test]
+fn real_push_transport_failures_still_park_transport_exhausted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("pex1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "pex2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "pex1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    for i in 1..=4 {
+        let action_id = format!("act-push-{i}");
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.clone(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p2"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::HostActionResult {
+                    action_id,
+                    authenticated_actor: Some(publisher()),
+                    status: HostActionStatus::Failed {
+                        reason: "reconciled: the branch does not contain the produced revision"
+                            .into(),
+                    },
+                    effects: vec![],
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    }
+    assert_eq!(transport_retries_used(&store, &w), 4);
+    assert_eq!(advisory_transport_retries_used(&store, &w), 0);
+    let e = read_execution(&store, &e1);
+    assert!(
+        e.desired_action == Some(DesiredAction::Pause) || e.state == ExecutionState::Paused,
+        "the publication exhaustion pauses the lane: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "transport_exhausted"),
+        "the pause records transport_exhausted"
+    );
+}
+
+/// #911 shadow round 2 regression: required review verdict posting and
+/// thread delivery keep publication transport accounting and the honest
+/// `transport_exhausted` pause. Only advisory review-delivery effects
+/// move to the separate account.
+#[test]
+fn required_verdict_post_and_thread_reply_keep_publication_transport_accounting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("rv1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let fail_action = |action_id: &str, role: ActorRole, action: HostAction| {
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role,
+                    actor: publisher(),
+                    action,
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::HostActionResult {
+                    action_id: action_id.into(),
+                    authenticated_actor: Some(publisher()),
+                    status: HostActionStatus::Failed {
+                        reason: "reconciled: timeout awaiting host response".into(),
+                    },
+                    effects: vec![],
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    let verdict = || HostAction::PublishReviewFeedback {
+        change: change(),
+        head: rev("h1"),
+        body: "verdict".into(),
+    };
+    let reply = || HostAction::ReplyToThread {
+        change: change(),
+        thread_id: "t-1".into(),
+        marker: "m".into(),
+        body: "reply".into(),
+    };
+    let update_transport_limit = |new_limit: u32| {
+        let current = store
+            .transact(|tx| Ok(tx.work(&w)?.expect("work exists")))
+            .unwrap();
+        let mut next = current.clone();
+        next.policy.transport_max_retries = new_limit;
+        next.version += 1;
+        apply_effects(
+            &store,
+            &[Effect::UpdateWork {
+                work: next,
+                expected: current.version,
+            }],
+        );
+    };
+    // Widen temporarily so the full role × action matrix does not pause
+    // before every role/action pair is observed.
+    update_transport_limit(10);
+    let mut used = 0;
+    for (role, action) in [
+        (ActorRole::Review, verdict()),
+        (ActorRole::Discussion, verdict()),
+        (ActorRole::Publication, verdict()),
+        (ActorRole::Review, reply()),
+        (ActorRole::Discussion, reply()),
+        (ActorRole::Publication, reply()),
+    ] {
+        used += 1;
+        fail_action(&format!("act-required-{used}"), role, action);
+        assert_eq!(
+            transport_retries_used(&store, &w),
+            used,
+            "required review effect must spend the publication account"
+        );
+        assert_eq!(
+            advisory_transport_retries_used(&store, &w),
+            0,
+            "required review effect never spends the advisory account"
+        );
+    }
+    assert_eq!(used, 6);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "review_delivery_warning"),
+        "required review effects never degrade to the advisory warning class"
+    );
+
+    // Restore a bound below consumed usage: the next required failure
+    // exhausts the publication account and pauses honestly.
+    update_transport_limit(3);
+    fail_action("act-required-over", ActorRole::Publication, verdict());
+    assert_eq!(transport_retries_used(&store, &w), 7);
+    assert_eq!(advisory_transport_retries_used(&store, &w), 0);
+    let e = read_execution(&store, &e1);
+    assert!(
+        e.desired_action == Some(DesiredAction::Pause) || e.state == ExecutionState::Paused,
+        "required-effect transport exhaustion pauses the lane: {e:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .any(|d| d.classification == "transport_exhausted"),
+        "the pause records transport_exhausted"
+    );
+}
+
+/// #911 shadow round 2 regression: an accidental signal/publication
+/// link on a required verdict post or thread reply must not downgrade
+/// it to the advisory transport account. Only comment/upsert vehicles
+/// can be obligation-linked review delivery.
+#[test]
+fn linked_required_review_actions_keep_publication_transport_accounting() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("lr1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let signal_row =
+        |signal_id: &str, artifact: &str, action_id: &str| workloop_core::signal::ReviewSignal {
+            signal_id: signal_id.into(),
+            work_id: w.clone(),
+            repository: repo(),
+            change_request: change().change_request.as_str().to_string(),
+            change: change(),
+            head: rev("h1"),
+            artifact: artifact.into(),
+            run_id: format!("{}:inv:0", e1.0),
+            detail: None,
+            marker: "m".into(),
+            body: "b".into(),
+            action_id: Some(action_id.into()),
+            state: workloop_core::signal::SignalStatus::Pending,
+            attempts: 1,
+            last_failure: None,
+            recorded_seq: 0,
+            delivered_seq: None,
+        };
+    apply_effects(
+        &store,
+        &[
+            Effect::UpsertReviewSignal {
+                signal: signal_row("sig-linked-verdict", "armed", "act-linked-verdict"),
+                expected_seq: 0,
+            },
+            Effect::UpsertReviewSignal {
+                signal: signal_row("sig-linked-reply", "running", "act-linked-reply"),
+                expected_seq: 0,
+            },
+        ],
+    );
+    let fail = |action_id: &str, action: HostAction| {
+        apply_effects(
+            &store,
+            &[Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: action_id.into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action,
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Pending,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            }],
+        );
+        handle_observation(
+            &store,
+            &config,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e1.clone()),
+                fact: ObservationFact::HostActionResult {
+                    action_id: action_id.into(),
+                    authenticated_actor: Some(publisher()),
+                    status: HostActionStatus::Failed {
+                        reason: "reconciled: timeout awaiting host response".into(),
+                    },
+                    effects: vec![],
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+    };
+    fail(
+        "act-linked-verdict",
+        HostAction::PublishReviewFeedback {
+            change: change(),
+            head: rev("h1"),
+            body: "verdict".into(),
+        },
+    );
+    fail(
+        "act-linked-reply",
+        HostAction::ReplyToThread {
+            change: change(),
+            thread_id: "t-1".into(),
+            marker: "m".into(),
+            body: "reply".into(),
+        },
+    );
+    assert_eq!(
+        transport_retries_used(&store, &w),
+        2,
+        "linked required review effects stay on the publication account"
+    );
+    assert_eq!(advisory_transport_retries_used(&store, &w), 0);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "review_delivery_warning"),
+        "a stray obligation link never downgrades required review effects"
+    );
+}
+
+/// #579/#911: extend-transport-budget records actor, old/new bound and
+/// rationale on the recovery ledger while preserving consumed usage.
+#[test]
+fn extend_transport_budget_records_the_operator_decision_and_preserves_usage() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("td1"), NOW).unwrap());
+    let bound = store
+        .transact(|tx| {
+            Ok(tx
+                .work(&work_id)?
+                .expect("work exists")
+                .policy
+                .transport_max_retries)
+        })
+        .unwrap();
+    let usage_before = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .unwrap_or_else(|| WorkUsage::new(&work_id)),
+    )
+    .unwrap();
+
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_transport_budget("td2", &work_id, 1, 2, "publish retry needs headroom"),
+        NOW,
+    )
+    .unwrap();
+    match &d {
+        CommandDecision::Accepted {
+            work_version,
+            effect,
+            ..
+        } => {
+            assert_eq!(
+                serde_json::to_value(effect).unwrap(),
+                serde_json::json!({
+                    "kind": "transport_retry_limit_extended",
+                    "previous_retries": bound,
+                    "new_retries": bound + 2,
+                })
+            );
+            assert_eq!(*work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.transport_max_retries, bound + 2);
+    let usage_after = serde_json::to_value(
+        store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage row exists"),
+    )
+    .unwrap();
+    assert_eq!(usage_before, usage_after, "usage counters are untouched");
+    let row = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.classification == "transport_budget_extension")
+        .expect("the operator decision is recorded");
+    assert!(
+        row.detail.contains(&format!("{bound} -> {}", bound + 2)),
+        "old and new bounds named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("by human op"),
+        "actor named: {}",
+        row.detail
+    );
+    assert!(
+        row.detail.contains("publish retry needs headroom"),
+        "rationale recorded: {}",
+        row.detail
+    );
+    assert_eq!(row.usage_after, usage_after);
+}
+
+/// #579/#911: replay is locked, the extension is validated, and a
+/// widening that cannot clear consumed transport usage is refused naming
+/// the consumed figure.
+#[test]
+fn extend_transport_budget_replays_and_validates_its_boundary() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("tv1"), NOW).unwrap());
+    let request = extend_transport_budget("tv2", &work_id, 1, 2, "recorded reason");
+    let d = assert_replay_locked(&store, &request, NOW, NOW + 60);
+    accepted(&d);
+    let mut other = extend_transport_budget("tv2", &work_id, 1, 2, "recorded reason");
+    if let CommandBody::ExtendTransportBudget {
+        additional_retries, ..
+    } = &mut other.body
+    {
+        *additional_retries = 4;
+    }
+    assert_eq!(
+        reject_reason(&handle_command(&store, &config(), &other, NOW).unwrap()),
+        RejectionCode::IdempotencyConflict
+    );
+
+    for (key, retries, rationale) in [
+        ("tv-zero", 0, "reason"),
+        ("tv-empty", 2, ""),
+        ("tv-blank", 2, "   "),
+    ] {
+        let d = handle_command(
+            &store,
+            &config(),
+            &extend_transport_budget(key, &work_id, 2, retries, rationale),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest, "{key}");
+    }
+    let mut usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    // The accepted extension left the recorded bound at 5. The publish
+    // gates pause only when used > max, so a +1 delta reaching
+    // new_limit == used (6) already clears them and must be accepted.
+    usage.transport_retries_used = 6;
+    apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
+    let current = store
+        .transact(|tx| Ok(tx.work(&work_id)?.expect("work exists").version))
+        .unwrap();
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_transport_budget("tv-equal", &work_id, current, 1, "equal clears the gate"),
+        NOW,
+    )
+    .unwrap();
+    accepted(&d);
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(work.policy.transport_max_retries, 6);
+    assert_eq!(work.version, 3);
+
+    // A bound still below the consumed figure cannot clear the gate and
+    // is refused naming the consumed count.
+    let mut usage = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage row exists");
+    usage.transport_retries_used = 8;
+    apply_effects(&store, &[Effect::UpdateWorkUsage { usage }]);
+    let d = handle_command(
+        &store,
+        &config(),
+        &extend_transport_budget("tv-insufficient", &work_id, 3, 1, "still short"),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(reject_reason(&d), RejectionCode::InvalidRequest);
+    assert!(
+        rejection_evidence(&d)
+            .iter()
+            .any(|e| e.contains("transport_retries_used 8")),
+        "consumed figure named: {:?}",
+        rejection_evidence(&d)
+    );
+    let work = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .expect("work exists");
+    assert_eq!(
+        work.policy.transport_max_retries, 6,
+        "the refused extension writes nothing"
+    );
+    assert_eq!(work.version, 3);
+}
+
+/// #579/#911: the recorded extension lets a paused verified produced
+/// commit resume into its republish without re-running the fix
+/// invocation.
+#[test]
+fn an_extended_transport_budget_lets_resume_republish_without_rerunning_the_fix() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = config();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config, &submit("tr1"), NOW).unwrap());
+    seed_change(&store, &w, "h1", NOW);
+    seal_review_digested(&store, &w, "h1", &["f1"]);
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &judge_request(&store, "tr2", &w, 2, "h1", FindingChoice::Fix),
+            NOW,
+        )
+        .unwrap(),
+    );
+    acknowledge_unpublished_produced(&store, &w, &e1, "tr1-fix", "p2");
+    authorize_push_ref(&store, &w, &e1);
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&w)?.unwrap_or_else(|| WorkUsage::new(&w));
+            usage.transport_retries_used = 4;
+            tx.apply(&Effect::UpdateWorkUsage { usage })?;
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-f1".into(),
+                    work_id: w.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PushRef {
+                        branch: format!("work/{}", w.0),
+                        produced: rev("p2"),
+                        expected_prior: None,
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "declined".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq,
+                },
+            })
+        })
+        .unwrap();
+    // The exhausted publication account parks the unpublished produced
+    // head for an operator decision.
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none());
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused);
+    assert_eq!(
+        paused.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let fix_used_before = store
+        .transact(|tx| tx.work_usage(&w))
+        .unwrap()
+        .unwrap()
+        .fix_invocations_used;
+
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &extend_transport_budget(
+                "tr3",
+                &w,
+                work_version(&store, &w),
+                1,
+                "operator raised the publish retry bound by one",
+            ),
+            NOW,
+        )
+        .unwrap(),
+    );
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &resume_execution("tr4", &w, work_version(&store, &w), &e1),
+            NOW,
+        )
+        .unwrap(),
+    );
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Queued);
+
+    // Admission re-issues the republish against the widened bound — no
+    // new fix invocation is minted.
+    let admitted = try_admit_judged_role(&store, &config, &e1, InvocationRole::Fix);
+    assert!(admitted.is_none(), "the mint holds on the republish effect");
+    let pushes = push_ref_intents(&store);
+    assert_eq!(
+        pushes.len(),
+        2,
+        "the republish intent mints past the widened bound"
+    );
+    assert!(
+        pushes.iter().any(|i| i.status == HostActionStatus::Pending),
+        "the republish is outstanding"
+    );
+    let fix_used_after = store
+        .transact(|tx| tx.work_usage(&w))
+        .unwrap()
+        .unwrap()
+        .fix_invocations_used;
+    assert_eq!(
+        fix_used_before, fix_used_after,
+        "resume republishes without re-running the fix invocation"
+    );
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending.iter().all(|r| r.role != InvocationRole::Fix),
+        "no fresh fix request was minted: {pending:?}"
+    );
 }
 
 // ---------- #787: producer-decidable finding auto-disposition ----------
@@ -30465,7 +31353,7 @@ fn a_v40_store_gains_the_fair_refresh_cursors_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     let usage = store
         .transact(|tx| tx.work_usage(&work_id))

@@ -373,11 +373,12 @@ impl Default for ExecutionBudget {
 /// Executions and configuration changes cannot reset these bounds;
 /// limits compose — reaching any applicable limit prohibits another
 /// automatic attempt. The only mutation paths are the explicitly
-/// authorized operator commands `extend-budget` and
-/// `extend-fix-budget`, which widen `automatic_time_limit_seconds`
-/// and `max_fix_invocations` under recorded `budget_extension` /
-/// `fix_budget_extension` decisions (#709/#769;
-/// halt-recovery-policy.md §8).
+/// authorized operator commands `extend-budget`, `extend-fix-budget`,
+/// and `extend-transport-budget`, which widen
+/// `automatic_time_limit_seconds`, `max_fix_invocations`, and
+/// `transport_max_retries` under recorded `budget_extension` /
+/// `fix_budget_extension` / `transport_budget_extension` decisions
+/// (#709/#769/#579/#911; halt-recovery-policy.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkPolicy {
     /// Bounded host-corrective dispatch: fix Invocations across the
@@ -597,6 +598,15 @@ pub struct WorkUsage {
     pub work_id: WorkId,
     pub fix_invocations_used: u32,
     pub transport_retries_used: u32,
+    /// Definite no-effect failures of advisory/review-delivery host
+    /// effects (review-signal comments, status upserts, review-lane
+    /// bookkeeping). Cumulative like the publication account, but it
+    /// never gates `push_ref` publication: review-delivery delivery is
+    /// bounded by the review obligation's own attempt ledger
+    /// (`max_review_publication_attempts`). Absent on rows written
+    /// before the field existed — those decode to 0.
+    #[serde(default)]
+    pub advisory_transport_retries_used: u32,
     /// Consecutive equivalent failed validations. A material-progress
     /// event resets the streak; it never returns spent attempts.
     pub equivalent_failure_streak: u32,
@@ -929,6 +939,7 @@ impl WorkUsage {
             work_id: work_id.clone(),
             fix_invocations_used: 0,
             transport_retries_used: 0,
+            advisory_transport_retries_used: 0,
             equivalent_failure_streak: 0,
             equivalent_signature: None,
             first_dispatch_unix_seconds: None,
@@ -1332,8 +1343,10 @@ pub struct Work {
     pub source_gate: SourceGate,
     /// The recovery policy recorded at acceptance; fixed against
     /// successors and config drift except the recorded `extend-budget`
-    /// widening of `automatic_time_limit_seconds` (#709) and the
-    /// `extend-fix-budget` widening of `max_fix_invocations` (#769).
+    /// widening of `automatic_time_limit_seconds` (#709), the
+    /// `extend-fix-budget` widening of `max_fix_invocations` (#769),
+    /// and the `extend-transport-budget` widening of
+    /// `transport_max_retries` (#579/#911).
     pub policy: WorkPolicy,
     /// Whether this Work produces lane changes or carries an adopted
     /// (unowned) change for review evidence. Rows written before
@@ -2268,7 +2281,8 @@ pub struct RecoveryDecision {
     /// e.g. `correction_required`, `transport`, `equivalent_failure`,
     /// `capability_repair`, `source_hold`, `budget`, `human_hold`,
     /// `automatic_time_limit`, `budget_extension`,
-    /// `fix_budget_extension`.
+    /// `fix_budget_extension`, `transport_budget_extension`,
+    /// `review_delivery_warning`.
     pub classification: String,
     pub signature: Option<String>,
     pub prerequisites: Vec<RepairPrerequisite>,

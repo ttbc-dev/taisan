@@ -162,6 +162,10 @@ taisan extend-fix-budget --work <WORK_ID> --expected-version <N> --invocations <
 ```
 
 ```
+taisan extend-transport-budget --work <WORK_ID> --expected-version <N> --retries <RETRIES> --rationale <TEXT> --idempotency-key <KEY>
+```
+
+```
 taisan cancel --work <WORK_ID> --expected-version <N> --idempotency-key <KEY>
 ```
 
@@ -189,7 +193,13 @@ Work-wide fix-invocation bound — `--invocations` adds to the recorded
 `max_fix_invocations`, the recorded operator answer to a
 `fix_budget_exhausted` pause, after which `resume` lets the paused
 Execution mint its Fix instead of instantly re-pausing on the
-unchanged bound; `cancel` is an intervention, not writer-safety
+unchanged bound; `extend-transport-budget` is the same answer for the
+publication-gating transport retry bound — `--retries` adds to the
+recorded `transport_max_retries`, the recorded operator answer to a
+`transport_exhausted` pause, after which `resume` lets the paused
+Execution republish its pending verified produced commit without
+re-running the fix invocation (advisory review-delivery failures are
+accounted separately and never exhaust this bound); `cancel` is an intervention, not writer-safety
 proof: a queued or paused Execution is cancelled immediately, while a
 live one settles through the uncertain-stop path until writer safety is
 established — cancellation is never stop proof. `acknowledge` releases
