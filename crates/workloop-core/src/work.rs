@@ -13105,15 +13105,16 @@ fn mechanical_lane_settle(
                         "invariant_violation" | "equivalent_failure"
                     )
             });
+            let failure_signature = bound_verification_failure_signature(
+                &negative_items,
+                &negative_result_ids,
+                &results,
+            );
+            let identity_unknown = failure_signature.is_none();
             let mut usage = tx
                 .work_usage(&work.id)?
                 .unwrap_or_else(|| WorkUsage::new(&work.id));
             if !already_counted {
-                let failure_signature = bound_verification_failure_signature(
-                    &negative_items,
-                    &negative_result_ids,
-                    &results,
-                );
                 record_failure_observation(
                     &mut usage,
                     FailureObservation::from_optional(failure_signature),
@@ -13123,7 +13124,8 @@ fn mechanical_lane_settle(
                     usage: usage.clone(),
                 })?;
             }
-            let over = usage.equivalent_signature.is_some()
+            let over = !identity_unknown
+                && usage.equivalent_signature.is_some()
                 && usage.equivalent_failure_streak >= work.policy.equivalent_failure_limit;
             if over {
                 // The same bound-verification failure recurred to the
@@ -13144,6 +13146,30 @@ fn mechanical_lane_settle(
                         role: None,
                         decision_signature: Some(evidence_signature),
                         record_decision: !already_equivalent,
+                        preserve_waiting: false,
+                    }),
+                    now_unix_seconds,
+                )?;
+            } else if identity_unknown {
+                // Unclassifiable diagnostics never increment the streak
+                // and never justify another automatic correction
+                // (`docs/evidence-gates.md`): hold for classification or
+                // human action instead of arming the next Fix. The
+                // recovery decision signature is still deduped on replay.
+                pause_for_repair_continuation(
+                    tx,
+                    &execution,
+                    classification,
+                    &format!(
+                        "{detail} — failure identity is unknown (unclassifiable \
+                         verification diagnostics); automatic fix requeue withheld \
+                         pending classification or operator action"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    Some(RepairContinuation {
+                        role: None,
+                        decision_signature: Some(evidence_signature),
+                        record_decision: !already_recorded,
                         preserve_waiting: false,
                     }),
                     now_unix_seconds,

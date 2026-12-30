@@ -11437,7 +11437,10 @@ fn seed_verification_row(
                     produced: produced.into(),
                     environment_digest: env.into(),
                     result,
-                    output: "seeded".into(),
+                    // A stable failure identity so mechanical-settle fixtures
+                    // stay on the known-signature path (#914 identity-unknown
+                    // diagnostics hold for operator action instead).
+                    output: "not ok 1 - seeded failure\n# fail 1\n".into(),
                     recorded_seq: seq,
                 },
             })

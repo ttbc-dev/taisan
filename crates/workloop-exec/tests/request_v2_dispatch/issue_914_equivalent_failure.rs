@@ -295,7 +295,7 @@ fn different_bound_failure_resets_the_equivalent_streak() {
 }
 
 #[test]
-fn unknown_failure_identity_does_not_increment_or_preserve_continuity() {
+fn unknown_failure_identity_does_not_increment_or_authorize_automatic_fix() {
     let (cfg, rig) = mechanical_failure_rig("ic-914-unknown", TAP_ONE_FAILURE, 2);
     let first_signature = usage(&rig).equivalent_signature.expect("signature");
     consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
@@ -315,15 +315,48 @@ fn unknown_failure_identity_does_not_increment_or_preserve_continuity() {
     );
     assert!(unknown.equivalent_signature.is_none());
     assert!(equivalent_failure_decisions(&rig).is_empty());
+    let held = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "unclassifiable diagnostics hold for classification or human action, \
+         never authorizing another automatic correction: {held:?}"
+    );
+    assert!(
+        held.next_role.is_none(),
+        "no automatic Fix continuation is armed: {held:?}"
+    );
+    let unknown_decision = invariant_violation_decisions(&rig)
+        .into_iter()
+        .find(|d| d.detail.contains("failure identity is unknown"))
+        .expect("the unknown-identity hold is a durable recorded decision");
+    assert_eq!(
+        unknown_decision.prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(
+        scan.requeued, 0,
+        "unknown identity never authorizes a Fix requeue: {scan:?}"
+    );
+    assert!(
+        scan.held
+            .iter()
+            .any(|(_, reason)| reason == "operator_hold"),
+        "the automatic pass holds on the operator requirement: {scan:?}"
+    );
+    // Replaying the same unknown evidence never changes the hold.
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    settle_once(&rig, &cfg);
     assert_eq!(
         execution(&rig.store, &rig.execution_id).repair_prerequisites,
-        vec![RepairPrerequisite::AutomaticRequeue],
-        "unknown identity never becomes an equivalent-failure stop"
+        vec![RepairPrerequisite::OperatorDecision],
+        "reprocessed unknown evidence still holds instead of arming a Fix"
     );
+    assert_eq!(usage(&rig).equivalent_failure_streak, 0);
 
     // The same failure as step 1 returning after the unknown observation
     // restarts at 1 — continuity is not carried across the unknown step.
-    consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
     add_fix_revision(
         &rig,
         &cfg,

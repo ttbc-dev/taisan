@@ -12,8 +12,9 @@
 
 use std::collections::BTreeSet;
 
-/// Maximum number of failure identity lines retained from one command
-/// output.
+/// Maximum number of failure identity entries retained from one command
+/// output. A rustc diagnostic with its `-->` location is one entry even
+/// though the retained excerpt renders it as two adjacent lines.
 pub const MAX_FAILURE_IDENTITIES: usize = 16;
 /// Per-line character bound — a failing test name or compiler
 /// diagnostic is useful as an identity, never as an unbounded echo.
@@ -24,17 +25,54 @@ pub const MAX_FAILURE_IDENTITY_CHARS: usize = 240;
 pub const RETAINED_EXCERPT_SEPARATOR: &str = "\n...\n";
 
 const MAX_TAP_NOT_OK_IDENTITIES: usize = 12;
+const MAX_RUST_TEST_IDENTITIES: usize = 12;
+const MAX_RUSTC_DIAGNOSTIC_IDENTITIES: usize = 12;
 const MAX_FAIL_SUMMARY_IDENTITIES: usize = 4;
 const MAX_DIAGNOSTIC_IDENTITIES: usize = 12;
+/// Hex characters of the name digest kept in a bounded rust test name.
+const RUST_TEST_NAME_HASH_CHARS: usize = 16;
+/// Maximum name characters that keep the retained
+/// `test <name> ... FAILED` line within `MAX_FAILURE_IDENTITY_CHARS`.
+const RUST_TEST_NAME_BOUND: usize =
+    MAX_FAILURE_IDENTITY_CHARS - "test ".len() - " ... FAILED".len();
 
 /// Bounded line classifier for failure identities. Streaming callers
 /// feed bounded lines one at a time; in-memory callers use
 /// [`failure_identities`].
+/// One rustc diagnostic retained as a header/location pair: the path
+/// belongs to its header, so the pair is deduplicated and capped as one
+/// identity rather than letting a header survive without its location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetainedRustcDiagnostic {
+    header: String,
+    location: Option<String>,
+}
+
+impl RetainedRustcDiagnostic {
+    fn identity(&self) -> String {
+        match &self.location {
+            Some(location) => format!("{}\n{location}", self.header),
+            None => self.header.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FailureIdentityCollector {
     tap_not_ok: Vec<String>,
+    rust_tests: Vec<String>,
     fail_summary: Vec<String>,
     diagnostics: Vec<String>,
+    rustc_diagnostics: Vec<RetainedRustcDiagnostic>,
+    /// The rustc header currently waiting for its immediately following
+    /// `--> path:line:col` location line.
+    pending_rustc_header: Option<String>,
+    /// The cargo test section source (`tests/a.rs`, `src/lib.rs`, or a
+    /// doctest crate) preceding the current `test ... FAILED` lines.
+    rust_test_target: Option<String>,
+    /// Inside a libtest `---- <test> stdout ----` capture block: test
+    /// stdout is arbitrary and must not be mined for failure identities.
+    in_libtest_stdout_section: bool,
 }
 
 impl FailureIdentityCollector {
@@ -44,25 +82,58 @@ impl FailureIdentityCollector {
     pub fn push_line(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
+            self.flush_pending_rustc(None);
             return;
+        }
+        if let Some(header) = self.pending_rustc_header.take() {
+            if rustc_location_path(trimmed).is_some() {
+                self.push_rustc_diagnostic(header, Some(bound_identity(trimmed)));
+                return;
+            }
+            self.push_rustc_diagnostic(header, None);
         }
         // Classify the trimmed line before bounding it: a long
         // diagnostic's marker (`error TS`, `  error  `) can sit past
         // the character bound, and the bounded identity must still be
         // retained.
+        if self.in_libtest_stdout_section {
+            if is_libtest_stdout_header(trimmed) {
+                return;
+            }
+            if is_libtest_stdout_end(trimmed) {
+                self.in_libtest_stdout_section = false;
+            } else {
+                return;
+            }
+        } else if is_libtest_stdout_header(trimmed) {
+            self.in_libtest_stdout_section = true;
+            return;
+        }
+        if let Some(target) = cargo_test_target(trimmed) {
+            self.rust_test_target = Some(target);
+            return;
+        }
         if is_tap_not_ok(trimmed) {
             push_unique(
                 &mut self.tap_not_ok,
                 bound_identity(trimmed),
                 MAX_TAP_NOT_OK_IDENTITIES,
             );
+        } else if is_rust_test_failure_line(raw, trimmed) {
+            if let Some(retained) =
+                retained_rust_test_line(trimmed, self.rust_test_target.as_deref())
+            {
+                push_unique(&mut self.rust_tests, retained, MAX_RUST_TEST_IDENTITIES);
+            }
         } else if is_fail_summary(trimmed) {
             push_unique(
                 &mut self.fail_summary,
                 bound_identity(trimmed),
                 MAX_FAIL_SUMMARY_IDENTITIES,
             );
-        } else if is_diagnostic(trimmed) {
+        } else if is_rustc_error_header(raw, trimmed) {
+            self.pending_rustc_header = Some(trimmed.to_string());
+        } else if is_diagnostic(trimmed) && !is_indented_rustc_bracket(raw, trimmed) {
             push_unique(
                 &mut self.diagnostics,
                 bound_identity(trimmed),
@@ -71,14 +142,35 @@ impl FailureIdentityCollector {
         }
     }
 
+    fn flush_pending_rustc(&mut self, location: Option<String>) {
+        if let Some(header) = self.pending_rustc_header.take() {
+            self.push_rustc_diagnostic(header, location);
+        }
+    }
+
+    fn push_rustc_diagnostic(&mut self, header: String, location: Option<String>) {
+        if self.rustc_diagnostics.len() >= MAX_RUSTC_DIAGNOSTIC_IDENTITIES {
+            return;
+        }
+        let diagnostic = RetainedRustcDiagnostic {
+            header: bound_identity(&header),
+            location,
+        };
+        if !self.rustc_diagnostics.contains(&diagnostic) {
+            self.rustc_diagnostics.push(diagnostic);
+        }
+    }
+
     /// Finish the scan, ordering identities by diagnostic priority:
     /// failing test lines first, then the `# fail` summary, then
-    /// lint/compiler diagnostics.
-    pub fn finish(self) -> Vec<String> {
+    /// lint/compiler diagnostics, then rustc header/location pairs.
+    pub fn finish(mut self) -> Vec<String> {
+        self.flush_pending_rustc(None);
         let mut out = Vec::with_capacity(MAX_FAILURE_IDENTITIES);
         for line in self
             .tap_not_ok
             .into_iter()
+            .chain(self.rust_tests)
             .chain(self.fail_summary)
             .chain(self.diagnostics)
         {
@@ -87,6 +179,15 @@ impl FailureIdentityCollector {
             }
             if !out.contains(&line) {
                 out.push(line);
+            }
+        }
+        for diagnostic in self.rustc_diagnostics {
+            if out.len() >= MAX_FAILURE_IDENTITIES {
+                break;
+            }
+            let identity = diagnostic.identity();
+            if !out.contains(&identity) {
+                out.push(identity);
             }
         }
         out
@@ -108,14 +209,21 @@ pub fn failure_identities(output: &str) -> Vec<String> {
 /// collector bucket and total cap.
 pub fn merge_failure_identities(first: &[String], second: &[String]) -> Vec<String> {
     let mut collector = FailureIdentityCollector::default();
-    for line in first.iter().chain(second.iter()) {
-        collector.push_line(line);
+    for identity in first.iter().chain(second.iter()) {
+        // A retained rustc identity carries its header and location as
+        // adjacent lines; feed them back as lines so the collector
+        // rebuilds the same paired entry.
+        for line in identity.lines() {
+            collector.push_line(line);
+        }
     }
     collector.finish()
 }
 
 /// Stable kind marker for a TAP `not ok` failure line.
 pub const FAILURE_KIND_TAP_NOT_OK: &str = "tap_not_ok";
+/// Stable kind marker for a Rust test harness `test ... FAILED` line.
+pub const FAILURE_KIND_RUST_TEST: &str = "rust_test";
 /// Stable kind marker for a lint/compiler diagnostic failure line.
 pub const FAILURE_KIND_DIAGNOSTIC: &str = "diagnostic";
 
@@ -135,27 +243,253 @@ pub const FAILURE_KIND_DIAGNOSTIC: &str = "diagnostic";
 pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
     let mut identities = BTreeSet::new();
     let mut saw_failure_line = false;
+    // A rustc error header is only complete once its following
+    // `--> path:line:col` location line is seen (or another line proves
+    // none follows). Keep the header pending across that one-line gap so
+    // the path becomes part of the diagnostic identity.
+    let mut pending_rustc: Option<String> = None;
+    let mut rust_test_target: Option<String> = None;
+    let mut in_libtest_stdout_section = false;
     for raw in output.lines() {
         let line = raw.trim();
         if line.is_empty() || is_fail_summary(line) {
+            // A pending rustc header is only completed by the
+            // immediately following `-->` line; blank or summary
+            // lines flush it without a location exactly as the
+            // retention collector does.
+            if let Some(header) = pending_rustc.take() {
+                saw_failure_line = true;
+                identities.insert(normalized_rustc_diagnostic_identity(&header, None)?);
+            }
+            continue;
+        }
+        if let Some(header) = pending_rustc.take() {
+            if let Some(path) = rustc_location_path(line) {
+                saw_failure_line = true;
+                identities.insert(normalized_rustc_diagnostic_identity(
+                    &header,
+                    Some(path.as_str()),
+                )?);
+                continue;
+            }
+            saw_failure_line = true;
+            identities.insert(normalized_rustc_diagnostic_identity(&header, None)?);
+        }
+        if in_libtest_stdout_section {
+            if is_libtest_stdout_header(line) {
+                continue;
+            }
+            if is_libtest_stdout_end(line) {
+                in_libtest_stdout_section = false;
+            } else {
+                continue;
+            }
+        } else if is_libtest_stdout_header(line) {
+            in_libtest_stdout_section = true;
+            continue;
+        }
+        if let Some(target) = cargo_test_target(line) {
+            rust_test_target = Some(target);
             continue;
         }
         if is_tap_not_ok(line) {
             saw_failure_line = true;
             identities.insert(normalized_tap_identity(line)?);
-        } else if is_diagnostic(line)
-            || (line.starts_with("error:")
-                && !raw.starts_with(char::is_whitespace)
-                && !line.ends_with('|'))
-        {
+        } else if is_rust_test_failure_line(raw, line) {
+            saw_failure_line = true;
+            identities.insert(normalized_rust_test_identity(
+                line,
+                rust_test_target.as_deref(),
+            )?);
+        } else if is_rustc_error_header(raw, line) {
+            pending_rustc = Some(line.to_string());
+        } else if is_diagnostic(line) && !is_indented_rustc_bracket(raw, line) {
             saw_failure_line = true;
             identities.insert(normalized_diagnostic_identity(line)?);
         }
+    }
+    if let Some(header) = pending_rustc.take() {
+        saw_failure_line = true;
+        identities.insert(normalized_rustc_diagnostic_identity(&header, None)?);
     }
     if saw_failure_line && !identities.is_empty() {
         Some(identities.into_iter().collect())
     } else {
         None
+    }
+}
+
+fn normalized_rust_test_identity(line: &str, target: Option<&str>) -> Option<String> {
+    let name = normalized_rust_test_name(line, target)?;
+    Some(format!("{FAILURE_KIND_RUST_TEST}:{name}"))
+}
+
+fn normalized_rust_test_name(line: &str, target: Option<&str>) -> Option<String> {
+    let name = rust_test_name(line)?;
+    let name = normalize_volatile(name.trim());
+    if name.is_empty() {
+        return None;
+    }
+    let qualified = match target.filter(|target| !target.is_empty()) {
+        Some(target) => format!("{target} :: {name}"),
+        None => name,
+    };
+    Some(bound_rust_test_name(&qualified))
+}
+
+/// Bound a normalized rust test name so both the durable identity and
+/// the retained `test <name> ... FAILED` line stay within
+/// `MAX_FAILURE_IDENTITY_CHARS`. Long names keep a prefix plus a digest
+/// of the full name, so two names sharing a long prefix but differing
+/// in the tail stay distinct and round-trip through retention.
+fn bound_rust_test_name(name: &str) -> String {
+    if name.chars().count() <= RUST_TEST_NAME_BOUND {
+        return name.to_string();
+    }
+    let digest =
+        crate::domain::sha256_hex("verification-failure-rust-test-name-v1", name.as_bytes());
+    let hash = &digest[..RUST_TEST_NAME_HASH_CHARS];
+    let prefix_chars = RUST_TEST_NAME_BOUND - 1 - RUST_TEST_NAME_HASH_CHARS;
+    let prefix: String = name.chars().take(prefix_chars).collect();
+    format!("{prefix}…{hash}")
+}
+
+/// The bounded, re-classifiable retained line for a Rust test failure:
+/// the `test ` prefix and ` ... FAILED` suffix stay intact and only the
+/// name is bounded.
+fn retained_rust_test_line(line: &str, target: Option<&str>) -> Option<String> {
+    let name = normalized_rust_test_name(line, target)?;
+    Some(format!("test {name} ... FAILED"))
+}
+
+/// The stable cargo test section source from `Running <source> (binary)`
+/// or `Doc-tests <crate>`. Target-directory and binary hash details are
+/// excluded; only the source path/crate stays in the identity.
+fn cargo_test_target(line: &str) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("Doc-tests ") {
+        let target = rest.trim();
+        if target.is_empty() || target.contains(char::is_whitespace) {
+            return None;
+        }
+        return Some(strip_dot_slash(&normalize_volatile(target)));
+    }
+    let rest = line.strip_prefix("Running ")?;
+    let (label, tail) = rest.rsplit_once(" (")?;
+    if !tail.ends_with(')') {
+        return None;
+    }
+    let label = label.strip_prefix("unittests ").unwrap_or(label).trim();
+    if label.is_empty() {
+        return None;
+    }
+    Some(strip_dot_slash(&normalize_volatile(label)))
+}
+
+fn strip_dot_slash(value: &str) -> String {
+    value.strip_prefix("./").unwrap_or(value).to_string()
+}
+
+fn is_libtest_stdout_header(line: &str) -> bool {
+    line.starts_with("---- ") && line.ends_with(" stdout ----")
+}
+
+fn is_libtest_stdout_end(line: &str) -> bool {
+    line == "failures:" || line.starts_with("test result:")
+}
+
+/// The test name of a Rust test harness failure line
+/// (`test module::name ... FAILED`). Cargo's `test result:` aggregate
+/// and passing/ignored lines are not failures.
+fn rust_test_name(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("test ")?;
+    if rest.starts_with("result:") {
+        return None;
+    }
+    let (name, suffix) = rest.rsplit_once(" ... FAILED")?;
+    if name.is_empty() {
+        return None;
+    }
+    if suffix.is_empty() || suffix.starts_with(char::is_whitespace) || suffix.starts_with('(') {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn is_rust_test_failure_line(raw: &str, line: &str) -> bool {
+    !raw.starts_with(char::is_whitespace) && rust_test_name(line).is_some()
+}
+
+fn is_indented_rustc_bracket(raw: &str, line: &str) -> bool {
+    raw.starts_with(char::is_whitespace) && line.starts_with("error[")
+}
+
+/// A cargo/rustc summary line that reports the run aggregate rather
+/// than a failure location. Counts and command names are not failure
+/// identities; concrete failing tests or diagnostics carry the identity.
+fn is_rustc_summary_error(raw: &str, line: &str) -> bool {
+    if raw.starts_with(char::is_whitespace) {
+        return false;
+    }
+    const SUMMARIES: [&str; 7] = [
+        "error: test failed, to rerun pass ",
+        "error: doctest failed, to rerun pass ",
+        "error: could not compile ",
+        "error: aborting due to ",
+        "error: process didn't exit successfully",
+        "error: build failed, waiting for other jobs to finish",
+        "error: build failed",
+    ];
+    if SUMMARIES.iter().any(|prefix| line.starts_with(prefix)) {
+        return true;
+    }
+    let Some(rest) = line.strip_prefix("error: ") else {
+        return false;
+    };
+    let count = rest
+        .strip_suffix(" targets failed:")
+        .or_else(|| rest.strip_suffix(" target failed:"));
+    count.is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A rustc diagnostic header whose following `-->` line carries the
+/// source location: `error[E0425]: ...` or a top-level `error: ...`.
+/// Both forms require column-0 output like rustc itself emits; indented
+/// captured stdout noise never becomes a diagnostic header.
+fn is_rustc_error_header(raw: &str, line: &str) -> bool {
+    if raw.starts_with(char::is_whitespace) || is_rustc_summary_error(raw, line) {
+        return false;
+    }
+    line.starts_with("error[") || (line.starts_with("error:") && !line.ends_with('|'))
+}
+
+/// The normalized source path from a rustc `--> path:line:col` line.
+/// The line is bounded exactly like the retained identity line so the
+/// bounded excerpt re-extracts to the same path identity as raw output.
+fn rustc_location_path(line: &str) -> Option<String> {
+    let bounded = bound_identity(line.trim());
+    let rest = bounded.strip_prefix("-->")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let path = normalize_diagnostic_path(rest);
+    (!path.is_empty()).then_some(path)
+}
+
+fn normalized_rustc_diagnostic_identity(header: &str, path: Option<&str>) -> Option<String> {
+    // Apply the same character bound the retention collector applies,
+    // so a long rustc header surviving a bounded excerpt re-normalizes
+    // to the same message identity as the raw header.
+    let bounded = bound_identity(header.trim());
+    let message = normalize_volatile(&bounded);
+    if message.is_empty() {
+        return None;
+    }
+    match path {
+        Some(path) if !path.is_empty() => {
+            Some(format!("{FAILURE_KIND_DIAGNOSTIC}:{path}:{message}"))
+        }
+        _ => Some(format!("{FAILURE_KIND_DIAGNOSTIC}:{message}")),
     }
 }
 
@@ -664,8 +998,10 @@ pub fn retained_excerpt(
     // A bounded identity may end with the truncation ellipsis; the
     // full line in `output` does not. Match the retained prefix so a
     // fitting output carrying a long failure line takes the verbatim
-    // fast path instead of being needlessly rewritten.
-    let all_identities_present = identities.iter().all(|id| {
+    // fast path instead of being needlessly rewritten. A rustc entry
+    // carries its header and location on adjacent lines; every line
+    // must be present for the fast path.
+    let identity_line_present = |id: &str| {
         let id = id.trim();
         let id = id.strip_prefix('…').unwrap_or(id);
         let probe = id.strip_suffix('…').unwrap_or(id);
@@ -676,7 +1012,10 @@ pub fn retained_excerpt(
                     .split('…')
                     .filter(|part| !part.is_empty())
                     .all(|part| output.contains(part)))
-    });
+    };
+    let all_identities_present = identities
+        .iter()
+        .all(|id| id.lines().all(&identity_line_present));
     if all_identities_present && output.len() <= raw_budget && cost(output) <= cost_budget {
         return output.to_string();
     }
@@ -686,9 +1025,10 @@ pub fn retained_excerpt(
     let sep_len = sep.len();
 
     let mut block = String::new();
+    let mut included: Vec<String> = Vec::new();
     for identity in identities {
         let identity = identity.trim();
-        if identity.is_empty() || block.split('\n').any(|line| line == identity) {
+        if identity.is_empty() || included.iter().any(|seen| seen == identity) {
             continue;
         }
         let candidate = if block.is_empty() {
@@ -698,10 +1038,16 @@ pub fn retained_excerpt(
         };
         if candidate.len() <= raw_budget && cost(&candidate) <= cost_budget {
             block = candidate;
+            included.push(identity.to_string());
         } else if block.is_empty() {
-            let fitted = truncate_prefix_to_budget(identity, cost_budget, raw_budget, &cost);
-            if !fitted.is_empty() {
-                block = fitted;
+            // Never split an entry: truncating a rustc header/location
+            // pair would drop the location and change its identity.
+            if !identity.contains('\n') {
+                let fitted = truncate_prefix_to_budget(identity, cost_budget, raw_budget, &cost);
+                if !fitted.is_empty() {
+                    block = fitted.clone();
+                    included.push(fitted);
+                }
             }
             break;
         } else {
@@ -1239,5 +1585,393 @@ mod tests {
         assert!(normalized_failure_identities("checks failed").is_none());
         assert!(normalized_failure_identities("not ok 1\n").is_none());
         assert!(normalized_failure_identities("not ok\n").is_none());
+    }
+
+    #[test]
+    fn normalized_failure_identities_distinguish_rust_tests_and_rustc_locations() {
+        let rust_output = |failing: &str, other: &str| {
+            format!(
+                "running 2 tests\n\
+test {failing} ... FAILED\n\
+test {other} ... ok\n\
+\n\
+failures:\n\
+\n\
+---- {failing} stdout ----\n\
+thread '{failing}' panicked at src/lib.rs:10:5:\n\
+assertion failed\n\
+\n\
+failures:\n\
+    {failing}\n\
+\n\
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\
+error: test failed, to rerun pass `--lib`\n"
+            )
+        };
+        let alpha = normalized_failure_identities(&rust_output("tests::alpha", "tests::beta"))
+            .expect("Rust test identity is known");
+        let beta = normalized_failure_identities(&rust_output("tests::beta", "tests::alpha"))
+            .expect("Rust test identity is known");
+        assert_eq!(alpha, vec!["rust_test:tests::alpha".to_string()]);
+        assert_eq!(beta, vec!["rust_test:tests::beta".to_string()]);
+        assert_ne!(
+            alpha, beta,
+            "different failing Rust tests never collapse via the cargo summary error"
+        );
+
+        let both_order_a = normalized_failure_identities(
+            "test tests::beta ... FAILED\ntest tests::alpha ... FAILED\n# fail 2\n",
+        )
+        .unwrap();
+        let both_order_b = normalized_failure_identities(
+            "test tests::alpha ... FAILED\ntest tests::beta ... FAILED\n# fail 2\n",
+        )
+        .unwrap();
+        assert_eq!(both_order_a, both_order_b);
+        assert_eq!(
+            both_order_a,
+            vec![
+                "rust_test:tests::alpha".to_string(),
+                "rust_test:tests::beta".to_string()
+            ]
+        );
+
+        let rustc = |path: &str, line: u32, col: u32| {
+            format!(
+                "error[E0425]: cannot find value `x` in this scope\n  --> {path}:{line}:{col}\n   |\n{line} |     x\n   |     ^ not found in this scope\n"
+            )
+        };
+        let error_alpha = normalized_failure_identities(&rustc("src/alpha.rs", 10, 5)).unwrap();
+        let error_alpha_shifted =
+            normalized_failure_identities(&rustc("src/alpha.rs", 99, 1)).unwrap();
+        let error_beta = normalized_failure_identities(&rustc("src/beta.rs", 10, 5)).unwrap();
+        assert_eq!(
+            error_alpha, error_alpha_shifted,
+            "line/column positions are volatile, the path is identity"
+        );
+        assert_ne!(
+            error_alpha, error_beta,
+            "same rustc message in a different file is a distinct failure"
+        );
+        assert_eq!(
+            error_alpha,
+            vec![
+                "diagnostic:src/alpha.rs:error[E0425]: cannot find value `x` in this scope"
+                    .to_string()
+            ]
+        );
+
+        let bare_a = normalized_failure_identities(
+            "error: expected expression, found `let` statement\n --> src/one.rs:4:9\n",
+        )
+        .unwrap();
+        let bare_b = normalized_failure_identities(
+            "error: expected expression, found `let` statement\n --> src/two.rs:4:9\n",
+        )
+        .unwrap();
+        assert_ne!(bare_a, bare_b);
+        assert_eq!(
+            bare_a,
+            vec![
+                "diagnostic:src/one.rs:error: expected expression, found `let` statement"
+                    .to_string()
+            ]
+        );
+
+        // Doctest line references distinguish multiple blocks of the
+        // same item and must stay in the identity.
+        let doctest_a =
+            normalized_failure_identities("test src/lib.rs - add (line 12) ... FAILED\n").unwrap();
+        let doctest_b =
+            normalized_failure_identities("test src/lib.rs - add (line 40) ... FAILED\n").unwrap();
+        assert_eq!(
+            doctest_a,
+            vec!["rust_test:src/lib.rs - add (line 12)".to_string()]
+        );
+        assert_ne!(doctest_a, doctest_b);
+
+        // Cargo summary errors carry no failure identity.
+        for summary in [
+            "error: test failed, to rerun pass `--lib`\n",
+            "error: could not compile `demo` (lib) due to 1 previous error\n",
+            "error: aborting due to 1 previous error\n",
+            "error: process didn't exit successfully: `cargo test` (exit status: 101)\n",
+            "error: doctest failed, to rerun pass `--doc`\n",
+            "error: build failed, waiting for other jobs to finish...\n",
+            "error: 2 targets failed:\n",
+            "error: 1 target failed:\n",
+        ] {
+            assert!(
+                normalized_failure_identities(summary).is_none(),
+                "summary-only output stays identity-unknown: {summary:?}"
+            );
+            assert!(
+                failure_identities(summary).is_empty(),
+                "aggregate summary lines are not retained as identities: {summary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_rust_identities_round_trip_through_normalized_extraction() {
+        let output = "test tests::alpha ... FAILED\n\nerror[E0425]: cannot find value `x` in this scope\n  --> src/alpha.rs:10:5\n   |\n10 |     x\n";
+        let retained = failure_identities(output);
+        assert!(
+            retained
+                .iter()
+                .any(|line| line == "test tests::alpha ... FAILED"),
+            "{retained:?}"
+        );
+        assert!(
+            retained.iter().any(|entry| entry
+                == "error[E0425]: cannot find value `x` in this scope\n--> src/alpha.rs:10:5"),
+            "the rustc location is retained as one paired entry with its header: {retained:?}"
+        );
+        let normalized = normalized_failure_identities(&retained.join("\n")).expect("known");
+        assert_eq!(
+            normalized,
+            vec![
+                "diagnostic:src/alpha.rs:error[E0425]: cannot find value `x` in this scope"
+                    .to_string(),
+                "rust_test:tests::alpha".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalized_failure_identities_keeps_distinct_doctests_on_the_same_item_distinct() {
+        let one =
+            normalized_failure_identities("test src/lib.rs - add (line 12) ... FAILED\n").unwrap();
+        let two = normalized_failure_identities(
+            "test src/lib.rs - add (line 12) ... FAILED\ntest src/lib.rs - add (line 40) ... FAILED\n",
+        )
+        .unwrap();
+        assert_eq!(
+            one,
+            vec!["rust_test:src/lib.rs - add (line 12)".to_string()]
+        );
+        assert_eq!(
+            two,
+            vec![
+                "rust_test:src/lib.rs - add (line 12)".to_string(),
+                "rust_test:src/lib.rs - add (line 40)".to_string(),
+            ]
+        );
+        assert_ne!(one, two, "2 failing doctests are not 1 failing doctest");
+    }
+
+    #[test]
+    fn retained_rust_identities_round_trip_preserves_distinct_locations_for_identical_headers() {
+        // Same rustc header message at two different paths: the
+        // collector must keep both paired entries, not dedupe by header.
+        let output = "error[E0308]: mismatched types\n  --> src/a.rs:1:1\n   |\n\nerror[E0308]: mismatched types\n  --> src/b.rs:2:2\n";
+        let raw = normalized_failure_identities(output).expect("known");
+        assert_eq!(raw.len(), 2, "{raw:?}");
+        let retained = failure_identities(output);
+        assert_eq!(retained.len(), 2, "{retained:?}");
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(
+            reextracted, raw,
+            "pair-aware retention preserves both rustc locations: {retained:?}"
+        );
+
+        // Cap boundary: non-rustc diagnostics plus six rustc pairs must
+        // not leave a header without its location or drop a pair when
+        // the identity budget is not exceeded.
+        let mut boundary = String::new();
+        for index in 0..5 {
+            boundary.push_str(&format!(
+                "src/file{index}.ts(1,1): error TS6133: 'unused{index}' is declared but never read.\n"
+            ));
+        }
+        for index in 0..6 {
+            boundary.push_str(&format!(
+                "error[E0308]: mismatched types\n  --> src/f{index}.rs:1:1\n   |\n"
+            ));
+        }
+        let raw_boundary = normalized_failure_identities(&boundary).expect("known boundary");
+        assert_eq!(raw_boundary.len(), 11, "{raw_boundary:?}");
+        let retained_boundary = failure_identities(&boundary);
+        assert_eq!(retained_boundary.len(), 11, "{retained_boundary:?}");
+        assert!(
+            retained_boundary
+                .iter()
+                .all(|entry| !entry.starts_with("error[") || entry.contains('\n')),
+            "no rustc header is retained without its location: {retained_boundary:?}"
+        );
+        let reextracted_boundary =
+            normalized_failure_identities(&retained_boundary.join("\n")).expect("known retained");
+        assert_eq!(reextracted_boundary, raw_boundary);
+
+        // A long rustc header is bounded in retention; re-extracting the
+        // bounded excerpt must still produce the same identity as the raw
+        // header (both apply the shared character bound).
+        let long_header = format!(
+            "error[E0425]: cannot find value `{}` in this scope",
+            "x".repeat(400)
+        );
+        let long_output = format!("{long_header}\n  --> src/long.rs:1:1\n");
+        let raw_long = normalized_failure_identities(&long_output).expect("known long header");
+        let retained_long = failure_identities(&long_output);
+        let reextracted_long =
+            normalized_failure_identities(&retained_long.join("\n")).expect("known retained long");
+        assert_eq!(reextracted_long, raw_long);
+
+        // Blank or fail-summary lines between a rustc header and its
+        // `-->` line flush the pending header without a location in both
+        // raw normalization and retained re-normalization.
+        for gap in [
+            "error[E0425]: cannot find value `x` in this scope\n\n  --> src/gap.rs:1:1\n",
+            "error[E0425]: cannot find value `x` in this scope\n# fail 1\n  --> src/gap.rs:1:1\n",
+        ] {
+            let raw_gap = normalized_failure_identities(gap).expect("known gap header");
+            let retained_gap = failure_identities(gap);
+            let reextracted_gap = normalized_failure_identities(&retained_gap.join("\n"))
+                .expect("known retained gap header");
+            assert_eq!(
+                reextracted_gap, raw_gap,
+                "pending-header flush rule matches retention: gap={gap:?} retained={retained_gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_rust_test_name_is_bounded_and_round_trips_through_retention() {
+        let prefix = format!("tests::long_{}", "x".repeat(300));
+        let long_a = format!("{prefix}_tail_a");
+        let long_b = format!("{prefix}_tail_b");
+        let output = format!("test {long_a} ... FAILED\n# fail 1\n");
+        let raw = normalized_failure_identities(&output).expect("known long test");
+        assert_eq!(raw.len(), 1);
+        assert!(
+            raw[0].chars().count() <= MAX_FAILURE_IDENTITY_CHARS,
+            "normalized rust_test identity is bounded: {} chars",
+            raw[0].chars().count()
+        );
+        let retained = failure_identities(&output);
+        assert!(
+            retained
+                .iter()
+                .any(|entry| entry.starts_with("test ") && entry.ends_with(" ... FAILED")),
+            "the retained line keeps its parser marker: {retained:?}"
+        );
+        assert!(
+            retained
+                .iter()
+                .all(|entry| entry.chars().count() <= MAX_FAILURE_IDENTITY_CHARS),
+            "retained rust test identity is bounded: {retained:?}"
+        );
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(reextracted, raw);
+
+        let other = format!("test {long_b} ... FAILED\n# fail 1\n");
+        let other_raw = normalized_failure_identities(&other).expect("known other long test");
+        assert_ne!(
+            raw, other_raw,
+            "long names differing only after the prefix bound stay distinct"
+        );
+        let other_retained = failure_identities(&other);
+        let other_reextracted =
+            normalized_failure_identities(&other_retained.join("\n")).expect("known retained");
+        assert_ne!(reextracted, other_reextracted);
+    }
+
+    #[test]
+    fn rust_test_identities_include_cargo_target_source_path() {
+        let output_for = |target: &str, binary: &str| {
+            format!(
+                "     Running {target} (target/debug/deps/{binary}-abc123)\n\nrunning 1 test\ntest it_works ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\nerror: test failed, to rerun pass `--test {binary}`\n"
+            )
+        };
+        let a = normalized_failure_identities(&output_for("tests/a.rs", "a")).unwrap();
+        let b = normalized_failure_identities(&output_for("tests/b.rs", "b")).unwrap();
+        assert_eq!(a, vec!["rust_test:tests/a.rs :: it_works".to_string()]);
+        assert_eq!(b, vec!["rust_test:tests/b.rs :: it_works".to_string()]);
+        assert_ne!(
+            a, b,
+            "same test name in different cargo test targets is not equivalent"
+        );
+
+        let retained_a = failure_identities(&output_for("tests/a.rs", "a"));
+        let reextracted_a =
+            normalized_failure_identities(&retained_a.join("\n")).expect("known retained a");
+        assert_eq!(reextracted_a, a);
+        let retained_b = failure_identities(&output_for("tests/b.rs", "b"));
+        let reextracted_b =
+            normalized_failure_identities(&retained_b.join("\n")).expect("known retained b");
+        assert_eq!(reextracted_b, b);
+
+        // A failing doctest carries the Doc-tests crate target; the
+        // cargo aggregate `doctest failed` summary is not an identity.
+        let doc = "   Doc-tests demo\n\ntest src/lib.rs - add (line 1) ... FAILED\n\nerror: doctest failed, to rerun pass `--doc`\n";
+        assert_eq!(
+            normalized_failure_identities(doc).unwrap(),
+            vec!["rust_test:demo :: src/lib.rs - add (line 1)".to_string()]
+        );
+        let retained_doc = failure_identities(doc);
+        assert!(
+            retained_doc
+                .iter()
+                .all(|entry| !entry.starts_with("error:")),
+            "the doctest aggregate summary is never retained as an identity: {retained_doc:?}"
+        );
+    }
+
+    #[test]
+    fn libtest_stdout_sections_are_not_mined_for_failure_identities() {
+        let output = "running 2 tests\n\
+test tests::alpha ... FAILED\n\
+test tests::beta ... ok\n\
+\n\
+failures:\n\
+\n\
+---- tests::alpha stdout ----\n\
+thread 'tests::alpha' panicked at src/lib.rs:1:1:\n\
+error[E0001]: fake diagnostic printed by captured stdout\n\
+  --> src/fake.rs:1:1\n\
+test fake ... FAILED\n\
+thread fake panic\n\
+\n\
+failures:\n\
+    tests::alpha\n\
+\n\
+test result: FAILED. 1 passed; 1 failed; 0 ignored\n\
+error: test failed, to rerun pass `--lib`\n";
+        let raw = normalized_failure_identities(output).expect("known");
+        assert_eq!(raw, vec!["rust_test:tests::alpha".to_string()]);
+        let retained = failure_identities(output);
+        assert!(
+            retained
+                .iter()
+                .any(|entry| entry == "test tests::alpha ... FAILED"),
+            "{retained:?}"
+        );
+        assert!(
+            retained
+                .iter()
+                .all(|entry| !entry.contains("fake") && !entry.contains("E0001")),
+            "captured stdout content is not retained as failure identities: {retained:?}"
+        );
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(reextracted, raw);
+    }
+
+    #[test]
+    fn indented_rustc_error_bracket_and_test_lines_in_captured_stdout_are_not_identities() {
+        let output = "    error[E0001]: fake diagnostic from captured stdout\n    --> src/fake.rs:1:1\n    test tests::fake ... FAILED\n# tests 1\n# pass 0\n# fail 1\n";
+        assert!(
+            normalized_failure_identities(output).is_none(),
+            "indented captured stdout noise never becomes an identity"
+        );
+        let retained = failure_identities(output);
+        assert!(
+            retained
+                .iter()
+                .all(|entry| !entry.contains("fake diagnostic") && !entry.contains("tests::fake")),
+            "indented rust lines are not retained as failure identities: {retained:?}"
+        );
     }
 }

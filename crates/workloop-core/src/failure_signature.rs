@@ -82,6 +82,19 @@ impl FailureSignature {
         if self.kind == REQUIRED_CHECKS_FAILURE_KIND
             && self.requirements.as_slice() == [REQUIRED_CHECKS_REQUIREMENT]
         {
+            // The legacy `checks:<ids>:failure` spelling joins the ids with
+            // `+`, which is ambiguous when an arbitrary configured check id
+            // itself contains `+` (`{a+b}` vs `{a, b}`). Keep the legacy
+            // spelling for unambiguous sets so existing durable rows still
+            // match, and use a distinct JSON encoding whenever `+` would make
+            // the joined form ambiguous. The two prefixes are disjoint, so the
+            // encodings cannot collide with each other.
+            if self.identities.iter().any(|id| id.contains('+')) {
+                return format!(
+                    "checks-json:{}",
+                    serde_json::to_string(&self.identities).unwrap_or_default()
+                );
+            }
             return format!(
                 "{}:{}:{}",
                 REQUIRED_CHECKS_REQUIREMENT,
@@ -211,6 +224,43 @@ mod tests {
         let dup =
             FailureSignature::required_checks(["ci".into(), "lint".into(), "ci".into()]).unwrap();
         assert_eq!(sig, dup);
+    }
+
+    #[test]
+    fn required_checks_canonical_key_uses_unambiguous_encoding_for_plus_ids() {
+        // Regression for the shadow verdict collision: a single check named
+        // `a+b` and the two-check set `{a, b}` must not serialize alike.
+        let single_plus = FailureSignature::required_checks(["a+b".into()])
+            .unwrap()
+            .canonical_key();
+        let pair = FailureSignature::required_checks(["a".into(), "b".into()])
+            .unwrap()
+            .canonical_key();
+        assert_ne!(single_plus, pair);
+        assert_eq!(
+            pair, "checks:a+b:failure",
+            "unambiguous legacy spelling kept"
+        );
+        assert!(
+            single_plus.starts_with("checks-json:"),
+            "ambiguous set uses the disjoint encoding: {single_plus}"
+        );
+
+        // Cross-pair collision shape: `{a+b, c}` vs `{a, b+c}`.
+        let left = FailureSignature::required_checks(["a+b".into(), "c".into()])
+            .unwrap()
+            .canonical_key();
+        let right = FailureSignature::required_checks(["a".into(), "b+c".into()])
+            .unwrap()
+            .canonical_key();
+        assert_ne!(left, right);
+
+        // The same set with and without duplicates/order still normalizes to
+        // one unambiguous key.
+        let left_dup = FailureSignature::required_checks(["c".into(), "a+b".into(), "c".into()])
+            .unwrap()
+            .canonical_key();
+        assert_eq!(left, left_dup);
     }
 
     #[test]
