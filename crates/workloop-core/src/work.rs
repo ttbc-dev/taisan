@@ -10663,21 +10663,29 @@ fn unavailable_check_results(tx: &dyn TxView, work_id: &WorkId) -> Result<u32, S
 /// report surface — the newest fact on the target keeps its legacy
 /// unbound authority. `bound_to` is `Some(check.id)` exactly when the
 /// latest check carries a durable v2 request body.
+fn lane_assessment_observation<'o>(
+    observations: &'o [Observation],
+    target: &DiffTarget,
+    bound_to: Option<&InvocationId>,
+) -> Option<&'o Observation> {
+    observations.iter().rev().find(|o| {
+        matches!(
+            &o.fact,
+            ObservationFact::Assessment {
+                target: t,
+                invocation_id,
+                ..
+            } if t == target && bound_to.is_none_or(|id| invocation_id.as_ref() == Some(id))
+        )
+    })
+}
+
 fn lane_assessment<'o>(
     observations: &'o [Observation],
     target: &DiffTarget,
     bound_to: Option<&InvocationId>,
 ) -> Option<&'o ObservationFact> {
-    observations.iter().rev().find_map(|o| match &o.fact {
-        fact @ ObservationFact::Assessment {
-            target: t,
-            invocation_id,
-            ..
-        } if t == target && bound_to.is_none_or(|id| invocation_id.as_ref() == Some(id)) => {
-            Some(fact)
-        }
-        _ => None,
-    })
+    lane_assessment_observation(observations, target, bound_to).map(|o| &o.fact)
 }
 
 /// One declared invariant item's machine verdict (#602): resolved by
@@ -11262,13 +11270,60 @@ fn lane_assessed_artifact(
     Ok(None)
 }
 
+/// Whether `produced` was ever a revision this Work's own producing
+/// writers handed off or adopted. This is the direction evidence that
+/// separates a newer produced artifact superseding an older accepted
+/// head from an external push moving the accepted head past the Work's
+/// newest produced commit.
+fn work_owned_produced_revision(
+    tx: &dyn ReadView,
+    work: &Work,
+    produced: &str,
+) -> Result<bool, StoreError> {
+    if work
+        .change_binding
+        .as_ref()
+        .is_some_and(|binding| binding.head.object == produced)
+    {
+        return Ok(true);
+    }
+    let adopted_id = format!("{ADOPTED_ARTIFACT_PREFIX}{}/{}", work.id.0, produced);
+    if tx.adopted_artifact(&adopted_id)?.is_some() {
+        return Ok(true);
+    }
+    for execution in tx.executions_for_work(&work.id)? {
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            if !matches!(
+                invocation.role,
+                InvocationRole::Coding | InvocationRole::Fix
+            ) {
+                continue;
+            }
+            for required in &invocation.required_artifacts {
+                let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
+                if let Some(row) = tx.artifact_handoff(&artifact_id)?
+                    && row.work_id == work.id
+                    && row.state == HandoffState::Acknowledged
+                    && row.produced.as_deref() == Some(produced)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The accepted target assessment reads settle on: the current diff
 /// target only while the newest produced artifact is that revision (or
 /// a legacy fixture whose artifact token is not a v2 produced commit).
 /// A newer produced revision supersedes the target's assessment — an
 /// old negative or incomplete verdict bound to the displaced head must
 /// never pause or terminal the lane while the newer revision's evidence
-/// is still being judged (#915).
+/// is still being judged (#915). The direction matters: when an
+/// external push moves the accepted head past the Work's newest
+/// produced commit, the current head's assessment remains live and
+/// must keep deciding the lane (#915 shadow review).
 fn lane_assessment_target(
     tx: &dyn ReadView,
     work: &Work,
@@ -11278,18 +11333,29 @@ fn lane_assessment_target(
     };
     match lane_assessed_artifact(tx, work)? {
         None => Ok(Some(target)),
-        Some(LaneArtifactReadiness::PendingNewest) => Ok(None),
+        // An in-flight newer production supersedes only a head this Work
+        // itself produced. A current head moved externally past the Work's
+        // production keeps its assessment reads live.
+        Some(LaneArtifactReadiness::PendingNewest) => {
+            if work_owned_produced_revision(tx, work, &target.head.object)? {
+                Ok(None)
+            } else {
+                Ok(Some(target))
+            }
+        }
         Some(LaneArtifactReadiness::Ready(artifact)) => {
             if artifact.produced == target.head.object {
                 return Ok(Some(target));
             }
             // Legacy v1/fixture rows carry a payload/digest token as their
             // produced revision while the accepted head is a separate
-            // observed token; only a durable v2 produced handoff proves the
-            // target was superseded.
+            // observed token; only a durable v2 produced handoff can
+            // supersede an older Work-produced head.
             let supersedes = match tx.artifact_handoff(&artifact.artifact_id)? {
-                Some(row) => tx.worker_request_body(&row.request_id)?.is_some(),
-                None => false,
+                Some(row) if tx.worker_request_body(&row.request_id)?.is_some() => {
+                    work_owned_produced_revision(tx, work, &target.head.object)?
+                }
+                _ => false,
             };
             if supersedes {
                 Ok(None)
@@ -15139,20 +15205,36 @@ fn assessment_items_satisfied(
     .then_some(overridden)
 }
 
-/// Whether an `Assessment` fact is Core-minted mechanical evidence:
-/// `invocation_id: None` with `verification:*` item refs. Those
-/// verdicts are owned by `mechanical_lane_settle` and the #713
-/// automatic-repair continuation, never by the semantic checker's
-/// operator hold (#915).
-fn mechanical_assessment(
-    invocation_id: &Option<InvocationId>,
-    items: &[crate::observation::AssessmentItem],
-) -> bool {
-    invocation_id.is_none()
-        && !items.is_empty()
-        && items.iter().all(|item| {
-            !item.refs.is_empty() && item.refs.iter().all(|r| r.id.starts_with("verification:"))
-        })
+/// Whether an `Assessment` observation is Core-minted mechanical
+/// evidence: minted by `mint_mechanical_assessment` with the store's
+/// Local `core` delivery identity `mech-assessment:...` and no check
+/// Invocation. Those verdicts are owned by `mechanical_lane_settle` and
+/// the #713 automatic-repair continuation, never by the semantic
+/// checker's operator hold (#915). External or legacy facts — even
+/// with `verification:*` refs — carry no such provenance and keep the
+/// operator gate.
+fn mechanical_assessment(observation: &Observation) -> bool {
+    let core_minted = matches!(
+        &observation.delivery,
+        Some(crate::observation::DeliveryId {
+            scope: crate::observation::DeliveryScope::Local,
+            source,
+            event_id,
+        }) if source == "core" && event_id.starts_with("mech-assessment:")
+    );
+    core_minted
+        && matches!(
+            &observation.fact,
+            ObservationFact::Assessment {
+                invocation_id: None,
+                items,
+                ..
+            } if !items.is_empty()
+                && items.iter().all(|item| {
+                    !item.refs.is_empty()
+                        && item.refs.iter().all(|r| r.id.starts_with("verification:"))
+                })
+        )
 }
 
 /// Evidence the lane's newest assessment records a conclusive
@@ -15175,23 +15257,20 @@ fn assessment_records_violation(
     // scoped to this produced revision — no longer pauses the lane
     // (#772). The judgment itself stays durable evidence forever.
     let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
+    let observations = tx.observations_for_work(&work.id)?;
     Ok(
-        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).is_some_and(
-            |fact| match fact {
-                ObservationFact::Assessment {
-                    invocation_id,
-                    items,
-                    ..
-                } => {
-                    !mechanical_assessment(invocation_id, items)
+        lane_assessment_observation(&observations, &target, bound_to).is_some_and(|observation| {
+            match &observation.fact {
+                ObservationFact::Assessment { items, .. } => {
+                    !mechanical_assessment(observation)
                         && items.iter().any(|i| {
                             i.verdict == crate::observation::AssessmentVerdict::Negative
                                 && !discharged.contains(&i.id)
                         })
                 }
                 _ => false,
-            },
-        ),
+            }
+        }),
     )
 }
 

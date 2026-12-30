@@ -10601,6 +10601,108 @@ fn pending_handoff_v2_fix(rig: &AssessRig, invocation_id: &str, produced: &str) 
         .unwrap();
 }
 
+/// Newest producing Fix writer with one acknowledged artifact naming
+/// `produced` and one still-importing artifact, so the writer reads
+/// `PendingNewest` while `produced_revision` still resolves — the lane
+/// gate runs with an in-flight production superseding the target.
+fn pending_newest_with_produced_revision(rig: &AssessRig, invocation_id: &str, produced: &str) {
+    let request_id = format!("req-{invocation_id}");
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        InvocationRole::Fix,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    save_v2_request_body(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        invocation_id,
+        produced,
+    );
+    rig.store
+        .transact(|tx| {
+            let invocation = InvocationId(invocation_id.into());
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: invocation.clone(),
+                    request_id: request_id.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::Fix,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![
+                        RequiredArtifact {
+                            kind: "artifact.json".into(),
+                            path: "artifact.json".into(),
+                            expected_digest: None,
+                        },
+                        RequiredArtifact {
+                            kind: "manifest.json".into(),
+                            path: "manifest.json".into(),
+                            expected_digest: None,
+                        },
+                    ],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            for kind in ["artifact.json", "manifest.json"] {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: None,
+                        subject_work_id: None,
+                        subject_execution_id: Some(rig.execution_id.clone()),
+                        fact: ObservationFact::Artifact {
+                            invocation_id: invocation.clone(),
+                            required_artifact: kind.into(),
+                            state: ArtifactFact::Present {
+                                digest: "cd".repeat(32),
+                            },
+                        },
+                        observed_unix_seconds: NOW,
+                    },
+                })?;
+            }
+            for (kind, state, handoff_produced) in [
+                (
+                    "artifact.json",
+                    HandoffState::Acknowledged,
+                    Some(produced.to_string()),
+                ),
+                ("manifest.json", HandoffState::Imported, None),
+            ] {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertHandoff {
+                    handoff: ArtifactHandoff {
+                        artifact_id: format!("{invocation_id}/{kind}"),
+                        invocation_id: invocation.clone(),
+                        request_id: request_id.clone(),
+                        work_id: rig.work_id.clone(),
+                        execution_id: rig.execution_id.clone(),
+                        base: rig.base.clone(),
+                        produced: handoff_produced,
+                        manifest_digest: Some("cd".repeat(32)),
+                        state,
+                        invalid_reason: None,
+                        attempt: 0,
+                        verification_placement: None,
+                        recorded_seq: seq,
+                    },
+                    expected_seq: 0,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn invariant_violation_decisions(rig: &AssessRig) -> Vec<RecoveryDecision> {
     rig.store
         .transact(|tx| tx.recovery_decisions(&rig.work_id))
@@ -11112,6 +11214,351 @@ fn identical_mechanical_violation_evidence_with_multiple_results_dedupes() {
         invariant_violation_requeue_intents(&rig).len(),
         1,
         "multiple failed results still dedupe to one intent"
+    );
+}
+
+/// #915 shadow review FIND-001: an external push moving the accepted
+/// head past the newest Work-produced v2 commit does not make the
+/// current head stale; a negative assessment bound to that current
+/// head still pauses for an operator decision.
+#[test]
+fn external_head_move_past_produced_keeps_current_head_violation_hold() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-external-head", ic_argv("[]"), true, &cfg, items);
+    pending_v2_fix_produced(&rig, "inv-fix-915-external", "internal-produced-head");
+    let external_head = CommitRevision::new(repo(), "external-head-915").unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: external_head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: external_head,
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "the external current head's negative assessment keeps its hold: {decisions:?}"
+    );
+}
+
+/// #915 shadow review FIND-002: an external or legacy Assessment that
+/// merely carries verification:* refs is not Core-minted mechanical
+/// evidence; its negative item still pauses for an operator decision.
+#[test]
+fn external_semantic_assessment_with_verification_refs_still_pauses_for_operator_decision() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-external-mech-ref", ic_argv("[]"), true, &cfg, items);
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: rig.head.clone(),
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: Some(workloop_core::observation::DeliveryId {
+                        scope: workloop_core::observation::DeliveryScope::Host { host: host() },
+                        source: "external.semantic".into(),
+                        event_id: "ev-external-semantic-915".into(),
+                    }),
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![EvidenceRef {
+                                id: "verification:external-1".into(),
+                                digest: "b".repeat(64),
+                            }],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "external verification refs never impost as Core mechanical provenance: {decisions:?}"
+    );
+}
+
+/// #915 shadow review round 2 FIND-001: a pending in-flight production
+/// must not hide a current-head negative assessment when the accepted
+/// head is not a Work-owned produced revision (external move).
+#[test]
+fn external_head_move_past_pending_produced_keeps_current_head_violation_hold() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-external-pending", ic_argv("[]"), true, &cfg, items);
+    let external_head = CommitRevision::new(repo(), "external-head-pending-915").unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: external_head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    pending_newest_with_produced_revision(
+        &rig,
+        "inv-fix-915-pending-ext",
+        "internal-pending-produced-915",
+    );
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: external_head,
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "{decisions:?}"
+    );
+}
+
+/// #915 shadow review round 2 FIND-002: even a Core-delivery
+/// assessment carrying semantic/non-verification items is not treated
+/// as mechanical evidence; its negative item keeps the operator hold.
+#[test]
+fn core_minted_mechanical_assessment_with_semantic_negative_item_still_pauses_for_operator_decision()
+ {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "ic-915-core-semantic-mixed",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+    );
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: rig.head.clone(),
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: Some(workloop_core::observation::DeliveryId {
+                        scope: workloop_core::observation::DeliveryScope::Local,
+                        source: "core".into(),
+                        event_id: "mech-assessment:forged-semantic-items".into(),
+                    }),
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "{decisions:?}"
+    );
+}
+
+/// #915 shadow review round 2 FIND-003: dedupe must be evidence-scoped
+/// — a new failed artifact still records its own invariant_violation
+/// decision and requeue intent.
+#[test]
+fn a_new_failed_artifact_records_a_new_violation_decision_and_intent() {
+    let (cfg, rig) = mechanical_negative_rig("ic-915-new-failed-artifact", false);
+    assert_eq!(invariant_violation_decisions(&rig).len(), 1);
+    assert_eq!(invariant_violation_requeue_intents(&rig).len(), 1);
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+
+    let fix_produced = "head-fix-915-second".to_string();
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        "req-fix-915-second",
+        InvocationRole::Fix,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let fix_artifact = done_writer_named_role_with_handoff(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        "inv-fix-915-second",
+        "req-fix-915-second",
+        &rig.base,
+        &fix_produced,
+        InvocationRole::Fix,
+    );
+    save_v2_request_body(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        "req-fix-915-second",
+        "inv-fix-915-second",
+        &rig.base,
+    );
+    seed_verification_row(
+        &rig.store,
+        "vr-second-fail",
+        &fix_artifact,
+        "verification_argv[1]",
+        &["cargo", "clippy"],
+        &fix_produced,
+        "env-1",
+        VerificationOutcome::Fail,
+    );
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    assert_eq!(
+        invariant_violation_decisions(&rig).len(),
+        2,
+        "a new failed artifact earns a second violation decision"
+    );
+    assert_eq!(
+        invariant_violation_requeue_intents(&rig).len(),
+        2,
+        "a new failed artifact earns its own requeue intent"
     );
 }
 
