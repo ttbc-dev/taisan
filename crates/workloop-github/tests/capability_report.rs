@@ -59,6 +59,13 @@ fn installation_envelope(token: &str, actor: &str, permissions: &str) -> String 
     )
 }
 
+fn discussion_bot() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("disc-agent[bot]"),
+    }
+}
+
 fn config_with_review_role() -> WorkloopConfig {
     let mut config = config();
     config.host.actors[0].actor = publisher_bot();
@@ -67,6 +74,16 @@ fn config_with_review_role() -> WorkloopConfig {
         role: ActorRole::Review,
         actor: reviewer_bot(),
         credential_ref: CredentialRef::trusted("env:REVIEW_TOKEN"),
+    });
+    config
+}
+
+fn config_with_discussion_role() -> WorkloopConfig {
+    let mut config = config_with_review_role();
+    config.host.actors.push(RoleBinding {
+        role: ActorRole::Discussion,
+        actor: discussion_bot(),
+        credential_ref: CredentialRef::trusted("env:DISCUSSION_TOKEN"),
     });
     config
 }
@@ -463,6 +480,242 @@ fn review_lane_capabilities_are_probed_with_the_review_role_credential() {
     }
 }
 
+/// #903 shadow-review finding: thread writes (`thread_reply`,
+/// `thread_resolve`) are executable under both the `review` and
+/// `discussion` bindings, while `review_feedback` mints under the
+/// `review` binding. A thread capability must therefore be authorized
+/// on every bound reviewer credential that can perform it — never
+/// borrowed from the review credential when the discussion credential
+/// denies, or the reverse — and only the review credential decides
+/// `review_feedback`.
+#[test]
+fn discussion_role_thread_capabilities_are_probed_with_the_discussion_role_credential() {
+    let write = r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+    let read_only = r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    // (label, publication, review, discussion, expected thread state,
+    //  expected review_feedback state)
+    let cases = [
+        (
+            "discussion-denies",
+            write,
+            write,
+            read_only,
+            CapabilityState::Denied,
+            CapabilityState::Authorized,
+        ),
+        (
+            "review-and-discussion-grant",
+            read_only,
+            write,
+            write,
+            CapabilityState::Authorized,
+            CapabilityState::Authorized,
+        ),
+        (
+            "review-denies",
+            write,
+            read_only,
+            write,
+            CapabilityState::Denied,
+            CapabilityState::Denied,
+        ),
+    ];
+    for (index, (label, publication, review, discussion, want_thread, want_review_feedback)) in
+        cases.iter().enumerate()
+    {
+        let store = SqliteStore::in_memory(index as u32 + 1).unwrap();
+        let cfg = config_with_discussion_role();
+        let mut book = workloop_github::fixture::CredentialBook::new();
+        let pub_token = format!("ghs_pub_discussion_{index}");
+        let review_token = format!("ghs_review_discussion_{index}");
+        let discussion_token = format!("ghs_discussion_{index}");
+        book.seat_env(
+            "PUB_TOKEN",
+            &installation_envelope(&pub_token, "pub-agent[bot]", publication),
+        );
+        book.seat_env(
+            "REVIEW_TOKEN",
+            &installation_envelope(&review_token, "review-agent[bot]", review),
+        );
+        book.seat_env(
+            "DISCUSSION_TOKEN",
+            &installation_envelope(&discussion_token, "disc-agent[bot]", discussion),
+        );
+        let mut gh = InMemoryGitHub::new();
+        gh.set_host_instance("test-host");
+        gh.seed_branch(&repo(), "main", "head-1");
+        gh.seat_credential(&pub_token, publisher_bot());
+        gh.seat_credential(&review_token, reviewer_bot());
+        gh.seat_credential(&discussion_token, discussion_bot());
+        let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+        adapter
+            .refresh_sources(&store, &cfg, &mut || NOW + index as i64, None, None)
+            .unwrap();
+        let reports = capability_reports(&store);
+        assert_eq!(reports.len(), 1, "{label}: one unscoped report");
+        let entries = &reports[0];
+        for capability in [HostCapability::ThreadReply, HostCapability::ThreadResolve] {
+            assert_eq!(
+                entry(entries, capability).authorization,
+                *want_thread,
+                "{label}: {capability:?} must reflect every bound role that performs it"
+            );
+        }
+        assert_eq!(
+            entry(entries, HostCapability::ReviewFeedback).authorization,
+            *want_review_feedback,
+            "{label}: ReviewFeedback follows the review-role probe"
+        );
+    }
+}
+
+/// #903 shadow-review finding: a scoped pass refreshes the thread
+/// capabilities under the discussion role too, even though accepted
+/// Work bindings never list `ThreadReply`/`ThreadResolve` in their
+/// frozen `required_capabilities`. A stale Authorized row is replaced
+/// by a discussion-role Denial, and a stale Denied row by a fresh
+/// discussion-role Authorization where both bound reviewers grant it.
+#[test]
+fn scoped_capability_refresh_refreshes_thread_grants_under_the_discussion_role() {
+    let write = r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+    let read_only = r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+
+    // Phase 1: stale Authorized thread rows, review grants writes,
+    // discussion is read-only — the scoped report must record Denied.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config_with_discussion_role();
+    let (work, _execution) = submit(&store, &cfg, "scoped-discussion-deny");
+    handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: cfg
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "PUB_TOKEN",
+        &installation_envelope("ghs_pub_sd", "pub-agent[bot]", write),
+    );
+    book.seat_env(
+        "REVIEW_TOKEN",
+        &installation_envelope("ghs_review_sd", "review-agent[bot]", write),
+    );
+    book.seat_env(
+        "DISCUSSION_TOKEN",
+        &installation_envelope("ghs_discussion_sd", "disc-agent[bot]", read_only),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_pub_sd", publisher_bot());
+    gh.seat_credential("ghs_review_sd", reviewer_bot());
+    gh.seat_credential("ghs_discussion_sd", discussion_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 2, "the scoped pass records fresh results");
+    let latest = reports.last().unwrap();
+    for capability in [HostCapability::ThreadReply, HostCapability::ThreadResolve] {
+        assert_eq!(
+            entry(latest, capability).authorization,
+            CapabilityState::Denied,
+            "discussion-role Denial replaces stale Authorized {capability:?}"
+        );
+    }
+    assert_eq!(
+        entry(latest, HostCapability::ReviewFeedback).authorization,
+        CapabilityState::Authorized,
+        "ReviewFeedback still follows the review-role grant"
+    );
+
+    // Phase 2: stale Denied thread rows, publication read-only, both
+    // reviewer bindings grant writes — the fresh Authorization lands.
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work2, _execution2) = submit(&store, &cfg, "scoped-discussion-allow");
+    handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: cfg
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Denied,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "PUB_TOKEN",
+        &installation_envelope("ghs_pub_sd2", "pub-agent[bot]", read_only),
+    );
+    book.seat_env(
+        "REVIEW_TOKEN",
+        &installation_envelope("ghs_review_sd2", "review-agent[bot]", write),
+    );
+    book.seat_env(
+        "DISCUSSION_TOKEN",
+        &installation_envelope("ghs_discussion_sd2", "disc-agent[bot]", write),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_pub_sd2", publisher_bot());
+    gh.seat_credential("ghs_review_sd2", reviewer_bot());
+    gh.seat_credential("ghs_discussion_sd2", discussion_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work2))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(reports.len(), 2, "the scoped pass records fresh results");
+    let latest = reports.last().unwrap();
+    for capability in [HostCapability::ThreadReply, HostCapability::ThreadResolve] {
+        assert_eq!(
+            entry(latest, capability).authorization,
+            CapabilityState::Authorized,
+            "review and discussion grants authorize fresh {capability:?}"
+        );
+    }
+    assert_eq!(
+        entry(latest, HostCapability::PushRef).authorization,
+        CapabilityState::Denied,
+        "publication read-only still denies publication writes"
+    );
+}
+
 /// #903/FIND-006/FIND-008/FIND-010: a scoped refresh probes each role
 /// under its own credential and refreshes `ReviewFeedback` under the
 /// review role even when the frozen required set predates the verdict
@@ -540,11 +793,17 @@ fn scoped_capability_refresh_gates_proof_per_role() {
         CapabilityState::Authorized,
         "publication Authorization rides the publication role's proof"
     );
-    assert_eq!(
-        entry(latest, HostCapability::ReviewFeedback).authorization,
-        CapabilityState::Denied,
-        "the review-role Denial replaces the stale Authorized review grant"
-    );
+    for capability in [
+        HostCapability::ReviewFeedback,
+        HostCapability::ThreadReply,
+        HostCapability::ThreadResolve,
+    ] {
+        assert_eq!(
+            entry(latest, capability).authorization,
+            CapabilityState::Denied,
+            "the review-role Denial replaces the stale Authorized {capability:?} grant"
+        );
+    }
 
     // Phase 2: publication proves Denial while the review credential
     // proves Authorization. The stale Denied ReviewFeedback row must
@@ -605,11 +864,17 @@ fn scoped_capability_refresh_gates_proof_per_role() {
         CapabilityState::Denied,
         "publication Denial rides the publication role's proof"
     );
-    assert_eq!(
-        entry(latest, HostCapability::ReviewFeedback).authorization,
-        CapabilityState::Authorized,
-        "the review-role Authorization replaces the stale Denial"
-    );
+    for capability in [
+        HostCapability::ReviewFeedback,
+        HostCapability::ThreadReply,
+        HostCapability::ThreadResolve,
+    ] {
+        assert_eq!(
+            entry(latest, capability).authorization,
+            CapabilityState::Authorized,
+            "the review-role Authorization replaces the stale Denial for {capability:?}"
+        );
+    }
 }
 
 /// #903/FIND-010: verdict publication depends on `ReviewFeedback`, so
