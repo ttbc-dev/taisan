@@ -11,7 +11,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use workloop_core::arm::{ArmRequest, ArmSource, arm_review, service_review_arms};
+use workloop_core::arm::{
+    ArmRequest, ArmSource, ArmState, BindingProvenance, ChangeBinding, arm_review,
+    service_review_arms,
+};
 use workloop_core::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice,
     FindingDecision, RejectionCode,
@@ -4394,6 +4397,423 @@ fn a_review_whose_target_head_moved_past_the_produced_commit_is_head_stale() {
     assert_eq!(refusals[0].0, "request.head_stale");
     assert!(invocation_for(&store, &rid1).is_none());
     assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// Bind a lane change to the Work, the durable `change_bindings` row
+/// the review-arm gate resolves before minting a successor (#311).
+fn bind_lane_change(store: &SqliteStore, work_id: &WorkId, change: &ChangeRequestRef) {
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: ChangeBinding {
+                    repository: repo(),
+                    change_request: change.change_request.as_str().to_string(),
+                    work_id: work_id.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// Seed the #912 lane shape: an acknowledged handoff at `produced`,
+/// an opened change accepted at that head, then an external push whose
+/// accepted target head advances to `pushed`.
+#[allow(clippy::too_many_arguments)]
+fn seed_lane_target_past_handoff(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    change: &ChangeRequestRef,
+    base: &str,
+    produced: &str,
+    pushed: &str,
+) {
+    done_writer_with_handoff(store, work_id, execution_id, request_id, base, produced);
+    bind_lane_change(store, work_id, change);
+    let produced_rev = CommitRevision::new(repo(), produced.to_string()).unwrap();
+    open_change_target(store, work_id, change, &produced_rev, "main");
+    let pushed_rev = CommitRevision::new(repo(), pushed.to_string()).unwrap();
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change.clone(),
+                head: pushed_rev,
+            },
+            observed_unix_seconds: NOW + 10,
+        },
+        NOW + 10,
+    )
+    .unwrap();
+}
+
+fn fail_execution(store: &SqliteStore, execution_id: &ExecutionId, code: &str) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(execution_id)?.expect("execution exists");
+            let expected_state = execution.state.clone();
+            let work = tx.work(&execution.work_id)?.expect("execution has a work");
+            let resource_keys: Vec<String> = workloop_core::work::work_resources(&work)
+                .iter()
+                .map(WriteResource::key)
+                .collect();
+            let work_id = execution.work_id.clone();
+            execution.state = ExecutionState::Failed;
+            execution.terminal_code = Some(code.into());
+            execution.paused_waiting_reason = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state,
+            })?;
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution_id.clone(),
+            })?;
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys,
+                holder: ReservationHolder::Execution {
+                    execution_id: execution_id.clone(),
+                },
+            })?;
+            tx.apply(&Effect::ReleaseIssueClaims { work_id })?;
+            tx.apply(&Effect::ClearDeferral {
+                execution_id: execution_id.clone(),
+            })
+        })
+        .unwrap();
+}
+
+/// Run the review-arm gate over a failed lane Work whose accepted head
+/// is `pushed`, returning the minted `kind: review_arm` successor and
+/// its pending Review request id.
+fn arm_pushed_head_successor(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+    pushed: &str,
+) -> (ExecutionId, String) {
+    let req = ArmRequest {
+        change: change.clone(),
+        event_head: CommitRevision::new(repo(), pushed.to_string()).unwrap(),
+        source: ArmSource::Webhook,
+        author: Some("external-author".into()),
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW + 10),
+        source_branch: Some(format!("work/{}", work_id.0)),
+        target_branch: Some("main".into()),
+        base: None,
+        target_revision: None,
+    };
+    arm_review(store, &config(), &req, NOW + 10).unwrap();
+    let at = NOW + 10 + 300;
+    service_review_arms(store, &config(), at, &mut || at, None, None).unwrap();
+    let arm = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap()
+        .into_iter()
+        .last()
+        .expect("the arm was recorded");
+    assert_eq!(arm.state, ArmState::Armed, "{arm:?}");
+    let successor = arm
+        .armed_execution_id
+        .clone()
+        .expect("the arm bound a successor Execution");
+    let request_id = arm
+        .armed_request_id
+        .clone()
+        .expect("the successor admitted one Review request");
+    (successor, request_id)
+}
+
+/// #912: a `kind: review_arm` successor carries the review obligation
+/// for the arm's accepted target head after an external push moved it
+/// past the Work-wide acknowledged handoff's produced commit. It mints
+/// a Review request bound to the pushed head against the recorded fork
+/// point, dispatches without `request.head_stale`, and seals/binds the
+/// pushed target.
+#[test]
+fn a_review_arm_successor_binds_and_seals_the_pushed_target_head() {
+    let root = tmp_root("review-arm-pushed");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external.txt", "external push", "external push");
+    let (w, e, rid0) = admit(&store, "v2-reviewarm-pushed", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    seed_lane_target_past_handoff(&store, &w, &e, &rid0, &change, &base, &produced, &pushed);
+    fail_execution(&store, &e, "invariant_unproven");
+    let (successor, request_id) = arm_pushed_head_successor(&store, &w, &change, &pushed);
+    assert_eq!(
+        execution(&store, &successor)
+            .input
+            .input
+            .get("kind")
+            .and_then(|k| k.as_str()),
+        Some("review_arm")
+    );
+    assert_eq!(execution(&store, &successor).state, ExecutionState::Ready);
+
+    sup.consume_requests(&store, NOW + 320).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert!(
+        refusals.is_empty(),
+        "the review_arm successor dispatches past the old produced commit: {refusals:?}"
+    );
+    assert!(
+        invocation_for(&store, &request_id).is_some(),
+        "the Review Invocation exists for the pushed target"
+    );
+    let wire = WorkerRequestV2::parse(&request_body(&store, &request_id).canonical_body).unwrap();
+    let TaskBody::CodeReview { target, .. } = &wire.task else {
+        panic!("expected code_review task: {:?}", wire.task)
+    };
+    assert_eq!(
+        wire.base.object, base,
+        "the workspace pins the recorded fork point"
+    );
+    assert_eq!(target.base, base);
+    assert_eq!(
+        target.head, pushed,
+        "the request binds the pushed accepted head"
+    );
+    assert_eq!(
+        target.target_revision.as_deref(),
+        Some("0".repeat(40).as_str())
+    );
+    let expected_digest = DiffSnapshot::new(
+        change.clone(),
+        CommitRevision::new(repo(), base.clone()).unwrap(),
+        CommitRevision::new(repo(), pushed.clone()).unwrap(),
+    )
+    .snapshot_id();
+    assert_eq!(
+        target.diff_digest, expected_digest,
+        "the diff digest binds the exact (change, fork point, pushed head) triple"
+    );
+
+    drive_to_done(&sup, &store, &request_id);
+    assert_eq!(
+        review_facts(&store, &w),
+        vec![(Completeness::Complete, 0)],
+        "the review report binds to the pushed target"
+    );
+    let rounds = sealed_rounds(&store, &w);
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert_eq!(rounds[0].target.head.object, pushed);
+    assert_eq!(
+        rounds[0]
+            .target
+            .target_revision
+            .as_ref()
+            .map(|r| r.object.as_str()),
+        Some("0".repeat(40).as_str())
+    );
+}
+
+/// #912 negative control: the ordinary producing-path Review mint still
+/// refuses `request.head_stale` when the accepted head moved past the
+/// acknowledged handoff's produced commit (#589 unchanged).
+#[test]
+fn a_normal_review_mint_on_a_pushed_head_still_refuses_head_stale() {
+    let root = tmp_root("review-normal-pushed");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external.txt", "external push", "external push");
+    let (w, e, rid0) = admit(&store, "v2-review-normal-pushed", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    seed_lane_target_past_handoff(&store, &w, &e, &rid0, &change, &base, &produced, &pushed);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW + 320).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.head_stale", "{refusals:?}");
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// #912 negative control for the Fix review-origin path: its wire
+/// target still binds the predecessor produced commit, so a moved
+/// accepted head refuses `request.head_stale` (#589 unchanged).
+#[test]
+fn a_review_origin_fix_on_a_pushed_head_still_refuses_head_stale() {
+    let root = tmp_root("fix-normal-pushed");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external.txt", "external push", "external push");
+    let (w, e, rid0) = admit(&store, "v2-fix-normal-pushed", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), pushed.clone()).unwrap();
+    open_change_target(&store, &w, &change, &head, "main");
+    let digest = "ab".repeat(32);
+    judged_round(
+        &store,
+        &w,
+        &current_diff_target(&change, &head),
+        &[("find-1", Some(digest.as_str()))],
+        &[0],
+    );
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Fix,
+        serde_json::json!({}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.head_stale", "{refusals:?}");
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// #912 restart/concurrent movement: a pending review-arm successor
+/// request survives a restart without duplicating the successor or its
+/// request, and a head that moves before request construction is the
+/// target the built body binds — never the stale head it replaced.
+#[test]
+fn a_review_arm_successor_replay_binds_the_current_target_without_duplicates() {
+    let root = tmp_root("review-arm-replay");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let db = root.join("workloop.db");
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external-1.txt", "external push 1", "external push 1");
+    let moved = commit_file(&src, "external-2.txt", "external push 2", "external push 2");
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let (w, successor, request_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (w, e, rid0) = admit(&store, "v2-reviewarm-replay", vec![]);
+        seed_lane_target_past_handoff(&store, &w, &e, &rid0, &change, &base, &produced, &pushed);
+        fail_execution(&store, &e, "invariant_unproven");
+        let (successor, request_id) = arm_pushed_head_successor(&store, &w, &change, &pushed);
+        (w, successor, request_id)
+    };
+
+    // Restart on the same durable store: a second external push lands
+    // before the pending request is consumed, and the service replay
+    // mints no duplicate successor or request.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let moved_rev = CommitRevision::new(repo(), moved.clone()).unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change.clone(),
+                head: moved_rev,
+            },
+            observed_unix_seconds: NOW + 20,
+        },
+        NOW + 20,
+    )
+    .unwrap();
+    let replay_at = NOW + 4000;
+    service_review_arms(&store, &config(), replay_at, &mut || replay_at, None, None).unwrap();
+    let pending = pending_ids(&store);
+    assert_eq!(
+        pending,
+        vec![request_id.clone()],
+        "one Review request survives replay"
+    );
+    let executions = store.transact(|tx| tx.executions_for_work(&w)).unwrap();
+    assert_eq!(
+        executions.len(),
+        2,
+        "one failed writer and one successor: {executions:?}"
+    );
+    assert_eq!(executions[1].id, successor);
+
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    sup.consume_requests(&store, NOW + 4010).unwrap();
+    let refusals = dispatch_refusals(&store, &w);
+    assert!(
+        refusals.is_empty(),
+        "no stale refusal on replay: {refusals:?}"
+    );
+    let wire = WorkerRequestV2::parse(&request_body(&store, &request_id).canonical_body).unwrap();
+    let TaskBody::CodeReview { target, .. } = &wire.task else {
+        panic!("expected code_review task: {:?}", wire.task)
+    };
+    assert_eq!(
+        target.head, moved,
+        "request construction after the concurrent push binds the current accepted head"
+    );
+    assert_ne!(target.head, pushed, "the superseded head is never pinned");
+    drive_to_done(&sup, &store, &request_id);
+    let rounds = sealed_rounds(&store, &w);
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert_eq!(rounds[0].target.head.object, moved);
+
+    drop(store);
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let replay_at = NOW + 8000;
+    service_review_arms(&store, &config(), replay_at, &mut || replay_at, None, None).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&w))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(pending_ids(&store).is_empty());
+    assert_eq!(sealed_rounds(&store, &w).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A scripted capability answer for the reviewer preflight (#321):

@@ -6458,9 +6458,7 @@ pub fn admit_queued(
         // judgment release would slip past the all-accept/dismiss
         // suppression below through `produce_owed = !adopted` (#618).
         None => {
-            if adopted
-                || execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm")
-            {
+            if adopted || execution.is_review_arm_successor() {
                 InvocationRole::Review
             } else {
                 InvocationRole::Coding
@@ -7379,8 +7377,7 @@ fn unpublished_produced_head(
     // The successor's custody is the current observed target, so the
     // produced-head gate abstains for it (the ordinary lane/converge
     // Review mint above still binds the Work-wide produced head).
-    let review_arm_successor =
-        execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm");
+    let review_arm_successor = execution.is_review_arm_successor();
     match role {
         InvocationRole::Review
             if work.provenance != WorkProvenance::Adopted && !review_arm_successor =>
@@ -16444,7 +16441,7 @@ fn assess_completion(
         // a sealed complete round on the current target — is its
         // completion (#618). Holding it to a `Coding|Fix` `Done` it
         // can never record parks it `waiting` forever.
-        if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm") {
+        if execution.is_review_arm_successor() {
             return assess_review_arm_discharge(tx, config, &work, execution, now_unix_seconds);
         }
         return Ok(());

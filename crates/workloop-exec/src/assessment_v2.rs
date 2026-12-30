@@ -18,7 +18,10 @@
 //! - for CodeReview, the Work's current accepted target still
 //!   corresponds to the wire target (same change, same head, and a
 //!   recomputed diff digest over the recorded handoff base), so a
-//!   stale head can never inherit a prior review's success.
+//!   stale head can never inherit a prior review's success. A
+//!   `kind: review_arm` successor proves its base through its
+//!   recorded acknowledged handoff even when an external push moved
+//!   the accepted head past that handoff's produced commit (#912).
 //!
 //! Member claims are evidence, never authority: `findings[]` and
 //! `invariant_items[]` parse under the closed grammars in
@@ -29,8 +32,9 @@
 use std::collections::BTreeMap;
 
 use workloop_core::domain::{
-    ADOPTED_ARTIFACT_PREFIX, ArtifactHandoff, HandoffState, Invocation, InvocationRequest,
-    InvocationRole, VerificationOutcome, Work, WorkId, is_bound_marker, semantic_only_items,
+    ADOPTED_ARTIFACT_PREFIX, ArtifactHandoff, Execution, HandoffState, Invocation,
+    InvocationRequest, InvocationRole, VerificationOutcome, Work, WorkId, is_bound_marker,
+    semantic_only_items,
 };
 use workloop_core::identity::{ActorRole, CommitRevision, DiffSnapshot, EvidenceRef};
 use workloop_core::observation::{
@@ -60,6 +64,7 @@ struct Gathered {
     report: WorkerReportV2,
     classification: ReportClassification,
     work: Work,
+    execution: Execution,
     /// The review-lane source identity the emitted fact carries: the
     /// Work's bound review actor when one is configured (the managed
     /// Worker is the transport for that reviewer identity), else the
@@ -194,16 +199,18 @@ fn gather(
     };
     let report: WorkerReportV2 = serde_json::from_slice(&resolved.bytes)
         .map_err(|e| ExecError::Fault(format!("retained worker report does not parse: {e}")))?;
-    let work = store.transact(|tx| {
+    let (work, execution) = store.transact(|tx| {
         let execution =
             tx.execution(&request.execution_id)?
                 .ok_or_else(|| StoreError::Internal {
                     detail: "invocation without execution".into(),
                 })?;
-        tx.work(&execution.work_id)?
+        let work = tx
+            .work(&execution.work_id)?
             .ok_or_else(|| StoreError::Internal {
                 detail: "execution without work".into(),
-            })
+            })?;
+        Ok::<_, StoreError>((work, execution))
     })?;
     let review_source = work
         .binding
@@ -222,6 +229,7 @@ fn gather(
         report,
         classification,
         work,
+        execution,
         review_source,
     }))
 }
@@ -237,17 +245,22 @@ fn target_of(
         .map_err(ExecError::Store)
 }
 
-/// Whether an Acknowledged handoff row for the Work records exactly
-/// this `produced`/`base` pair — the recorded fork point a review
-/// diff was computed from.
+/// Whether an Acknowledged handoff row for the Work records this
+/// fork point (`base`) for the review head (`produced`). An ordinary
+/// review requires the handoff's produced commit to equal the wire
+/// head. A `kind: review_arm` successor instead proves its base
+/// through any acknowledged produced handoff on the Work: the accepted
+/// head is already bound to the current target, and an external push
+/// may have advanced it past that handoff's produced commit (#912).
 fn acknowledged_base(
     store: &impl Store,
     work_id: &WorkId,
     produced: &str,
     base: &str,
+    review_arm_successor: bool,
 ) -> Result<bool, ExecError> {
     store
-        .transact(|tx| acknowledged_base_tx(tx, work_id, produced, base))
+        .transact(|tx| acknowledged_base_tx(tx, work_id, produced, base, review_arm_successor))
         .map_err(ExecError::Store)
 }
 
@@ -256,6 +269,7 @@ fn acknowledged_base_tx(
     work_id: &WorkId,
     produced: &str,
     base: &str,
+    review_arm_successor: bool,
 ) -> Result<bool, StoreError> {
     // An adopted (review-only) Work has no producing handoff: the
     // recorded fork point is the adopted binding's host-read base
@@ -280,8 +294,11 @@ fn acknowledged_base_tx(
                 };
                 if row.state == HandoffState::Acknowledged
                     && row.work_id == *work_id
-                    && row.produced.as_deref() == Some(produced)
                     && row.base == base
+                    && (row.produced.as_deref() == Some(produced)
+                        || (review_arm_successor
+                            && row.produced.is_some()
+                            && row.manifest_digest.is_some()))
                 {
                     return Ok(true);
                 }
@@ -995,6 +1012,7 @@ fn bind_review(
         &gathered.work.id,
         &wire_target.head,
         &wire_target.base,
+        gathered.execution.is_review_arm_successor(),
     )? {
         return Ok(None);
     }
