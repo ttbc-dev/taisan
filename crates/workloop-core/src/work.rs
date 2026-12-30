@@ -12059,6 +12059,11 @@ fn mechanical_lane_settle(
                 decision.classification == "invariant_violation"
                     && decision.signature.as_deref() == Some(evidence_signature.as_str())
             });
+            // One decision/intent per identical evidence set: a repeat
+            // pass over unchanged evidence must not append duplicate
+            // recovery records. Returning `Violated` still keeps both
+            // publish and completion gates closed on this evidence, and
+            // a newer produced artifact drives the next evidence state.
             if !already_recorded {
                 pause_for_repair_continuation(
                     tx,
@@ -15145,9 +15150,10 @@ fn mechanical_assessment(
     items: &[crate::observation::AssessmentItem],
 ) -> bool {
     invocation_id.is_none()
-        && items
-            .iter()
-            .any(|i| i.refs.iter().any(|r| r.id.starts_with("verification:")))
+        && !items.is_empty()
+        && items.iter().all(|item| {
+            !item.refs.is_empty() && item.refs.iter().all(|r| r.id.starts_with("verification:"))
+        })
 }
 
 /// Evidence the lane's newest assessment records a conclusive

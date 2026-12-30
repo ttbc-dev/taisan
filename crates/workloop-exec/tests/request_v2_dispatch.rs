@@ -10753,6 +10753,117 @@ fn identical_mechanical_violation_evidence_records_one_decision_and_intent() {
     );
 }
 
+/// #915 review finding FIND-001: repeated evaluation of the same
+/// mechanical negative after its first requeue intent was consumed
+/// must leave the lane blocked — no publish intent may mint over the
+/// live mechanical violation while the decision/intent stays singular.
+#[test]
+fn repeated_mechanical_negative_after_consumed_requeue_remains_blocked() {
+    let (cfg, rig) = mechanical_negative_rig("ic-915-repeat-blocked", false);
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    // Make every publication precondition available: if the gate ever
+    // let the live mechanical negative through, a PushRef intent would mint.
+    authorize_push(&rig.store);
+
+    for _ in 0..3 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_ne!(e.terminal_code.as_deref(), Some("succeeded"), "{e:?}");
+    assert!(
+        work_intents(&rig)
+            .iter()
+            .all(|i| !matches!(i.action, HostAction::PushRef { .. })),
+        "the live mechanical negative never authorizes a publish: {:?}",
+        work_intents(&rig)
+    );
+    assert_eq!(
+        invariant_violation_decisions(&rig).len(),
+        1,
+        "the repeated pass records one decision"
+    );
+    assert_eq!(
+        invariant_violation_requeue_intents(&rig).len(),
+        1,
+        "the repeated pass records one requeue intent"
+    );
+}
+
+/// #915 review finding FIND-002: only a wholly verification-ref-backed
+/// Core-minted fact is mechanical evidence. A legacy semantic negative
+/// mixed with a verification-ref sibling keeps the operator hold.
+#[test]
+fn legacy_semantic_negative_with_verification_ref_still_pauses_for_operator_decision() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-legacy-mixed", ic_argv("[]"), true, &cfg, items);
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: rig.head.clone(),
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![
+                            AssessmentItem {
+                                id: "no-todo".into(),
+                                verdict: AssessmentVerdict::Negative,
+                                refs: vec![],
+                            },
+                            AssessmentItem {
+                                id: "tests-pass".into(),
+                                verdict: AssessmentVerdict::Positive,
+                                refs: vec![EvidenceRef {
+                                    id: "verification:vr-1".into(),
+                                    digest: "a".repeat(64),
+                                }],
+                            },
+                        ],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "the semantic negative keeps the operator gate: {decisions:?}"
+    );
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "{decisions:?}"
+    );
+}
+
 /// #915 acceptance 4: a semantic checker violation — a bound v2 check
 /// report whose negative assessment carries no mechanical verification
 /// refs — still pauses for an operator decision; the mechanical
