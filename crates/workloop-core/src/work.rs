@@ -6519,6 +6519,7 @@ fn admit_queued_role_with_review_credit(
                     Some(RepairContinuation {
                         role: Some(InvocationRole::Review),
                         decision_signature: None,
+                        record_decision: true,
                         preserve_waiting: false,
                     }),
                     now_unix_seconds,
@@ -7246,6 +7247,7 @@ fn pause_preserving_waiting(
         Some(RepairContinuation {
             role: None,
             decision_signature: None,
+            record_decision: true,
             preserve_waiting: true,
         }),
         now_unix_seconds,
@@ -7268,6 +7270,12 @@ fn pause_anchor(previous: Option<i64>, now_unix_seconds: i64) -> Option<i64> {
 struct RepairContinuation {
     role: Option<InvocationRole>,
     decision_signature: Option<String>,
+    /// Whether this pause also appends its recovery decision row. A
+    /// re-armed continuation for an evidence set whose decision is
+    /// already durable suppresses only the duplicate ledger row — the
+    /// pause transition and pending requeue still run, so a consumed
+    /// requeue never strands a reopened Execution (#915 shadow review).
+    record_decision: bool,
     /// A source-gate repair holds dispatch/publication dependent on the
     /// source; it must not discard an already-progressed Waiting lane's
     /// verification/publication obligation. The paused row carries the
@@ -7365,23 +7373,27 @@ fn pause_for_repair_continuation(
         // states keep their recorded path.
         _ => return Ok(None),
     }
-    let usage = tx
-        .work_usage(&execution.work_id)?
-        .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
-    let seq = tx.alloc_seq()?;
-    tx.apply(&Effect::InsertRecoveryDecision {
-        decision: RecoveryDecision {
-            id: new_id("rd"),
-            work_id: execution.work_id.clone(),
-            execution_id: Some(execution.id.clone()),
-            classification: classification.into(),
-            signature: continuation.and_then(|c| c.decision_signature),
-            prerequisites,
-            detail: detail.into(),
-            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
-            seq,
-        },
-    })?;
+    let record_decision = continuation.as_ref().is_none_or(|c| c.record_decision);
+    let decision_signature = continuation.and_then(|c| c.decision_signature);
+    if record_decision {
+        let usage = tx
+            .work_usage(&execution.work_id)?
+            .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
+        let seq = tx.alloc_seq()?;
+        tx.apply(&Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: execution.work_id.clone(),
+                execution_id: Some(execution.id.clone()),
+                classification: classification.into(),
+                signature: decision_signature,
+                prerequisites,
+                detail: detail.into(),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        })?;
+    }
     // The pause's potential recovery is scheduled in the same deciding
     // transaction — the requeue intent is persisted before any pass can
     // act on it. It is due immediately; the firing guards decide
@@ -8755,6 +8767,7 @@ fn escalate_conflict(
             signature.map(|decision_signature| RepairContinuation {
                 role: None,
                 decision_signature: Some(decision_signature),
+                record_decision: true,
                 preserve_waiting: false,
             }),
             now_unix_seconds,
@@ -12127,31 +12140,40 @@ fn mechanical_lane_settle(
                 decision.classification == "invariant_violation"
                     && decision.signature.as_deref() == Some(evidence_signature.as_str())
             });
-            // One decision/intent per identical evidence set: a repeat
-            // pass over unchanged evidence must not append duplicate
-            // recovery records. Returning `Violated` still keeps both
-            // publish and completion gates closed on this evidence, and
-            // a newer produced artifact drives the next evidence state.
-            if !already_recorded {
-                pause_for_repair_continuation(
-                    tx,
-                    &execution,
-                    classification,
-                    &format!(
-                        "{detail} — automatic fix requeue authorized: artifact \
-                         {}, failed verification results [{evidence}]; bound \
-                         recovery.max_fix_invocations",
-                        artifact.artifact_id,
-                    ),
-                    vec![RepairPrerequisite::AutomaticRequeue],
-                    Some(RepairContinuation {
-                        role: Some(InvocationRole::Fix),
-                        decision_signature: Some(evidence_signature),
-                        preserve_waiting: false,
-                    }),
-                    now_unix_seconds,
-                )?;
-            }
+            // One durable decision per identical evidence set: a repeat
+            // pass never appends a duplicate `invariant_violation`
+            // ledger row. The operational continuation is still
+            // re-armed when the Execution is not already paused under
+            // it (a consumed requeue that reopened the lane, or a
+            // preempted requeue): the pause helper is a no-op on an
+            // already-paused row and de-dupes pending requeues, while
+            // suppressing the decision row only. Re-arming admits the
+            // next bounded Fix or reaches the `fix_budget_exhausted`
+            // operator escalation described by the failure path,
+            // instead of stranding a waiting lane with no recovery
+            // intent and no operator hold. Returning `Violated` keeps
+            // both publish and completion gates closed on this
+            // evidence, and a newer produced artifact drives the next
+            // evidence state.
+            pause_for_repair_continuation(
+                tx,
+                &execution,
+                classification,
+                &format!(
+                    "{detail} — automatic fix requeue authorized: artifact \
+                     {}, failed verification results [{evidence}]; bound \
+                     recovery.max_fix_invocations",
+                    artifact.artifact_id,
+                ),
+                vec![RepairPrerequisite::AutomaticRequeue],
+                Some(RepairContinuation {
+                    role: Some(InvocationRole::Fix),
+                    decision_signature: Some(evidence_signature),
+                    record_decision: !already_recorded,
+                    preserve_waiting: false,
+                }),
+                now_unix_seconds,
+            )?;
         } else {
             pause_for_repair(
                 tx,
@@ -14698,6 +14720,7 @@ fn pause_review_target_move_reassessment_bound(
         Some(RepairContinuation {
             role: Some(InvocationRole::Review),
             decision_signature: None,
+            record_decision: true,
             preserve_waiting: false,
         }),
         now_unix_seconds,
@@ -15555,6 +15578,7 @@ fn pause_for_undispositioned_findings(
                 Some(RepairContinuation {
                     role: Some(InvocationRole::Review),
                     decision_signature: None,
+                    record_decision: true,
                     preserve_waiting: false,
                 }),
                 now_unix_seconds,

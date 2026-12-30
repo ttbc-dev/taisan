@@ -10882,15 +10882,32 @@ fn a_negative_assessment_on_a_superseded_produced_revision_never_pauses_the_lane
     );
 }
 
-/// #915 acceptance 3: identical mechanical invariant_violation evidence
-/// (same artifact, verification results, and negative items) records
-/// one recovery decision and one requeue intent across repeated
-/// reconciliation passes.
+/// #915 acceptance 3 + shadow review: identical mechanical
+/// invariant_violation evidence (same artifact, verification results,
+/// and negative items) records one durable recovery decision. Repeated
+/// passes while paused schedule no duplicate intent, and once the
+/// single requeue intent was consumed and the lane reopens waiting,
+/// the same decision re-arms one fresh pending requeue so the bounded
+/// fix/escalation path stays reachable.
 #[test]
-fn identical_mechanical_violation_evidence_records_one_decision_and_intent() {
+fn identical_mechanical_violation_evidence_records_one_decision_and_rearms_after_consume() {
     let (cfg, rig) = mechanical_negative_rig("ic-915-dedupe", false);
     assert_eq!(invariant_violation_decisions(&rig).len(), 1);
     assert_eq!(invariant_violation_requeue_intents(&rig).len(), 1);
+    for _ in 0..3 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert_eq!(
+        invariant_violation_decisions(&rig).len(),
+        1,
+        "unchanged evidence records one decision, not duplicates"
+    );
+    assert_eq!(
+        invariant_violation_requeue_intents(&rig).len(),
+        1,
+        "repeated passes while paused schedule no duplicate requeue intent"
+    );
+
     let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
     assert_eq!(scan.requeued, 1, "{scan:?}");
     reopen_waiting_without_hold(&rig.store, &rig.execution_id);
@@ -10906,23 +10923,37 @@ fn identical_mechanical_violation_evidence_records_one_decision_and_intent() {
     );
     let intents = invariant_violation_requeue_intents(&rig);
     assert_eq!(
-        intents.len(),
+        intents
+            .iter()
+            .filter(|i| i.state == RecoveryIntentState::Pending)
+            .count(),
         1,
-        "unchanged evidence schedules one requeue intent, not duplicates: {intents:?}"
+        "the reopened lane re-arms exactly one pending requeue: {intents:?}"
     );
     assert_eq!(
-        execution(&rig.store, &rig.execution_id).state,
-        ExecutionState::Waiting,
-        "the repeated pass neither re-pauses nor advances past the standing violation"
+        intents.len(),
+        2,
+        "the consumed requeue is replaced by one fresh pending requeue: {intents:?}"
+    );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the repeated pass re-pauses under the same hold instead of stranding Waiting: {e:?}"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "{e:?}"
     );
 }
 
-/// #915 review finding FIND-001: repeated evaluation of the same
-/// mechanical negative after its first requeue intent was consumed
-/// must leave the lane blocked — no publish intent may mint over the
-/// live mechanical violation while the decision/intent stays singular.
+/// #915 review finding FIND-001 + shadow review: repeated evaluation
+/// of the same mechanical negative after its first requeue intent was
+/// consumed re-arms the repair hold and still never authorizes a
+/// publish over the live mechanical violation.
 #[test]
-fn repeated_mechanical_negative_after_consumed_requeue_remains_blocked() {
+fn repeated_mechanical_negative_after_consumed_requeue_rearms_without_publishing() {
     let (cfg, rig) = mechanical_negative_rig("ic-915-repeat-blocked", false);
     let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
     assert_eq!(scan.requeued, 1, "{scan:?}");
@@ -10935,7 +10966,16 @@ fn repeated_mechanical_negative_after_consumed_requeue_remains_blocked() {
         sweep(&rig.store, &cfg, NOW).unwrap();
     }
     let e = execution(&rig.store, &rig.execution_id);
-    assert_eq!(e.state, ExecutionState::Waiting, "{e:?}");
+    assert_eq!(
+        e.state,
+        ExecutionState::Paused,
+        "the reopened lane re-arms its repair hold instead of stranding Waiting: {e:?}"
+    );
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "{e:?}"
+    );
     assert_ne!(e.terminal_code.as_deref(), Some("succeeded"), "{e:?}");
     assert!(
         work_intents(&rig)
@@ -10949,10 +10989,219 @@ fn repeated_mechanical_negative_after_consumed_requeue_remains_blocked() {
         1,
         "the repeated pass records one decision"
     );
+    let intents = invariant_violation_requeue_intents(&rig);
     assert_eq!(
-        invariant_violation_requeue_intents(&rig).len(),
+        intents
+            .iter()
+            .filter(|i| i.state == RecoveryIntentState::Pending)
+            .count(),
         1,
-        "the repeated pass records one requeue intent"
+        "the re-armed hold has one live pending recovery intent: {intents:?}"
+    );
+    assert_eq!(
+        intents.len(),
+        2,
+        "one consumed requeue plus one fresh re-armed requeue: {intents:?}"
+    );
+}
+
+/// #915 shadow review: the re-armed continuation after a consumed
+/// requeue reaches the bounded Work-wide fix account. With the bound
+/// spent, firing the fresh requeue's admission re-pauses on the
+/// operator gate (`fix_budget_exhausted`) instead of leaving the
+/// unchanged evidence with no path to escalation.
+#[test]
+fn identical_mechanical_negative_rearm_reaches_fix_budget_escalation() {
+    let (cfg, rig) = mechanical_negative_rig("ic-915-rearm-escalate", false);
+    // Spend the Work-wide fix account the way an admitted Fix would.
+    rig.store
+        .transact(|tx| {
+            let mut work = tx.work(&rig.work_id)?.unwrap();
+            let expected = work.version;
+            work.policy.max_fix_invocations = 1;
+            tx.apply(&Effect::UpdateWork { work, expected })?;
+            let mut usage = tx.work_usage(&rig.work_id)?.unwrap();
+            usage.fix_invocations_used = 1;
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "{e:?}"
+    );
+    assert_eq!(invariant_violation_decisions(&rig).len(), 1);
+
+    // Fire the fresh requeue; admission re-checks the Work-wide fix bound.
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    let scan = rig
+        .store
+        .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+        .unwrap();
+    assert!(
+        scan.admitted.is_empty(),
+        "the spent bound refuses another Fix: {scan:?}"
+    );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert!(
+        e.repair_prerequisites
+            .contains(&RepairPrerequisite::OperatorDecision),
+        "the spent bound re-pauses for the operator: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "fix_budget_exhausted"),
+        "the recorded decision names the spent bound: {decisions:?}"
+    );
+}
+
+/// #915 pi review FIND-001: the re-armed continuation after a consumed
+/// requeue drives the next bounded Fix through admission while the
+/// durable invariant_violation decision stays singular.
+#[test]
+fn identical_mechanical_negative_rearm_dispatches_next_bounded_fix() {
+    let (cfg, rig) = mechanical_negative_rig("ic-915-rearm-dispatch", false);
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "{e:?}"
+    );
+
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    let scan = rig
+        .store
+        .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+        .unwrap();
+    assert_eq!(
+        scan.admitted,
+        vec![rig.execution_id.clone()],
+        "the re-armed requeue admits the next bounded Fix: {scan:?}"
+    );
+    let usage = rig
+        .store
+        .transact(|tx| tx.work_usage(&rig.work_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        usage.fix_invocations_used, 1,
+        "admission charges the next bounded Fix: {usage:?}"
+    );
+    assert_eq!(
+        invariant_violation_decisions(&rig).len(),
+        1,
+        "the repeated evidence records no duplicate decision"
+    );
+}
+
+/// #915 pi review FIND-003: a re-arm while the first requeue intent is
+/// still pending keeps exactly one pending intent and one decision.
+#[test]
+fn rearm_with_existing_pending_requeue_keeps_single_pending_intent() {
+    let (cfg, rig) = mechanical_negative_rig("ic-915-rearm-pending", false);
+    assert_eq!(
+        invariant_violation_requeue_intents(&rig)
+            .iter()
+            .filter(|i| i.state == RecoveryIntentState::Pending)
+            .count(),
+        1
+    );
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "{e:?}"
+    );
+    assert_eq!(invariant_violation_decisions(&rig).len(), 1);
+    let intents = invariant_violation_requeue_intents(&rig);
+    assert_eq!(
+        intents.len(),
+        1,
+        "the pending guard keeps one intent: {intents:?}"
+    );
+    assert_eq!(
+        intents[0].state,
+        RecoveryIntentState::Pending,
+        "{intents:?}"
+    );
+}
+
+/// #915 pi review FIND-002: a complete all-positive Assessment bound
+/// to the old accepted head never satisfies the invariant lane once a
+/// newer produced revision is pending; the gate owes the pending
+/// revision its own check and never mints a publish over it.
+#[test]
+fn stale_positive_assessment_on_superseded_produced_revision_never_satisfies_gate() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "ic-915-stale-positive",
+        ic_argv(IC_CONFORMS),
+        true,
+        &cfg,
+        items,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    rig.sup.run_once(&rig.store, NOW).unwrap();
+    let facts = assessment_facts(&rig.store, &rig.work_id);
+    assert!(
+        facts.iter().any(|(complete, items)| {
+            *complete
+                && !items.is_empty()
+                && items
+                    .iter()
+                    .all(|(_, verdict)| *verdict == AssessmentVerdict::Positive)
+        }),
+        "the old head carries a complete positive assessment: {facts:?}"
+    );
+    // A newer v2 produced revision awaits publication while push is authorized.
+    pending_v2_fix_produced(&rig, "inv-fix-915-positive", "head-fix-915-positive");
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    authorize_push(&rig.store);
+    for _ in 0..3 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert!(
+        work_intents(&rig)
+            .iter()
+            .all(|i| !matches!(i.action, HostAction::PushRef { .. })),
+        "the stale positive assessment never authorizes a publish: {:?}",
+        work_intents(&rig)
+    );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_ne!(
+        e.terminal_code.as_deref(),
+        Some("succeeded"),
+        "the lane never completes on the superseded positive head: {e:?}"
     );
 }
 
@@ -11163,6 +11412,27 @@ fn pending_newer_produced_verification_never_mints_publish_intent() {
         "PendingNewest holds the lane and never mints a publish intent: {:?}",
         work_intents(&rig)
     );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_ne!(
+        e.state,
+        ExecutionState::Paused,
+        "PendingNewest holds without parking the lane on the stale negative: {e:?}"
+    );
+    assert!(
+        !e.repair_prerequisites
+            .contains(&RepairPrerequisite::OperatorDecision),
+        "no operator hold is recorded for the superseded negative: {e:?}"
+    );
+    let decisions = rig
+        .store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap();
+    assert!(
+        decisions
+            .iter()
+            .all(|d| d.detail != "invariant assessment recorded a violation"),
+        "the stale negative assessment never raises the operator hold: {decisions:?}"
+    );
 }
 
 /// #915 review round 2 FIND-002: multiple failed verification results
@@ -11210,10 +11480,14 @@ fn identical_mechanical_violation_evidence_with_multiple_results_dedupes() {
         1,
         "multiple failed results still dedupe to one decision"
     );
+    let intents = invariant_violation_requeue_intents(&rig);
     assert_eq!(
-        invariant_violation_requeue_intents(&rig).len(),
+        intents
+            .iter()
+            .filter(|i| i.state == RecoveryIntentState::Pending)
+            .count(),
         1,
-        "multiple failed results still dedupe to one intent"
+        "multiple failed results still keep one pending requeue: {intents:?}"
     );
 }
 
@@ -11779,6 +12053,7 @@ fn mechanical_exemption_requires_core_mech_provenance_and_all_verification_items
                     }],
                 },
             ],
+            None,
         ),
         (
             "wrong-event-prefix",
@@ -11795,6 +12070,7 @@ fn mechanical_exemption_requires_core_mech_provenance_and_all_verification_items
                     digest: "b".repeat(64),
                 }],
             }],
+            None,
         ),
         (
             "non-core-source",
@@ -11811,9 +12087,27 @@ fn mechanical_exemption_requires_core_mech_provenance_and_all_verification_items
                     digest: "b".repeat(64),
                 }],
             }],
+            None,
+        ),
+        (
+            "invocation-bound",
+            workloop_core::observation::DeliveryId {
+                scope: workloop_core::observation::DeliveryScope::Local,
+                source: "core".into(),
+                event_id: "mech-assessment:inv".into(),
+            },
+            vec![AssessmentItem {
+                id: "no-todo".into(),
+                verdict: AssessmentVerdict::Negative,
+                refs: vec![EvidenceRef {
+                    id: "verification:vr-1".into(),
+                    digest: "b".repeat(64),
+                }],
+            }],
+            Some(InvocationId("inv-check-915".into())),
         ),
     ];
-    for (tag, delivery, items) in cases {
+    for (tag, delivery, items, invocation_id) in cases {
         let set = vec![
             InvariantItem::Id("no-todo".into()),
             InvariantItem::Id("tests-pass".into()),
@@ -11845,7 +12139,7 @@ fn mechanical_exemption_requires_core_mech_provenance_and_all_verification_items
                         subject_work_id: Some(rig.work_id.clone()),
                         subject_execution_id: None,
                         fact: ObservationFact::Assessment {
-                            invocation_id: None,
+                            invocation_id,
                             target,
                             set_digest: "invariants-1".into(),
                             complete: false,
@@ -11867,7 +12161,6 @@ fn mechanical_exemption_requires_core_mech_provenance_and_all_verification_items
         );
     }
 }
-
 /// #915 pi review round 3 FIND-003: stale incomplete/unproven
 /// assessments on a superseded head must not hold, terminal, or park
 /// the lane through the incomplete/unproven reads either.
