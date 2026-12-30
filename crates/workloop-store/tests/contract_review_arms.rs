@@ -3858,6 +3858,12 @@ fn cancel_stops_a_legacy_successor_under_durable_terminal_intent() {
     )
     .unwrap();
     assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    let original_intent_seq = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .unwrap()
+        .terminal_intent_seq
+        .expect("the first cancel records its committed boundary");
     let legacy_id = ExecutionId("e-legacy-910".into());
     store
         .transact(|tx| {
@@ -3908,6 +3914,11 @@ fn cancel_stops_a_legacy_successor_under_durable_terminal_intent() {
     let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
     assert_eq!(stored.version, 3);
     assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
+    assert_eq!(
+        stored.terminal_intent_seq,
+        Some(original_intent_seq),
+        "stopping the legacy successor preserves the original cancel boundary"
+    );
 
     // Once the stop is in flight, a repeat cancel is the documented no-op.
     let decision = handle_command(
@@ -5544,6 +5555,123 @@ fn arm_drop_after_cancel_before_writer_stop_settlement_stays_actionable() {
             .all(|s| s.superseded != workloop_core::projection::AttentionSupersession::WorkTerminal),
         "settlement must not move the work_terminal boundary past the cancel: {:?}",
         scan.superseded
+    );
+}
+
+/// Finding (arm.rs:385): a cancelled Work's arm entry still records the
+/// incoming `ChangeHead` observation before returning the terminal skip,
+/// so a later authorized `adopt` recovery naming that post-cancel head is
+/// not refused `stale_head` against the pre-cancel observation.
+#[test]
+fn cancelled_work_arm_skip_records_head_claim_for_later_adopt_recovery() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, _e1) = submit_work(&store, "k-cancel-head-claim");
+    let cr = change("cr-cancel-head-claim", 64);
+    bind_change(&store, &work, &cr);
+    let old_head = rev(&"c".repeat(40));
+    let new_head = rev(&"d".repeat(40));
+    let base = rev(&"e".repeat(40));
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: cr.clone(),
+                        head: old_head.clone(),
+                    },
+                    observed_unix_seconds: NOW - 100,
+                },
+            })
+        })
+        .unwrap();
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-cancel-head-claim".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+
+    let outcome = arm_now(&store, &request(&cr, &new_head));
+    assert!(
+        matches!(&outcome, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+        "the cancelled Work's arm entry is a terminal skip: {outcome:?}"
+    );
+    let latest_head = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_change(&cr)?
+                .into_iter()
+                .filter_map(|o| match o.fact {
+                    ObservationFact::ChangeHead { head, .. } => {
+                        Some((o.observed_unix_seconds, head))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(t, _)| *t)
+                .map(|(_, head)| head))
+        })
+        .unwrap();
+    assert_eq!(
+        latest_head,
+        Some(new_head.clone()),
+        "the skipped arm still records the observed post-cancel head"
+    );
+
+    let adopted = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-adopt-after-cancel".into(),
+            body: CommandBody::Adopt {
+                intent: "recover the cancelled change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+                invariant_set: None,
+                binding: Box::new(AdoptBinding {
+                    change: cr.clone(),
+                    source_branch: "contrib/recovered".into(),
+                    target_branch: "main".into(),
+                    head: new_head.clone(),
+                    base: base.clone(),
+                }),
+            },
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            adopted,
+            CommandDecision::Accepted {
+                effect: CommandEffect::WorkCreated { .. },
+                ..
+            }
+        ),
+        "recovery adopts the currently observed head: {adopted:?}"
     );
 }
 

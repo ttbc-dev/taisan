@@ -5102,8 +5102,13 @@ fn decide_cancel(
     let command_id = CommandId(tx.alloc_id("cmd")?);
     let mut next_work = work.clone();
     next_work.version += 1;
-    next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
-    next_work.terminal_intent_seq = Some(seq);
+    // A legacy nonterminal Execution still sitting under an already
+    // cancelled Work is stoppable, but its stop must not move the
+    // original cancellation's `work_terminal` Attention boundary (#910).
+    if next_work.terminal_intent.is_none() {
+        next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+        next_work.terminal_intent_seq = Some(seq);
+    }
     let bump = Effect::UpdateWork {
         work: next_work.clone(),
         expected: work.version,

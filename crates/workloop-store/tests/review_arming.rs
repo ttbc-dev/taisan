@@ -2532,13 +2532,15 @@ fn an_explicit_adopt_recovers_a_cancelled_work_and_reopens_review_arming() {
         ExecutionState::Cancelled
     );
 
-    // An automatic event after cancel writes no new arm row or decision.
+    // An automatic event after cancel writes no new arm row or decision,
+    // but still records the moved head observation so recovery can name it.
+    let moved_head = hex40('b');
     let arms_before = arms_for_change(&store).len();
     let decisions_before = decisions(&store, &arm1.arm_id).len();
     let outcome = arm_review(
         &store,
         &cfg,
-        &request(Some("contrib/feature"), &hex40('b')),
+        &request(Some("contrib/feature"), &moved_head),
         NOW + 500,
     )
     .unwrap();
@@ -2549,9 +2551,10 @@ fn an_explicit_adopt_recovers_a_cancelled_work_and_reopens_review_arming() {
     assert_eq!(arms_for_change(&store).len(), arms_before);
     assert_eq!(decisions(&store, &arm1.arm_id).len(), decisions_before);
 
-    // Explicit recovery: adopt the same open change into a new Work. The
-    // old cancelled Work stays terminal and keeps its single Execution.
-    let (w2, e2, _seq2) = adopt(&store, "adopt-recover-2", &head);
+    // Explicit recovery: adopt the same open change at its currently
+    // observed head into a new Work. The old cancelled Work stays
+    // terminal and keeps its single Execution.
+    let (w2, e2, _seq2) = adopt(&store, "adopt-recover-2", &moved_head);
     assert_ne!(w2, w1);
     assert_eq!(bound_row(&store).work_id, w2);
     assert_eq!(
@@ -2566,7 +2569,7 @@ fn an_explicit_adopt_recovers_a_cancelled_work_and_reopens_review_arming() {
     let outcome = arm_review(
         &store,
         &cfg,
-        &request(Some("contrib/feature"), &head),
+        &request(Some("contrib/feature"), &moved_head),
         NOW + 600,
     )
     .unwrap();

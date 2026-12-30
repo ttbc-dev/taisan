@@ -318,6 +318,58 @@ pub fn arm_review(
     store.transact(|tx| arm_review_tx(tx, config, req, now_unix_seconds))
 }
 
+/// Record the incoming arm request's head claim as a durable
+/// `ChangeHead` observation, deduplicated only against a same-(head,
+/// subject) record at least as fresh as the ingest-clamped emit time.
+/// Every fresher claim writes even when the newest observation already
+/// names the head: suppressing a fresh claim would leave the ledger
+/// behind the arm's head-claim anchor, and a delayed write for another
+/// head stamped inside that gap would become the newest observation
+/// while the arm keeps resolving its own head. Subject stays part of
+/// the key so an unattributed or differently-bound record of the same
+/// head is re-recorded for the resolved Work's subject-bound read.
+fn record_head_claim(
+    tx: &mut dyn TxView,
+    req: &ArmRequest,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let head_claim_unix_seconds = req
+        .emitted_at_unix_seconds
+        .map(|t| t.min(now_unix_seconds))
+        .unwrap_or(now_unix_seconds);
+    let claim_work = resolve_change_work(tx, &req.change)?;
+    let claim_seen_at = tx
+        .observations_for_change(&req.change)?
+        .iter()
+        .filter(|o| {
+            matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
+                if c.change_request == req.change.change_request
+                    && c.repository == req.change.repository
+                    && *head == req.event_head)
+                && o.subject_work_id == claim_work
+        })
+        .map(|o| o.observed_unix_seconds)
+        .max();
+    if !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
+        tx.apply(&Effect::InsertObservation {
+            observation: Observation {
+                // No delivery linkage: replay dedup already runs at
+                // the arm level, and `observations` keys a delivery to
+                // at most one row — the arm record carries it instead.
+                delivery: None,
+                subject_work_id: claim_work,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: req.change.clone(),
+                    head: req.event_head.clone(),
+                },
+                observed_unix_seconds: head_claim_unix_seconds,
+            },
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn arm_review_tx(
     tx: &mut dyn TxView,
     config: &WorkloopConfig,
@@ -383,6 +435,13 @@ pub(crate) fn arm_review_tx(
     // resurrects the Work; explicit operator recovery is a new Work
     // (`adopt`/`submit`), which re-binds the change.
     if cancelled_work_for_change(tx, &req.change)?.is_some() {
+        // Even a terminal skip records the observed head claim: a later
+        // authorized operator recovery (`adopt`) validates its exact head
+        // against the newest recorded `ChangeHead`, and the live-source
+        // poller skips terminal Works — without this write the observed
+        // post-cancel head would be lost and recovery would refuse
+        // `stale_head` against the pre-cancel observation (#910).
+        record_head_claim(tx, req, now_unix_seconds)?;
         if let Some(mut open) =
             tx.open_arm(&req.change.repository, req.change.change_request.as_str())?
         {
@@ -420,53 +479,7 @@ pub(crate) fn arm_review_tx(
     // covered revision). The record stamps the same ingest-clamped
     // emit time the arm's `last_head_update` anchor uses, so a delayed
     // delivery cannot outrank fresher evidence.
-    //
-    // Dedup writes nothing only when a same-(head, subject) record at
-    // least as fresh as this claim already attests it — a redelivery
-    // of a superseded delivery re-asserts nothing. Every fresher
-    // claim writes, even when the newest observation already names
-    // (head, subject): suppressing a fresh claim would leave the
-    // ledger behind the arm's head-claim anchor, and a delayed write
-    // for a different head stamped inside that gap would become the
-    // newest observation while the arm keeps resolving its own head —
-    // the same arm-vs-dispatch divergence this record exists to
-    // close. Subject stays part of the key: an unattributed or
-    // differently-bound record of the same head is re-recorded so the
-    // resolved work's subject-bound read sees it.
-    let head_claim_unix_seconds = req
-        .emitted_at_unix_seconds
-        .map(|t| t.min(now_unix_seconds))
-        .unwrap_or(now_unix_seconds);
-    let claim_work = resolve_change_work(tx, &req.change)?;
-    let claim_seen_at = tx
-        .observations_for_change(&req.change)?
-        .iter()
-        .filter(|o| {
-            matches!(&o.fact, ObservationFact::ChangeHead { change: c, head }
-                if c.change_request == req.change.change_request
-                    && c.repository == req.change.repository
-                    && *head == req.event_head)
-                && o.subject_work_id == claim_work
-        })
-        .map(|o| o.observed_unix_seconds)
-        .max();
-    if !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
-        tx.apply(&Effect::InsertObservation {
-            observation: Observation {
-                // No delivery linkage: replay dedup already runs at
-                // the arm level, and `observations` keys a delivery to
-                // at most one row — the arm record carries it instead.
-                delivery: None,
-                subject_work_id: claim_work,
-                subject_execution_id: None,
-                fact: ObservationFact::ChangeHead {
-                    change: req.change.clone(),
-                    head: req.event_head.clone(),
-                },
-                observed_unix_seconds: head_claim_unix_seconds,
-            },
-        })?;
-    }
+    record_head_claim(tx, req, now_unix_seconds)?;
     // Open-arm supersession: a re-emit for the same pair never mints a
     // second open arm — the open arm re-targets the newer head and its
     // quiet window re-anchors.
