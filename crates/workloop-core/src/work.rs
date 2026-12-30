@@ -9224,7 +9224,17 @@ fn assess(
             // writer still ran (#574).
             Ok(())
         }
-        ObservationFact::Check { .. } => assess_check_failure(tx, &execution, now_unix_seconds),
+        // Only a new failed-check observation is a new failed
+        // validation; a passing check (for example a sibling required
+        // check finishing) must not re-record the still-failing set and
+        // increment the equivalent-failure streak.
+        ObservationFact::Check { conclusion, .. } => {
+            if conclusion == &CheckConclusion::Failure {
+                assess_check_failure(tx, &execution, now_unix_seconds)
+            } else {
+                Ok(())
+            }
+        }
         ObservationFact::Mergeability { .. } => {
             assess_mergeability(tx, config, &execution, obs, now_unix_seconds)
         }
@@ -13544,6 +13554,9 @@ fn mechanical_lane_settle(
                 &results,
             );
             let identity_unknown = failure_signature.is_none();
+            let failure_key = failure_signature
+                .as_ref()
+                .map(FailureSignature::canonical_key);
             let mut usage = tx
                 .work_usage(&work.id)?
                 .unwrap_or_else(|| WorkUsage::new(&work.id));
@@ -13557,9 +13570,14 @@ fn mechanical_lane_settle(
                     usage: usage.clone(),
                 })?;
             }
-            let over = !identity_unknown
-                && usage.equivalent_signature.is_some()
-                && usage.equivalent_failure_streak >= work.policy.equivalent_failure_limit;
+            // The limit decision belongs to this observation's failure
+            // signature, never to another validation path that may have
+            // since moved the shared usage row while this evidence was
+            // already counted.
+            let over = failure_key.as_deref().is_some_and(|key| {
+                usage.equivalent_signature.as_deref() == Some(key)
+                    && usage.equivalent_failure_streak >= work.policy.equivalent_failure_limit
+            });
             if over {
                 // The same bound-verification failure recurred to the
                 // existing policy limit: stop the automatic repair loop

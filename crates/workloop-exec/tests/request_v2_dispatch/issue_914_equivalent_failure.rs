@@ -693,7 +693,7 @@ fn passing_check_does_not_clear_bound_failure_streak_until_required_check_turns_
         code_review: false,
     };
     cfg.policy.equivalent_failure_limit = 2;
-    cfg.required_checks = vec!["ci".into()];
+    cfg.required_checks = vec!["ci".into(), "sec".into()];
     let rig = assess_rig_full("ic-914-check-reset", ic_argv("[]"), true, &cfg, items);
     seed_bound_failure(
         &rig,
@@ -782,6 +782,19 @@ fn passing_check_does_not_clear_bound_failure_streak_until_required_check_turns_
         after_failure.equivalent_signature.as_deref(),
         Some("checks:ci:failure")
     );
+    // A sibling required check passing must not re-record the
+    // still-failing set and increment the streak without a new failed
+    // validation.
+    post_check("sec", rig.head.clone(), CheckConclusion::Success);
+    let after_sibling = usage(&rig);
+    assert_eq!(
+        after_sibling.equivalent_failure_streak, 1,
+        "a passing sibling check must not increment the failing set"
+    );
+    assert_eq!(
+        after_sibling.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
     post_check("ci", rig.head.clone(), CheckConclusion::Success);
     let after_turn = usage(&rig);
     assert_eq!(after_turn.equivalent_failure_streak, 0);
@@ -802,6 +815,40 @@ fn passing_check_does_not_clear_bound_failure_streak_until_required_check_turns_
     assert_eq!(after_repeat.equivalent_failure_streak, 1);
     assert_eq!(
         after_repeat.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+}
+
+#[test]
+fn replayed_bound_evidence_does_not_use_another_paths_limit() {
+    let (cfg, rig) = mechanical_failure_rig("ic-914-replay-other-limit", TAP_ONE_FAILURE, 2);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
+    // Another validation path pushed the shared usage row to its limit.
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 2;
+            u.equivalent_signature = Some("checks:ci:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    settle_once(&rig, &cfg);
+
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "replaying already-counted bound evidence must not claim another path's limit: {e:?}"
+    );
+    assert!(equivalent_failure_decisions(&rig).is_empty());
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_failure_streak, 2,
+        "the other path's streak is left untouched"
+    );
+    assert_eq!(
+        after.equivalent_signature.as_deref(),
         Some("checks:ci:failure")
     );
 }

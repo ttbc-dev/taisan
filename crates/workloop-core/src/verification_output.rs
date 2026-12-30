@@ -107,7 +107,7 @@ impl FailureIdentityCollector {
         }
         if let Some(header) = self.pending_rustc_header.take() {
             if rustc_location_path(trimmed).is_some() {
-                self.push_rustc_diagnostic(header, Some(bound_identity(trimmed)));
+                self.push_rustc_diagnostic(header, Some(retained_rustc_location_line(trimmed)));
                 return;
             }
             self.push_rustc_diagnostic(header, None);
@@ -146,7 +146,7 @@ impl FailureIdentityCollector {
         if is_tap_not_ok(trimmed) {
             if push_unique(
                 &mut self.tap_not_ok,
-                bound_identity(trimmed),
+                retained_tap_line(trimmed),
                 MAX_TAP_NOT_OK_IDENTITIES,
             ) {
                 self.overflowed = true;
@@ -187,7 +187,7 @@ impl FailureIdentityCollector {
             && !is_indented_rustc_bracket(raw, trimmed)
             && push_unique(
                 &mut self.diagnostics,
-                bound_identity(trimmed),
+                retained_diagnostic_line(trimmed),
                 MAX_DIAGNOSTIC_IDENTITIES,
             )
         {
@@ -203,7 +203,7 @@ impl FailureIdentityCollector {
 
     fn push_rustc_diagnostic(&mut self, header: String, location: Option<String>) {
         let diagnostic = RetainedRustcDiagnostic {
-            header: bound_identity(&header),
+            header: retained_rustc_header_line(&header),
             location,
         };
         if self.rustc_diagnostics.contains(&diagnostic) {
@@ -547,6 +547,26 @@ fn bound_eslint_error_line(line: &str) -> String {
     if let Some((path, message)) = eslint_unix_location(line) {
         return bound_eslint_unix_line(path, message);
     }
+    // A stylish row's leading `line:col` is volatile; canonicalize it
+    // to `1:1` and digest only the normalized message so a long failure
+    // moving to another line keeps the same identity.
+    if strip_leading_line_col(line) != line
+        && let Some(marker) = line.find("  error  ")
+    {
+        const STYLISH_PREFIX: &str = "1:1  error  ";
+        let normalized_message = normalize_volatile(line[marker..].trim_start());
+        let rest = normalized_message
+            .strip_prefix("error")
+            .unwrap_or(&normalized_message)
+            .trim_start();
+        let budget = MAX_FAILURE_IDENTITY_CHARS.saturating_sub(STYLISH_PREFIX.chars().count());
+        let bounded_rest = bound_component(
+            rest,
+            budget,
+            "verification-failure-eslint-stylish-message-v1",
+        );
+        return format!("{STYLISH_PREFIX}{bounded_rest}");
+    }
     let digest =
         crate::domain::sha256_hex("verification-failure-eslint-error-line-v1", line.as_bytes());
     let hash = &digest[..RUST_TEST_NAME_HASH_CHARS];
@@ -674,6 +694,129 @@ fn eslint_filename_line(line: &str) -> Option<String> {
         return None;
     }
     Some(bound_normalized_identity(&path))
+}
+
+fn tap_description(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("not ok")?.trim_start();
+    let rest = strip_leading_digits(rest).trim_start();
+    let rest = rest
+        .strip_prefix('-')
+        .map_or(rest, |after| after.trim_start());
+    let description = normalize_volatile(strip_tap_directive(rest.trim()));
+    (!description.is_empty()).then_some(description)
+}
+
+/// TAP description bound chosen so the retained
+/// `not ok 1 - <description>` line stays within
+/// `MAX_FAILURE_IDENTITY_CHARS`.
+const TAP_RETAINED_PREFIX: &str = "not ok 1 - ";
+const TAP_DESCRIPTION_BOUND: usize = MAX_FAILURE_IDENTITY_CHARS - TAP_RETAINED_PREFIX.len();
+
+fn bound_tap_description(description: &str) -> String {
+    if description.chars().count() <= TAP_DESCRIPTION_BOUND {
+        return description.to_string();
+    }
+    let digest = crate::domain::sha256_hex(
+        "verification-failure-tap-description-v1",
+        description.as_bytes(),
+    );
+    let hash = &digest[..RUST_TEST_NAME_HASH_CHARS];
+    let prefix_chars = TAP_DESCRIPTION_BOUND - 1 - RUST_TEST_NAME_HASH_CHARS - 1;
+    let prefix: String = description.chars().take(prefix_chars).collect();
+    format!("{prefix}…{hash}…")
+}
+
+/// The retained TAP line: short lines keep their original bytes, while
+/// long lines carry a bounded normalized description (excluding the
+/// volatile test number) with a digest tail so shifted numbers and
+/// distinct long descriptions both survive retention.
+fn retained_tap_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= MAX_FAILURE_IDENTITY_CHARS {
+        return trimmed.to_string();
+    }
+    match tap_description(trimmed) {
+        Some(description) => format!(
+            "{TAP_RETAINED_PREFIX}{}",
+            bound_tap_description(&description)
+        ),
+        None => bound_identity(trimmed),
+    }
+}
+
+/// Canonical retained line for a long TypeScript diagnostic: volatile
+/// line/column positions are replaced by `(1,1)` and path/message are
+/// bounded with digests over their normalized values, so the line
+/// round-trips and shifting positions do not change the identity.
+fn retained_ts_diagnostic_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= MAX_FAILURE_IDENTITY_CHARS {
+        return trimmed.to_string();
+    }
+    let Some(pos) = error_ts_marker_start(trimmed) else {
+        return bound_identity(trimmed);
+    };
+    const LOCATION: &str = "(1,1): ";
+    let path = normalize_diagnostic_path(trimmed[..pos].trim());
+    let message = normalize_volatile(trimmed[pos..].trim());
+    let location_chars = LOCATION.chars().count();
+    let available = MAX_FAILURE_IDENTITY_CHARS
+        .saturating_sub(location_chars)
+        .saturating_sub(1);
+    let path_budget = 100.min(available.saturating_sub(1));
+    let bounded_path = bound_component(&path, path_budget, "verification-failure-ts-path-v1");
+    let message_budget = available.saturating_sub(bounded_path.chars().count());
+    let bounded_message = bound_component(
+        &message,
+        message_budget,
+        "verification-failure-ts-message-v1",
+    );
+    let mut out = format!("{bounded_path}{LOCATION}{bounded_message}");
+    if !out.ends_with('…') {
+        out.push('…');
+    }
+    out
+}
+
+fn retained_diagnostic_line(line: &str) -> String {
+    if error_ts_marker_start(line).is_some() {
+        retained_ts_diagnostic_line(line)
+    } else {
+        bound_identity(line)
+    }
+}
+
+fn retained_rustc_header_line(header: &str) -> String {
+    let trimmed = header.trim();
+    if trimmed.chars().count() <= MAX_FAILURE_IDENTITY_CHARS {
+        return trimmed.to_string();
+    }
+    let normalized = normalize_volatile(trimmed);
+    bound_component(
+        &normalized,
+        MAX_FAILURE_IDENTITY_CHARS,
+        "verification-failure-rustc-header-v1",
+    )
+}
+
+fn retained_rustc_location_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= MAX_FAILURE_IDENTITY_CHARS {
+        return trimmed.to_string();
+    }
+    let Some(rest) = trimmed.strip_prefix("-->") else {
+        return bound_identity(trimmed);
+    };
+    let path = normalize_diagnostic_path(rest.trim());
+    if path.is_empty() {
+        return bound_identity(trimmed);
+    }
+    const PREFIX: &str = "--> ";
+    let budget = MAX_FAILURE_IDENTITY_CHARS - PREFIX.chars().count();
+    format!(
+        "{PREFIX}{}",
+        bound_component(&path, budget, "verification-failure-rustc-location-path-v1")
+    )
 }
 
 fn normalized_rust_test_identity(line: &str, target: Option<&str>) -> Option<String> {
@@ -858,8 +1001,8 @@ fn is_rustc_error_header(raw: &str, line: &str) -> bool {
 /// The line is bounded exactly like the retained identity line so the
 /// bounded excerpt re-extracts to the same path identity as raw output.
 fn rustc_location_path(line: &str) -> Option<String> {
-    let bounded = bound_identity(line.trim());
-    let rest = bounded.strip_prefix("-->")?.trim();
+    let canonical = retained_rustc_location_line(line);
+    let rest = canonical.strip_prefix("-->")?.trim();
     if rest.is_empty() {
         return None;
     }
@@ -884,7 +1027,7 @@ fn normalized_rustc_diagnostic_identity(header: &str, path: Option<&str>) -> Opt
     // Apply the same character bound the retention collector applies,
     // so a long rustc header surviving a bounded excerpt re-normalizes
     // to the same message identity as the raw header.
-    let bounded = bound_identity(header.trim());
+    let bounded = retained_rustc_header_line(header);
     let message = normalize_volatile(&bounded);
     if message.is_empty() {
         return None;
@@ -893,17 +1036,9 @@ fn normalized_rustc_diagnostic_identity(header: &str, path: Option<&str>) -> Opt
 }
 
 fn normalized_tap_identity(line: &str) -> Option<String> {
-    let bounded = bound_identity(line.trim());
-    let rest = bounded.strip_prefix("not ok")?.trim_start();
-    let rest = strip_leading_digits(rest).trim_start();
-    let rest = rest
-        .strip_prefix('-')
-        .map_or(rest, |after| after.trim_start());
-    let description = normalize_volatile(strip_tap_directive(rest.trim()));
-    if description.is_empty() {
-        return None;
-    }
-    Some(format!("{FAILURE_KIND_TAP_NOT_OK}:{description}"))
+    let description = tap_description(line)?;
+    let bounded = bound_tap_description(&description);
+    Some(format!("{FAILURE_KIND_TAP_NOT_OK}:{bounded}"))
 }
 
 fn strip_leading_digits(line: &str) -> &str {
@@ -930,8 +1065,14 @@ fn strip_tap_directive(description: &str) -> &str {
 }
 
 fn normalized_diagnostic_identity(line: &str, eslint_path: Option<&str>) -> Option<String> {
-    let bounded = bound_identity(line.trim());
-    let line = bounded.as_str();
+    let trimmed = line.trim();
+    let ts_canonical;
+    let line = if error_ts_marker_start(trimmed).is_some() {
+        ts_canonical = retained_ts_diagnostic_line(trimmed);
+        ts_canonical.as_str()
+    } else {
+        trimmed
+    };
     if let Some((path, message)) = eslint_unix_location(line) {
         let path = normalize_diagnostic_path(path);
         let message = normalize_volatile(message);
@@ -1843,7 +1984,7 @@ mod tests {
     fn identities_are_bounded_and_deduplicated() {
         let mut output = String::new();
         for i in 0..40 {
-            output.push_str(&format!("not ok {i} - {}\n", "x".repeat(500)));
+            output.push_str(&format!("not ok {i} - {}-{i}\n", "x".repeat(500)));
         }
         let identities = failure_identities(&output);
         assert_eq!(identities.len(), MAX_TAP_NOT_OK_IDENTITIES);
@@ -2959,6 +3100,83 @@ error: test failed, to rerun pass `--lib`\n";
         assert_eq!(
             normalized_failure_identities("...\n  1:1  error  x  rule\n").unwrap(),
             vec![diagnostic_identity(None, "error x rule")]
+        );
+    }
+
+    #[test]
+    fn long_failure_identities_ignore_volatile_numbers_and_positions() {
+        let long_tail = "x".repeat(400);
+        let tap_a = format!("not ok 1 - {long_tail}tail\n# fail 1\n");
+        let tap_b = format!("not ok 98765 - {long_tail}tail\n# fail 1\n");
+        let tap_raw = normalized_failure_identities(&tap_a).expect("known long TAP");
+        assert_eq!(
+            normalized_failure_identities(&tap_b).expect("known shifted long TAP"),
+            tap_raw,
+            "long TAP identities ignore the volatile test number"
+        );
+        assert_eq!(
+            normalized_failure_identities(&failure_identities(&tap_a).join("\n"))
+                .expect("known retained long TAP"),
+            tap_raw
+        );
+        let tap_other = format!("not ok 1 - {long_tail}other\n# fail 1\n");
+        assert_ne!(
+            normalized_failure_identities(&tap_other).expect("known other long TAP"),
+            tap_raw
+        );
+
+        let long_path = format!("src/{}/file.ts", "deep/".repeat(40));
+        let long_message = "y".repeat(400);
+        let ts_a = format!("{long_path}(12,3): error TS6133: {long_message}tail\n");
+        let ts_b = format!("{long_path}(999,42): error TS6133: {long_message}tail\n");
+        let ts_raw = normalized_failure_identities(&ts_a).expect("known long TS");
+        assert_eq!(
+            normalized_failure_identities(&ts_b).expect("known shifted long TS"),
+            ts_raw,
+            "long TS identities ignore volatile line/column positions"
+        );
+        assert_eq!(
+            normalized_failure_identities(&failure_identities(&ts_a).join("\n"))
+                .expect("known retained long TS"),
+            ts_raw
+        );
+        let ts_other = format!("{long_path}(12,3): error TS6133: {long_message}other\n");
+        assert_ne!(
+            normalized_failure_identities(&ts_other).expect("known other long TS"),
+            ts_raw
+        );
+
+        let stylish_a = format!("  12:3  error  {long_tail}  rule\n");
+        let stylish_b = format!("  999:42  error  {long_tail}  rule\n");
+        let stylish_raw = normalized_failure_identities(&stylish_a).expect("known long ESLint");
+        assert_eq!(
+            normalized_failure_identities(&stylish_b).expect("known shifted long ESLint"),
+            stylish_raw,
+            "long stylish ESLint identities ignore volatile line/column positions"
+        );
+        assert_eq!(
+            normalized_failure_identities(&failure_identities(&stylish_a).join("\n"))
+                .expect("known retained long ESLint"),
+            stylish_raw
+        );
+
+        let long_source = format!("src/{}/lib.rs", "deep/".repeat(40));
+        let rustc_a = format!(
+            "error[E0425]: cannot find value `x` in this scope\n  --> {long_source}:12:3\n"
+        );
+        let rustc_b = format!(
+            "error[E0425]: cannot find value `x` in this scope\n  --> {long_source}:999:42\n"
+        );
+        let rustc_raw = normalized_failure_identities(&rustc_a).expect("known long rustc");
+        assert_eq!(
+            normalized_failure_identities(&rustc_b).expect("known shifted long rustc"),
+            rustc_raw,
+            "long rustc locations ignore volatile line/column positions"
+        );
+        assert_eq!(
+            normalized_failure_identities(&failure_identities(&rustc_a).join("\n"))
+                .expect("known retained long rustc"),
+            rustc_raw
         );
     }
 
