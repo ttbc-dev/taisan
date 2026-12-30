@@ -25581,6 +25581,51 @@ fn cancelled_work_observation_handlers_do_not_mutate_legacy_execution() {
         "the cancelled Work's source gate is untouched"
     );
     assert_eq!(read_execution(&store, &e).state, ExecutionState::Queued);
+
+    // (f) A failed host-action receipt must not pause, charge transport,
+    // or schedule a retry for a legacy Waiting Execution under a
+    // cancelled Work.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-ha"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-cw-ha-missing".into(),
+                authenticated_actor: None,
+                status: HostActionStatus::Failed {
+                    reason: "transport connection reset".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_eq!(after.desired_action, None);
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "the cancelled Work's legacy Execution charges no transport retry"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_intents())
+            .unwrap()
+            .iter()
+            .all(|i| i.work_id != w),
+        "no retry intent is scheduled on the cancelled Work"
+    );
 }
 
 /// Finding (projection.rs:899): a durably cancelled Work with a legacy

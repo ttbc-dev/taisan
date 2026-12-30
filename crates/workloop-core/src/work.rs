@@ -8866,7 +8866,8 @@ fn assess(
                 .is_some_and(|i| is_verdict_post_effect(&i.action));
             // The intent status was already updated above; only the
             // execution-facing transitions remain.
-            if status == &HostActionStatus::Applied
+            if !work_cancelled
+                && status == &HostActionStatus::Applied
                 && execution.state == ExecutionState::Waiting
                 && execution.waiting_reason != Some(WaitingReason::TargetObservation)
             {
@@ -8877,7 +8878,9 @@ fn assess(
                     expected_state: execution.state.clone(),
                 })?;
             }
-            if let HostActionStatus::Failed { reason } = status {
+            if let HostActionStatus::Failed { reason } = status
+                && !work_cancelled
+            {
                 if advisory {
                     record_advisory_effect_warning(
                         tx,
@@ -8995,7 +8998,7 @@ fn assess(
                     }
                 }
             }
-            if matches!(status, HostActionStatus::Unsupported { .. }) {
+            if !work_cancelled && matches!(status, HostActionStatus::Unsupported { .. }) {
                 if advisory {
                     record_advisory_effect_warning(
                         tx,
