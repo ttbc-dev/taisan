@@ -3393,3 +3393,80 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
         SignalStatus::Superseded
     );
 }
+
+/// #911 regression: real review-delivery vehicles (PostComment and
+/// UpsertComment minted under the publication role by the signal /
+/// publication ledgers) charge only the advisory transport account.
+/// Their failures stay visible on the receipts and obligation rows and
+/// never consume the publication-gating account.
+#[test]
+fn review_delivery_failures_charge_only_the_advisory_transport_account() {
+    let store = store();
+    let (work, _) = submit(&store, "adv-signals");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled").clone();
+    let mut vehicle = settled.action_id.clone().expect("commit-time vehicle");
+
+    for i in 0..5 {
+        fail_delivery(
+            &store,
+            &work,
+            &vehicle,
+            "reconciled: no comment with the marker (gh api POST timed out)",
+        );
+        let rows = signals(&store, &work);
+        let settled = signal_for(&rows, "settled");
+        assert_eq!(settled.state, SignalStatus::Pending);
+        assert_eq!(
+            settled.last_failure.as_deref(),
+            Some("reconciled: no comment with the marker (gh api POST timed out)"),
+            "the failure stays visible on the obligation row"
+        );
+        assert!(settled.action_id.is_none());
+        if i < 4 {
+            let report = service(&store, None);
+            assert_eq!(report.reissued, 1, "the freed row re-mints");
+            vehicle = signal_for(&signals(&store, &work), "settled")
+                .action_id
+                .clone()
+                .expect("reissued vehicle");
+        }
+    }
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "review-delivery failures never consume the publication account"
+    );
+    assert_eq!(
+        usage.advisory_transport_retries_used, 5,
+        "every failure is charged to the advisory account"
+    );
+    let warnings = store
+        .transact(|tx| tx.recovery_decisions(&work))
+        .unwrap()
+        .iter()
+        .filter(|d| d.classification == "review_delivery_warning")
+        .count();
+    assert_eq!(
+        warnings, 5,
+        "each failure leaves a durable warning decision"
+    );
+    // The Work's Execution was never parked on transport_exhausted.
+    let execution = store
+        .transact(|tx| tx.active_execution(&work))
+        .unwrap()
+        .expect("execution exists");
+    assert_ne!(execution.state, ExecutionState::Paused);
+    assert!(
+        execution
+            .pause_reason
+            .as_deref()
+            .is_none_or(|r| !r.contains("transport retry bound reached")),
+        "advisory failures never pause the lane on transport_exhausted"
+    );
+}

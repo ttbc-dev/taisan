@@ -597,6 +597,15 @@ pub struct WorkUsage {
     pub work_id: WorkId,
     pub fix_invocations_used: u32,
     pub transport_retries_used: u32,
+    /// Definite no-effect failures of advisory/review-delivery host
+    /// effects (review-signal comments, status upserts, review-lane
+    /// bookkeeping). Cumulative like the publication account, but it
+    /// never gates `push_ref` publication: review-delivery delivery is
+    /// bounded by the review obligation's own attempt ledger
+    /// (`max_review_publication_attempts`). Absent on rows written
+    /// before the field existed — those decode to 0.
+    #[serde(default)]
+    pub advisory_transport_retries_used: u32,
     /// Consecutive equivalent failed validations. A material-progress
     /// event resets the streak; it never returns spent attempts.
     pub equivalent_failure_streak: u32,
@@ -929,6 +938,7 @@ impl WorkUsage {
             work_id: work_id.clone(),
             fix_invocations_used: 0,
             transport_retries_used: 0,
+            advisory_transport_retries_used: 0,
             equivalent_failure_streak: 0,
             equivalent_signature: None,
             first_dispatch_unix_seconds: None,

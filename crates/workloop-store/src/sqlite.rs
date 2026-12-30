@@ -11,7 +11,7 @@
 //! intervened rather than waiting on the lock.
 //!
 //! `PRAGMA user_version` is the format gate: `44` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `43`
+//! (see `FORMAT_VERSION`). A file stamped `1` through `44`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -173,8 +173,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// (`verdict_sha256`, `snapshot_id`, `snapshot_sha256`,
 /// `category_counts`, `reconciled_counts`) so the hermes summary body
 /// (#900) is derived from fields recorded on the durable obligation.
+/// `45` adds `work_usage.advisory_transport_retries_used`, the separate
+/// cumulative account for advisory/review-delivery host-effect failures
+/// so they never exhaust the publication transport retry bound (#911).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 44;
+pub(crate) const FORMAT_VERSION: i64 = 45;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -1718,6 +1721,24 @@ impl SqliteStore {
                 if !present {
                     tx.execute_batch(definition).map_err(internal)?;
                 }
+            }
+            // v44 -> v45: the separate cumulative account for definite
+            // no-effect failures of advisory/review-delivery host
+            // effects (#911). Existing rows decode to 0 — no historical
+            // failure is retroactively reclassified.
+            let has_advisory_transport_retries: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='advisory_transport_retries_used')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_advisory_transport_retries {
+                tx.execute_batch(
+                    "ALTER TABLE work_usage ADD COLUMN advisory_transport_retries_used INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(internal)?;
             }
             let has_placement_binding: bool = tx
                 .query_row(
@@ -4134,6 +4155,9 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
+        advisory_transport_retries_used: row.get::<_, Option<i64>>(16)?.map_or(Ok(0), |v| {
+            u32::try_from(v).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(16, v))
+        })?,
     })
 }
 
@@ -4143,7 +4167,8 @@ const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used,
     last_progress_unix_seconds, \
     human_wait_seconds_total, last_progress_basis, merge_check_services, \
     source_refresh_services, human_wait_open_since_unix_seconds, \
-    human_wait_seconds_at_first_dispatch, change_poll_services, poll_enqueues";
+    human_wait_seconds_at_first_dispatch, change_poll_services, poll_enqueues, \
+    advisory_transport_retries_used";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
     tx.exec(
@@ -6649,8 +6674,9 @@ impl TxView for Tx<'_> {
                      merge_check_services, source_refresh_services, \
                      human_wait_open_since_unix_seconds, \
                      human_wait_seconds_at_first_dispatch, \
-                     change_poll_services, poll_enqueues) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                     change_poll_services, poll_enqueues, \
+                     advisory_transport_retries_used) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
@@ -6668,6 +6694,7 @@ impl TxView for Tx<'_> {
                         usage.human_wait_seconds_at_first_dispatch.map(|v| v as i64),
                         json(&usage.change_poll_services)?,
                         json(&usage.poll_enqueues)?,
+                        usage.advisory_transport_retries_used,
                     ],
                 )?;
             }
@@ -7949,7 +7976,8 @@ impl TxView for Tx<'_> {
                      merge_check_services=?11, source_refresh_services=?12, \
                      human_wait_open_since_unix_seconds=?13, \
                      human_wait_seconds_at_first_dispatch=?14, \
-                     change_poll_services=?15, poll_enqueues=?16 \
+                     change_poll_services=?15, poll_enqueues=?16, \
+                     advisory_transport_retries_used=?17 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -7968,6 +7996,7 @@ impl TxView for Tx<'_> {
                         usage.human_wait_seconds_at_first_dispatch.map(|v| v as i64),
                         json(&usage.change_poll_services)?,
                         json(&usage.poll_enqueues)?,
+                        usage.advisory_transport_retries_used,
                     ],
                 )?;
             }
