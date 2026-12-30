@@ -6771,6 +6771,186 @@ fn cancel_on_terminal_work_rejects_a_mismatched_execution_id() {
     assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
 }
 
+/// Finding (arm.rs:2074): cancelling an attributed lane Work closes an
+/// open arm for that change even when no `change_bindings` row or
+/// embedded adoption record names it yet.
+#[test]
+fn cancel_closes_an_open_arm_for_an_attributed_lane_work() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, _e1) = submit_work(&store, "k-cancel-attributed-arm");
+    let cr = change("cr-cancel-attributed-arm", 71);
+    let head = rev(&"b".repeat(40));
+    attribute_change(&store, &work, &cr, &head);
+    insert_arm(
+        &store,
+        arm_row("arm-attributed-open", &cr, &head, ArmState::Pending),
+    );
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-cancel-attributed-arm".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+    let arm = arms_of(&store, &cr)
+        .into_iter()
+        .find(|a| a.arm_id == "arm-attributed-open")
+        .expect("the open arm exists");
+    assert_eq!(
+        arm.state,
+        ArmState::Skipped,
+        "the cancellation closes the attributed change's open arm: {arm:?}"
+    );
+    assert_eq!(arm.closed_reason.as_deref(), Some("work_cancelled"));
+}
+
+/// Finding (work.rs:10251): a late applied `OpenChangeRequest` receipt
+/// from a durably cancelled Work does not steal the change binding back
+/// from the Work that explicit adoption recovery re-bound it to.
+#[test]
+fn late_open_receipt_from_cancelled_work_cannot_steal_recovered_binding() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (cancelled_work, _e1) = submit_work(&store, "k-late-open-cancelled");
+    let cr = change("cr-late-open-recovered", 72);
+    let head = rev(&"c".repeat(40));
+    let base = rev(&"d".repeat(40));
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-late-open-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: cancelled_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+    let actor = publisher();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-late-open".into(),
+                    work_id: cancelled_work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: actor.clone(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", cancelled_work.0),
+                        target_branch: "main".into(),
+                        title: "late".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Unknown {
+                        reason: "attempt_started".into(),
+                    },
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            })
+        })
+        .unwrap();
+    let adopted = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-late-open-adopt".into(),
+            body: CommandBody::Adopt {
+                intent: "recover the cancelled change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+                invariant_set: None,
+                binding: Box::new(AdoptBinding {
+                    change: cr.clone(),
+                    source_branch: "contrib/late-open".into(),
+                    target_branch: "main".into(),
+                    head: head.clone(),
+                    base: base.clone(),
+                }),
+            },
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    let recovered_work = match adopted {
+        CommandDecision::Accepted {
+            work_id: Some(w),
+            effect: CommandEffect::WorkCreated { .. },
+            ..
+        } => w,
+        other => panic!("adoption recovery commits: {other:?}"),
+    };
+    let rebound = store
+        .transact(|tx| tx.change_binding(&cr.repository, cr.change_request.as_str()))
+        .unwrap()
+        .expect("the adoption wrote the binding row");
+    assert_eq!(rebound.work_id, recovered_work);
+
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(cancelled_work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-late-open".into(),
+                authenticated_actor: Some(actor),
+                status: HostActionStatus::Applied,
+                effects: vec![NormalizedEffectFact::ChangeOpened {
+                    change: cr.clone(),
+                    head: head.clone(),
+                    source_branch: format!("work/{}", cancelled_work.0),
+                    target_branch: "main".into(),
+                }],
+            },
+            observed_unix_seconds: NOW + 200,
+        },
+        NOW + 200,
+    )
+    .unwrap();
+    let after = store
+        .transact(|tx| tx.change_binding(&cr.repository, cr.change_request.as_str()))
+        .unwrap()
+        .expect("the binding row remains");
+    assert_eq!(
+        after.work_id, recovered_work,
+        "the cancelled Work's late receipt cannot steal the recovered binding"
+    );
+}
+
 /// Finding (work.rs:2262): attribution through observations/intents
 /// alone keeps a cancelled lane Work with a nonterminal stop as the
 /// change's live owner, refusing adoption until it settles.

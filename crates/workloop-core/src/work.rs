@@ -2084,54 +2084,59 @@ fn decide_submit(
 /// `adopt` consults this so a cancelled Work whose writer stop is still
 /// in flight remains the change's live owner even before the arm gate
 /// has written a `change_bindings` row (#910).
-fn work_attributed_to_change(
+pub(crate) fn attributed_changes_for_work(
     tx: &dyn ReadView,
     work_id: &WorkId,
-    change: &ChangeRequestRef,
-) -> Result<bool, StoreError> {
+) -> Result<Vec<ChangeRequestRef>, StoreError> {
+    let mut changes: Vec<ChangeRequestRef> = Vec::new();
+    let mut note = |change: &ChangeRequestRef| {
+        if !changes.iter().any(|c| c == change) {
+            changes.push(change.clone());
+        }
+    };
     for intent in tx.action_intents()? {
         if intent.work_id != *work_id {
             continue;
         }
         match &intent.action {
-            HostAction::UpdateChangeRequest { change: c, .. }
-            | HostAction::PostComment { change: c, .. }
-            | HostAction::UpsertComment { change: c, .. }
-            | HostAction::PublishReviewFeedback { change: c, .. }
-            | HostAction::ReplyToThread { change: c, .. }
-            | HostAction::ResolveThread { change: c, .. }
-            | HostAction::MarkReady { change: c, .. }
-                if c == change =>
-            {
-                return Ok(true);
-            }
+            HostAction::UpdateChangeRequest { change, .. }
+            | HostAction::PostComment { change, .. }
+            | HostAction::UpsertComment { change, .. }
+            | HostAction::PublishReviewFeedback { change, .. }
+            | HostAction::ReplyToThread { change, .. }
+            | HostAction::ResolveThread { change, .. }
+            | HostAction::MarkReady { change, .. } => note(change),
             _ => {}
         }
         for effect in &intent.effects {
             match effect {
-                NormalizedEffectFact::ChangeOpened { change: c, .. }
-                | NormalizedEffectFact::MetadataUpdated { change: c, .. }
-                | NormalizedEffectFact::CommentPosted { change: c, .. }
-                | NormalizedEffectFact::ReviewPublished { change: c, .. }
-                | NormalizedEffectFact::ReplyPosted { change: c, .. }
-                | NormalizedEffectFact::ThreadResolved { change: c, .. }
-                | NormalizedEffectFact::ReadyObserved { change: c, .. }
-                    if c == change =>
-                {
-                    return Ok(true);
-                }
+                NormalizedEffectFact::ChangeOpened { change, .. }
+                | NormalizedEffectFact::MetadataUpdated { change, .. }
+                | NormalizedEffectFact::CommentPosted { change, .. }
+                | NormalizedEffectFact::ReviewPublished { change, .. }
+                | NormalizedEffectFact::ReplyPosted { change, .. }
+                | NormalizedEffectFact::ThreadResolved { change, .. }
+                | NormalizedEffectFact::ReadyObserved { change, .. } => note(change),
                 _ => {}
             }
         }
     }
     for observation in tx.observations_for_work(work_id)? {
-        if let ObservationFact::ChangeHead { change: c, .. } = &observation.fact
-            && c == change
-        {
-            return Ok(true);
+        if let ObservationFact::ChangeHead { change, .. } = &observation.fact {
+            note(change);
         }
     }
-    Ok(false)
+    Ok(changes)
+}
+
+fn work_attributed_to_change(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<bool, StoreError> {
+    Ok(attributed_changes_for_work(tx, work_id)?
+        .iter()
+        .any(|c| c == change))
 }
 
 /// A branch name an `adopt` binding can carry: bounded, free of control
@@ -10249,6 +10254,9 @@ fn reconcile_intent(
     // change binding exists (review-arming.md §4 `change_binding`):
     // deferred arms gated on binding proof re-resolve on this write.
     if applied && matches!(intent.action, HostAction::OpenChangeRequest { .. }) {
+        let work_cancelled = tx
+            .work(&intent.work_id)?
+            .is_some_and(|work| work.terminal_intent.is_some());
         let mut wrote_binding = false;
         for e in &effects {
             if let NormalizedEffectFact::ChangeOpened {
@@ -10260,6 +10268,16 @@ fn reconcile_intent(
             {
                 let existing =
                     tx.change_binding(&change.repository, change.change_request.as_str())?;
+                // A cancelled Work's late receipt cannot steal the
+                // change binding back from another Work that adoption
+                // recovery already re-bound it to (#910).
+                if work_cancelled
+                    && existing
+                        .as_ref()
+                        .is_some_and(|b| b.work_id != intent.work_id)
+                {
+                    continue;
+                }
                 let superseded = existing.as_ref().map(|b| b.work_id.clone());
                 let expected = existing.as_ref().map(|b| b.recorded_seq).unwrap_or(0);
                 let seq = tx.alloc_seq()?;

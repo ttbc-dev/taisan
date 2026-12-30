@@ -2080,6 +2080,13 @@ pub(crate) fn close_arms_for_cancelled_work(
             binding.change.change_request.as_str().to_string(),
         );
     }
+    let attributed = crate::work::attributed_changes_for_work(tx, &work.id)?;
+    for change in &attributed {
+        push_change(
+            change.repository.clone(),
+            change.change_request.as_str().to_string(),
+        );
+    }
     for (repository, change_request) in changes {
         for arm in tx.arms_for_change(&repository, &change_request)? {
             push(arm);
@@ -2094,10 +2101,12 @@ pub(crate) fn close_arms_for_cancelled_work(
                 Some(live) => live.work_id == work.id,
                 None => match &arm.bound_work_id {
                     Some(bound) => *bound == work.id,
-                    None => work
-                        .change_binding
-                        .as_ref()
-                        .is_some_and(|binding| binding.change == arm.change),
+                    None => {
+                        work.change_binding
+                            .as_ref()
+                            .is_some_and(|binding| binding.change == arm.change)
+                            || attributed.iter().any(|c| c == &arm.change)
+                    }
                 },
             };
         if !linked {
