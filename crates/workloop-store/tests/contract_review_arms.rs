@@ -6326,7 +6326,14 @@ fn cancelled_work_delivery_skip_rejects_reused_delivery_id() {
         "the first cancelled skip commits: {first:?}"
     );
     let recorded = store
-        .transact(|tx| tx.observation_for_delivery(&delivery))
+        .transact(|tx| {
+            Ok(tx.observations_for_change(&cr)?.into_iter().find(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::ChangeHead { head, .. } if *head == head1
+                ) && o.delivery.is_some()
+            }))
+        })
         .unwrap()
         .expect("the cancelled skip persists its delivery identity");
     assert!(
@@ -6410,7 +6417,7 @@ fn cancelled_work_delivery_skip_rejects_reused_delivery_id() {
         .unwrap();
     assert_eq!(
         latest_head,
-        Some(head1),
+        Some(head1.clone()),
         "the rejected redelivery cannot inject a newer head observation"
     );
 
@@ -6431,9 +6438,16 @@ fn cancelled_work_delivery_skip_rejects_reused_delivery_id() {
     );
     assert!(
         store
-            .transact(|tx| tx.observation_for_delivery(&delivery2))
-            .unwrap()
-            .is_some(),
+            .transact(|tx| {
+                Ok(tx.observations_for_change(&cr)?.into_iter().any(|o| {
+                    o.delivery.is_some()
+                        && matches!(
+                            o.fact,
+                            ObservationFact::ChangeHead { ref head, .. } if *head == head1
+                        )
+                }))
+            })
+            .unwrap(),
         "the delivery identity persists even when the head observation dedups"
     );
     let mut deduped_conflict = deduped.clone();
@@ -6554,6 +6568,51 @@ fn cancelled_work_skip_delivery_dedups_after_recovery() {
             .unwrap(),
         observations_before,
         "the duplicate redelivery records no new head observation"
+    );
+}
+
+/// Finding (arm.rs:470): a real ChangeHead observation already ingested
+/// under the transport delivery id never collides with the namespaced
+/// cancelled-Work skip marker — the live arm request still records.
+#[test]
+fn live_arm_delivery_is_not_mistaken_for_a_cancelled_work_skip_marker() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, _e1) = submit_work(&store, "k-live-delivery-obs");
+    let cr = change("cr-live-delivery-obs", 69);
+    bind_change(&store, &work, &cr);
+    let head = rev(&"8".repeat(40));
+    let delivery = DeliveryId {
+        scope: DeliveryScope::Host { host: host() },
+        source: "github.webhook".into(),
+        event_id: "evt-live-real".into(),
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: Some(delivery.clone()),
+                    subject_work_id: Some(work.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: cr.clone(),
+                        head: head.clone(),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    let mut req = request(&cr, &head);
+    req.source = ArmSource::Webhook;
+    req.delivery = Some(delivery);
+    req.emitted_at_unix_seconds = Some(NOW);
+    let outcome = arm_now(&store, &req);
+    assert!(
+        matches!(
+            outcome,
+            ArmOutcome::Recorded { .. } | ArmOutcome::Armed { .. }
+        ),
+        "a live delivery with an existing ingest observation still records its arm: {outcome:?}"
     );
 }
 

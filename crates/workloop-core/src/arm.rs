@@ -328,6 +328,20 @@ pub fn arm_review(
 /// while the arm keeps resolving its own head. Subject stays part of
 /// the key so an unattributed or differently-bound record of the same
 /// head is re-recorded for the resolved Work's subject-bound read.
+/// The delivery identity under which a cancelled-Work skip persists
+/// its head claim and replay/conflict guard. It is namespaced apart
+/// from the transport delivery so a real ingest observation carrying
+/// the same `DeliveryId` (for example a webhook ChangeHead observation
+/// followed by the arming call) can never be mistaken for a skip
+/// marker.
+fn skip_delivery_marker(delivery: &DeliveryId) -> DeliveryId {
+    DeliveryId {
+        scope: delivery.scope.clone(),
+        source: format!("arm-skipped:{}", delivery.source),
+        event_id: delivery.event_id.clone(),
+    }
+}
+
 fn observation_matches_request(obs: &Observation, req: &ArmRequest) -> bool {
     // Compare the durable claim identity (change + head), never the
     // ingest-clamped timestamp: a faithful redelivery re-clamps with a
@@ -361,7 +375,7 @@ fn record_head_claim(
         .map(|o| o.observed_unix_seconds)
         .max();
     let delivery = if persist_delivery {
-        req.delivery.clone()
+        req.delivery.as_ref().map(skip_delivery_marker)
     } else {
         None
     };
@@ -468,8 +482,8 @@ pub(crate) fn arm_review_tx(
     // observation carries the delivery identity instead. Re-check it
     // here so a redelivery reusing the id with different content cannot
     // inject a newer head observation that recovery would validate.
-    if let Some(delivery) = &req.delivery
-        && let Some(existing) = tx.observation_for_delivery(delivery)?
+    if let Some(marker) = req.delivery.as_ref().map(skip_delivery_marker)
+        && let Some(existing) = tx.observation_for_delivery(&marker)?
         && matches!(existing.fact, ObservationFact::ChangeHead { .. })
     {
         if !observation_matches_request(&existing, req) {
