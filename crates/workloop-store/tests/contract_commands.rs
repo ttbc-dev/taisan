@@ -8537,6 +8537,38 @@ fn target_observation_wait_deadline_escalates_to_operator() {
     );
 }
 
+/// A huge configured target-observation wait is clamped into the i64
+/// wall-clock domain instead of wrapping negative and expiring at once.
+#[test]
+fn huge_target_observation_wait_seconds_is_clamped_not_wrapped() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = u64::MAX;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "huge-target-wait");
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let wait = decisions
+        .iter()
+        .find(|d| d.classification == "target_observation_wait")
+        .expect("the target-observation wait decision exists");
+    let signature: serde_json::Value =
+        serde_json::from_str(wait.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature
+            .get("deadline_unix_seconds")
+            .and_then(|v| v.as_i64()),
+        Some(i64::MAX),
+        "the deadline clamps to the far-future bound: {signature:?}"
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the clamped far-future wait does not expire: {e:?}"
+    );
+    assert_eq!(e.waiting_reason, Some(WaitingReason::TargetObservation));
+}
+
 /// The assessment path enforces the same wait deadline as the timed
 /// sweep: a post-deadline observation with no target-branch revision
 /// still escalates to the operator pause without any sweep pass.
@@ -11155,6 +11187,26 @@ fn non_preserving_pause_closes_target_observation_wait_for_next_episode() {
         ),
         "the non-preserving pause recorded its own reason: {paused:?}"
     );
+    assert_eq!(
+        paused.waiting_reason, None,
+        "the abandoned wait reason is cleared: {paused:?}"
+    );
+    let coverage = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change(),
+                &rev("h1"),
+                Some(&w),
+                &config,
+                NOW + 1,
+            )
+        })
+        .unwrap();
+    assert!(
+        !matches!(coverage, workloop_core::coverage::CoverageClass::Covered),
+        "a superseded wait on a paused row no longer covers the head: {coverage:?}"
+    );
     let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
     let latest_wait = decisions
         .iter()
@@ -11473,8 +11525,8 @@ fn overlay_wait_reason_writers_preserve_target_observation_wait() {
         "an artifact-recovery observation must not replace the TargetObservation wait"
     );
     assert!(
-        after.recovery_deadline_unix_seconds.is_some(),
-        "the artifact-recovery side effect still records its recovery deadline"
+        after.recovery_deadline_unix_seconds.is_none(),
+        "preserving the target-observation wait must not start an artifact-recovery deadline"
     );
     emit_branch_state(&store, &w, "r-target", NOW + 3);
     assert_eq!(

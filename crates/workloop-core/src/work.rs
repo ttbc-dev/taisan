@@ -1288,8 +1288,8 @@ fn ensure_target_observation_wait(
     if let Some((deadline, _)) = active_target_observation_wait(tx, &work.id, &execution.id)? {
         return Ok(deadline);
     }
-    let deadline =
-        now_unix_seconds.saturating_add(work.policy.target_observation_wait_seconds as i64);
+    let deadline = now_unix_seconds
+        .saturating_add(bounded_seconds(work.policy.target_observation_wait_seconds));
     let usage = tx
         .work_usage(&work.id)?
         .unwrap_or_else(|| WorkUsage::new(&work.id));
@@ -7842,10 +7842,11 @@ fn pause_for_repair_continuation(
     match execution.state {
         ExecutionState::Queued => {
             let mut next = execution.clone();
-            if abandons_target_wait
-                && next.paused_waiting_reason == Some(WaitingReason::TargetObservation)
-            {
-                next.paused_waiting_reason = None;
+            if abandons_target_wait {
+                next.waiting_reason = None;
+                if next.paused_waiting_reason == Some(WaitingReason::TargetObservation) {
+                    next.paused_waiting_reason = None;
+                }
             }
             next.state = ExecutionState::Paused;
             next.pause_reason = Some(detail.to_string());
@@ -7868,10 +7869,11 @@ fn pause_for_repair_continuation(
         }
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
             let mut next = execution.clone();
-            if abandons_target_wait
-                && next.paused_waiting_reason == Some(WaitingReason::TargetObservation)
-            {
-                next.paused_waiting_reason = None;
+            if abandons_target_wait {
+                next.waiting_reason = None;
+                if next.paused_waiting_reason == Some(WaitingReason::TargetObservation) {
+                    next.paused_waiting_reason = None;
+                }
             }
             next.state = ExecutionState::Stopping;
             next.desired_action = Some(DesiredAction::Pause);
@@ -7897,10 +7899,11 @@ fn pause_for_repair_continuation(
         }
         ExecutionState::Uncertain => {
             let mut next = execution.clone();
-            if abandons_target_wait
-                && next.paused_waiting_reason == Some(WaitingReason::TargetObservation)
-            {
-                next.paused_waiting_reason = None;
+            if abandons_target_wait {
+                next.waiting_reason = None;
+                if next.paused_waiting_reason == Some(WaitingReason::TargetObservation) {
+                    next.paused_waiting_reason = None;
+                }
             }
             next.desired_action = Some(DesiredAction::Pause);
             // The pause supersedes any fail intent the uncertainty
@@ -10931,10 +10934,10 @@ fn assess_artifact(
             next.state = ExecutionState::Waiting;
             if execution.waiting_reason != Some(WaitingReason::TargetObservation) {
                 next.waiting_reason = Some(WaitingReason::ArtifactRecovery);
-            }
-            if next.recovery_deadline_unix_seconds.is_none() {
-                next.recovery_deadline_unix_seconds =
-                    Some(now_unix_seconds + execution.budget.artifact_recovery_seconds as i64);
+                if next.recovery_deadline_unix_seconds.is_none() {
+                    next.recovery_deadline_unix_seconds =
+                        Some(now_unix_seconds + execution.budget.artifact_recovery_seconds as i64);
+                }
             }
             tx.apply(&Effect::UpdateExecution {
                 execution: next,

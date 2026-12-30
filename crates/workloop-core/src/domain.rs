@@ -1521,7 +1521,7 @@ impl BudgetLimit {
 
 /// A recorded u64 seconds bound clamped into the i64 wall-clock domain
 /// the deadline arithmetic works in (#709).
-fn bounded_seconds(seconds: u64) -> i64 {
+pub(crate) fn bounded_seconds(seconds: u64) -> i64 {
     seconds.min(i64::MAX as u64) as i64
 }
 

@@ -1830,8 +1830,12 @@ pub(crate) fn armed_review_outstanding(
     // head, so coverage does not re-arm duplicates while the wait is
     // open.
     let target_observation_wait = recorded_execution.as_ref().is_some_and(|execution| {
-        execution.waiting_reason == Some(WaitingReason::TargetObservation)
-            || execution.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+        execution.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+            || (execution.waiting_reason == Some(WaitingReason::TargetObservation)
+                && matches!(
+                    execution.state,
+                    ExecutionState::Waiting | ExecutionState::Uncertain
+                ))
     });
     if target_observation_wait
         && let Some(work_id) = &arm.bound_work_id
