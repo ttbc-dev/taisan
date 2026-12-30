@@ -12045,13 +12045,12 @@ fn mechanical_lane_settle(
                 .map(|item| item.id.as_str())
                 .collect();
             negative_items.sort_unstable();
+            let mut verification_results: Vec<&str> = negative_result_ids.iter().copied().collect();
+            verification_results.sort_unstable();
             let evidence_signature = serde_json::json!({
                 "kind": "mechanical-invariant-violation",
                 "artifact": artifact.artifact_id.as_str(),
-                "verification_results": negative_result_ids
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>(),
+                "verification_results": verification_results,
                 "negative_items": negative_items,
             })
             .to_string();

@@ -10539,6 +10539,68 @@ fn pending_v2_fix_produced(rig: &AssessRig, invocation_id: &str, produced: &str)
     artifact_id
 }
 
+/// Insert the newest producing Fix writer with its v2 request body and
+/// `Present` artifact fact, but no acknowledged handoff row yet —
+/// `lane_assessed_artifact` reads `PendingNewest` for that in-flight
+/// production shape (#915).
+fn pending_handoff_v2_fix(rig: &AssessRig, invocation_id: &str, produced: &str) {
+    let request_id = format!("req-{invocation_id}");
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        InvocationRole::Fix,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    save_v2_request_body(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        invocation_id,
+        produced,
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(invocation_id.into()),
+                    request_id: request_id.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::Fix,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed { request_id })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId(invocation_id.into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "cd".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn invariant_violation_decisions(rig: &AssessRig) -> Vec<RecoveryDecision> {
     rig.store
         .transact(|tx| tx.recovery_decisions(&rig.work_id))
@@ -10861,6 +10923,195 @@ fn legacy_semantic_negative_with_verification_ref_still_pauses_for_operator_deci
     assert_eq!(
         decisions[0].detail, "invariant assessment recorded a violation",
         "{decisions:?}"
+    );
+}
+
+/// #915 review round 2 FIND-001a: a legacy non-v2 artifact token whose
+/// produced value differs from the accepted head keeps the existing
+/// semantic assessment read (no request body proves supersession), so
+/// its negative assessment still pauses for operator decision.
+#[test]
+fn legacy_non_v2_target_with_changed_produced_token_keeps_semantic_violation_hold() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-legacy-token", ic_argv("[]"), true, &cfg, items);
+    rig.store
+        .transact(|tx| {
+            let mut handoff = tx
+                .artifact_handoff(&rig.artifact_id)?
+                .expect("legacy handoff row exists");
+            let expected_seq = handoff.recorded_seq;
+            handoff.produced = Some("legacy-produced-token".into());
+            handoff.recorded_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertHandoff {
+                handoff,
+                expected_seq,
+            })
+        })
+        .unwrap();
+    assert!(
+        rig.store
+            .transact(|tx| tx.worker_request_body(&format!("{}:inv:0", rig.execution_id.0)))
+            .unwrap()
+            .is_none(),
+        "the legacy producer carries no v2 request body"
+    );
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: rig.head.clone(),
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "{decisions:?}"
+    );
+}
+
+/// #915 review round 2 FIND-001b: with the newest produced Fix handoff
+/// still in flight (`PendingNewest`) and push capability authorized, a
+/// superseded head's negative assessment never authorizes publication.
+#[test]
+fn pending_newer_produced_verification_never_mints_publish_intent() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-pending-newest", ic_argv("[]"), true, &cfg, items);
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    authorize_push(&rig.store);
+    pending_handoff_v2_fix(&rig, "inv-fix-915-pending", &rig.produced);
+    let old_target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: rig.head.clone(),
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target: old_target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    for _ in 0..3 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert!(
+        work_intents(&rig)
+            .iter()
+            .all(|i| !matches!(i.action, HostAction::PushRef { .. })),
+        "PendingNewest holds the lane and never mints a publish intent: {:?}",
+        work_intents(&rig)
+    );
+}
+
+/// #915 review round 2 FIND-002: multiple failed verification results
+/// produce one canonical signature, so repeated passes still record one
+/// decision and one requeue intent.
+#[test]
+fn identical_mechanical_violation_evidence_with_multiple_results_dedupes() {
+    let items = vec![InvariantItem::Bound(InvariantItemBody {
+        id: "tests-pass".into(),
+        proof: InvariantProof {
+            mechanical: vec!["verification_argv[1]".into(), "verification_argv[2]".into()],
+        },
+    })];
+    let cfg = stamped_cfg(&items);
+    let rig = assess_rig_full("ic-915-multi-fail-dedupe", ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    seed_verification_row(
+        &rig.store,
+        "vr-doc-fail",
+        &rig.artifact_id,
+        "verification_argv[2]",
+        &["cargo", "doc"],
+        &rig.produced,
+        "env-1",
+        VerificationOutcome::Fail,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    assert_eq!(invariant_violation_decisions(&rig).len(), 1);
+    assert_eq!(invariant_violation_requeue_intents(&rig).len(), 1);
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    for _ in 0..3 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    assert_eq!(
+        invariant_violation_decisions(&rig).len(),
+        1,
+        "multiple failed results still dedupe to one decision"
+    );
+    assert_eq!(
+        invariant_violation_requeue_intents(&rig).len(),
+        1,
+        "multiple failed results still dedupe to one intent"
     );
 }
 
