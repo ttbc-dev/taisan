@@ -835,26 +835,18 @@ fn rust_test_already_qualified(identities: &BTreeSet<String>, line: &str) -> boo
     if normalized.is_empty() {
         return false;
     }
-    let unqualified = bound_rust_test_name(&normalized);
     identities.iter().any(|identity| {
         let Some(rest) = identity.strip_prefix("rust_test:") else {
             return false;
         };
-        let Some((_, qualified_name)) = rest.split_once(" :: ") else {
+        let Some((target, _)) = rest.split_once(" :: ") else {
             return false;
         };
-        if qualified_name == unqualified {
-            return true;
-        }
-        let stored_prefix = qualified_name.split('…').next().unwrap_or(qualified_name);
-        if stored_prefix.is_empty() {
+        if target.is_empty() {
             return false;
         }
-        let raw_prefix: String = normalized
-            .chars()
-            .take(stored_prefix.chars().count())
-            .collect();
-        stored_prefix == raw_prefix
+        let candidate = bound_rust_test_name(&format!("{target} :: {normalized}"));
+        candidate == rest
     })
 }
 
@@ -1244,29 +1236,44 @@ fn replace_timestamps(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let mut prev: Option<char> = None;
+    let mut last_word: Option<(usize, usize)> = None;
+    let mut continuing_word = false;
     while i < input.len() {
         let boundary_before = prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let word = last_word.map(|(start, end)| &input[start..end]);
         if boundary_before
-            && timestamp_context(input, i)
+            && timestamp_context(word)
             && let Some(end) = timestamp_end(bytes, i)
             && boundary_after(bytes, end)
         {
             out.push_str("<timestamp>");
+            last_word = Some((i, end));
+            continuing_word = true;
             i = end;
             prev = Some('>');
             continue;
         }
         if boundary_before
-            && timestamp_context(input, i)
+            && timestamp_context(word)
             && let Some(end) = time_end(bytes, i)
             && boundary_after(bytes, end)
         {
             out.push_str("<time>");
+            last_word = Some((i, end));
+            continuing_word = true;
             i = end;
             prev = Some('>');
             continue;
         }
         let ch = input[i..].chars().next().expect("non-empty remainder");
+        if ch.is_whitespace() {
+            continuing_word = false;
+        } else if !continuing_word {
+            last_word = Some((i, i + ch.len_utf8()));
+            continuing_word = true;
+        } else if let Some((start, _)) = last_word {
+            last_word = Some((start, i + ch.len_utf8()));
+        }
         out.push(ch);
         i += ch.len_utf8();
         prev = Some(ch);
@@ -1274,19 +1281,8 @@ fn replace_timestamps(input: &str) -> String {
     out
 }
 
-fn previous_word(input: &str, start: usize) -> Option<&str> {
-    let trimmed = input[..start].trim_end();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let word_start = trimmed
-        .rfind(char::is_whitespace)
-        .map_or(0, |index| index + 1);
-    Some(&trimmed[word_start..])
-}
-
-fn timestamp_context(input: &str, start: usize) -> bool {
-    let Some(word) = previous_word(input, start) else {
+fn timestamp_context(word: Option<&str>) -> bool {
+    let Some(word) = word else {
         return true;
     };
     [
@@ -1306,8 +1302,8 @@ fn timestamp_context(input: &str, start: usize) -> bool {
     .any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
-fn duration_context(input: &str, start: usize) -> bool {
-    let Some(word) = previous_word(input, start) else {
+fn duration_context(word: Option<&str>) -> bool {
+    let Some(word) = word else {
         return false;
     };
     [
@@ -1384,19 +1380,32 @@ fn replace_durations(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let mut prev: Option<char> = None;
+    let mut last_word: Option<(usize, usize)> = None;
+    let mut continuing_word = false;
     while i < input.len() {
         let boundary_before = prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        let word = last_word.map(|(start, end)| &input[start..end]);
         if boundary_before
-            && duration_context(input, i)
+            && duration_context(word)
             && input.as_bytes()[i].is_ascii_digit()
             && let Some(end) = duration_end(input, i)
         {
             out.push_str("<duration>");
+            last_word = Some((i, end));
+            continuing_word = true;
             i = end;
             prev = Some('>');
             continue;
         }
         let ch = input[i..].chars().next().expect("non-empty remainder");
+        if ch.is_whitespace() {
+            continuing_word = false;
+        } else if !continuing_word {
+            last_word = Some((i, i + ch.len_utf8()));
+            continuing_word = true;
+        } else if let Some((start, _)) = last_word {
+            last_word = Some((start, i + ch.len_utf8()));
+        }
         out.push(ch);
         i += ch.len_utf8();
         prev = Some(ch);
@@ -3258,6 +3267,26 @@ error: test failed, to rerun pass `--lib`\n";
         )
         .unwrap();
         assert_eq!(timed_a, timed_b);
+    }
+
+    #[test]
+    fn target_qualified_rust_identity_does_not_swallow_longer_test_name() {
+        let combined = "test tests/a.rs :: foo ... FAILED\ntest foobar ... FAILED\n";
+        let ids = normalized_failure_identities(combined).expect("known identities");
+        assert_eq!(
+            ids,
+            vec![
+                "rust_test:foobar".to_string(),
+                "rust_test:tests/a.rs :: foo".to_string()
+            ],
+            "a longer distinct test name is not a duplicate of a shorter qualified name"
+        );
+        let retained = "test tests/a.rs :: foo ... FAILED\n...\ntest foobar ... FAILED\n";
+        let ids = normalized_failure_identities(retained).expect("known retained identities");
+        assert!(
+            ids.iter().any(|id| id == "rust_test:foobar"),
+            "the distinct extension survives: {ids:?}"
+        );
     }
 
     #[test]
