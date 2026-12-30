@@ -1477,7 +1477,6 @@ fn settle_target_observation_wait(
             &execution.id,
             InvocationRole::Review,
             false,
-            wait_operator_authorized,
             now_unix_seconds,
         )?;
         let still_waiting = tx.execution(&execution.id)?.is_some_and(|execution| {
@@ -6572,15 +6571,7 @@ pub fn admit_queued_role(
     role: InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
-    admit_queued_role_with_review_credit(
-        tx,
-        config,
-        execution_id,
-        role,
-        false,
-        false,
-        now_unix_seconds,
-    )
+    admit_queued_role_with_review_credit(tx, config, execution_id, role, false, now_unix_seconds)
 }
 
 /// Admission for a fresh Review that replaces a review result invalidated
@@ -6595,15 +6586,7 @@ pub(crate) fn admit_queued_reassessment(
     role: InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
-    admit_queued_role_with_review_credit(
-        tx,
-        config,
-        execution_id,
-        role,
-        true,
-        false,
-        now_unix_seconds,
-    )
+    admit_queued_role_with_review_credit(tx, config, execution_id, role, true, now_unix_seconds)
 }
 
 /// The admission seam's effective budget gate: a credited target-move
@@ -6633,7 +6616,6 @@ fn admit_queued_role_with_review_credit(
     execution_id: &ExecutionId,
     role: InvocationRole,
     review_credit_allowed: bool,
-    wait_operator_authorized: bool,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
     let Some(execution) = tx.execution(execution_id)? else {
@@ -6659,6 +6641,18 @@ fn admit_queued_role_with_review_credit(
         .ok_or_else(|| StoreError::Internal {
             detail: format!("execution {} has no work", execution.id.0),
         })?;
+    let wait_operator_authorized = if execution.state == ExecutionState::Waiting
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+    {
+        match active_target_observation_wait(tx, &work.id, &execution.id)? {
+            Some((_, decision)) => {
+                target_observation_wait_operator_authorized(tx, &execution.id, &decision)?
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
 
     // Targeted-move reassessment replaces a stale review round instead of
     // adding one: the effective ledger for the gate subtracts the refunded
@@ -6793,6 +6787,50 @@ fn admit_queued_role_with_review_credit(
                 "Work-wide automatic time limit reached",
                 now_unix_seconds,
             )?;
+            return Ok(None);
+        }
+    }
+
+    // A Review already waiting for the target-branch observation stays
+    // waiting until the observation exists: other admission paths (an
+    // arm re-dispatch, a reassessment mint, or an InvariantCheck mint)
+    // must not mint a request that clears the wait or that the dispatch
+    // builder would refuse `request.target_unobserved`. This guard runs
+    // before the per-change reassessment bound so a direct admission on
+    // a Waiting row defers to the wait instead of pausing or consuming a
+    // reassessment slot. A requeued preserved wait
+    // (`paused_waiting_reason == TargetObservation`) is also restored
+    // through `admit_queued`, never minted directly out of `queued`.
+    let waiting_for_target = execution.state == ExecutionState::Waiting
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation);
+    let preserved_target_wait = execution.state == ExecutionState::Queued
+        && execution.paused_waiting_reason == Some(WaitingReason::TargetObservation);
+    if waiting_for_target || preserved_target_wait {
+        let target_unobserved =
+            current_target(tx, &work.id)?.is_none_or(|target| target.target_revision.is_none());
+        let deadline_elapsed = active_target_observation_wait(tx, &work.id, &execution.id)?
+            .is_some_and(|(deadline, _)| now_unix_seconds >= deadline);
+        if preserved_target_wait
+            || role != InvocationRole::Review
+            || target_unobserved
+            || deadline_elapsed
+        {
+            let branch = resolve_target_branch_source(tx, &work)?
+                .map(|source| source.target_branch)
+                .unwrap_or_default();
+            tx.apply(&Effect::RecordDeferral {
+                execution_id: execution.id.clone(),
+                reason: "target_observation".into(),
+                diagnostic: if role == InvocationRole::Review && !preserved_target_wait {
+                    format!(
+                        "review dispatch awaits the target-branch observation for {branch}"
+                    )
+                } else {
+                    format!(
+                        "admission waits for the target-observation Review wait on {branch} to resolve"
+                    )
+                },
+            })?;
             return Ok(None);
         }
     }
@@ -7006,48 +7044,6 @@ fn admit_queued_role_with_review_credit(
             );
         }
     };
-
-    // A Review already waiting for the target-branch observation stays
-    // waiting until the observation exists: other admission paths (an
-    // arm re-dispatch, a reassessment mint, or an InvariantCheck mint)
-    // must not mint a request that clears the wait or that the dispatch
-    // builder would refuse `request.target_unobserved`. A requeued
-    // preserved wait (`paused_waiting_reason == TargetObservation`) is
-    // also restored through `admit_queued`, never minted directly out of
-    // `queued`.
-    let waiting_for_target = execution.state == ExecutionState::Waiting
-        && execution.waiting_reason == Some(WaitingReason::TargetObservation);
-    let preserved_target_wait = execution.state == ExecutionState::Queued
-        && execution.paused_waiting_reason == Some(WaitingReason::TargetObservation);
-    if waiting_for_target || preserved_target_wait {
-        let target_unobserved =
-            current_target(tx, &work.id)?.is_none_or(|target| target.target_revision.is_none());
-        let deadline_elapsed = active_target_observation_wait(tx, &work.id, &execution.id)?
-            .is_some_and(|(deadline, _)| now_unix_seconds >= deadline);
-        if preserved_target_wait
-            || role != InvocationRole::Review
-            || target_unobserved
-            || deadline_elapsed
-        {
-            let branch = resolve_target_branch_source(tx, &work)?
-                .map(|source| source.target_branch)
-                .unwrap_or_default();
-            tx.apply(&Effect::RecordDeferral {
-                execution_id: execution.id.clone(),
-                reason: "target_observation".into(),
-                diagnostic: if role == InvocationRole::Review && !preserved_target_wait {
-                    format!(
-                        "review dispatch awaits the target-branch observation for {branch}"
-                    )
-                } else {
-                    format!(
-                        "admission waits for the target-observation Review wait on {branch} to resolve"
-                    )
-                },
-            })?;
-            return Ok(None);
-        }
-    }
 
     // Atomic recheck: another writer may have claimed since acceptance. A
     // reservation this Execution itself holds (a paused/resumed Execution

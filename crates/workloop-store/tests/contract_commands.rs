@@ -11127,10 +11127,26 @@ fn operator_authorized_reassessment_refused_target_unobserved_keeps_authorizatio
         "the refund restores the operator authorization: {refund:?}"
     );
 
-    // The branch observation resolves the wait; the restored decision
-    // keeps the re-admission from re-pausing at the spent bound or
-    // consuming another automatic reassessment slot.
-    emit_branch_state(&store, &work_id, "r4", NOW + 7);
+    // A direct Review admission on the Waiting row (the arm-dispatch
+    // path) resolves through the wait with its preserved operator
+    // authorization: it must not re-pause at the spent reassessment
+    // bound or consume another automatic reassessment slot.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW + 7,
+                )?
+                .is_some(),
+                "direct Review admission resolves the wait with its preserved authorization"
+            );
+            Ok(())
+        })
+        .unwrap();
     let resumed = read_execution(&store, &e1);
     assert_eq!(resumed.state, ExecutionState::Ready, "{resumed:?}");
     assert_eq!(resumed.terminal_code, None);
