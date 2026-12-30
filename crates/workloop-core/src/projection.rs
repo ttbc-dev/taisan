@@ -899,7 +899,9 @@ fn partition_attention(
     let work_decided = matches!(
         execution.state,
         ExecutionState::Succeeded | ExecutionState::Cancelled
-    );
+    ) || tx
+        .work(work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     let mut open = Vec::new();
     let mut retired = Vec::new();
     for entry in entries {
@@ -975,7 +977,13 @@ fn attention_views(
         execution.enqueued_seq,
         execution_evidence + work_evidence
     );
-    let terminal_seq = execution.outcome.as_ref().map(|o| o.recorded_seq);
+    // The durable Work cancellation boundary is authoritative while a
+    // cancel stop is still in flight, not only after writer-stop
+    // settlement records the terminal Execution outcome (#910).
+    let terminal_seq = tx
+        .work(work_id)?
+        .and_then(|work| work.terminal_intent_seq)
+        .or_else(|| execution.outcome.as_ref().map(|o| o.recorded_seq));
     let mut out: Vec<(AttentionView, Vec<String>)> = Vec::new();
     let outcome_evidence: Vec<String> = execution
         .outcome

@@ -1462,6 +1462,12 @@ fn settle_target_observation_wait(
     let Some(work) = tx.work(&execution.work_id)? else {
         return Ok(TargetObservationWaitOutcome::NotApplicable);
     };
+    // A durably cancelled Work's legacy nonterminal Execution owes no
+    // target-observation expiry: no timeout pause, terminal failure, or
+    // revived operator Attention on a cancelled Work (#910).
+    if work.terminal_intent.is_some() {
+        return Ok(TargetObservationWaitOutcome::NotApplicable);
+    }
     let branch = resolve_target_branch_source(tx, &work)?
         .map(|source| source.target_branch)
         .unwrap_or_default();

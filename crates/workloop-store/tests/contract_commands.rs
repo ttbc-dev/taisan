@@ -8678,6 +8678,94 @@ fn target_observation_wait_deadline_escalates_to_operator() {
     );
 }
 
+/// Finding (work.rs:17763): the sweep's target-observation wait expiry
+/// skips a durably cancelled Work's legacy nonterminal Execution — no
+/// timeout pause, failure, or operator escalation on a cancelled Work.
+#[test]
+fn cancelled_work_legacy_target_observation_wait_does_not_expire_in_sweep() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("cancel-target-wait"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    assert_eq!(
+        read_execution(&store, &e1).waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    mark_work_cancelled(&store, &w);
+
+    sweep(&store, &config, NOW + 30).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the cancelled Work's legacy wait is not paused or failed: {e:?}"
+    );
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "the legacy wait is untouched by expiry"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .all(|d| d.classification != "target_observation_timeout"),
+        "no timeout escalation decision lands on the cancelled Work: {decisions:?}"
+    );
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW + 30))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention resolves")
+    };
+    assert!(
+        views.is_empty(),
+        "the cancelled Work's legacy wait derives no operator Attention: {views:?}"
+    );
+}
+
 /// A huge configured target-observation wait is clamped into the i64
 /// wall-clock domain instead of wrapping negative and expiring at once.
 #[test]

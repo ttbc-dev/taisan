@@ -5952,6 +5952,96 @@ fn cancel_during_a_fail_stop_records_durable_terminal_intent() {
     }
 }
 
+/// Finding (projection.rs:899): while an operator cancel stop is still
+/// in flight (`stopping`/`uncertain`), arm drops recorded before the
+/// cancel command already retire as `work_terminal` at its committed
+/// sequence boundary.
+#[test]
+fn in_flight_cancel_retires_pre_cancel_arm_drops_at_the_cancel_boundary() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-cancel-inflight-attn");
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e1)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Running;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-before-inflight-cancel".into(),
+                    work_id: work.clone(),
+                    execution_id: Some(e1.clone()),
+                    classification: "review_arm_dropped:arm_bound".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "arm dropped before the operator cancel".into(),
+                    usage_after: serde_json::to_value(WorkUsage::new(&work)).unwrap_or_default(),
+                    seq,
+                },
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-inflight-attn".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let cancel_seq = match &decision {
+        CommandDecision::Accepted { committed_at, .. } => *committed_at,
+        other => panic!("cancel accepted: {other:?}"),
+    };
+    let execution = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(execution.state, ExecutionState::Stopping);
+    let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+    assert_eq!(stored.terminal_intent_seq, Some(cancel_seq));
+
+    let scan = store
+        .transact(|tx| {
+            workloop_core::projection::attention_bounded(
+                tx,
+                Some(&work),
+                NOW,
+                usize::MAX,
+                0,
+                &mut || NOW,
+                None,
+            )
+        })
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: scan, .. } = scan else {
+        panic!("attention scan resolves")
+    };
+    assert!(
+        scan.views.iter().all(|v| v.reason != "review_arm_dropped"),
+        "the pre-cancel arm drop is not actionable while the stop is in flight: {:?}",
+        scan.views
+    );
+    assert!(
+        scan.superseded.iter().any(|s| s.scope == work
+            && s.superseded == workloop_core::projection::AttentionSupersession::WorkTerminal),
+        "the pre-cancel arm drop retires as work_terminal at the cancel boundary: {:?}",
+        scan.superseded
+    );
+}
+
 /// Finding (projection.rs:488 / 1262): a Work cancelled while its
 /// Execution is still running records the cancel command's committed
 /// sequence as the `work_terminal` boundary; an arm drop recorded after
