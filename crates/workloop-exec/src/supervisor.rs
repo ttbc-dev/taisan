@@ -8533,6 +8533,8 @@ mod tests {
                 },
                 adopted_seq: 1,
             })),
+            terminal_intent: None,
+            terminal_intent_seq: None,
         };
         let config = WorkloopConfig {
             placement: Ok(workloop_core::placement::PlacementPolicy::default()),

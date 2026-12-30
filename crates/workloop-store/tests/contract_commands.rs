@@ -1125,9 +1125,10 @@ fn cancel_noop_reports_the_current_version() {
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("n1"), NOW).unwrap());
     force_state(&store, &e1, ExecutionState::Stopping);
-    // A failure stop already in flight retains its recorded cause: the
-    // contract's idempotent no-op covers only this and the repeat
-    // `desired=cancel` case — a repair-pause desire is overridden
+    // A failure stop already in flight retains its recorded cause; the
+    // first operator cancel still records durable Work-level terminal
+    // intent (#910), and a repeat cancel is the idempotent no-op that
+    // reports the stored version — a repair-pause desire is overridden
     // instead (see cancel_during_repair_stop_* below).
     let mut stopping = read_execution(&store, &e1);
     stopping.desired_action = Some(DesiredAction::Fail);
@@ -1138,14 +1139,41 @@ fn cancel_noop_reports_the_current_version() {
             expected_state: ExecutionState::Stopping,
         }],
     );
-    let d = handle_command(
+    let first = handle_command(
         &store,
         &config(),
         &req(
             "n2",
             CommandBody::Cancel {
-                work_id,
+                work_id: work_id.clone(),
                 expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match first {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(
+                work_version,
+                Some(2),
+                "the first cancel records terminal intent and advances the version"
+            );
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let stored = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(stored.version, 2);
+    assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "n3",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 2,
                 execution_id: None,
             },
         ),
@@ -1156,7 +1184,7 @@ fn cancel_noop_reports_the_current_version() {
         CommandDecision::Accepted { work_version, .. } => {
             assert_eq!(
                 work_version,
-                Some(1),
+                Some(2),
                 "an accepted no-op carries no new version"
             );
         }
@@ -5291,6 +5319,80 @@ fn sweep_pauses_a_waiting_execution_with_undispositioned_findings() {
     );
 }
 
+/// Finding (work.rs:13934 / 17953): a legacy nonterminal Waiting
+/// Execution under a durably cancelled Work never reaches the sweep's
+/// `maybe_publish` / `assess_completion` paths — it neither pauses on
+/// undispositioned findings nor settles `succeeded`, and mints no host
+/// intents.
+#[test]
+fn sweep_skips_publish_and_completion_for_a_cancelled_works_legacy_waiting_execution() {
+    // (a) The findings gate in maybe_publish must not pause the legacy
+    // Waiting Execution under a cancelled Work.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &work_id);
+    sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "a cancelled Work's legacy Waiting Execution is not paused: {e:?}"
+    );
+    assert_eq!(
+        e.pause_reason, None,
+        "the sweep mints no repair pause on a cancelled Work"
+    );
+
+    // (b) Evidence complete off-path must not settle it `succeeded`.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw2"), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(&store, &w, &e1, "cw2");
+    record_unassessed_observation(&store, &w, positive_assessment("sha-1"));
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the completion evidence is ready before the Work is marked cancelled"
+    );
+    mark_work_cancelled(&store, &w);
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        report.completed, 0,
+        "the cancelled Work's legacy Execution never completes: {report:?}"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the cancelled Work's legacy Waiting Execution stays waiting: {e:?}"
+    );
+    assert!(
+        e.outcome.is_none(),
+        "no completion outcome is recorded on the cancelled Work"
+    );
+}
+
+/// Simulate the v45 upgrade backfill on an existing Work: durable
+/// operator terminal intent without running `cancel` on the legacy
+/// nonterminal Execution.
+fn mark_work_cancelled(store: &SqliteStore, work_id: &WorkId) {
+    store
+        .transact(|tx| {
+            let mut work = tx.work(work_id)?.expect("work exists");
+            let expected = work.version;
+            let seq = tx.alloc_seq()?;
+            work.version += 1;
+            work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            work.terminal_intent_seq = Some(seq);
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+}
+
 /// #574/G25 on the shape CV-1 hit it: the adopted Work's diff target
 /// resolves through its recorded binding — `applied_opened_change`
 /// returns the binding pair without an open receipt, and the head
@@ -6172,9 +6274,10 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
         "the unattempted write is tombstoned with the cancel decision"
     );
     // The window the override creates: between the recorded cancel and
-    // writer-stop proof the Execution is still `stopping`. A due
-    // recovery pass must hold the pause's requeue schedule — firing it
-    // mid-stop would be the same leak class this fix closes.
+    // writer-stop proof the Execution is still `stopping`, but the Work
+    // is durably cancelled (#910). A due recovery pass retires the
+    // pause's requeue schedule as `work_cancelled` instead of firing it
+    // mid-stop or holding it pending forever.
     fire_due_recovery(&store, NOW);
     let held = store
         .transact(|tx| {
@@ -6182,19 +6285,22 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
                 .recovery_intents()?
                 .into_iter()
                 .find(|i| i.intent_id == "ri-rs")
-                .map(|i| i.state))
+                .map(|i| (i.state, i.retirement_reason)))
         })
         .unwrap()
         .expect("recovery intent exists");
     assert_eq!(
         held,
-        RecoveryIntentState::Pending,
-        "the stopping window holds the requeue intent"
+        (
+            RecoveryIntentState::Retired,
+            Some("work_cancelled".to_string())
+        ),
+        "a cancelled Work retires the due requeue intent"
     );
     assert_eq!(
         read_execution(&store, &e1).state,
         ExecutionState::Stopping,
-        "a held recovery pass does not disturb the in-flight stop"
+        "retiring the due intent does not disturb the in-flight stop"
     );
     // Writer-stop proof lands the recorded desire — `cancelled`, never
     // `paused` holding live writes.
@@ -6248,14 +6354,13 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
         .expect("recovery intent exists");
     assert_eq!(intent.state, RecoveryIntentState::Retired);
 }
-/// Contract: a cancel accepted while the Execution is `stopping` under
-/// a recorded `fail` desire is an idempotent no-op — the failure cause
-/// is retained and the stop continues (lifecycle.md). `pending` writes
-/// stay live until the terminal record: the drain's gate refuses them
-/// under the non-live parent, so the writer-gone settle retires them
-/// in the same commit rather than draining them (#453).
+/// Contract (#910): a cancel accepted while the Execution is `stopping`
+/// under a recorded `fail` desire records durable Work-level terminal
+/// intent and retires `pending` writes with the decision, while the
+/// recorded failure cause is retained and the stop continues
+/// (lifecycle.md). A repeat cancel is then an idempotent no-op.
 #[test]
-fn cancel_during_fail_stop_is_idempotent_noop() {
+fn cancel_during_fail_stop_records_intent_and_retires_pending() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("fs1"), NOW).unwrap());
@@ -6310,11 +6415,11 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         CommandDecision::Accepted { work_version, .. } => {
             assert_eq!(
                 *work_version,
-                Some(1),
-                "an idempotent no-op reports the stored version"
+                Some(2),
+                "the first operator cancel records intent and the new version"
             );
         }
-        other => panic!("expected accepted no-op, got {other:?}"),
+        other => panic!("expected accepted, got {other:?}"),
     }
     let e = read_execution(&store, &e1);
     assert_eq!(
@@ -6322,15 +6427,9 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         Some(DesiredAction::Fail),
         "the recorded failure cause is retained"
     );
-    assert_eq!(
-        store
-            .transact(|tx| tx.work(&work_id))
-            .unwrap()
-            .unwrap()
-            .version,
-        1,
-        "a no-op produced no version bump"
-    );
+    let stored = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(stored.version, 2);
+    assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
     let status = store
         .transact(|tx| {
             Ok(tx
@@ -6343,9 +6442,35 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         .expect("intent exists");
     assert_eq!(
         status,
-        HostActionStatus::Pending,
-        "outstanding effects drain before the terminal record under desired=fail"
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the cancel decision retires unattempted writes with the terminal intent"
     );
+    let repeat = handle_command(
+        &store,
+        &config(),
+        &req(
+            "fs3",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 2,
+                execution_id: None,
+            },
+        ),
+        NOW + 100,
+    )
+    .unwrap();
+    match repeat {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(
+                work_version,
+                Some(2),
+                "a repeat cancel is the idempotent no-op at the stored version"
+            );
+        }
+        other => panic!("expected accepted no-op, got {other:?}"),
+    }
 }
 /// Regression (#453 verdict): a `pending` intent under a `stopping`
 /// Execution with a recorded `fail` desire can never be attempted —
@@ -7048,16 +7173,32 @@ fn cancel_during_cancel_stop_is_idempotent_noop() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("cs1"), NOW).unwrap());
-    let mut parked = read_execution(&store, &e1);
-    parked.state = ExecutionState::Stopping;
-    parked.desired_action = Some(DesiredAction::Cancel);
-    apply_effects(
+    force_state(&store, &e1, ExecutionState::Running);
+    // The real flow: the first cancel records Work terminal intent and
+    // moves the running Execution to `stopping` with desired `cancel`.
+    let first = handle_command(
         &store,
-        &[Effect::UpdateExecution {
-            execution: parked,
-            expected_state: ExecutionState::Queued,
-        }],
-    );
+        &config(),
+        &req(
+            "cs-first",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match first {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let parked = read_execution(&store, &e1);
+    assert_eq!(parked.state, ExecutionState::Stopping);
+    assert_eq!(parked.desired_action, Some(DesiredAction::Cancel));
     let d = handle_command(
         &store,
         &config(),
@@ -7065,7 +7206,7 @@ fn cancel_during_cancel_stop_is_idempotent_noop() {
             "cs2",
             CommandBody::Cancel {
                 work_id: work_id.clone(),
-                expected_work_version: 1,
+                expected_work_version: 2,
                 execution_id: None,
             },
         ),
@@ -7076,7 +7217,7 @@ fn cancel_during_cancel_stop_is_idempotent_noop() {
         CommandDecision::Accepted { work_version, .. } => {
             assert_eq!(
                 *work_version,
-                Some(1),
+                Some(2),
                 "a repeat cancel is an idempotent no-op"
             );
         }
@@ -8587,6 +8728,94 @@ fn target_observation_wait_deadline_escalates_to_operator() {
                 && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
         }),
         "the timeout decision records the operator escalation: {decisions:?}"
+    );
+}
+
+/// Finding (work.rs:17763): the sweep's target-observation wait expiry
+/// skips a durably cancelled Work's legacy nonterminal Execution — no
+/// timeout pause, failure, or operator escalation on a cancelled Work.
+#[test]
+fn cancelled_work_legacy_target_observation_wait_does_not_expire_in_sweep() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("cancel-target-wait"), NOW).unwrap(),
+    );
+    seed_change(&store, &w, "h1", NOW);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued_role(
+                    tx,
+                    &config,
+                    &e1,
+                    InvocationRole::Review,
+                    NOW,
+                )?
+                .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = format!("{}:inv:0", e1.0);
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid,
+        }],
+    );
+    assert_eq!(
+        read_execution(&store, &e1).waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    mark_work_cancelled(&store, &w);
+
+    sweep(&store, &config, NOW + 30).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the cancelled Work's legacy wait is not paused or failed: {e:?}"
+    );
+    assert_eq!(
+        e.waiting_reason,
+        Some(WaitingReason::TargetObservation),
+        "the legacy wait is untouched by expiry"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .all(|d| d.classification != "target_observation_timeout"),
+        "no timeout escalation decision lands on the cancelled Work: {decisions:?}"
+    );
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW + 30))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention resolves")
+    };
+    assert!(
+        views.is_empty(),
+        "the cancelled Work's legacy wait derives no operator Attention: {views:?}"
     );
 }
 
@@ -18511,6 +18740,8 @@ fn review_target_move_reassessment_ranks_adopted_work_target_timeline() {
                 provenance: WorkProvenance::Adopted,
                 created_seq: seq,
                 change_binding: None,
+                terminal_intent: None,
+                terminal_intent_seq: None,
             };
             let mut spec = template_spec.clone();
             spec.work_id = work_id.clone();
@@ -19655,7 +19886,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -19720,7 +19951,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -19772,7 +20003,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -19865,7 +20096,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -19963,7 +20194,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -20072,7 +20303,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -20132,7 +20363,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 45, "the upgrade lands on the current format");
+    assert_eq!(version, 46, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -20268,7 +20499,7 @@ fn a_v41_store_anchors_the_wait_marker_on_already_dead_works() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 45, "the upgrade lands on the current format");
+    assert_eq!(version, 46, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -20740,7 +20971,7 @@ fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 45, "the upgrade lands on the current format");
+    assert_eq!(version, 46, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -20880,7 +21111,7 @@ fn a_staged_arm_and_binding_still_hold_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 45, "the upgrade lands on the current format");
+    assert_eq!(version, 46, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -20966,7 +21197,7 @@ fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 45, "the upgrade lands on the current format");
+    assert_eq!(version, 46, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -21110,7 +21341,7 @@ fn a_v41_store_tolerates_malformed_repository_json() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 45, "the upgrade lands on the current format");
+    assert_eq!(version, 46, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -21581,7 +21812,7 @@ fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 45, "the upgrade lands on the current format");
+    assert_eq!(version, 46, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -22205,16 +22436,16 @@ fn a_stale_binding_row_cannot_hold_the_wait() {
     let root = temp_root("stale-binding-wait");
     let db = root.join("store.db");
     let store = SqliteStore::open(&db, 3).unwrap();
-    let (old_work, _e1) = accepted_with_execution(
+    let (old_work, e1) = accepted_with_execution(
         &handle_command(&store, &config(), &submit("u-stale-old"), NOW).unwrap(),
     );
-    let (new_work, _e2) = accepted_with_execution(
+    let (new_work, e2) = accepted_with_execution(
         &handle_command(&store, &config(), &submit("u-stale-new"), NOW).unwrap(),
     );
-    let (lonely_work, _e3) = accepted_with_execution(
+    let (lonely_work, e3) = accepted_with_execution(
         &handle_command(&store, &config(), &submit("u-stale-lonely"), NOW).unwrap(),
     );
-    let (paired_work, _e4) = accepted_with_execution(
+    let (paired_work, e4) = accepted_with_execution(
         &handle_command(&store, &config(), &submit("u-stale-paired"), NOW).unwrap(),
     );
     // The old Work still carries its embedded adoption record for the
@@ -22341,116 +22572,32 @@ fn a_stale_binding_row_cannot_hold_the_wait() {
         .unwrap();
     }
     let store = SqliteStore::open(&db, 3).unwrap();
-    // The superseded Work's marker opens: its stale row cannot hold
-    // the wait closed.
-    let d = handle_command(
-        &store,
-        &config(),
-        &req(
-            "u-stale-old-cancel",
-            CommandBody::Cancel {
-                work_id: old_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        ),
-        NOW,
-    )
-    .unwrap();
+    // A terminal non-cancelled Execution exposes the wait-linkage
+    // predicate directly (cancellation now deliberately closes arms,
+    // #910): the stale binding/arm linkage cannot hold the superseded
+    // Work's wait, while each live linkage still does.
+    for id in [&e1, &e2, &e3, &e4] {
+        force_state(&store, id, ExecutionState::Failed);
+    }
+    let opens = |work: &WorkId| {
+        store
+            .transact(|tx| workloop_core::work::execution_less_wait_opens(tx, work, None))
+            .unwrap()
+    };
     assert!(
-        matches!(d, CommandDecision::Accepted { .. }),
-        "cancel settles: {d:?}"
-    );
-    let usage = store
-        .transact(|tx| tx.work_usage(&old_work))
-        .unwrap()
-        .expect("usage row exists");
-    assert_eq!(
-        usage.human_wait_open_since_unix_seconds,
-        Some(NOW),
+        opens(&old_work),
         "the stale binding row does not hold the superseded Work's wait"
     );
-    // The live-bound Work's marker stays off while its open arm stands.
-    let d = handle_command(
-        &store,
-        &config(),
-        &req(
-            "u-stale-new-cancel",
-            CommandBody::Cancel {
-                work_id: new_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        ),
-        NOW,
-    )
-    .unwrap();
     assert!(
-        matches!(d, CommandDecision::Accepted { .. }),
-        "cancel settles: {d:?}"
-    );
-    let usage = store
-        .transact(|tx| tx.work_usage(&new_work))
-        .unwrap()
-        .expect("usage row exists");
-    assert_eq!(
-        usage.human_wait_open_since_unix_seconds, None,
+        !opens(&new_work),
         "the live binding still holds the bound Work's wait off"
     );
-    // An arm whose bound_work_id names the Work on a change with no
-    // binding row is current linkage — it holds the wait off.
-    let d = handle_command(
-        &store,
-        &config(),
-        &req(
-            "u-stale-lonely-cancel",
-            CommandBody::Cancel {
-                work_id: lonely_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        ),
-        NOW,
-    )
-    .unwrap();
     assert!(
-        matches!(d, CommandDecision::Accepted { .. }),
-        "cancel settles: {d:?}"
-    );
-    let usage = store
-        .transact(|tx| tx.work_usage(&lonely_work))
-        .unwrap()
-        .expect("usage row exists");
-    assert_eq!(
-        usage.human_wait_open_since_unix_seconds, None,
+        !opens(&lonely_work),
         "the bound_work_id arm with no binding row holds the Work's wait off"
     );
-    // A Work carrying a stale row alongside a live binding + open arm
-    // keeps its wait closed — the live linkage holds it.
-    let d = handle_command(
-        &store,
-        &config(),
-        &req(
-            "u-stale-paired-cancel",
-            CommandBody::Cancel {
-                work_id: paired_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        ),
-        NOW,
-    )
-    .unwrap();
     assert!(
-        matches!(d, CommandDecision::Accepted { .. }),
-        "cancel settles: {d:?}"
-    );
-    let usage = store
-        .transact(|tx| tx.work_usage(&paired_work))
-        .unwrap()
-        .expect("usage row exists");
-    assert_eq!(
-        usage.human_wait_open_since_unix_seconds, None,
+        !opens(&paired_work),
         "a live linkage on another change still holds the wait off"
     );
     drop(store);
@@ -22534,7 +22681,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -25328,6 +25475,466 @@ fn equivalent_failures_pause_on_the_failing_set() {
     );
 }
 
+/// Finding (work.rs:10641): observation-driven check-failure handling
+/// never overrides an in-flight operator cancel or pauses a durably
+/// cancelled Work.
+#[test]
+fn cancelled_work_check_failures_do_not_override_the_cancel_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut c = config();
+    c.required_checks = vec!["ci".into()];
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &c, &submit("ef-cancel"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.unwrap();
+            let expected = work.version;
+            work.policy.equivalent_failure_limit = 1;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seed_change(&store, &w, "sha-cancel", NOW);
+    let cancel = handle_command(
+        &store,
+        &c,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-ef-cancel-observe".into(),
+            body: CommandBody::Cancel {
+                work_id: w.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(cancel, CommandDecision::Accepted { .. }),
+        "cancel records terminal intent: {cancel:?}"
+    );
+    let before = read_execution(&store, &e1);
+    assert_eq!(before.state, ExecutionState::Stopping);
+    assert_eq!(before.desired_action, Some(DesiredAction::Cancel));
+
+    workloop_core::work::handle_observation(
+        &store,
+        &c,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::Check {
+                change: change(),
+                head: rev("sha-cancel"),
+                check_id: "ci".into(),
+                producer: HostActorRef {
+                    host: host(),
+                    actor: HostActorId::trusted("ci-agent"),
+                },
+                conclusion: CheckConclusion::Failure,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e1);
+    assert_eq!(after.state, ExecutionState::Stopping);
+    assert_eq!(
+        after.desired_action,
+        Some(DesiredAction::Cancel),
+        "the failing check never overwrites the operator cancel desire"
+    );
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(
+        usage.equivalent_failure_streak, 0,
+        "the cancelled Work does not accrue failure streak"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "equivalent_failure"),
+        "no automatic pause decision lands on the cancelled Work"
+    );
+}
+
+/// Finding (work.rs:10315/11118/8566): observation-driven handlers do
+/// not mutate a durably cancelled Work's legacy nonterminal Execution —
+/// no artifact-recovery re-park, launch pause, remote-fence pause, or
+/// source-gate repair on the cancelled Work.
+#[test]
+fn cancelled_work_observation_handlers_do_not_mutate_legacy_execution() {
+    // (a) Artifact missing must not re-park on ArtifactRecovery.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("cw-art"), NOW).unwrap(),
+    );
+    force_state(&store, &e, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: InvocationId("inv-cw-art".into()),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Missing,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_ne!(after.waiting_reason, Some(WaitingReason::ArtifactRecovery));
+    assert_eq!(after.recovery_deadline_unix_seconds, None);
+
+    // (b) Launch refusal must not pause a Ready legacy Execution.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-lr"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Ready);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::LaunchRefused {
+                invocation_id: InvocationId("inv-cw-lr".into()),
+                reason: "refused".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(read_execution(&store, &e).state, ExecutionState::Ready);
+
+    // (c) Launch absence unprovable must not pause an Uncertain one.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-la"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Uncertain);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::LaunchAbsenceUnprovable {
+                invocation_id: InvocationId("inv-cw-la".into()),
+                reason: "unprovable".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Uncertain);
+    assert_eq!(after.desired_action, None);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "absence_unprovable")
+    );
+
+    // (d) Remote fence must not pause or write fence Attention.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-rf"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::RemoteFence {
+                request_id: "req-cw-rf".into(),
+                invocation_id: None,
+                class: RemoteFenceClass::TransportExhausted,
+                detail: "fence".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_eq!(after.desired_action, None);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "remote_fence")
+    );
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention resolves")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "remote_fence"),
+        "no fence Attention on the cancelled Work: {views:?}"
+    );
+
+    // (e) Source gate must not rewrite or pause on a changed source read.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = SourceSnapshot {
+        issue: issue(9),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (w, e) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("cw-sg", vec![source]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    mark_work_cancelled(&store, &w);
+    let before = store
+        .transact(|tx| tx.work(&w))
+        .unwrap()
+        .unwrap()
+        .source_gate;
+    workloop_core::work::handle_observation(
+        &store,
+        &config_with_issue_read(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Issue {
+                issue: issue(9),
+                source_revision: "rev-2".into(),
+                content_digest: "digest-2".into(),
+                state: IssueState::Open,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = store
+        .transact(|tx| tx.work(&w))
+        .unwrap()
+        .unwrap()
+        .source_gate;
+    assert_eq!(
+        after, before,
+        "the cancelled Work's source gate is untouched"
+    );
+    assert_eq!(read_execution(&store, &e).state, ExecutionState::Queued);
+
+    // (f) A failed host-action receipt must not pause, charge transport,
+    // or schedule a retry for a legacy Waiting Execution under a
+    // cancelled Work.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-ha"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::HostActionResult {
+                action_id: "act-cw-ha-missing".into(),
+                authenticated_actor: None,
+                status: HostActionStatus::Failed {
+                    reason: "transport connection reset".into(),
+                },
+                effects: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_eq!(after.desired_action, None);
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "the cancelled Work's legacy Execution charges no transport retry"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_intents())
+            .unwrap()
+            .iter()
+            .all(|i| i.work_id != w),
+        "no retry intent is scheduled on the cancelled Work"
+    );
+}
+
+/// Finding (projection.rs:899): a durably cancelled Work with a legacy
+/// paused/stopping nonterminal Execution derives no actionable
+/// operator Attention (pause, conflict, fence, no-progress) off it.
+#[test]
+fn cancelled_work_legacy_paused_execution_derives_no_actionable_attention() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("cw-attn"), NOW).unwrap(),
+    );
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Paused;
+            execution.pause_reason = Some("legacy paused hold".into());
+            execution.paused_since_unix_seconds = Some(NOW);
+            execution.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    mark_work_cancelled(&store, &w);
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW + 3600))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention resolves")
+    };
+    assert!(
+        views.is_empty(),
+        "a cancelled Work's legacy paused Execution derives no Attention: {views:?}"
+    );
+    let detail = store
+        .transact(|tx| workloop_core::projection::work_detail(tx, &w, NOW + 3600))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: detail, .. } = detail else {
+        panic!("work_detail resolves")
+    };
+    assert!(detail.attention.is_empty(), "{:?}", detail.attention);
+}
+
+/// Finding (work.rs:18646/11281): the sweep bounds and ProcessState
+/// transitions do not mutate or terminally fail a durably cancelled
+/// Work's legacy nonterminal Execution.
+#[test]
+fn cancelled_work_legacy_execution_ignores_sweep_bounds_and_process_state() {
+    // (a) Sweep: over-limit artifact recovery/runtime/automatic-time
+    // bounds leave the legacy Waiting Execution untouched.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("cw-sweep"), NOW).unwrap(),
+    );
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Waiting;
+            execution.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+            execution.recovery_attempts_used = 99;
+            execution.recovery_deadline_unix_seconds = Some(NOW - 10);
+            execution.started_unix_seconds = Some(NOW - 100_000);
+            execution.budget.runtime_limit_seconds = 1;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })?;
+            let mut usage = tx.work_usage(&w)?.unwrap_or_else(|| WorkUsage::new(&w));
+            usage.first_dispatch_unix_seconds = Some(NOW - 100_000);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    mark_work_cancelled(&store, &w);
+    sweep(&store, &config(), NOW + 100_000).unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting, "{after:?}");
+    assert_eq!(
+        after.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery),
+        "the cancelled Work's legacy wait is not re-reasoned or failed"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "budget"
+                && d.classification != "artifact_recovery_exhausted"),
+        "no protective bound decision lands on the cancelled Work"
+    );
+
+    // (b) ProcessState facts do not move the legacy Execution between
+    // active states.
+    for (state, fact) in [
+        (ExecutionState::Ready, ProcessStateFact::Running),
+        (ExecutionState::Running, ProcessStateFact::Exited),
+        (ExecutionState::Running, ProcessStateFact::Unknown),
+        (ExecutionState::Waiting, ProcessStateFact::Exited),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (w, e) = accepted_with_execution(
+            &handle_command(&store, &config(), &submit("cw-proc"), NOW).unwrap(),
+        );
+        force_state(&store, &e, state.clone());
+        mark_work_cancelled(&store, &w);
+        handle_observation(
+            &store,
+            &config(),
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(w.clone()),
+                subject_execution_id: Some(e.clone()),
+                fact: ObservationFact::ProcessState {
+                    invocation_id: InvocationId("inv-cw-proc".into()),
+                    process_identity: "1@1".into(),
+                    state: fact.clone(),
+                    exit_code: match fact {
+                        ProcessStateFact::Exited => Some(0),
+                        _ => None,
+                    },
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+        let after = read_execution(&store, &e);
+        assert_eq!(
+            after.state, state,
+            "the cancelled Work's legacy Execution is not moved by {fact:?}"
+        );
+    }
+}
+
 /// Regression: `display_number` is presentation metadata — a source read
 /// that omits or renumbers it still identifies the same issue and
 /// resolves the gate.
@@ -27046,7 +27653,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -27152,7 +27759,7 @@ fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
         let parked: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
@@ -31353,7 +31960,7 @@ fn a_v40_store_gains_the_fair_refresh_cursors_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 45, "the upgrade lands on the current format");
+        assert_eq!(version, 46, "the upgrade lands on the current format");
     }
     let usage = store
         .transact(|tx| tx.work_usage(&work_id))

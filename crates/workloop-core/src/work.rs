@@ -1063,6 +1063,12 @@ fn requeue_empty_produce(
     role: &InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    if tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        return Ok(());
+    }
     if execution.state == ExecutionState::Waiting
         && execution.waiting_reason == Some(WaitingReason::TargetObservation)
     {
@@ -1540,6 +1546,12 @@ fn settle_target_observation_wait(
     let Some(work) = tx.work(&execution.work_id)? else {
         return Ok(TargetObservationWaitOutcome::NotApplicable);
     };
+    // A durably cancelled Work's legacy nonterminal Execution owes no
+    // target-observation expiry: no timeout pause, terminal failure, or
+    // revived operator Attention on a cancelled Work (#910).
+    if work.terminal_intent.is_some() {
+        return Ok(TargetObservationWaitOutcome::NotApplicable);
+    }
     let branch = resolve_target_branch_source(tx, &work)?
         .map(|source| source.target_branch)
         .unwrap_or_default();
@@ -2066,6 +2078,67 @@ fn decide_submit(
     )
 }
 
+/// Whether a live lane Work is durably attributed to `change` through
+/// its recorded host-action intents/effects or `ChangeHead` observation
+/// — the same attribution directions the read side uses for polling.
+/// `adopt` consults this so a cancelled Work whose writer stop is still
+/// in flight remains the change's live owner even before the arm gate
+/// has written a `change_bindings` row (#910).
+pub(crate) fn attributed_changes_for_work(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<Vec<ChangeRequestRef>, StoreError> {
+    let mut changes: Vec<ChangeRequestRef> = Vec::new();
+    let mut note = |change: &ChangeRequestRef| {
+        if !changes.iter().any(|c| c == change) {
+            changes.push(change.clone());
+        }
+    };
+    for intent in tx.action_intents()? {
+        if intent.work_id != *work_id {
+            continue;
+        }
+        match &intent.action {
+            HostAction::UpdateChangeRequest { change, .. }
+            | HostAction::PostComment { change, .. }
+            | HostAction::UpsertComment { change, .. }
+            | HostAction::PublishReviewFeedback { change, .. }
+            | HostAction::ReplyToThread { change, .. }
+            | HostAction::ResolveThread { change, .. }
+            | HostAction::MarkReady { change, .. } => note(change),
+            _ => {}
+        }
+        for effect in &intent.effects {
+            match effect {
+                NormalizedEffectFact::ChangeOpened { change, .. }
+                | NormalizedEffectFact::MetadataUpdated { change, .. }
+                | NormalizedEffectFact::CommentPosted { change, .. }
+                | NormalizedEffectFact::ReviewPublished { change, .. }
+                | NormalizedEffectFact::ReplyPosted { change, .. }
+                | NormalizedEffectFact::ThreadResolved { change, .. }
+                | NormalizedEffectFact::ReadyObserved { change, .. } => note(change),
+                _ => {}
+            }
+        }
+    }
+    for observation in tx.observations_for_work(work_id)? {
+        if let ObservationFact::ChangeHead { change, .. } = &observation.fact {
+            note(change);
+        }
+    }
+    Ok(changes)
+}
+
+fn work_attributed_to_change(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<bool, StoreError> {
+    Ok(attributed_changes_for_work(tx, work_id)?
+        .iter()
+        .any(|c| c == change))
+}
+
 /// A branch name an `adopt` binding can carry: bounded, free of control
 /// characters, and never a ref path the store would have to interpret
 /// (`refs/…`, `@{…}`, `..`, or leading/trailing separators). Anything
@@ -2239,24 +2312,29 @@ fn decide_adopt(
     // live conflict is a re-checkable condition (#326), never a
     // replayable decision: once the bound Work settles the same
     // adoption re-decides fresh.
+    // A cancelled Work with a still-nonterminal Execution (an in-flight
+    // cancel stop or a legacy successor) is not proven stopped, so it stays
+    // a live owner and refuses adoption until its writer settles (#910).
     let live: Vec<WorkId> = tx
         .nonterminal_executions()?
         .iter()
         .map(|e| e.work_id.clone())
         .collect();
-    for other in tx.works()? {
-        let Some(binding) = &other.change_binding else {
-            continue;
-        };
-        if binding.change == *change && live.contains(&other.id) {
+    for other in &live {
+        let embedded = tx.work(other)?.is_some_and(|work| {
+            work.change_binding
+                .as_ref()
+                .is_some_and(|b| b.change == *change)
+        });
+        if embedded || work_attributed_to_change(tx, other, change)? {
             return Ok((
                 rejected_transient(
                     tx,
                     RejectionCode::Ineligible,
-                    Some(other.id.clone()),
+                    Some(other.clone()),
                     vec![format!(
                         "change request {} already bound to {}",
-                        change.change_request, other.id.0
+                        change.change_request, other.0
                     )],
                 ),
                 vec![],
@@ -2652,6 +2730,8 @@ fn admit_work(
         provenance: WorkProvenance::Lane,
         created_seq: seq,
         change_binding,
+        terminal_intent: None,
+        terminal_intent_seq: None,
     };
     let mut spec = spec;
     spec.work_id = work.id.clone();
@@ -2911,6 +2991,20 @@ fn decide_retry(
             return Ok((d, vec![]));
         }
     };
+    if work.terminal_intent.is_some() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![
+                    "Work is cancelled; recover into a new Work (adopt for an existing change) instead"
+                        .into(),
+                ],
+            ),
+            vec![],
+        ));
+    }
     let executions = tx.executions_for_work(work_id)?;
     let Some(latest) = executions.last() else {
         return Ok((
@@ -3343,6 +3437,20 @@ fn decide_resume(
             return Ok((d, vec![]));
         }
     };
+    if work.terminal_intent.is_some() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![
+                    "Work is cancelled; recover into a new Work (adopt for an existing change) instead"
+                        .into(),
+                ],
+            ),
+            vec![],
+        ));
+    }
     let Some(execution) = tx.active_execution(work_id)? else {
         return Ok((
             rejected_now(
@@ -5031,11 +5139,121 @@ fn decide_cancel(
             return Ok((d, vec![]));
         }
     };
+    // A supplied target Execution must be the Work's current one — active
+    // while a live Execution exists, or the last settled Execution when the
+    // Work is terminal — before either branch below commits any effect (#910).
+    if let Some(named) = execution_id {
+        let current = crate::projection::current_execution(tx, work_id)?;
+        if current.as_ref().map(|e| &e.id) != Some(named) {
+            return Ok((
+                rejected_now(
+                    tx,
+                    RejectionCode::Ineligible,
+                    Some(work_id.clone()),
+                    vec!["execution_id is not the active Execution".into()],
+                ),
+                vec![],
+            ));
+        }
+    }
     let Some(execution) = tx.active_execution(work_id)? else {
-        // Nothing to cancel: an already-terminal Work gets an accepted no-op
-        // with no new version.
+        // A second cancel against a Work already carrying the durable
+        // terminal intent is the documented accepted no-op with no new
+        // version. A terminal Work that has not yet recorded cancellation
+        // (for example `failed`/`succeeded` with a pending review arm, or
+        // a legacy row) records the intent and closes its open arms now
+        // (#910), so a later automatic arm evaluation cannot mint a
+        // review successor for the cancelled Work.
+        if work.terminal_intent.is_some() {
+            let command_id = CommandId(tx.alloc_id("cmd")?);
+            let seq = tx.alloc_seq()?;
+            return Ok((
+                CommandDecision::Accepted {
+                    command_id,
+                    work_id: Some(work_id.clone()),
+                    work_version: Some(work.version),
+                    effect: CommandEffect::StateChanged,
+                    committed_at: seq,
+                },
+                vec![],
+            ));
+        }
+        let seq = tx.alloc_seq()?;
+        let command_id = CommandId(tx.alloc_id("cmd")?);
+        let mut next_work = work.clone();
+        next_work.version += 1;
+        next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+        next_work.terminal_intent_seq = Some(seq);
+        let bump = Effect::UpdateWork {
+            work: next_work.clone(),
+            expected: work.version,
+        };
+        let release_claims = Effect::ReleaseIssueClaims {
+            work_id: work_id.clone(),
+        };
+        crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
+        let retire = retire_pending_intent_effects(tx, work_id)?;
+        let mut effects = vec![bump, release_claims];
+        effects.extend(retire);
+        effects.extend(settle_wait_effects(
+            tx,
+            work_id,
+            None,
+            None,
+            now_unix_seconds,
+        )?);
+        return Ok((
+            CommandDecision::Accepted {
+                command_id,
+                work_id: Some(work_id.clone()),
+                work_version: Some(next_work.version),
+                effect: CommandEffect::StateChanged,
+                committed_at: seq,
+            },
+            effects,
+        ));
+    };
+    // A stop already in flight under cancel/fail keeps its recorded
+    // cause: the contract's idempotent no-op. A stop the sweep started
+    // with `desired_action=fail` is not itself an operator cancellation,
+    // so the operator's cancel records durable Work-level terminal intent
+    // (and closes open arms) on the first cancel — even though the
+    // Execution continues stopping to its recorded `failed` cause (#910).
+    // A repeat cancel against an already intended Work stays a no-op with
+    // no new version.
+    if matches!(
+        (&execution.state, &execution.desired_action),
+        (
+            ExecutionState::Stopping | ExecutionState::Uncertain,
+            Some(DesiredAction::Cancel | DesiredAction::Fail)
+        )
+    ) {
         let command_id = CommandId(tx.alloc_id("cmd")?);
         let seq = tx.alloc_seq()?;
+        if work.terminal_intent.is_none() {
+            let mut next_work = work.clone();
+            next_work.version += 1;
+            next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            next_work.terminal_intent_seq = Some(seq);
+            let bump = Effect::UpdateWork {
+                work: next_work.clone(),
+                expected: work.version,
+            };
+            crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
+            let retire = retire_pending_intent_effects(tx, work_id)?;
+            let mut effects = vec![bump];
+            effects.extend(retire);
+            return Ok((
+                CommandDecision::Accepted {
+                    command_id,
+                    work_id: Some(work_id.clone()),
+                    work_version: Some(next_work.version),
+                    effect: CommandEffect::StateChanged,
+                    committed_at: seq,
+                },
+                effects,
+            ));
+        }
         return Ok((
             CommandDecision::Accepted {
                 command_id,
@@ -5046,24 +5264,18 @@ fn decide_cancel(
             },
             vec![],
         ));
-    };
-    if let Some(named) = execution_id
-        && named != &execution.id
-    {
-        return Ok((
-            rejected_now(
-                tx,
-                RejectionCode::Ineligible,
-                Some(work_id.clone()),
-                vec!["execution_id is not the active Execution".into()],
-            ),
-            vec![],
-        ));
     }
     let seq = tx.alloc_seq()?;
     let command_id = CommandId(tx.alloc_id("cmd")?);
     let mut next_work = work.clone();
     next_work.version += 1;
+    // A legacy nonterminal Execution still sitting under an already
+    // cancelled Work is stoppable, but its stop must not move the
+    // original cancellation's `work_terminal` Attention boundary (#910).
+    if next_work.terminal_intent.is_none() {
+        next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+        next_work.terminal_intent_seq = Some(seq);
+    }
     let bump = Effect::UpdateWork {
         work: next_work.clone(),
         expected: work.version,
@@ -5071,6 +5283,13 @@ fn decide_cancel(
     let release_claims = Effect::ReleaseIssueClaims {
         work_id: work_id.clone(),
     };
+    // Operator cancellation closes every open arm bound to this Work in
+    // the decision commit (#910): the arm ledger records
+    // `skipped{work_cancelled}` and no reconciler pass may keep a
+    // review obligation alive for the terminal Work. Applied directly
+    // so the settle-wait effects below observe the arms already closed
+    // (the attempt savepoint rolls them back with any apply failure).
+    crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
     // A cancel revokes the Work's unattempted writes with the decision:
     // the tombstone commits with the terminal transition (or the
     // stopping intent), so a `pending` intent can never outlive its
@@ -6255,6 +6474,20 @@ fn decide_release_judgment(
             return Ok((d, vec![]));
         }
     };
+    if work.terminal_intent.is_some() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![
+                    "Work is cancelled; recover into a new Work (adopt for an existing change) instead"
+                        .into(),
+                ],
+            ),
+            vec![],
+        ));
+    }
     let Some(execution) = tx.active_execution(work_id)? else {
         return Ok((
             rejected_now(
@@ -6664,13 +6897,16 @@ pub fn admit_queued(
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
+    let work = tx.work(&execution.work_id)?;
+    if work.as_ref().is_some_and(|w| w.terminal_intent.is_some()) {
+        return Ok(None);
+    }
     if execution.state == ExecutionState::Queued
         && execution.next_role.is_none()
         && execution.paused_waiting_reason.is_some()
     {
         return restore_paused_waiting(tx, &execution, now_unix_seconds);
     }
-    let work = tx.work(&execution.work_id)?;
     // Both review-only flavors count as adopted — the `adopt` binding
     // (`change_binding`) and the review-arm Work (`provenance == Adopted`,
     // whose `change_binding` column is NULL, arm.rs D2).
@@ -6907,6 +7143,9 @@ fn admit_queued_role_with_review_credit(
         .ok_or_else(|| StoreError::Internal {
             detail: format!("execution {} has no work", execution.id.0),
         })?;
+    if work.terminal_intent.is_some() {
+        return Ok(None);
+    }
 
     // Targeted-move reassessment replaces a stale review round instead of
     // adding one: the effective ledger for the gate subtracts the refunded
@@ -8331,6 +8570,17 @@ pub fn handle_observation(
             "stage evidence is Core-authored; ingest cannot write pipeline records".into(),
         ));
     }
+    // Delivery identities are bounded opaque transport ids. Rejecting
+    // invalid bytes at ingest keeps untrusted observations out of the
+    // reserved internal namespaces and bounds the durable dedupe key.
+    if let Some(delivery) = &obs.delivery
+        && (crate::identity::check_opaque("delivery source", &delivery.source).is_err()
+            || crate::identity::check_opaque("delivery event_id", &delivery.event_id).is_err())
+    {
+        return Ok(IngestReceipt::Rejected(
+            "delivery identity is empty, oversized, or contains control characters".into(),
+        ));
+    }
     // The merge-check service record is a position, not history: each
     // service overwrites the pair's durable least-recently-serviced key
     // on the Work's usage row. Appending one observation per pair per
@@ -8685,6 +8935,9 @@ fn assess(
     let Some(execution) = execution else {
         return Ok(());
     };
+    let work_cancelled = tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     match &obs.fact {
         ObservationFact::ProcessState {
             invocation_id,
@@ -8708,7 +8961,7 @@ fn assess(
             // Execution to `paused`. The refusal still resolves the
             // Invocation itself — a spawn that never happened is not an
             // unresolved writer.
-            if execution.state == ExecutionState::Ready {
+            if execution.state == ExecutionState::Ready && !work_cancelled {
                 let mut next = execution.clone();
                 // The refund binds to the attempt the current `ready`
                 // admission minted — `<eid>:inv:<invocations_used - 1>`
@@ -8779,8 +9032,9 @@ fn assess(
             // resurrected — the state guard lives inside
             // `pause_for_repair`.
             mark_invocation(tx, invocation_id, |_| InvocationState::Unknown)?;
-            if execution.desired_action.is_none()
-                || execution.desired_action == Some(DesiredAction::Continue)
+            if !work_cancelled
+                && (execution.desired_action.is_none()
+                    || execution.desired_action == Some(DesiredAction::Continue))
             {
                 pause_for_repair(
                     tx,
@@ -8814,6 +9068,9 @@ fn assess(
             // holds the Execution in `stopping`/`uncertain`/`paused`.
             if let Some(invocation_id) = invocation_id {
                 mark_invocation(tx, invocation_id, |_| InvocationState::Unknown)?;
+            }
+            if work_cancelled {
+                return Ok(());
             }
             let detail = format!("repair: remote fence {}: {detail}", class.as_str());
             let unheld = execution.desired_action.is_none()
@@ -8872,7 +9129,7 @@ fn assess(
             // never resurrects a cancelled or settled one. The
             // durable refusal record keeps the typed code for audit;
             // the pause reason carries it verbatim for the operator.
-            if execution.state == ExecutionState::Ready {
+            if execution.state == ExecutionState::Ready && !work_cancelled {
                 let mut next = execution.clone();
                 // The refund binds to the request the current `ready`
                 // admission minted — `<eid>:inv:<invocations_used - 1>`
@@ -8996,7 +9253,8 @@ fn assess(
                 .is_some_and(|i| is_verdict_post_effect(&i.action));
             // The intent status was already updated above; only the
             // execution-facing transitions remain.
-            if status == &HostActionStatus::Applied
+            if !work_cancelled
+                && status == &HostActionStatus::Applied
                 && execution.state == ExecutionState::Waiting
                 && execution.waiting_reason != Some(WaitingReason::TargetObservation)
             {
@@ -9007,7 +9265,9 @@ fn assess(
                     expected_state: execution.state.clone(),
                 })?;
             }
-            if let HostActionStatus::Failed { reason } = status {
+            if let HostActionStatus::Failed { reason } = status
+                && !work_cancelled
+            {
                 if advisory {
                     record_advisory_effect_warning(
                         tx,
@@ -9141,7 +9401,7 @@ fn assess(
                     }
                 }
             }
-            if matches!(status, HostActionStatus::Unsupported { .. }) {
+            if !work_cancelled && matches!(status, HostActionStatus::Unsupported { .. }) {
                 if advisory {
                     record_advisory_effect_warning(
                         tx,
@@ -9473,6 +9733,11 @@ fn trigger_conflict_repair(
             now_unix_seconds,
         );
     };
+    // A durable operator cancellation suppresses every automatic
+    // conflict-repair path: no Fix successor and no reopened pause.
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     // A conflict repair is a new automatic attempt charged against the
     // Work-wide automatic-time budget. When that budget is already
     // spent, admission would terminally fail the Execution with
@@ -9680,6 +9945,11 @@ fn escalate_conflict(
     let Some(work) = tx.work(work_id)? else {
         return Ok(());
     };
+    // A cancelled Work owes no automatic conflict escalation or paused
+    // successor; the operator terminal intent is already decided.
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     if let Some(active) = tx.active_execution(work_id)? {
         // A human-held pause is never overwritten by an automatic
         // repair — but the escalation must still be recorded, or the
@@ -9995,6 +10265,9 @@ fn reconcile_intent(
     // change binding exists (review-arming.md §4 `change_binding`):
     // deferred arms gated on binding proof re-resolve on this write.
     if applied && matches!(intent.action, HostAction::OpenChangeRequest { .. }) {
+        let work_cancelled = tx
+            .work(&intent.work_id)?
+            .is_some_and(|work| work.terminal_intent.is_some());
         let mut wrote_binding = false;
         for e in &effects {
             if let NormalizedEffectFact::ChangeOpened {
@@ -10006,6 +10279,16 @@ fn reconcile_intent(
             {
                 let existing =
                     tx.change_binding(&change.repository, change.change_request.as_str())?;
+                // A cancelled Work's late receipt cannot steal the
+                // change binding back from another Work that adoption
+                // recovery already re-bound it to (#910).
+                if work_cancelled
+                    && existing
+                        .as_ref()
+                        .is_some_and(|b| b.work_id != intent.work_id)
+                {
+                    continue;
+                }
                 let superseded = existing.as_ref().map(|b| b.work_id.clone());
                 let expected = existing.as_ref().map(|b| b.recorded_seq).unwrap_or(0);
                 let seq = tx.alloc_seq()?;
@@ -10547,6 +10830,12 @@ fn assess_source_gate(
     if matches!(work.source_gate, SourceGate::NotApplicable) {
         return Ok(());
     }
+    // A durably cancelled Work owes no automatic source-gate rewrite or
+    // repair pause: an observation arriving on a legacy nonterminal
+    // Execution must not revive operator Attention (#910).
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     let spec = tx
         .spec(work_id, Some(work.approved_spec))?
         .ok_or_else(|| StoreError::Internal {
@@ -10819,6 +11108,12 @@ fn assess_check_failure(
         .ok_or_else(|| StoreError::Internal {
             detail: "execution without work".into(),
         })?;
+    // A durably cancelled Work owes no automatic equivalent-failure
+    // pause: an observation arriving while the cancel stop is in flight
+    // must not override it or bump the failure streak.
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     let Some(target) = current_target(tx, &work.id)? else {
         return Ok(());
     };
@@ -11003,7 +11298,11 @@ fn assess_process(
     state: &ProcessStateFact,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    let work_cancelled = tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     match state {
+        ProcessStateFact::Running if work_cancelled => Ok(()),
         ProcessStateFact::Running => match execution.state {
             ExecutionState::Ready => {
                 let mut next = execution.clone();
@@ -11056,6 +11355,7 @@ fn assess_process(
                 // lost-Running-report case: the writer ran and is gone,
                 // so it follows the same reconciliation path instead of
                 // holding the slot until a sweep fails the completed work.
+                ExecutionState::Ready | ExecutionState::Running if work_cancelled => Ok(()),
                 ExecutionState::Ready | ExecutionState::Running => {
                     let mut next = execution.clone();
                     next.state = ExecutionState::Waiting;
@@ -11074,6 +11374,11 @@ fn assess_process(
             }
         }
         ProcessStateFact::Unknown => match execution.state {
+            ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting
+                if work_cancelled =>
+            {
+                Ok(())
+            }
             ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
                 let mut next = execution.clone();
                 next.state = ExecutionState::Uncertain;
@@ -11194,6 +11499,7 @@ fn settle_after_writer_gone(
     }
     let mut next = execution.clone();
     let seq = tx.alloc_seq()?;
+    let cancel_settled = matches!(desired, DesiredAction::Cancel);
     let release_reservations = match desired {
         DesiredAction::Cancel => {
             next.state = ExecutionState::Cancelled;
@@ -11267,6 +11573,19 @@ fn settle_after_writer_gone(
         execution: next,
         expected_state: execution.state.clone(),
     })?;
+    if cancel_settled && let Some(mut work) = tx.work(&execution.work_id)? {
+        if work.terminal_intent.is_none() {
+            let expected = work.version;
+            work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            work.terminal_intent_seq = Some(seq);
+            work.version += 1;
+            tx.apply(&Effect::UpdateWork {
+                work: work.clone(),
+                expected,
+            })?;
+        }
+        crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
+    }
     tx.apply(&Effect::ReleaseSlot {
         execution_id: execution.id.clone(),
     })?;
@@ -11352,6 +11671,12 @@ fn assess_artifact(
     state: &ArtifactFact,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    if tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        return Ok(());
+    }
     match state {
         // Required evidence missing after a confirmed exit → bounded
         // recovery. The deadline is durable from the first transition in.
@@ -14488,25 +14813,28 @@ fn maybe_publish(
     if execution.state != ExecutionState::Waiting {
         return Ok(());
     }
+    let work = tx
+        .work(&execution.work_id)?
+        .ok_or_else(|| StoreError::Internal {
+            detail: "execution without work".into(),
+        })?;
+    // Durable operator cancellation suppresses every automatic publish
+    // path, including a legacy nonterminal Execution a v45 upgrade
+    // left sitting under the cancelled Work (#910).
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     // Adopted (review-only) Work never mints host-write intents:
     // provenance binds at creation and can't be promoted
     // (review-arming.md §9 — write-capable stage effects refuse under
     // adopted provenance).
-    if tx
-        .work(&execution.work_id)?
-        .is_some_and(|w| w.provenance == WorkProvenance::Adopted)
-    {
+    if work.provenance == WorkProvenance::Adopted {
         return Ok(());
     }
     let invocations = tx.invocations_for_execution(&execution.id)?;
     if invocations.iter().any(|i| i.state.is_unresolved_writer()) {
         return Ok(());
     }
-    let work = tx
-        .work(&execution.work_id)?
-        .ok_or_else(|| StoreError::Internal {
-            detail: "execution without work".into(),
-        })?;
     let spec = tx
         .spec(&work.id, Some(work.approved_spec))?
         .ok_or_else(|| StoreError::Internal {
@@ -14861,6 +15189,9 @@ pub(crate) fn record_intent(
     action: HostAction,
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
+    if work.terminal_intent.is_some() {
+        return Ok(None);
+    }
     let capability = action_capability(&action);
     if !capability_held(tx, &work.binding.repository.host, &capability)? {
         // The capability is unconfirmed or denied: the effect is not
@@ -16973,6 +17304,15 @@ fn assess_completion(
     if execution.state != ExecutionState::Waiting {
         return Ok(());
     }
+    // A durably cancelled Work never settles `succeeded` (or pauses for
+    // a fresh completion decision) off a legacy nonterminal Execution
+    // left under it after an upgrade (#910).
+    if tx
+        .work(&execution.work_id)?
+        .is_some_and(|w| w.terminal_intent.is_some())
+    {
+        return Ok(());
+    }
     // An unresolved writer may still act — its later evidence, not this
     // stale pass, owns the completion decision.
     let invocations = tx.invocations_for_execution(&execution.id)?;
@@ -18346,8 +18686,13 @@ fn sweep_one(
             _ => SweepOutcome::Unchanged,
         });
     }
+    let work_cancelled = tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     match execution.state {
-        ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
+        ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting
+            if !work_cancelled =>
+        {
             // Recovery bound is separate from the runtime budget.
             if matches!(
                 execution.waiting_reason,
@@ -18438,7 +18783,7 @@ fn sweep_one(
             // An absolute deadline would be checked here; v0.1 has
             // none configured. Queue time never consumes runtime.
         }
-        ExecutionState::Paused => {
+        ExecutionState::Paused if !work_cancelled => {
             // The runtime deadline is an active-time bound: paused wall
             // time never consumes it (#710), so it binds a `paused`
             // Execution only when the active clock was already spent
@@ -18481,13 +18826,15 @@ fn sweep_one(
     // seconds across the whole Execution chain. It supplements
     // the per-Execution runtime bound and prohibits new attempts;
     // it does not itself establish termination.
-    if matches!(
-        execution.state,
-        ExecutionState::Queued
-            | ExecutionState::Ready
-            | ExecutionState::Running
-            | ExecutionState::Waiting
-    ) {
+    if !work_cancelled
+        && matches!(
+            execution.state,
+            ExecutionState::Queued
+                | ExecutionState::Ready
+                | ExecutionState::Running
+                | ExecutionState::Waiting
+        )
+    {
         let work = tx.work(&execution.work_id)?;
         let usage = tx.work_usage(&execution.work_id)?;
         if let (Some(work), Some(usage)) = (work, usage)
@@ -19005,6 +19352,18 @@ fn fire_requeue_intent(
     execution: &Execution,
     now: i64,
 ) -> Result<FireOutcome, StoreError> {
+    // Durable Work cancellation supersedes the automatic requeue before
+    // any Execution-state hold: a legacy paused/stopping/uncertain
+    // Execution under a cancelled Work must retire the intent now, not
+    // keep it pending and consume the per-tick recovery budget forever.
+    if tx
+        .work(&intent.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        clear_deferral(tx, &execution.id)?;
+        retire_intent(tx, intent, "work_cancelled")?;
+        return Ok(FireOutcome::Retired);
+    }
     if execution.state != ExecutionState::Paused {
         // A pause still resolving — `stopping`/`uncertain` heading for
         // `paused` — keeps its intent: it is the schedule for the pause
@@ -19323,6 +19682,18 @@ fn fire_retry_intent(
     execution: &Execution,
     now: i64,
 ) -> Result<FireOutcome, StoreError> {
+    // Durable Work cancellation supersedes the automatic retry before
+    // any Execution-state hold: a legacy paused/stopping/uncertain
+    // Execution under a cancelled Work retires the intent now instead
+    // of holding it pending forever.
+    if tx
+        .work(&intent.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        clear_deferral(tx, &execution.id)?;
+        retire_intent(tx, intent, "work_cancelled")?;
+        return Ok(FireOutcome::Retired);
+    }
     if execution.state == ExecutionState::Paused {
         if execution
             .repair_prerequisites

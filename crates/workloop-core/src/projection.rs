@@ -446,10 +446,69 @@ pub(crate) fn current_execution(
     tx: &dyn ReadView,
     work_id: &WorkId,
 ) -> Result<Option<Execution>, StoreError> {
+    // A live Execution — including an in-flight cancel stop or a legacy
+    // nonterminal successor — is the Work's real current state; terminal
+    // intent must never hide it (#910).
     if let Some(active) = tx.active_execution(work_id)? {
         return Ok(Some(active));
     }
-    Ok(tx.executions_for_work(work_id)?.into_iter().last())
+    let work = tx.work(work_id)?;
+    let terminal_intent = work
+        .as_ref()
+        .is_some_and(|work| work.terminal_intent.is_some());
+    let intent_seq = work.as_ref().and_then(|work| work.terminal_intent_seq);
+    let executions = tx.executions_for_work(work_id)?;
+    if terminal_intent {
+        // Once no Execution is active, a durable Work terminal intent keeps
+        // a legacy later terminal successor from reading as the Work's
+        // current outcome: the cancelled record stays authoritative.
+        if let Some(cancelled) = executions
+            .iter()
+            .rev()
+            .find(|e| e.state == ExecutionState::Cancelled)
+        {
+            let mut cancelled = cancelled.clone();
+            // The `work_terminal` Attention boundary is the Command that
+            // recorded the Work terminal intent, not a later writer-stop
+            // settlement: an arm drop recorded after the operator cancel
+            // but before settlement is still a fresh obligation (#910).
+            if let Some(intent_seq) = intent_seq
+                && let Some(outcome) = cancelled.outcome.as_mut()
+            {
+                outcome.recorded_seq = intent_seq;
+            }
+            return Ok(Some(cancelled));
+        }
+        // A Work cancelled after its last Execution already settled has no
+        // Cancelled Execution row to point at. Project that terminal outcome
+        // as cancelled anyway: the Work-level intent is the authoritative
+        // current state, so it reports `Stopped` and derives no actionable
+        // retry/failure Attention the cancelled Work would reject.
+        if let Some(mut latest) = executions.into_iter().last() {
+            // The cancellation boundary is the operator's accepted cancel
+            // command's committed sequence, not the prior outcome's
+            // recorded_seq: an arm drop recorded after the previous
+            // `failed`/`succeeded` settle but before the operator cancel is
+            // still retired as `work_terminal`, while a fresh drop after
+            // the cancellation remains actionable (#910).
+            let recorded_seq = intent_seq
+                .or_else(|| latest.outcome.as_ref().map(|outcome| outcome.recorded_seq))
+                .unwrap_or_default();
+            latest.state = ExecutionState::Cancelled;
+            latest.desired_action = None;
+            latest.terminal_code = Some("cancelled".into());
+            latest.outcome = Some(Outcome {
+                state: ExecutionState::Cancelled,
+                code: Some("cancelled".into()),
+                detail: Some("cancelled by operator".into()),
+                evidence_refs: vec![],
+                recorded_seq,
+            });
+            return Ok(Some(latest));
+        }
+        return Ok(None);
+    }
+    Ok(executions.into_iter().last())
 }
 
 /// Attention versions the saved state derives right now, before the
@@ -840,7 +899,9 @@ fn partition_attention(
     let work_decided = matches!(
         execution.state,
         ExecutionState::Succeeded | ExecutionState::Cancelled
-    );
+    ) || tx
+        .work(work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     let mut open = Vec::new();
     let mut retired = Vec::new();
     for entry in entries {
@@ -916,7 +977,13 @@ fn attention_views(
         execution.enqueued_seq,
         execution_evidence + work_evidence
     );
-    let terminal_seq = execution.outcome.as_ref().map(|o| o.recorded_seq);
+    // The durable Work cancellation boundary is authoritative while a
+    // cancel stop is still in flight, not only after writer-stop
+    // settlement records the terminal Execution outcome (#910).
+    let terminal_seq = tx
+        .work(work_id)?
+        .and_then(|work| work.terminal_intent_seq)
+        .or_else(|| execution.outcome.as_ref().map(|o| o.recorded_seq));
     let mut out: Vec<(AttentionView, Vec<String>)> = Vec::new();
     let outcome_evidence: Vec<String> = execution
         .outcome
@@ -1274,8 +1341,18 @@ fn attention_views(
             }
         }
     }
+    let work_cancelled = tx
+        .work(work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     Ok(out
         .into_iter()
+        // A durably cancelled Work derives no actionable operator
+        // Attention off a legacy nonterminal Execution left under it
+        // (paused judgment, conflict escalation, remote fence,
+        // no-progress, ...); only the #910 fresh arm-drop obligation
+        // keeps its own derivation. A terminal-analysis snapshot is
+        // unaffected because it carries no nonterminal legacy row.
+        .filter(|(view, _)| !work_cancelled || view.reason == "review_arm_dropped")
         .map(|(view, legacy_ack_ids)| {
             let bound_supersession = arm_drop_supersessions.remove(&view.attention_id);
             let work_terminal_proof = arm_drop_terminal_proofs

@@ -349,7 +349,24 @@ coverage scan ──(reconciler)───────────────┤
   recorded handoff fork point rather than refusing `request.head_stale`
   on the predecessor handoff's older produced commit; its review
   binding still seals only while the accepted target matches the exact
-  `(change, base, head, target_revision)` wire triple (#912).
+  `(change, base, head, target_revision)` wire triple (#912). A
+  `cancelled` terminal Execution never mints a successor: `cancelled`
+  is deliberately not a contract-eligible terminal state for this
+  vehicle (#910).
+- **Operator-cancelled Work** — `cancel` records a durable Work-level
+  terminal intent (not inferred from an Execution row), closes every open
+  arm bound to that Work as `skipped{work_cancelled}`, and blocks all
+  automatic arming: the gate skips any open arm, a fresh automatic event
+  writes no arm row, `armed` arms bound to the cancelled Work no longer
+  hold coverage `covered` or charge the D7 armed bound, and the coverage
+  reconciler classifies each head `declined` (a sealed complete round
+  remains honest evidence) without emitting. Cancellation preserves
+  cleanup and history: pending intents retire, unknown effects stay
+  reconcilable, reservations release, and the published PR/evidence stay.
+  Recovery is explicit and distinct from reconciliation: a new Work —
+  for an existing open PR, `adopt` against the same change re-binds
+  `change_bindings` to the new Work — is the authorized path back to
+  review arming (#910).
 - **Unowned/adopted PR** — no bound Work exists. Per D2, an adopted
   review-only Work keyed by `(repository, change)` carries the arm:
   created once per PR, provenance-marked, re-used by later arms —
@@ -408,12 +425,15 @@ retry/defer policy.
   `binding_unresolvable` while no binding resolves to a live Work and
   bound Execution (unresolved binding on a lane-plausible change, a
   bound Work that no longer exists, or a bound Work with no Execution);
-  the re-arm outcome is already decided, so the scan records the
-  decline instead of emitting — #694, #815, #872). The exhausted
-  condition is re-evaluated each scan, so a raised budget or bound, or
-  a later binding/Work/Execution write, un-declines the head. The
-  class + decision is recorded as per-head coverage evidence each
-  scan.
+  or the bound Work carries durable operator terminal intent
+  (`cancelled`, #910) — a cancellation is decided, so automatic re-arm
+  is suppressed regardless of a leftover Execution; the re-arm outcome
+  is already decided, so the scan records the decline instead of
+  emitting — #694, #815, #872, #910). The exhausted condition is
+  re-evaluated each scan, so a raised budget or bound, a later
+  binding/Work/Execution write, or explicit operator recovery into a new
+  Work un-declines the head. The class + decision is recorded as
+  per-head coverage evidence each scan.
 - **Dedup across scans**: exactly one arm per uncovered `(change,
   head)` — the ledger's per-head rule makes the second scan a no-op.
 - **Read-only toward the host**: writes nothing to the PR or the
@@ -532,8 +552,9 @@ rather than duplicates.
 Review admission is implemented on current main, and the `#893` reassessment
 path is on the PR #897 working tree); `paused` gets a
 durable `next_role = Review` dispatched by the next accepted `resume`;
-a terminal bound Execution gets a successor Execution — unless the
-Work-wide automatic-time ceiling is already spent, which settles the
+a terminal bound Execution that is `succeeded` or `failed` gets a
+successor Execution — a `cancelled` Execution never mints one (#910) —
+unless the Work-wide automatic-time ceiling is already spent, which settles the
 arm `dropped{automatic_time_exhausted}` instead of minting a vehicle
 that could only fail at admission (#694). Always-successor
 was rejected: a waiting Execution already holds its slot across

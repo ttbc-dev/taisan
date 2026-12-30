@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::arm::{ArmOutcome, ArmRequest, ArmSource, ArmState, ReviewArm, arm_review_tx};
 use crate::domain::{EventSequence, WorkId, WorkUsage};
 use crate::identity::{ChangeRequestRef, CommitRevision, RepositoryRef};
-use crate::observation::{NormalizedEffectFact, ObservationFact};
-use crate::store::{HostAction, HostActionIntent, ReadView, StoreError, TxView};
+use crate::observation::{NormalizedEffectFact, Observation, ObservationFact};
+use crate::store::{Effect, HostAction, HostActionIntent, ReadView, StoreError, TxView};
 use crate::work::{WorkloopConfig, automatic_seconds_used};
 
 /// The §6 coverage class for one observed `(change, head)` (#322).
@@ -190,37 +190,60 @@ pub fn classify_coverage(
 ) -> Result<CoverageClass, StoreError> {
     let arms = tx.arms_for_change(&change.repository, change.change_request.as_str())?;
     let open = arms.iter().find(|a| a.state.is_open());
-    if open.is_some_and(|arm| &arm.event_head == head) {
+    let effective_work_id = match work_id {
+        Some(id) => Some(id.clone()),
+        None => crate::arm::resolved_work_for_change(tx, change)?,
+    };
+    // Durable Work terminal intent (#910): an operator-cancelled Work
+    // owes no automatic review arm, successor, or re-arm. A sealed
+    // complete round (below) remains truthful evidence; otherwise the
+    // head is `declined`, never `covered` off a leftover open arm and
+    // never re-armed by the scan.
+    let cancelled_work = crate::arm::cancelled_work_for_change(tx, change)?.is_some()
+        || match &effective_work_id {
+            Some(id) => tx
+                .work(id)?
+                .is_some_and(|work| work.terminal_intent.is_some()),
+            None => false,
+        };
+    if !cancelled_work && open.is_some_and(|arm| &arm.event_head == head) {
         return Ok(CoverageClass::Covered);
     }
     let mut incomplete_round = false;
-    if let Some(work_id) = work_id {
+    if let Some(work_id) = &effective_work_id {
         for round in tx.rounds_for_work(work_id)? {
             if round.target.change == *change && &round.target.head == head {
                 if round.completeness == "complete" {
                     return Ok(CoverageClass::Covered);
                 }
-                incomplete_round = true;
+                if !cancelled_work {
+                    incomplete_round = true;
+                }
             }
         }
-        // `seal_round` persists only `complete` reviews, so round rows
-        // alone cannot express `incomplete`: the durable signal is the
-        // Review observation itself — recorded evidence that never
-        // sealed. A partial or unavailable read for this exact target
-        // marks the head's coverage incomplete (bounded re-arm).
-        for observation in tx.observations_for_work(work_id)? {
-            if let ObservationFact::Review {
-                target,
-                completeness,
-                ..
-            } = &observation.fact
-                && target.change == *change
-                && &target.head == head
-                && !completeness.is_complete()
-            {
-                incomplete_round = true;
+        if !cancelled_work {
+            // `seal_round` persists only `complete` reviews, so round rows
+            // alone cannot express `incomplete`: the durable signal is the
+            // Review observation itself — recorded evidence that never
+            // sealed. A partial or unavailable read for this exact target
+            // marks the head's coverage incomplete (bounded re-arm).
+            for observation in tx.observations_for_work(work_id)? {
+                if let ObservationFact::Review {
+                    target,
+                    completeness,
+                    ..
+                } = &observation.fact
+                    && target.change == *change
+                    && &target.head == head
+                    && !completeness.is_complete()
+                {
+                    incomplete_round = true;
+                }
             }
         }
+    }
+    if cancelled_work {
+        return Ok(CoverageClass::Declined);
     }
     // An `armed` arm that resolved this head owns its dispatch while
     // the review it dispatched is still outstanding — covered
@@ -262,7 +285,7 @@ pub fn classify_coverage(
             Some("automatic_time_exhausted") => {
                 automatic_ceiling_still_spent(tx, arm, now_unix_seconds)?
             }
-            Some("arm_bound") => arm_bound_still_exhausted(&arms, config),
+            Some("arm_bound") => arm_bound_still_exhausted(tx, &arms, config)?,
             Some("binding_unresolvable") => crate::arm::binding_unresolvable_still_holds(tx, arm)?,
             _ => false,
         };
@@ -282,8 +305,12 @@ pub fn classify_coverage(
 /// Whether the Work a dropped arm bound still sits past its
 /// automatic-time ceiling — the same rule [`dispatch`](crate::arm)
 /// applies at the mint seam. An arm that dropped before binding (no
-/// `bound_work_id`) or whose bound Work vanished is not evidence of a
-/// spent budget — it stays on the `failed` re-arm path.
+/// `bound_work_id`), whose bound Work vanished, or whose bound Work
+/// carries durable operator terminal intent is not evidence of a live
+/// spent budget — it stays on the `failed` re-arm path. Cancelled-bound
+/// arms are excluded the same way `arm_bound_still_exhausted` excludes
+/// them (#910): explicit recovery rebinds the change to a new Work, and
+/// the old Work's spent ceiling must not decline the recovered head.
 fn automatic_ceiling_still_spent(
     tx: &mut dyn TxView,
     arm: &ReviewArm,
@@ -295,6 +322,9 @@ fn automatic_ceiling_still_spent(
     let Some(work) = tx.work(work_id)? else {
         return Ok(false);
     };
+    if work.terminal_intent.is_some() {
+        return Ok(false);
+    }
     let usage = tx
         .work_usage(&work.id)?
         .unwrap_or_else(|| WorkUsage::new(&work.id));
@@ -307,9 +337,22 @@ fn automatic_ceiling_still_spent(
 /// ledger (`armed` is terminal, so the count falls only when the
 /// operator raises `policy.max_review_arms_per_change`). Re-evaluated
 /// each scan so a raised bound un-declines the head (#815).
-fn arm_bound_still_exhausted(arms: &[ReviewArm], config: &WorkloopConfig) -> bool {
-    arms.iter().filter(|a| a.state == ArmState::Armed).count() as u32
-        >= config.policy.max_review_arms_per_change
+fn arm_bound_still_exhausted(
+    tx: &mut dyn TxView,
+    arms: &[ReviewArm],
+    config: &WorkloopConfig,
+) -> Result<bool, StoreError> {
+    let mut armed = 0u32;
+    for arm in arms {
+        if arm.state != ArmState::Armed {
+            continue;
+        }
+        if crate::arm::arm_bound_to_cancelled_work(tx, arm)? {
+            continue;
+        }
+        armed += 1;
+    }
+    Ok(armed >= config.policy.max_review_arms_per_change)
 }
 
 /// One open pull the host's enumeration returned — the reconciler's
@@ -491,7 +534,35 @@ pub fn scan_repository_coverage(
             report.deferred.push(key);
             continue;
         }
-        let work_id = resolve_change_work(tx, &pull.change)?;
+        let work_id = crate::arm::resolved_work_for_change(tx, &pull.change)?;
+        // A cancelled Work's live-source poller is skipped, so the
+        // coverage scan's observed head is the only durable evidence a
+        // later explicit `adopt` recovery can validate against. Record
+        // it before classifying (including the sealed-round `covered`
+        // and `declined` paths that never reach `arm_review_tx`).
+        let cancelled_work = match &work_id {
+            Some(id) => tx
+                .work(id)?
+                .is_some_and(|work| work.terminal_intent.is_some()),
+            None => crate::arm::cancelled_work_for_change(tx, &pull.change)?.is_some(),
+        };
+        if cancelled_work
+            && !crate::arm::latest_observed_head(tx, &pull.change)?
+                .is_some_and(|(_, head, _)| head == pull.head)
+        {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: work_id.clone(),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: pull.change.clone(),
+                        head: pull.head.clone(),
+                    },
+                    observed_unix_seconds: now,
+                },
+            })?;
+        }
         report.scanned += 1;
         let class = classify_coverage(tx, &pull.change, &pull.head, work_id.as_ref(), config, now)?;
         let (decision, arm_id) = match class {
