@@ -17,8 +17,8 @@ use crate::arm::{
 };
 use crate::domain::{EventSequence, WorkId, WorkUsage};
 use crate::identity::{ChangeRequestRef, CommitRevision, RepositoryRef};
-use crate::observation::{NormalizedEffectFact, ObservationFact};
-use crate::store::{HostAction, HostActionIntent, ReadView, StoreError, TxView};
+use crate::observation::{NormalizedEffectFact, Observation, ObservationFact};
+use crate::store::{Effect, HostAction, HostActionIntent, ReadView, StoreError, TxView};
 use crate::work::{WorkloopConfig, automatic_seconds_used};
 
 /// The §6 coverage class for one observed `(change, head)` (#322).
@@ -538,7 +538,35 @@ pub fn scan_repository_coverage(
             report.deferred.push(key);
             continue;
         }
-        let work_id = resolve_change_work(tx, &pull.change)?;
+        let work_id = crate::arm::resolved_work_for_change(tx, &pull.change)?;
+        // A cancelled Work's live-source poller is skipped, so the
+        // coverage scan's observed head is the only durable evidence a
+        // later explicit `adopt` recovery can validate against. Record
+        // it before classifying (including the sealed-round `covered`
+        // and `declined` paths that never reach `arm_review_tx`).
+        let cancelled_work = match &work_id {
+            Some(id) => tx
+                .work(id)?
+                .is_some_and(|work| work.terminal_intent.is_some()),
+            None => crate::arm::cancelled_work_for_change(tx, &pull.change)?.is_some(),
+        };
+        if cancelled_work
+            && !crate::arm::latest_observed_head(tx, &pull.change)?
+                .is_some_and(|(_, head, _)| head == pull.head)
+        {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: work_id.clone(),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: pull.change.clone(),
+                        head: pull.head.clone(),
+                    },
+                    observed_unix_seconds: now,
+                },
+            })?;
+        }
         report.scanned += 1;
         let class = classify_coverage(tx, &pull.change, &pull.head, work_id.as_ref(), config, now)?;
         let (decision, arm_id) = match class {

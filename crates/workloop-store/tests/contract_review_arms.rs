@@ -4625,6 +4625,178 @@ fn a_sealed_round_covering_a_terminal_armed_head_reports_sealed_round() {
     );
 }
 
+/// Finding (coverage.rs:542/582): a cancelled Work resolvable only
+/// through its embedded adoption record still records the scan's
+/// post-cancel head observation and the coverage row's Work id, so a
+/// later explicit `adopt` recovery naming that observed head succeeds.
+#[test]
+fn cancelled_work_scan_records_observed_head_and_work_id_for_adopt_recovery() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, _e1) = submit_work(&store, "k-cancel-scan-head");
+    let old_head = rev(&"1".repeat(40));
+    let new_head = rev(&"2".repeat(40));
+    let base = rev(&"3".repeat(40));
+    let cr = change("cr-cancel-scan-head", 65);
+    let mut work_row = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+    let expected = work_row.version;
+    work_row.change_binding = Some(Box::new(workloop_core::domain::ChangeBinding {
+        change: cr.clone(),
+        source_branch: "contrib/scan".into(),
+        target_branch: "main".into(),
+        head: old_head.clone(),
+        base: base.clone(),
+        adopted_by: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        adopted_seq: 1,
+    }));
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateWork {
+                work: work_row,
+                expected,
+            })
+        })
+        .unwrap();
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-cancel-scan-head".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: cr.clone(),
+                        head: old_head.clone(),
+                    },
+                    observed_unix_seconds: NOW - 100,
+                },
+            })?;
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewRound {
+                round: ReviewRound {
+                    id: "round-cancel-scan-head".into(),
+                    work_id: work.clone(),
+                    target: DiffTarget {
+                        change: cr.clone(),
+                        head: new_head.clone(),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: "reviewer".into(),
+                    source_revision: None,
+                    completeness: "complete".into(),
+                    set_digest: "digest-cancel-scan-head".into(),
+                    generation: 1,
+                    seq,
+                },
+                occurrences: vec![],
+            })
+        })
+        .unwrap();
+
+    let report = scan(
+        &store,
+        &repo(),
+        &[pull("cr-cancel-scan-head", 65, &"2".repeat(40))],
+        16,
+        None,
+    );
+    assert_eq!(report.scanned, 1);
+    let row = coverage_of(&store, &repo())
+        .into_iter()
+        .find(|r| r.change == cr)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Covered);
+    assert_eq!(row.decision, "sealed_round");
+    assert_eq!(
+        row.work_id.as_ref(),
+        Some(&work),
+        "the embedded adoption Work is recorded on the coverage row"
+    );
+    let latest_head = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_change(&cr)?
+                .into_iter()
+                .filter_map(|o| match o.fact {
+                    ObservationFact::ChangeHead { head, .. } => {
+                        Some((o.observed_unix_seconds, head))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(t, _)| *t)
+                .map(|(_, head)| head))
+        })
+        .unwrap();
+    assert_eq!(
+        latest_head,
+        Some(new_head.clone()),
+        "the cancelled Work's scan records the observed post-cancel head"
+    );
+
+    let adopted = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-adopt-cancel-scan-head".into(),
+            body: CommandBody::Adopt {
+                intent: "recover the cancelled scanned change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+                invariant_set: None,
+                binding: Box::new(AdoptBinding {
+                    change: cr.clone(),
+                    source_branch: "contrib/scan".into(),
+                    target_branch: "main".into(),
+                    head: new_head.clone(),
+                    base: base.clone(),
+                }),
+            },
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            adopted,
+            CommandDecision::Accepted {
+                effect: CommandEffect::WorkCreated { .. },
+                ..
+            }
+        ),
+        "recovery adopts the observed head: {adopted:?}"
+    );
+}
+
 /// Finding (coverage.rs:556): a cancelled Work's `Armed` arm row does
 /// not cover its head (`armed_review_outstanding` is false), so a head
 /// covered by that Work's sealed complete round reports `sealed_round`,
