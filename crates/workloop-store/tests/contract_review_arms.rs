@@ -4834,6 +4834,32 @@ fn cancelled_work_scan_records_observed_head_and_work_id_for_adopt_recovery() {
     )
     .unwrap();
     assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+    // The cancelled Work's arm entry records the post-cancel head under
+    // its embedded-adoption subject even before the coverage scan runs.
+    let skipped = arm_now(&store, &request(&cr, &new_head));
+    assert!(
+        matches!(&skipped, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+        "the cancelled arm entry skips: {skipped:?}"
+    );
+    let claimed_subject = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_change(&cr)?
+                .into_iter()
+                .find(|o| {
+                    matches!(
+                        &o.fact,
+                        ObservationFact::ChangeHead { head, .. } if *head == new_head
+                    )
+                })
+                .and_then(|o| o.subject_work_id))
+        })
+        .unwrap();
+    assert_eq!(
+        claimed_subject.as_ref(),
+        Some(&work),
+        "the embedded-adoption Work is the head claim's subject"
+    );
     store
         .transact(|tx| {
             tx.apply(&Effect::InsertObservation {
@@ -6743,6 +6769,99 @@ fn cancel_on_terminal_work_rejects_a_mismatched_execution_id() {
     );
     let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
     assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
+}
+
+/// Finding (work.rs:2262): attribution through observations/intents
+/// alone keeps a cancelled lane Work with a nonterminal stop as the
+/// change's live owner, refusing adoption until it settles.
+#[test]
+fn adopt_waits_for_an_attributed_lane_works_in_flight_cancel_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-adopt-attributed");
+    let cr = change("cr-adopt-attributed", 70);
+    let head = rev(&"9".repeat(40));
+    let base = rev(&"a".repeat(40));
+    attribute_change(&store, &work, &cr, &head);
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e1)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Running;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-attributed-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+    assert_eq!(
+        store
+            .transact(|tx| tx.execution(&e1))
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Stopping
+    );
+
+    let adopted = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-adopt-attributed".into(),
+            body: CommandBody::Adopt {
+                intent: "converge the existing change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+                invariant_set: None,
+                binding: Box::new(AdoptBinding {
+                    change: cr.clone(),
+                    source_branch: "contrib/attributed".into(),
+                    target_branch: "main".into(),
+                    head: head.clone(),
+                    base: base.clone(),
+                }),
+            },
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            &adopted,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                current_work_id: Some(id),
+                ..
+            } if *id == work
+        ),
+        "an attributed lane Work with an in-flight stop refuses adoption: {adopted:?}"
+    );
 }
 
 /// Finding (work.rs:2150): a cancelled Work with an in-flight, nonterminal

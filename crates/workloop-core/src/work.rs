@@ -2078,6 +2078,62 @@ fn decide_submit(
     )
 }
 
+/// Whether a live lane Work is durably attributed to `change` through
+/// its recorded host-action intents/effects or `ChangeHead` observation
+/// — the same attribution directions the read side uses for polling.
+/// `adopt` consults this so a cancelled Work whose writer stop is still
+/// in flight remains the change's live owner even before the arm gate
+/// has written a `change_bindings` row (#910).
+fn work_attributed_to_change(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+) -> Result<bool, StoreError> {
+    for intent in tx.action_intents()? {
+        if intent.work_id != *work_id {
+            continue;
+        }
+        match &intent.action {
+            HostAction::UpdateChangeRequest { change: c, .. }
+            | HostAction::PostComment { change: c, .. }
+            | HostAction::UpsertComment { change: c, .. }
+            | HostAction::PublishReviewFeedback { change: c, .. }
+            | HostAction::ReplyToThread { change: c, .. }
+            | HostAction::ResolveThread { change: c, .. }
+            | HostAction::MarkReady { change: c, .. }
+                if c == change =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+        for effect in &intent.effects {
+            match effect {
+                NormalizedEffectFact::ChangeOpened { change: c, .. }
+                | NormalizedEffectFact::MetadataUpdated { change: c, .. }
+                | NormalizedEffectFact::CommentPosted { change: c, .. }
+                | NormalizedEffectFact::ReviewPublished { change: c, .. }
+                | NormalizedEffectFact::ReplyPosted { change: c, .. }
+                | NormalizedEffectFact::ThreadResolved { change: c, .. }
+                | NormalizedEffectFact::ReadyObserved { change: c, .. }
+                    if c == change =>
+                {
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+    }
+    for observation in tx.observations_for_work(work_id)? {
+        if let ObservationFact::ChangeHead { change: c, .. } = &observation.fact
+            && c == change
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A branch name an `adopt` binding can carry: bounded, free of control
 /// characters, and never a ref path the store would have to interpret
 /// (`refs/…`, `@{…}`, `..`, or leading/trailing separators). Anything
@@ -2259,19 +2315,21 @@ fn decide_adopt(
         .iter()
         .map(|e| e.work_id.clone())
         .collect();
-    for other in tx.works()? {
-        let Some(binding) = &other.change_binding else {
-            continue;
-        };
-        if binding.change == *change && live.contains(&other.id) {
+    for other in &live {
+        let embedded = tx.work(other)?.is_some_and(|work| {
+            work.change_binding
+                .as_ref()
+                .is_some_and(|b| b.change == *change)
+        });
+        if embedded || work_attributed_to_change(tx, other, change)? {
             return Ok((
                 rejected_transient(
                     tx,
                     RejectionCode::Ineligible,
-                    Some(other.id.clone()),
+                    Some(other.clone()),
                     vec![format!(
                         "change request {} already bound to {}",
-                        change.change_request, other.id.0
+                        change.change_request, other.0
                     )],
                 ),
                 vec![],

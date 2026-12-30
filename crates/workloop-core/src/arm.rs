@@ -325,10 +325,15 @@ pub fn arm_review(
 /// followed by the arming call) can never be mistaken for a skip
 /// marker.
 fn skip_delivery_marker(delivery: &DeliveryId) -> DeliveryId {
+    let encoded = serde_json::to_value(delivery).unwrap_or_default();
+    let digest = sha256_hex("arm-skip-delivery-v1", &canonical_json(&encoded));
     DeliveryId {
         scope: delivery.scope.clone(),
-        source: format!("arm-skipped:{}", delivery.source),
-        event_id: delivery.event_id.clone(),
+        // A leading control character is impossible in a transport
+        // `source` (`check_opaque` rejects control characters), so this
+        // internal namespace cannot alias any client-supplied delivery.
+        source: "\u{1}arm-skipped".into(),
+        event_id: digest,
     }
 }
 
@@ -382,7 +387,7 @@ fn record_head_claim(
         .emitted_at_unix_seconds
         .map(|t| t.min(now_unix_seconds))
         .unwrap_or(now_unix_seconds);
-    let claim_work = resolve_change_work(tx, &req.change)?;
+    let claim_work = resolved_work_for_change(tx, &req.change)?;
     let claim_seen_at = tx
         .observations_for_change(&req.change)?
         .iter()

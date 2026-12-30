@@ -1380,7 +1380,7 @@ pub struct Work {
     #[serde(default)]
     pub change_binding: Option<Box<ChangeBinding>>,
     /// Durable operator terminal intent (`cancel` writes `cancelled`).
-    /// Absent from pre-v45 rows and decodes as `None`.
+    /// Absent from pre-v46 rows and decodes as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_intent: Option<WorkTerminalIntent>,
     /// The committed sequence of the Command that recorded
