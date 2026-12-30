@@ -7771,6 +7771,22 @@ fn pause_for_repair_continuation(
     continuation: Option<RepairContinuation>,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
+    // A non-preserving pause abandons the active target-observation wait:
+    // close its decision so a later wait episode starts with a fresh
+    // deadline and opener request instead of inheriting the stale one.
+    // The timeout path records its own closing decision below.
+    if execution.state == ExecutionState::Waiting
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+        && !continuation.as_ref().is_some_and(|c| c.preserve_waiting)
+        && classification != TARGET_OBSERVATION_TIMEOUT
+    {
+        supersede_target_observation_wait(
+            tx,
+            &execution.work_id,
+            execution,
+            "a non-preserving pause closed the target-observation wait",
+        )?;
+    }
     match execution.state {
         ExecutionState::Queued => {
             let mut next = execution.clone();

@@ -10785,6 +10785,166 @@ fn recovery_decision_request_id_for_test(decision: &RecoveryDecision) -> Option<
         .map(str::to_string)
 }
 
+/// A non-preserving pause of a Waiting(TargetObservation) Execution closes
+/// the active wait decision, so a later wait episode starts a fresh bounded
+/// wait with its own deadline and opener request.
+#[test]
+fn non_preserving_pause_closes_target_observation_wait_for_next_episode() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "pause-supersede-wait");
+    let old_request = format!("{}:inv:0", e1.0);
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the refused Review waits for the target-branch observation"
+    );
+
+    // A remote fence pauses the waiting Execution without preserving the
+    // target-observation continuation.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::RemoteFence {
+                request_id: old_request.clone(),
+                invocation_id: None,
+                class: RemoteFenceClass::TransportExhausted,
+                detail: "remote fence pause while waiting for target observation".into(),
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    let stopping = read_execution(&store, &e1);
+    assert_eq!(stopping.state, ExecutionState::Stopping, "{stopping:?}");
+    assert_eq!(
+        stopping.desired_action,
+        Some(DesiredAction::Pause),
+        "the fence recorded a pause desire: {stopping:?}"
+    );
+    // Simulate the writer-stop settlement to paused for this pre-spawn
+    // Execution (its consumed request row keeps the writerless sweep arm
+    // from settling it).
+    let mut paused = stopping.clone();
+    paused.state = ExecutionState::Paused;
+    paused.desired_action = None;
+    paused.paused_since_unix_seconds = Some(NOW + 1);
+    apply_effects(
+        &store,
+        &[Effect::UpdateExecution {
+            execution: paused,
+            expected_state: ExecutionState::Stopping,
+        }],
+    );
+    let paused = read_execution(&store, &e1);
+    assert_eq!(paused.state, ExecutionState::Paused, "{paused:?}");
+    assert_eq!(
+        paused.pause_reason.as_deref(),
+        Some(
+            "repair: remote fence transport_exhausted: remote fence pause while waiting for target observation"
+        ),
+        "the non-preserving pause recorded its own reason: {paused:?}"
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let latest_wait = decisions
+        .iter()
+        .rev()
+        .find(|d| {
+            matches!(
+                d.classification.as_str(),
+                "target_observation_wait"
+                    | "target_observation_resolved"
+                    | "target_observation_timeout"
+                    | "target_observation_superseded"
+            )
+        })
+        .expect("a target-observation decision was recorded");
+    assert_eq!(
+        latest_wait.classification, "target_observation_superseded",
+        "the non-preserving pause closes the active wait: {decisions:?}"
+    );
+
+    // Resume and re-mint a Review that is refused target_unobserved again:
+    // the new wait episode gets its own deadline and opener request.
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "pause-supersede-wait-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 2,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 2)?.is_some(),
+                "the resumed Review admits"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let fresh_request = format!("{}:inv:1", e1.0);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert!(
+        pending.iter().any(|r| r.request_id == fresh_request),
+        "the re-admitted Review mints a fresh request: {pending:?}"
+    );
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: fresh_request.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is still not observed".into(),
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    let wait = decisions
+        .iter()
+        .rev()
+        .find(|d| d.classification == "target_observation_wait")
+        .expect("the second refusal opens a new wait");
+    let signature: serde_json::Value =
+        serde_json::from_str(wait.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        signature.get("request_id").and_then(|v| v.as_str()),
+        Some(fresh_request.as_str()),
+        "the new wait binds the new opener request, not the stale one: {signature:?}"
+    );
+    assert_eq!(
+        signature
+            .get("deadline_unix_seconds")
+            .and_then(|v| v.as_i64()),
+        Some(NOW + 3 + config.policy.target_observation_wait_seconds as i64),
+        "the new wait starts a fresh bounded deadline: {signature:?}"
+    );
+}
+
 /// Existing overlay waiting-reason writers (applied host result, missing
 /// artifact recovery) must not overwrite a TargetObservation wait.
 #[test]
