@@ -10499,28 +10499,28 @@ fn check_success_resets_equivalent_failure(
         return Ok(false);
     }
     let observations = tx.observations_for_work(work_id)?;
-    let current = observations
-        .iter()
-        .rposition(|o| {
-            matches!(
-                &o.fact,
-                ObservationFact::Check {
-                    change: c,
-                    head: h,
-                    check_id: id,
-                    producer: p,
-                    conclusion,
-                } if c == change
-                    && h == head
-                    && id == check_id
-                    && p == producer
-                    && conclusion == &CheckConclusion::Success
-            ) && o.subject_work_id == obs.subject_work_id
-                && o.subject_execution_id == obs.subject_execution_id
-                && o.observed_unix_seconds == obs.observed_unix_seconds
-        })
-        .unwrap_or(observations.len());
-    let mut prior: Option<(i64, usize, &CheckConclusion)> = None;
+    let Some(current) = observations.iter().rposition(|o| {
+        matches!(
+            &o.fact,
+            ObservationFact::Check {
+                change: c,
+                head: h,
+                check_id: id,
+                producer: p,
+                conclusion,
+            } if c == change
+                && h == head
+                && id == check_id
+                && p == producer
+                && conclusion == &CheckConclusion::Success
+        ) && o.subject_work_id == obs.subject_work_id
+            && o.subject_execution_id == obs.subject_execution_id
+            && o.observed_unix_seconds == obs.observed_unix_seconds
+    }) else {
+        return Ok(false);
+    };
+    let current_key = (obs.observed_unix_seconds, current);
+    let mut prior_decisive: Option<(i64, usize, &CheckConclusion)> = None;
     for (index, o) in observations[..current].iter().enumerate() {
         if let ObservationFact::Check {
             change: c,
@@ -10532,12 +10532,25 @@ fn check_success_resets_equivalent_failure(
             && c == change
             && h == head
             && id == check_id
-            && prior.is_none_or(|(t, i, _)| (t, i) < (o.observed_unix_seconds, index))
         {
-            prior = Some((o.observed_unix_seconds, index, conclusion));
+            let key = (o.observed_unix_seconds, index);
+            if key > current_key {
+                // A newer observation for this check already exists; a
+                // delayed older Success cannot clear the newer state.
+                return Ok(false);
+            }
+            if matches!(
+                conclusion,
+                CheckConclusion::Failure | CheckConclusion::Success
+            ) && prior_decisive.is_none_or(|(t, i, _)| (t, i) < key)
+            {
+                prior_decisive = Some((key.0, key.1, conclusion));
+            }
         }
     }
-    Ok(prior.is_some_and(|(_, _, conclusion)| conclusion == &CheckConclusion::Failure))
+    // Only a decisive prior Failure counts; a Pending re-run between the
+    // failure and this success does not erase that the check was failing.
+    Ok(prior_decisive.is_some_and(|(_, _, conclusion)| conclusion == &CheckConclusion::Failure))
 }
 
 /// The durable basis an observed fact commits as material progress —

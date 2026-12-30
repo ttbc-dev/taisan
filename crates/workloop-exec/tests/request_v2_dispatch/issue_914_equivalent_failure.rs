@@ -852,3 +852,70 @@ fn replayed_bound_evidence_does_not_use_another_paths_limit() {
         Some("checks:ci:failure")
     );
 }
+
+#[test]
+fn required_check_reset_ignores_pending_in_between_and_delayed_success() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into()];
+    let rig = assess_rig_full("ic-914-check-order", ic_argv("[]"), true, &cfg, items);
+    let post = |conclusion: CheckConclusion, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head: rig.head.clone(),
+                    check_id: "ci".into(),
+                    producer: cfg.host.actors[0].actor.clone(),
+                    conclusion,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+
+    post(CheckConclusion::Failure, NOW + 10);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
+    post(CheckConclusion::Pending, NOW + 15);
+    assert_eq!(
+        usage(&rig).equivalent_failure_streak,
+        1,
+        "a pending re-run does not erase the failure streak"
+    );
+    post(CheckConclusion::Success, NOW + 20);
+    let after_pending_then_success = usage(&rig);
+    assert_eq!(
+        after_pending_then_success.equivalent_failure_streak, 0,
+        "a success after failure+pending still turns the check passing"
+    );
+    assert!(after_pending_then_success.equivalent_signature.is_none());
+
+    post(CheckConclusion::Failure, NOW + 30);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
+    // A delayed delivery of an older Success must not clear the newer
+    // failure's streak.
+    post(CheckConclusion::Success, NOW + 25);
+    let after_delayed_older_success = usage(&rig);
+    assert_eq!(
+        after_delayed_older_success.equivalent_failure_streak, 1,
+        "a delayed older success cannot outrank the newer failure"
+    );
+    assert_eq!(
+        after_delayed_older_success.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+    post(CheckConclusion::Success, NOW + 40);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 0);
+}
