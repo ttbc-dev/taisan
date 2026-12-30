@@ -38,10 +38,10 @@ host = "h1"
 actor = "taisan-publisher"            # verified adapter-side actor identity
 credential_ref = "env:TAISAN_GH_TOKEN"
 
-[roles.review]                        # recommended: a distinct reviewer identity
+[roles.review]                        # review App identity for review effects and verdict publication
 host = "h1"
-actor = "taisan-reviewer"
-credential_ref = "file:/home/user/.secrets/taisan-review.token"
+actor = "coding-worker-shadow-review[bot]"  # the App slug's GitHub bot login
+credential_ref = "command:/path/to/mint-app-token.py"  # mints the review App installation token envelope
 
 [roles.discussion]
 host = "h1"
@@ -129,11 +129,11 @@ fn documented_sanitized_example_loads_with_documented_defaults() {
     );
     assert_eq!(
         profile.roles["review"].credential_ref.as_deref(),
-        Some("file:/home/user/.secrets/taisan-review.token")
+        Some("command:/path/to/mint-app-token.py")
     );
     assert_eq!(
         profile.roles["review"].actor.as_deref(),
-        Some("taisan-reviewer")
+        Some("coding-worker-shadow-review[bot]")
     );
 
     // Egress allowlist parses as declared.
