@@ -1464,8 +1464,13 @@ fn comment_body(body: &str, marker: &str) -> String {
     format!("{body}\n\n<!-- {marker} -->")
 }
 
-fn marker_envelope(marker: &str) -> String {
-    format!("<!-- {marker} -->")
+/// The exact trailing envelope `comment_body`/`logical_comment_body`
+/// use: comment marker lookup binds to this tail only, so a marker
+/// string quoted inside another comment's body (for example an
+/// operator-supplied resolution reason) is never adopted as the
+/// comment's own reconciliation marker.
+fn comment_marker_envelope(marker: &str) -> String {
+    format!("\n\n<!-- {marker} -->")
 }
 
 /// Current unix time in seconds — the asserted-expiry floor the
@@ -1989,7 +1994,7 @@ impl GitHubApi for GhCliApi {
                 reason: format!("invalid comment marker: {marker:?}"),
             });
         }
-        let envelope = marker_envelope(marker);
+        let envelope = comment_marker_envelope(marker);
         let comments = self.issue_comment_pages(repository, change_id)?;
         Ok(comments
             .iter()
@@ -1997,7 +2002,7 @@ impl GitHubApi for GhCliApi {
                 comment
                     .get("body")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|body| body.contains(&envelope))
+                    .is_some_and(|body| body.ends_with(&envelope))
                     && author.is_none_or(|login| {
                         comment
                             .get("user")

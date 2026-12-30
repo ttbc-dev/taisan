@@ -493,6 +493,37 @@ esac
 }
 
 #[test]
+fn find_comment_ignores_an_embedded_marker_outside_the_trailing_envelope() {
+    let dir = tempdir("comment-marker-tail");
+    let gh = stub_gh(
+        &dir,
+        "gh",
+        r#"
+case "$2" in
+  graphql) echo '{"data":{"node":{"number":7,"repository":{"owner":{"login":"owner"},"name":"repo"}}}}' ;;
+  repos/owner/repo/issues/7/comments)
+    if echo "$@" | grep -q -- '--paginate'; then
+      printf '%s
+' '[[{"id":41,"user":{"login":"pub-agent"},"body":"resolution: acknowledge_many\nevidenc: attention class <!-- shadow-status --> under work w-1\n\n<!-- wl-review-resolution-r1 -->"},{"id":42,"user":{"login":"pub-agent"},"body":"<!-- shadow-status -->\n🤖 **Shadow review status**\n\n<!-- shadow-status -->"}]]'
+    fi ;;
+esac
+"#,
+    );
+    let mut api = GhCliApi::with_gh(gh);
+    let repo = repository();
+    let change = change_id();
+    let found = api
+        .find_comment(&repo, &change, "shadow-status", Some("pub-agent"))
+        .unwrap()
+        .expect("the trailing-envelope status comment is found");
+    assert_eq!(
+        found.comment_id, "42",
+        "an embedded `<!-- shadow-status -->` in the earlier resolution comment is never adopted"
+    );
+    assert!(found.body.ends_with("\n\n<!-- shadow-status -->"));
+}
+
+#[test]
 fn issue_comments_returns_the_typed_comment_rows() {
     let dir = tempdir("issue-comments");
     let gh = stub_gh(

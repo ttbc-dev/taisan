@@ -274,11 +274,13 @@ identity. Each obligation's idempotency marker is unique
 (`wl-review-verdict-<publication_id>`); the GitHub transport appends it
 as the trailing `<!-- wl-review-verdict-<publication_id> -->` envelope
 after the body. The GitHub reconcile path finds the obligation's own
-comment with `find_comment`, which matches the trailing marker envelope
-with `body.contains`; `logical_comment_body` strips exactly that tail
-to compare the stored body. A retried vehicle's comment can therefore
-only ever be adopted as this row's own delivery — never a duplicate
-post and never a foreign comment. The renderer never puts the
+comment with `find_comment`, which matches only the exact trailing
+marker envelope (`\n\n<!-- wl-review-verdict-<publication_id> -->`),
+never an embedded marker substring elsewhere in another comment's body;
+`logical_comment_body` strips exactly that tail to compare the stored
+body. A retried vehicle's comment can therefore only ever be adopted
+as this row's own delivery — never a duplicate post and never a foreign
+comment. The renderer never puts the
 `<!-- wl-review-verdict-... -->` envelope inside the body, and finding
 field text cannot emit the `<!--`/`-->` delimiters that would forge it.
 
