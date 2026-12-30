@@ -2052,7 +2052,7 @@ fn shadow_status_lists_open_findings_and_omits_accept_dismiss_decisions() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![
@@ -2251,7 +2251,7 @@ fn shadow_status_uses_newest_recorded_finding_decision_per_occurrence() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![
@@ -2362,7 +2362,7 @@ fn accepted_judgment_refreshes_the_shadow_status_comment() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![OccurrenceInput {
@@ -2484,7 +2484,7 @@ fn head_move_status_refresh_reaches_the_fix_pending_state() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![OccurrenceInput {
@@ -2640,12 +2640,12 @@ fn publications_for_change_preserves_commit_order_after_delivery_bump() {
     // Deliver head-1 late: its recorded_seq (optimistic version) bumps
     // above head-2's commit seq, while the ReadView contract keeps
     // oldest-first commit (insertion) order.
-    deliver(
+    deliver_review(
         &store,
         &work,
         pub1.action_id.as_deref().unwrap(),
         &pub1.change,
-        &pub1.marker,
+        &pub1.head,
         &pub1.body,
     );
     let ordered: Vec<String> = store
@@ -2937,12 +2937,12 @@ fn head_revert_prefers_the_reverted_heads_own_verdict() {
         .into_iter()
         .next()
         .expect("head-1 publication");
-    deliver(
+    deliver_review(
         &store,
         &work,
         head1_pub.action_id.as_deref().unwrap(),
         &head1_pub.change,
-        &head1_pub.marker,
+        &head1_pub.head,
         &head1_pub.body,
     );
     let head1_status = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
@@ -3345,7 +3345,7 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![OccurrenceInput {
