@@ -2658,6 +2658,20 @@ fn execute_verification_command(
     // then add fresh — `worktree add` refuses a registered path.
     let _ = git(&layout.repository, &["worktree", "prune"]);
     let _ = std::fs::remove_dir_all(&worktree);
+    // The log path is fixed per requirement and reused across retries.
+    // Clear any prior attempt's log before this attempt can inherit it:
+    // a refusal or a pre-create spawn failure never writes a fresh log
+    // and must not read the previous attempt's evidence back. The path
+    // is supervisor-owned scratch; remove a link itself, never follow it.
+    match std::fs::symlink_metadata(&log_path) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = std::fs::remove_dir_all(&log_path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(&log_path);
+        }
+        Err(_) => {}
+    }
     let (result, output, operational) = match git(
         &layout.repository,
         &[
@@ -2818,11 +2832,23 @@ fn execute_verification_command(
                     }
                 }
             };
+            // Only a run that actually produced this attempt's log may
+            // supply captured bytes or failure identities: a refusal or
+            // a spawn failure before the log is created must not read a
+            // prior attempt's file back.
+            let log_produced = matches!(
+                &run,
+                VerificationRun::Finished(_) | VerificationRun::TimedOut
+            );
             // Read back only the bounded tail — never the whole file:
             // a large writer must not size the supervisor's memory.
             // The cap is the dispatch profile's: 64 KiB recorded v1,
             // 8 MiB approved v2.
-            let captured = read_log_tail(&log_path, output_cap);
+            let captured = if log_produced {
+                read_log_tail(&log_path, output_cap)
+            } else {
+                String::new()
+            };
             // A spawn refusal, a typed pre-launch refusal, or a
             // relay-reported infrastructure failure is operational —
             // the machinery could not run the command; the marker,
@@ -2859,32 +2885,39 @@ fn execute_verification_command(
             let output = if outcome == VerificationOutcome::Pass {
                 output
             } else {
-                let identities = read_log_failure_identities(&log_path, output_cap);
-                if identities.is_empty() {
-                    output
+                let identities = if log_produced {
+                    read_log_failure_identities(&log_path, output_cap)
                 } else {
-                    // `settle_outcome` may prepend a synthetic
-                    // diagnostic (timeout, out-of-contract exit)
-                    // ahead of the captured output. That line is
-                    // evidence metadata, not captured bytes: keep it
-                    // ahead of the excerpt so trimming the captured
-                    // tail never drops why the run was inconclusive.
-                    let (prefix, body) = match output.strip_suffix(captured.as_str()) {
+                    Vec::new()
+                };
+                // `settle_outcome` may prepend a synthetic diagnostic
+                // (timeout, out-of-contract exit) ahead of the captured
+                // output. That line is evidence metadata, not captured
+                // bytes: keep it ahead of the excerpt so trimming the
+                // captured tail never drops why the run was
+                // inconclusive. Apply the output budget unconditionally
+                // on non-pass outcomes — including when no failure
+                // identity is recognised, where the prefixed captured
+                // tail can still exceed the selected v1/v2 cap.
+                let (prefix, body) = if captured.is_empty() {
+                    ("", output.as_str())
+                } else {
+                    match output.strip_suffix(captured.as_str()) {
                         Some(prefix) if prefix.is_empty() || prefix.ends_with('\n') => {
                             (prefix, captured.as_str())
                         }
                         _ => ("", output.as_str()),
-                    };
-                    let remaining = output_cap.saturating_sub(prefix.len() as u64);
-                    let excerpt = retained_excerpt(
-                        body,
-                        &identities,
-                        remaining,
-                        usize::try_from(remaining).unwrap_or(usize::MAX),
-                        |s| s.len() as u64,
-                    );
-                    format!("{prefix}{excerpt}")
-                }
+                    }
+                };
+                let remaining = output_cap.saturating_sub(prefix.len() as u64);
+                let excerpt = retained_excerpt(
+                    body,
+                    &identities,
+                    remaining,
+                    usize::try_from(remaining).unwrap_or(usize::MAX),
+                    |s| s.len() as u64,
+                );
+                format!("{prefix}{excerpt}")
             };
             (outcome, output, operational)
         }

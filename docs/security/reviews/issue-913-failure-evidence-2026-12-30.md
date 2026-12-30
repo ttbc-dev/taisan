@@ -210,3 +210,23 @@ prompt tail. Proof-bound gate semantics are unchanged: only `Pass` satisfies
   `synthetic_diagnostic_split_accepts_only_short_exact_forms`,
   `evidence_output_tail_keeps_a_remote_timeout_diagnostic_ahead_of_the_trim`
   and `fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail`.
+- **Reused local verification log leaked stale identities on retry**
+  (shadow verdict `ec33f8d66b6b`, 🔴 blocker): `execute_verification_command`
+  scanned the tag-derived log path for every non-pass outcome, including a
+  refusal or pre-log spawn failure that never truncated the prior attempt's
+  file. **Resolved in-change**: clear the reused log path before each
+  attempt (removing a link itself, never following it), and only read
+  captured bytes / identities from a log this attempt actually produced
+  (`Finished` or `TimedOut`), with regression test
+  `local_verification_does_not_read_a_prior_attempts_log`
+  (`crates/workloop-exec/tests/handoff_contract.rs`).
+- **Local output budget skipped when no identity was found** (shadow
+  verdict `ec33f8d66b6b`, 🔴 bug): the output-budget composition was guarded
+  by a non-empty identity list, so a local timeout or out-of-contract exit
+  with no matching identity returned the synthetic diagnostic plus the full
+  captured tail beyond the selected v1/v2 cap. **Resolved in-change**: apply
+  the budget unconditionally on non-pass outcomes while keeping the
+  synthetic result diagnostic ahead of the excerpt, with regression tests
+  `local_timeout_without_a_failure_identity_stays_inside_the_output_cap`
+  and `local_out_of_contract_exit_without_an_identity_stays_inside_the_output_cap`
+  (`crates/workloop-exec/tests/handoff_contract.rs`).

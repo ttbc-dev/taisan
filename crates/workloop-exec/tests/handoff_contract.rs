@@ -955,6 +955,170 @@ fn local_inconclusive_verification_keeps_its_synthetic_diagnostic_in_the_excerpt
     );
 }
 
+/// #917 shadow review: a retry with the same requirement reuses the
+/// tag-derived log path. A refusal or pre-log spawn failure must not
+/// prepend stale failure identities from the previous attempt's log.
+#[test]
+fn local_verification_does_not_read_a_prior_attempts_log() {
+    let root = tmp_root("verify-stale-log");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-stale-log");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-stale-log");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let first = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &[
+            "sh".into(),
+            "-c".into(),
+            "printf 'not ok 1 - previous attempt failure\n# fail 1\n'; exit 1".into(),
+        ],
+        &scratch,
+        &[],
+        &[],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(first.result, VerificationOutcome::Fail, "{first:?}");
+    assert!(
+        first.output.contains("previous attempt failure"),
+        "the first attempt records its own failure identity: {:?}",
+        first.output
+    );
+
+    // An empty argv fails before `File::create` truncates the log, so
+    // this retry never writes a fresh log of its own.
+    let retry = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &[],
+        &scratch,
+        Duration::from_secs(5),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(retry.result, VerificationOutcome::Inconclusive, "{retry:?}");
+    assert_eq!(retry.output, "spawn: empty verification argv");
+    assert!(
+        !retry.output.contains("previous attempt failure"),
+        "stale failure identities from the prior attempt are never prepended: {:?}",
+        retry.output
+    );
+}
+
+/// #917 shadow review: a timeout with no recognised failure identity
+/// still owns the selected output budget — the synthetic diagnostic
+/// must not push the captured tail past the cap.
+#[test]
+fn local_timeout_without_a_failure_identity_stays_inside_the_output_cap() {
+    let root = tmp_root("verify-timeout-budget");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-timeout-budget");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-timeout-budget");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let command = "head -c 70000 /dev/zero | tr '\\0' x; sleep 5";
+    let res = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command.into()],
+        &scratch,
+        Duration::from_millis(500),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Inconclusive, "{res:?}");
+    assert!(
+        res.output.starts_with("runner exceeded "),
+        "the synthetic diagnostic is kept: {:?}",
+        &res.output[..res.output.len().min(120)]
+    );
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the diagnostic plus captured tail stay inside the cap: {} bytes",
+        res.output.len()
+    );
+}
+
+/// #917 shadow review: the same output-budget composition holds for an
+/// out-of-contract exit with no recognised failure identity.
+#[test]
+fn local_out_of_contract_exit_without_an_identity_stays_inside_the_output_cap() {
+    let root = tmp_root("verify-exit-budget");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-exit-budget");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-exit-budget");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let command = "head -c 70000 /dev/zero | tr '\\0' x; exit 123";
+    let res = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &[
+            VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "sh".into(),
+            "-c".into(),
+            command.into(),
+        ],
+        &scratch,
+        Duration::from_secs(5),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Inconclusive, "{res:?}");
+    assert!(
+        res.output
+            .starts_with("exit code 123 is outside the typed verification exit contract"),
+        "the synthetic diagnostic is kept: {:?}",
+        &res.output[..res.output.len().min(120)]
+    );
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the diagnostic plus captured tail stay inside the cap: {} bytes",
+        res.output.len()
+    );
+}
+
 /// #854: the typed exit-code contract opt-in is honored by the local
 /// runner — the reserved marker is stripped before execution, exits
 /// 0/1/2/3/4 record Pass/Fail/Insufficient/InfrastructureError/
