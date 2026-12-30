@@ -230,3 +230,26 @@ prompt tail. Proof-bound gate semantics are unchanged: only `Pass` satisfies
   `local_timeout_without_a_failure_identity_stays_inside_the_output_cap`
   and `local_out_of_contract_exit_without_an_identity_stays_inside_the_output_cap`
   (`crates/workloop-exec/tests/handoff_contract.rs`).
+- **Endpoint verifier attributed a prior attempt's log to a failed
+  command** (shadow verdict `3ef8fec457e6`, 🔴 blocker/security):
+  `verify_run` never cleared the reused `verify-cmd-{i}.log`, and a
+  contained command can fchmod its inherited log fd read-only so a
+  re-driven attempt's `File::create` fails while the stale regular log
+  stays readable; the unconditional read then recorded prior output and
+  failure identities as current evidence. **Resolved in-change**: clear
+  the per-command log path before each attempt (remove the entry itself,
+  never following a link) and only read `output_bytes` / `output_tail` /
+  identities from a log this attempt actually produced (`Finished` or
+  `TimedOut`), with regression tests
+  `a_redriven_attempt_never_attributes_a_prior_log_to_this_command` and
+  `a_spawn_failure_after_a_prior_log_records_no_stale_evidence`
+  (`crates/workloop-executor/src/verify_run.rs`).
+- **Passing local verification output bypassed the output cap** (shadow
+  verdict `3ef8fec457e6`, 🔴 bug): `handoff::execute_verification_command`
+  returned the passing `read_log_tail` string untrimmed, so lossy UTF-8
+  decoding of invalid bytes could persist up to roughly 3x the selected
+  v1 64 KiB / v2 8 MiB cap. **Resolved in-change**: apply the
+  output-budget composition unconditionally, including pass outcomes,
+  with regression test
+  `local_passing_verification_output_stays_inside_the_output_cap`
+  (`crates/workloop-exec/tests/handoff_contract.rs`).

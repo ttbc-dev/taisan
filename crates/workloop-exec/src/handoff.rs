@@ -2882,43 +2882,40 @@ fn execute_verification_command(
             // tail (v1 64 KiB / v2 8 MiB), so prepend the bounded
             // failure identities scanned from the log within the same
             // output cap.
-            let output = if outcome == VerificationOutcome::Pass {
-                output
+            let identities = if outcome == VerificationOutcome::Pass || !log_produced {
+                Vec::new()
             } else {
-                let identities = if log_produced {
-                    read_log_failure_identities(&log_path, output_cap)
-                } else {
-                    Vec::new()
-                };
-                // `settle_outcome` may prepend a synthetic diagnostic
-                // (timeout, out-of-contract exit) ahead of the captured
-                // output. That line is evidence metadata, not captured
-                // bytes: keep it ahead of the excerpt so trimming the
-                // captured tail never drops why the run was
-                // inconclusive. Apply the output budget unconditionally
-                // on non-pass outcomes — including when no failure
-                // identity is recognised, where the prefixed captured
-                // tail can still exceed the selected v1/v2 cap.
-                let (prefix, body) = if captured.is_empty() {
-                    ("", output.as_str())
-                } else {
-                    match output.strip_suffix(captured.as_str()) {
-                        Some(prefix) if prefix.is_empty() || prefix.ends_with('\n') => {
-                            (prefix, captured.as_str())
-                        }
-                        _ => ("", output.as_str()),
-                    }
-                };
-                let remaining = output_cap.saturating_sub(prefix.len() as u64);
-                let excerpt = retained_excerpt(
-                    body,
-                    &identities,
-                    remaining,
-                    usize::try_from(remaining).unwrap_or(usize::MAX),
-                    |s| s.len() as u64,
-                );
-                format!("{prefix}{excerpt}")
+                read_log_failure_identities(&log_path, output_cap)
             };
+            // `settle_outcome` may prepend a synthetic diagnostic
+            // (timeout, out-of-contract exit) ahead of the captured
+            // output. That line is evidence metadata, not captured
+            // bytes: keep it ahead of the excerpt so trimming the
+            // captured tail never drops why the run was
+            // inconclusive. Apply the output budget unconditionally —
+            // including pass outcomes, where lossy UTF-8 decoding can
+            // expand an `output_cap`-sized byte capture up to three
+            // times its size, and when no failure identity is
+            // recognised.
+            let (prefix, body) = if captured.is_empty() {
+                ("", output.as_str())
+            } else {
+                match output.strip_suffix(captured.as_str()) {
+                    Some(prefix) if prefix.is_empty() || prefix.ends_with('\n') => {
+                        (prefix, captured.as_str())
+                    }
+                    _ => ("", output.as_str()),
+                }
+            };
+            let remaining = output_cap.saturating_sub(prefix.len() as u64);
+            let excerpt = retained_excerpt(
+                body,
+                &identities,
+                remaining,
+                usize::try_from(remaining).unwrap_or(usize::MAX),
+                |s| s.len() as u64,
+            );
+            let output = format!("{prefix}{excerpt}");
             (outcome, output, operational)
         }
     };

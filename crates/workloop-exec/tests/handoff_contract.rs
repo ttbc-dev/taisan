@@ -1385,6 +1385,52 @@ fn multibyte_verification_output_truncates_without_a_panic() {
     );
 }
 
+/// #917 shadow verdict: a passing local run still owns the output
+/// budget. `read_log_tail` decodes up to `output_cap` bytes with
+/// `from_utf8_lossy`, and invalid bytes expand threefold, so a pass
+/// built from invalid UTF-8 must be trimmed back inside the cap rather
+/// than persisted at up to ~3x the selected v1/v2 budget.
+#[test]
+fn local_passing_verification_output_stays_inside_the_output_cap() {
+    let root = tmp_root("verify-pass-budget");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-pass-budget");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-pass-budget");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let command = "head -c 70000 /dev/zero | LC_ALL=C tr '\\000' '\\377'; exit 0";
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command.into()],
+        &scratch,
+        &[],
+        &[],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Pass, "{res:?}");
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the lossy-decoded passing output stays inside the v1 cap: {} bytes",
+        res.output.len()
+    );
+    assert!(
+        res.output.contains('\u{fffd}'),
+        "the invalid bytes were rendered lossily before trimming"
+    );
+}
+
 /// A writer that may still be live blocks export entirely: `Done` is a
 /// record, not stop proof — an unverified done claim resolves the
 /// Invocation while the writer may still run. A handoff row opens only

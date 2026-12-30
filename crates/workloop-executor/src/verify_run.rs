@@ -452,6 +452,22 @@ pub fn run(params: &VerifyRun) -> i32 {
                     (exec_command.to_vec(), command_env)
                 }
             };
+            // The log path is fixed per command index and can outlive a
+            // prior attempt in the same out dir. Clear it before this
+            // attempt can inherit it: a contained command can fchmod its
+            // inherited log descriptor read-only, so a re-driven attempt's
+            // `File::create` would fail and leave a stale regular log
+            // readable as current evidence. Remove the entry itself,
+            // never follow a link.
+            match std::fs::symlink_metadata(&log_path) {
+                Ok(meta) if meta.is_dir() => {
+                    let _ = std::fs::remove_dir_all(&log_path);
+                }
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&log_path);
+                }
+                Err(_) => {}
+            }
             let started = Instant::now();
             let run = run_verification_command(
                 &exec_argv,
@@ -461,18 +477,34 @@ pub fn run(params: &VerifyRun) -> i32 {
                 Duration::from_millis(task.bounds.per_command_timeout_ms),
             );
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            let output_bytes = std::fs::symlink_metadata(&log_path)
-                .ok()
-                .filter(|meta| meta.is_file())
-                .map(|meta| meta.len())
-                .unwrap_or(0);
+            // Only a run that actually produced this attempt's log may
+            // supply captured bytes or failure identities: a spawn failure
+            // before the log is created must not read a prior attempt's
+            // file back.
+            let log_produced = matches!(
+                &run,
+                VerificationRun::Finished(_) | VerificationRun::TimedOut
+            );
+            let output_bytes = if log_produced {
+                std::fs::symlink_metadata(&log_path)
+                    .ok()
+                    .filter(|meta| meta.is_file())
+                    .map(|meta| meta.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             // A retained window can never outsize the wire result
             // bound the body answers to, so the capture is capped by
             // it even when the task negotiates a larger output cap.
-            let mut output_tail = read_log_tail(
-                &log_path,
-                task.bounds.output_cap_bytes.min(MAX_VERIFY_RESULT_BYTES),
-            );
+            let mut output_tail = if log_produced {
+                read_log_tail(
+                    &log_path,
+                    task.bounds.output_cap_bytes.min(MAX_VERIFY_RESULT_BYTES),
+                )
+            } else {
+                String::new()
+            };
             // The lossy UTF-8 rendering expands each invalid byte to a
             // three-byte replacement char — the recorded tail must
             // stay inside the declared byte count the wire validator
@@ -565,7 +597,7 @@ pub fn run(params: &VerifyRun) -> i32 {
                 Ok(d) => d,
                 Err(_) => break,
             };
-            let identities = if outcome == "pass" {
+            let identities = if outcome == "pass" || !log_produced {
                 Vec::new()
             } else {
                 read_log_failure_identities(&log_path, task.bounds.output_cap_bytes)
@@ -1120,6 +1152,67 @@ mod tests {
         assert!(
             !entry.output_tail.contains("beyond scan cap"),
             "an identity past the negotiated cap is never injected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_redriven_attempt_never_attributes_a_prior_log_to_this_command() {
+        // #917 shadow verdict: the per-command log path is reused across
+        // attempts. A contained command can fchmod its inherited log fd
+        // read-only, so on a re-driven attempt `File::create` would fail
+        // while the stale regular log stays readable. The verifier clears
+        // the path before running and only reads a log this attempt
+        // produced, so the prior failure is never recorded as current
+        // evidence and the fresh attempt runs normally.
+        let dir = fixture_dir("stale-log");
+        let task = task(vec![vec!["sh".into(), "-c".into(), "exit 0".into()]]);
+        let params = stage(&dir, &task);
+        let stale = params.out_dir.join("verify-cmd-0.log");
+        std::fs::write(&stale, "not ok 1 - previous attempt failure\n# fail 1\n").unwrap();
+        let mut perms = std::fs::metadata(&stale).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o444);
+        std::fs::set_permissions(&stale, perms).unwrap();
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "pass");
+        assert_eq!(
+            entry.output_bytes, 0,
+            "a fresh empty log, not the stale file's length"
+        );
+        assert!(
+            !entry.output_tail.contains("previous attempt failure"),
+            "stale output is never attributed to the current command: {:?}",
+            entry.output_tail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_spawn_failure_after_a_prior_log_records_no_stale_evidence() {
+        // Same re-driven shape with a command that cannot spawn: the log
+        // this attempt creates stays empty, and the stale prior content
+        // must not become current output or failure identities.
+        let dir = fixture_dir("stale-log-spawn-fail");
+        let task = task(vec![vec!["/nonexistent-verify-bin-7c1d".into()]]);
+        let params = stage(&dir, &task);
+        let stale = params.out_dir.join("verify-cmd-0.log");
+        std::fs::write(&stale, "not ok 1 - previous attempt failure\n# fail 1\n").unwrap();
+        let mut perms = std::fs::metadata(&stale).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o444);
+        std::fs::set_permissions(&stale, perms).unwrap();
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "unavailable");
+        assert_eq!(entry.output_bytes, 0);
+        assert!(
+            !entry.output_tail.contains("previous attempt failure"),
+            "stale output is never attributed to the failed spawn: {:?}",
+            entry.output_tail
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
