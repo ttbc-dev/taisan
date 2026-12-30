@@ -1637,6 +1637,14 @@ impl Execution {
                 | ExecutionState::Waiting
         ) && self.budget_exhaustion(role).is_none()
     }
+
+    /// Whether this Execution is the `kind: review_arm` successor vehicle
+    /// minted for an armed review obligation (#894, #912). Such a successor
+    /// owes review of the arm's current observed target head, never the
+    /// Work-wide predecessor handoff's older produced commit.
+    pub fn is_review_arm_successor(&self) -> bool {
+        self.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm")
+    }
 }
 
 /// A single worker-process start within an Execution.

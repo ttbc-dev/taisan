@@ -14,6 +14,9 @@ use workloop_core::domain::*;
 use workloop_core::placement::PlacementTarget;
 use workloop_core::ports::{ProcessControlPort, WorkerEnv};
 use workloop_core::store::{Effect, Store, StoreError};
+use workloop_core::verification_output::{
+    failure_identities, merge_failure_identities, retained_excerpt,
+};
 use workloop_core::worker::IsolationProfile;
 use workloop_core::worker_v2::WorkerRequestV2;
 
@@ -21,8 +24,8 @@ use crate::containment::{self, Gate, MountPlan};
 use crate::egress::ConnectProxy;
 use crate::isolation;
 use crate::verify_cmd::{
-    VerificationRun, read_log_tail, run_verification_command, settle_outcome,
-    verification_path_digest,
+    VerificationRun, read_log_failure_identities, read_log_tail, run_verification_command,
+    settle_outcome, verification_path_digest,
 };
 use crate::verify_mounts::{self, DependencyMountDecl};
 
@@ -2657,6 +2660,20 @@ fn execute_verification_command(
     // then add fresh — `worktree add` refuses a registered path.
     let _ = git(&layout.repository, &["worktree", "prune"]);
     let _ = std::fs::remove_dir_all(&worktree);
+    // The log path is fixed per requirement and reused across retries.
+    // Clear any prior attempt's log before this attempt can inherit it:
+    // a refusal or a pre-create spawn failure never writes a fresh log
+    // and must not read the previous attempt's evidence back. The path
+    // is supervisor-owned scratch; remove a link itself, never follow it.
+    match std::fs::symlink_metadata(&log_path) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = std::fs::remove_dir_all(&log_path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(&log_path);
+        }
+        Err(_) => {}
+    }
     let (result, output, operational) = match git(
         &layout.repository,
         &[
@@ -2817,11 +2834,23 @@ fn execute_verification_command(
                     }
                 }
             };
+            // Only a run that actually produced this attempt's log may
+            // supply captured bytes or failure identities: a refusal or
+            // a spawn failure before the log is created must not read a
+            // prior attempt's file back.
+            let log_produced = matches!(
+                &run,
+                VerificationRun::Finished(_) | VerificationRun::TimedOut
+            );
             // Read back only the bounded tail — never the whole file:
             // a large writer must not size the supervisor's memory.
             // The cap is the dispatch profile's: 64 KiB recorded v1,
             // 8 MiB approved v2.
-            let captured = read_log_tail(&log_path, output_cap);
+            let captured = if log_produced {
+                read_log_tail(&log_path, output_cap)
+            } else {
+                String::new()
+            };
             // A spawn refusal, a typed pre-launch refusal, or a
             // relay-reported infrastructure failure is operational —
             // the machinery could not run the command; the marker,
@@ -2844,15 +2873,57 @@ fn execute_verification_command(
             // the remote collector records for `unavailable`
             // (#602 Stage D final, L1). A `Fail` here would mint a
             // certified negative for a command that never ran.
-            (
-                if operational {
-                    VerificationOutcome::Inconclusive
-                } else {
-                    outcome
-                },
-                output,
-                operational,
-            )
+            let outcome = if operational {
+                VerificationOutcome::Inconclusive
+            } else {
+                outcome
+            };
+            // #913: the local coordinator-side runner is a second
+            // verification consumer of the same recorded-output
+            // contract. A failing test can sit before the retained
+            // tail (v1 64 KiB / v2 8 MiB), so prepend the bounded
+            // failure identities scanned from the log within the same
+            // output cap.
+            let identities = if outcome == VerificationOutcome::Pass || !log_produced {
+                Vec::new()
+            } else {
+                // Merge the bounded prefix scan with identities already
+                // present in the captured tail so a diagnostic past the
+                // scan cap is never trimmed away by the output budget.
+                let scanned = read_log_failure_identities(&log_path, output_cap);
+                let captured_identities = failure_identities(&captured);
+                merge_failure_identities(&scanned, &captured_identities)
+            };
+            // `settle_outcome` may prepend a synthetic diagnostic
+            // (timeout, out-of-contract exit) ahead of the captured
+            // output. That line is evidence metadata, not captured
+            // bytes: keep it ahead of the excerpt so trimming the
+            // captured tail never drops why the run was
+            // inconclusive. Apply the output budget unconditionally —
+            // including pass outcomes, where lossy UTF-8 decoding can
+            // expand an `output_cap`-sized byte capture up to three
+            // times its size, and when no failure identity is
+            // recognised.
+            let (prefix, body) = if captured.is_empty() {
+                ("", output.as_str())
+            } else {
+                match output.strip_suffix(captured.as_str()) {
+                    Some(prefix) if prefix.is_empty() || prefix.ends_with('\n') => {
+                        (prefix, captured.as_str())
+                    }
+                    _ => ("", output.as_str()),
+                }
+            };
+            let remaining = output_cap.saturating_sub(prefix.len() as u64);
+            let excerpt = retained_excerpt(
+                body,
+                &identities,
+                remaining,
+                usize::try_from(remaining).unwrap_or(usize::MAX),
+                |s| s.len() as u64,
+            );
+            let output = format!("{prefix}{excerpt}");
+            (outcome, output, operational)
         }
     };
     let _ = git(

@@ -33,6 +33,9 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{IssueState, ObservationFact};
 use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
+use workloop_core::verification_output::{
+    failure_identities, retained_excerpt, split_synthetic_diagnostic,
+};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
     FixOrigin, GoalRef, GroupedIssue, InvariantItem, InvariantSetBody, InvariantSetRef,
@@ -56,12 +59,14 @@ const MAX_INPUT_BODY_BYTES: u64 = 8 * 1024 * 1024;
 /// Total retained-input bound across one request: the sum of every
 /// resolved body the Invocation will read.
 const MAX_INPUT_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-/// The bounded tail of a recorded verification `output` one evidence
-/// body carries. A recorded output is already a bounded tail — but up
-/// to 8 MiB each — so a handful of noisy runs would push the request
-/// inputs past `MAX_INPUT_TOTAL_BYTES` and refuse the check dispatch
-/// forever. The tail is what a judge reads: the failure summary lives
-/// at the end of a test run's output.
+/// The bounded excerpt of a recorded verification `output` one
+/// evidence body carries (FailedEvidenceBody and
+/// VerificationEvidenceBody alike). A recorded output can be up to
+/// 8 MiB each, so a handful of noisy runs would push the request
+/// inputs past `MAX_INPUT_TOTAL_BYTES` — or a single canonical body
+/// past `MAX_INPUT_BODY_BYTES` — and refuse the dispatch forever. The
+/// excerpt keeps both the failure identity lines and the trailing
+/// verdict summary within this budget.
 const VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 
 /// The wire/evidence token a durable verification outcome renders as
@@ -77,18 +82,21 @@ fn verification_outcome_token(outcome: &VerificationOutcome) -> String {
     }
 }
 
-/// The tail an evidence body carries of a recorded `output`, cut on a
-/// char boundary — the recorded value is already a bounded tail, and
-/// the end is where a failed run's summary lives.
+/// The bounded excerpt an evidence body carries of a recorded
+/// `output`: failure identities plus the trailing window, cut on char
+/// boundaries inside the raw byte budget.
 fn evidence_output_tail(output: &str) -> String {
-    if output.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES {
-        return output.to_string();
-    }
-    let mut start = output.len() - VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES;
-    while !output.is_char_boundary(start) {
-        start += 1;
-    }
-    output[start..].to_string()
+    // A local inconclusive run carries a synthetic diagnostic line
+    // (timeout, out-of-contract exit) ahead of the captured output.
+    // That line is evidence metadata — keep it ahead of the excerpt
+    // within the same budget rather than trimming it off the head.
+    let (prefix, body) = split_synthetic_diagnostic(output);
+    let identities = failure_identities(body);
+    let remaining = VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES.saturating_sub(prefix.len());
+    let excerpt = retained_excerpt(body, &identities, remaining as u64, remaining, |s| {
+        s.len() as u64
+    });
+    format!("{prefix}{excerpt}")
 }
 
 /// The static budget bounds every v2 request carries; the deadline
@@ -537,32 +545,45 @@ fn wire_target_adopted(
 /// `(change, base, head)` triple `DiffSnapshot` digests everywhere
 /// else. `base` is the recorded workspace fork point (the
 /// acknowledged handoff's base), never a live re-read.
+///
+/// An ordinary producing Review/Fix mint binds the accepted head to the
+/// acknowledged handoff's produced commit: a current target whose head
+/// moved past it names code the mounted workspace does not contain, so
+/// dispatch refuses `request.head_stale` (#589). A `kind: review_arm`
+/// successor instead owes the arm's current observed target head, which
+/// an external push may have advanced past the Work-wide predecessor
+/// handoff (#894); it binds that target head against the same recorded
+/// fork point and skips only the produced-commit equality check (#912).
 fn wire_target(
     work: &Work,
     target: &CoreDiffTarget,
     predecessor: &Predecessor,
+    review_arm_successor: bool,
 ) -> Result<workloop_core::worker_v2::DiffTarget, DispatchRefusal> {
     let base = predecessor.base();
-    let produced = predecessor
-        .produced()
-        .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
-            detail: format!(
-                "predecessor {} has no produced commit",
-                predecessor.artifact_id()
-            ),
-        })?;
-    // The workspace this request launches into is pinned at the
-    // acknowledged handoff's produced commit; a current target whose
-    // head has moved past it names code the mounted workspace does
-    // not contain — refuse HeadStale so a later pass binds the new
-    // head from a fresh handoff instead.
-    if target.head.object != produced {
-        return Err(DispatchRefusal::HeadStale {
-            detail: format!(
-                "the current target head {} moved past the produced commit {produced} the workspace pins",
-                target.head.object
-            ),
-        });
+    if !review_arm_successor {
+        let produced =
+            predecessor
+                .produced()
+                .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
+                    detail: format!(
+                        "predecessor {} has no produced commit",
+                        predecessor.artifact_id()
+                    ),
+                })?;
+        // The workspace this request launches into is pinned at the
+        // acknowledged handoff's produced commit; a current target whose
+        // head has moved past it names code the mounted workspace does
+        // not contain — refuse HeadStale so a later pass binds the new
+        // head from a fresh handoff instead.
+        if target.head.object != produced {
+            return Err(DispatchRefusal::HeadStale {
+                detail: format!(
+                    "the current target head {} moved past the produced commit {produced} the workspace pins",
+                    target.head.object
+                ),
+            });
+        }
     }
     if target.change.repository != work.binding.repository {
         return Err(DispatchRefusal::HeadStale {
@@ -1581,7 +1602,7 @@ pub fn build_request_body(
                                     })
                                 })?;
                                 Some(FixOrigin::Review {
-                                    target: wire_target(&durable.work, target, predecessor)?,
+                                    target: wire_target(&durable.work, target, predecessor, false)?,
                                     round: round.id.clone(),
                                     judgment: judgment.id.clone(),
                                     findings,
@@ -1619,7 +1640,7 @@ pub fn build_request_body(
                                     argv: result.argv.clone(),
                                     produced: result.produced.clone(),
                                     result: verification_outcome_token(&result.result),
-                                    output: result.output.clone(),
+                                    output: evidence_output_tail(&result.output),
                                 };
                                 let bytes = body.canonical_bytes();
                                 let digest = body.wire_digest();
@@ -1903,7 +1924,12 @@ pub fn build_request_body(
                             .into(),
                     })
                 })?;
-                wire_target(&durable.work, target, predecessor)?
+                wire_target(
+                    &durable.work,
+                    target,
+                    predecessor,
+                    durable.execution.is_review_arm_successor(),
+                )?
             };
             // Prior-review context: the newest sealed round across all
             // targets, with its occurrence set and exact-set judgment —
@@ -2536,6 +2562,119 @@ mod tests {
         assert_eq!(
             invocation_io_root(Path::new("/state/ws")),
             PathBuf::from("/state/ws/.invocations")
+        );
+    }
+
+    #[test]
+    fn evidence_output_tail_keeps_failure_identity_within_its_bound() {
+        let output = format!(
+            "not ok 2208 - the readiness deadline starts after the version probe, not at function entry (issue #249 review)\n{}\n# tests 3523\n# pass 3521\n# fail 2\n",
+            "noise line\n".repeat(20_000)
+        );
+        let kept = evidence_output_tail(&output);
+        assert!(
+            kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+            "{} bytes",
+            kept.len()
+        );
+        assert!(
+            kept.contains("not ok 2208 - the readiness deadline"),
+            "identity survives the evidence-body trim"
+        );
+        assert!(kept.contains("# fail 2"), "summary survives: {kept:?}");
+    }
+
+    #[test]
+    fn evidence_output_tail_keeps_a_local_synthetic_diagnostic_ahead_of_the_trim() {
+        let output = format!(
+            "runner exceeded 5s\nnot ok 1 - noisy local failure\n{}\n# fail 1\n",
+            "noise line\n".repeat(20_000)
+        );
+        let kept = evidence_output_tail(&output);
+        assert!(
+            kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+            "{} bytes",
+            kept.len()
+        );
+        assert!(
+            kept.starts_with("runner exceeded 5s\n"),
+            "the synthetic diagnostic stays ahead of the excerpt: {:?}",
+            &kept[..kept.len().min(120)]
+        );
+        assert!(
+            kept.contains("not ok 1 - noisy local failure"),
+            "identity survives: {kept:?}"
+        );
+        assert!(kept.contains("# fail 1"), "summary survives: {kept:?}");
+    }
+
+    #[test]
+    fn evidence_output_tail_keeps_a_remote_timeout_diagnostic_ahead_of_the_trim() {
+        let output = format!(
+            "runner exceeded 30000ms\nnot ok 1 - noisy remote timeout\n{}\n# fail 1\n",
+            "noise line\n".repeat(20_000)
+        );
+        let kept = evidence_output_tail(&output);
+        assert!(
+            kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+            "{} bytes",
+            kept.len()
+        );
+        assert!(
+            kept.starts_with("runner exceeded 30000ms\n"),
+            "the endpoint timeout diagnostic stays ahead of the excerpt: {:?}",
+            &kept[..kept.len().min(120)]
+        );
+        assert!(
+            kept.contains("not ok 1 - noisy remote timeout"),
+            "identity survives: {kept:?}"
+        );
+        assert!(kept.contains("# fail 1"), "summary survives: {kept:?}");
+    }
+
+    #[test]
+    fn evidence_output_tail_bounds_a_long_artifact_synthetic_lookalike_first_line() {
+        for first in [
+            format!("runner exceeded {}s", "9".repeat(70_000)),
+            format!(
+                "exit code {} is outside the typed verification exit contract",
+                "9".repeat(70_000)
+            ),
+        ] {
+            let output = format!(
+                "{first}\nnot ok 1 - after lookalike\n{}\n# fail 1\n",
+                "noise line\n".repeat(20_000)
+            );
+            let kept = evidence_output_tail(&output);
+            assert!(
+                kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+                "{} bytes",
+                kept.len()
+            );
+            assert!(
+                kept.contains("not ok 1 - after lookalike"),
+                "the failure identity still survives"
+            );
+        }
+    }
+
+    #[test]
+    fn evidence_output_tail_preserves_a_long_diagnostic_identity() {
+        let long_path = format!("src/{}/{}", "deep/".repeat(60), "worker.ts");
+        let output = format!(
+            "{long_path}(42,7): error TS6133: 'outDir' is declared but its value is never read.\n{}\n# fail 1\n",
+            "noise line\n".repeat(20_000)
+        );
+        let kept = evidence_output_tail(&output);
+        assert!(
+            kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+            "{} bytes",
+            kept.len()
+        );
+        assert!(
+            kept.contains("error TS6133"),
+            "the long diagnostic marker survives the excerpt: {:?}",
+            &kept[..kept.len().min(300)]
         );
     }
 }

@@ -11,11 +11,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use workloop_core::arm::{ArmRequest, ArmSource, arm_review, service_review_arms};
+use workloop_core::arm::{
+    ArmRequest, ArmSource, ArmState, BindingProvenance, ChangeBinding, arm_review,
+    service_review_arms,
+};
 use workloop_core::command::{
     AdoptBinding, CommandBody, CommandDecision, CommandEffect, CommandRequest, FindingChoice,
     FindingDecision, RejectionCode,
 };
+use workloop_core::coverage::{CoverageClass, ObservedPull, ScanBounds, scan_repository_coverage};
 use workloop_core::domain::*;
 use workloop_core::executor::{
     EXECUTOR_PROTOCOL_V1, ExecutorBinding, ExecutorBindingFields, ExecutorCollection,
@@ -28,7 +32,7 @@ use workloop_core::executor::{
 use workloop_core::identity::*;
 use workloop_core::mergeability::{ConflictEpisode, conflict_payload};
 use workloop_core::observation::{
-    ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState,
+    ArtifactFact, AssessmentItem, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState,
     CheckConclusion, Completeness, HostActionStatus, IssueState, NormalizedEffectFact, Observation,
     ObservationFact, ProcessStateFact, RefRelation, WorkerReportEvidence,
 };
@@ -657,6 +661,29 @@ fn done_writer_named_with_handoff(
     base: &str,
     produced: &str,
 ) -> String {
+    done_writer_named_role_with_handoff(
+        store,
+        work_id,
+        execution_id,
+        invocation_id,
+        request_id,
+        base,
+        produced,
+        InvocationRole::Coding,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn done_writer_named_role_with_handoff(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    invocation_id: &str,
+    request_id: &str,
+    base: &str,
+    produced: &str,
+    role: InvocationRole,
+) -> String {
     let invocation_id = invocation_id.to_string();
     let artifact_id = format!("{invocation_id}/artifact.json");
     store
@@ -666,7 +693,7 @@ fn done_writer_named_with_handoff(
                     id: InvocationId(invocation_id.clone()),
                     request_id: request_id.into(),
                     execution_id: execution_id.clone(),
-                    role: InvocationRole::Coding,
+                    role,
                     state: InvocationState::Done,
                     process_identity: None,
                     required_artifacts: vec![RequiredArtifact {
@@ -803,6 +830,15 @@ fn publish_predecessor(layout: &HandoffLayout, src: &Path, artifact_id: &str, pr
 /// Record one failed verification result against the acknowledged
 /// artifact — the pre-publication evidence a Fix binds.
 fn failed_verification(store: &SqliteStore, artifact_id: &str, produced: &str) {
+    failed_verification_with_output(store, artifact_id, produced, "checks failed".into());
+}
+
+fn failed_verification_with_output(
+    store: &SqliteStore,
+    artifact_id: &str,
+    produced: &str,
+    output: String,
+) {
     store
         .transact(|tx| {
             let seq = tx.alloc_seq()?;
@@ -815,7 +851,7 @@ fn failed_verification(store: &SqliteStore, artifact_id: &str, produced: &str) {
                     produced: produced.into(),
                     environment_digest: "env-1".into(),
                     result: VerificationOutcome::Fail,
-                    output: "checks failed".into(),
+                    output,
                     recorded_seq: seq,
                 },
             })
@@ -1632,6 +1668,65 @@ fn fix_dispatch_binds_the_acknowledged_predecessor_and_failed_evidence() {
         invocation_state(&store, &rid1),
         Some(InvocationState::Done),
         "the fix worker resolves Done"
+    );
+}
+
+/// #913 shadow review: FailedEvidenceBody used to clone the raw recorded
+/// output (up to 8 MiB per local v2 run), so a noisy failure could exceed
+/// MAX_INPUT_BODY_BYTES and permanently refuse the Fix dispatch with
+/// BodyOversize. The same identity-preserving 64 KiB excerpt as the
+/// InvariantCheck evidence path keeps the dispatch admissible and the
+/// failing identity legible.
+#[test]
+fn fix_dispatch_bounds_a_noisy_failed_evidence_body_and_keeps_its_identity() {
+    let root = tmp_root("fix-huge-evidence");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-fix-huge-evidence", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let lo = layout(&root);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    let huge_output = format!(
+        "not ok 1 - huge failing test\n{}\n# fail 1\n",
+        "x".repeat(8 * 1024 * 1024 + 1024)
+    );
+    assert!(huge_output.len() > 8 * 1024 * 1024);
+    failed_verification_with_output(&store, &artifact_id, &produced, huge_output);
+    publish_predecessor(&lo, &src, &artifact_id, &produced);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Fix,
+        serde_json::json!({}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let wire = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(wire.role, InvocationRole::Fix);
+    let invocation = invocation_for(&store, &rid1).expect("fix invocation admitted");
+    let input = invocation_io_root(&root.join("ws"))
+        .join(&invocation.id.0)
+        .join("input");
+    let evidence = std::fs::read_to_string(input.join("evidence-0.json"))
+        .expect("the bounded failed-evidence body materializes");
+    assert!(
+        evidence.len() < 128 * 1024,
+        "the failed-evidence body stays bounded: {} bytes",
+        evidence.len()
+    );
+    assert!(
+        evidence.contains("not ok 1 - huge failing test"),
+        "the early failing identity survives the excerpt: {evidence}"
+    );
+    assert!(
+        evidence.contains("# fail 1"),
+        "the trailing failure summary survives the excerpt: {evidence}"
     );
 }
 
@@ -4394,6 +4489,1110 @@ fn a_review_whose_target_head_moved_past_the_produced_commit_is_head_stale() {
     assert_eq!(refusals[0].0, "request.head_stale");
     assert!(invocation_for(&store, &rid1).is_none());
     assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// Bind a lane change to the Work, the durable `change_bindings` row
+/// the review-arm gate resolves before minting a successor (#311).
+fn bind_lane_change(store: &SqliteStore, work_id: &WorkId, change: &ChangeRequestRef) {
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: ChangeBinding {
+                    repository: repo(),
+                    change_request: change.change_request.as_str().to_string(),
+                    work_id: work_id.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: 0,
+            })
+        })
+        .unwrap();
+}
+
+/// Seed the #912 lane shape: an acknowledged handoff at `produced`,
+/// an opened change accepted at that head, then an external push whose
+/// accepted target head advances to `pushed`.
+#[allow(clippy::too_many_arguments)]
+fn seed_lane_target_past_handoff(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    change: &ChangeRequestRef,
+    base: &str,
+    produced: &str,
+    pushed: &str,
+) {
+    done_writer_with_handoff(store, work_id, execution_id, request_id, base, produced);
+    bind_lane_change(store, work_id, change);
+    let produced_rev = CommitRevision::new(repo(), produced.to_string()).unwrap();
+    open_change_target(store, work_id, change, &produced_rev, "main");
+    let pushed_rev = CommitRevision::new(repo(), pushed.to_string()).unwrap();
+    handle_observation(
+        store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change.clone(),
+                head: pushed_rev,
+            },
+            observed_unix_seconds: NOW + 10,
+        },
+        NOW + 10,
+    )
+    .unwrap();
+}
+
+fn fail_execution(store: &SqliteStore, execution_id: &ExecutionId, code: &str) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(execution_id)?.expect("execution exists");
+            let expected_state = execution.state.clone();
+            let work = tx.work(&execution.work_id)?.expect("execution has a work");
+            let resource_keys: Vec<String> = workloop_core::work::work_resources(&work)
+                .iter()
+                .map(WriteResource::key)
+                .collect();
+            let work_id = execution.work_id.clone();
+            execution.state = ExecutionState::Failed;
+            execution.terminal_code = Some(code.into());
+            execution.paused_waiting_reason = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state,
+            })?;
+            tx.apply(&Effect::ReleaseSlot {
+                execution_id: execution_id.clone(),
+            })?;
+            tx.apply(&Effect::DeleteReservations {
+                resource_keys,
+                holder: ReservationHolder::Execution {
+                    execution_id: execution_id.clone(),
+                },
+            })?;
+            tx.apply(&Effect::ReleaseIssueClaims { work_id })?;
+            tx.apply(&Effect::ClearDeferral {
+                execution_id: execution_id.clone(),
+            })
+        })
+        .unwrap();
+}
+
+/// Run the review-arm gate over a failed lane Work whose accepted head
+/// is `pushed`, returning the minted `kind: review_arm` successor and
+/// its pending Review request id.
+fn arm_pushed_head_successor(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    change: &ChangeRequestRef,
+    pushed: &str,
+    cfg: &WorkloopConfig,
+) -> (ExecutionId, String) {
+    let req = ArmRequest {
+        change: change.clone(),
+        event_head: CommitRevision::new(repo(), pushed.to_string()).unwrap(),
+        source: ArmSource::Webhook,
+        author: Some("external-author".into()),
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW + 10),
+        source_branch: Some(format!("work/{}", work_id.0)),
+        target_branch: Some("main".into()),
+        base: None,
+        target_revision: None,
+    };
+    arm_review(store, cfg, &req, NOW + 10).unwrap();
+    let at = NOW + 10 + 300;
+    service_review_arms(store, cfg, at, &mut || at, None, None).unwrap();
+    let arm = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap()
+        .into_iter()
+        .last()
+        .expect("the arm was recorded");
+    assert_eq!(arm.state, ArmState::Armed, "{arm:?}");
+    let successor = arm
+        .armed_execution_id
+        .clone()
+        .expect("the arm bound a successor Execution");
+    let request_id = arm
+        .armed_request_id
+        .clone()
+        .expect("the successor admitted one Review request");
+    (successor, request_id)
+}
+
+/// #912: a `kind: review_arm` successor carries the review obligation
+/// for the arm's accepted target head after an external push moved it
+/// past the Work-wide acknowledged handoff's produced commit. It mints
+/// a Review request bound to the pushed head against the recorded fork
+/// point, dispatches without `request.head_stale`, and seals/binds the
+/// pushed target.
+#[test]
+fn a_review_arm_successor_binds_and_seals_the_pushed_target_head() {
+    let root = tmp_root("review-arm-pushed");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external.txt", "external push", "external push");
+    let (w, e, rid0) = admit(&store, "v2-reviewarm-pushed", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    seed_lane_target_past_handoff(&store, &w, &e, &rid0, &change, &base, &produced, &pushed);
+    fail_execution(&store, &e, "invariant_unproven");
+    let (successor, request_id) =
+        arm_pushed_head_successor(&store, &w, &change, &pushed, &config());
+    assert_eq!(
+        execution(&store, &successor)
+            .input
+            .input
+            .get("kind")
+            .and_then(|k| k.as_str()),
+        Some("review_arm")
+    );
+    assert_eq!(execution(&store, &successor).state, ExecutionState::Ready);
+
+    sup.consume_requests(&store, NOW + 320).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert!(
+        refusals.is_empty(),
+        "the review_arm successor dispatches past the old produced commit: {refusals:?}"
+    );
+    assert!(
+        invocation_for(&store, &request_id).is_some(),
+        "the Review Invocation exists for the pushed target"
+    );
+    let wire = WorkerRequestV2::parse(&request_body(&store, &request_id).canonical_body).unwrap();
+    let TaskBody::CodeReview { target, .. } = &wire.task else {
+        panic!("expected code_review task: {:?}", wire.task)
+    };
+    assert_eq!(
+        wire.base.object, base,
+        "the workspace pins the recorded fork point"
+    );
+    assert_eq!(target.base, base);
+    assert_eq!(
+        target.head, pushed,
+        "the request binds the pushed accepted head"
+    );
+    assert_eq!(
+        target.target_revision.as_deref(),
+        Some("0".repeat(40).as_str())
+    );
+    let expected_digest = DiffSnapshot::new(
+        change.clone(),
+        CommitRevision::new(repo(), base.clone()).unwrap(),
+        CommitRevision::new(repo(), pushed.clone()).unwrap(),
+    )
+    .snapshot_id();
+    assert_eq!(
+        target.diff_digest, expected_digest,
+        "the diff digest binds the exact (change, fork point, pushed head) triple"
+    );
+
+    drive_to_done(&sup, &store, &request_id);
+    assert_eq!(
+        review_facts(&store, &w),
+        vec![(Completeness::Complete, 0)],
+        "the review report binds to the pushed target"
+    );
+    let rounds = sealed_rounds(&store, &w);
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert_eq!(rounds[0].target.head.object, pushed);
+    assert_eq!(
+        rounds[0]
+            .target
+            .target_revision
+            .as_ref()
+            .map(|r| r.object.as_str()),
+        Some("0".repeat(40).as_str())
+    );
+}
+
+/// #912 negative control: the ordinary producing-path Review mint still
+/// refuses `request.head_stale` when the accepted head moved past the
+/// acknowledged handoff's produced commit (#589 unchanged).
+#[test]
+fn a_normal_review_mint_on_a_pushed_head_still_refuses_head_stale() {
+    let root = tmp_root("review-normal-pushed");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external.txt", "external push", "external push");
+    let (w, e, rid0) = admit(&store, "v2-review-normal-pushed", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    seed_lane_target_past_handoff(&store, &w, &e, &rid0, &change, &base, &produced, &pushed);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Review,
+        serde_json::json!({"required_artifacts": []}),
+    );
+
+    sup.consume_requests(&store, NOW + 320).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.head_stale", "{refusals:?}");
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// #912 negative control for the Fix review-origin path: its wire
+/// target still binds the predecessor produced commit, so a moved
+/// accepted head refuses `request.head_stale` (#589 unchanged).
+#[test]
+fn a_review_origin_fix_on_a_pushed_head_still_refuses_head_stale() {
+    let root = tmp_root("fix-normal-pushed");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external.txt", "external push", "external push");
+    let (w, e, rid0) = admit(&store, "v2-fix-normal-pushed", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    publish_predecessor(&layout(&root), &src, &artifact_id, &produced);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), pushed.clone()).unwrap();
+    open_change_target(&store, &w, &change, &head, "main");
+    let digest = "ab".repeat(32);
+    judged_round(
+        &store,
+        &w,
+        &current_diff_target(&change, &head),
+        &[("find-1", Some(digest.as_str()))],
+        &[0],
+    );
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Fix,
+        serde_json::json!({}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let refusals = dispatch_refusals(&store, &w);
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(refusals[0].0, "request.head_stale", "{refusals:?}");
+    assert!(invocation_for(&store, &rid1).is_none());
+    assert!(!pending_ids(&store).contains(&rid1));
+}
+
+/// #912 restart/concurrent movement: a pending review-arm successor
+/// request survives a restart without duplicating the successor or its
+/// request, and a head that moves before request construction is the
+/// target the built body binds — never the stale head it replaced.
+#[test]
+fn a_review_arm_successor_replay_binds_the_current_target_without_duplicates() {
+    let root = tmp_root("review-arm-replay");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let db = root.join("workloop.db");
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external-1.txt", "external push 1", "external push 1");
+    let moved = commit_file(&src, "external-2.txt", "external push 2", "external push 2");
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let (w, successor, request_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (w, e, rid0) = admit(&store, "v2-reviewarm-replay", vec![]);
+        seed_lane_target_past_handoff(&store, &w, &e, &rid0, &change, &base, &produced, &pushed);
+        fail_execution(&store, &e, "invariant_unproven");
+        let (successor, request_id) =
+            arm_pushed_head_successor(&store, &w, &change, &pushed, &config());
+        (w, successor, request_id)
+    };
+
+    // Restart on the same durable store: a second external push lands
+    // before the pending request is consumed, and the service replay
+    // mints no duplicate successor or request.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let moved_rev = CommitRevision::new(repo(), moved.clone()).unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change.clone(),
+                head: moved_rev,
+            },
+            observed_unix_seconds: NOW + 20,
+        },
+        NOW + 20,
+    )
+    .unwrap();
+    let replay_at = NOW + 4000;
+    service_review_arms(&store, &config(), replay_at, &mut || replay_at, None, None).unwrap();
+    let pending = pending_ids(&store);
+    assert_eq!(
+        pending,
+        vec![request_id.clone()],
+        "one Review request survives replay"
+    );
+    let executions = store.transact(|tx| tx.executions_for_work(&w)).unwrap();
+    assert_eq!(
+        executions.len(),
+        2,
+        "one failed writer and one successor: {executions:?}"
+    );
+    assert_eq!(executions[1].id, successor);
+
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    sup.consume_requests(&store, NOW + 4010).unwrap();
+    let refusals = dispatch_refusals(&store, &w);
+    assert!(
+        refusals.is_empty(),
+        "no stale refusal on replay: {refusals:?}"
+    );
+    let wire = WorkerRequestV2::parse(&request_body(&store, &request_id).canonical_body).unwrap();
+    let TaskBody::CodeReview { target, .. } = &wire.task else {
+        panic!("expected code_review task: {:?}", wire.task)
+    };
+    assert_eq!(
+        target.head, moved,
+        "request construction after the concurrent push binds the current accepted head"
+    );
+    assert_ne!(target.head, pushed, "the superseded head is never pinned");
+    drive_to_done(&sup, &store, &request_id);
+    let rounds = sealed_rounds(&store, &w);
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert_eq!(rounds[0].target.head.object, moved);
+
+    drop(store);
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let replay_at = NOW + 8000;
+    service_review_arms(&store, &config(), replay_at, &mut || replay_at, None, None).unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&w))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(pending_ids(&store).is_empty());
+    assert_eq!(sealed_rounds(&store, &w).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #912 shadow-review regression: arming at the pushed head and then
+/// moving the accepted head before the pending Review request is
+/// consumed must not leave the owning arm on the stale head. The
+/// built body, arm, coverage classification, and Running lifecycle
+/// signal all bind the moved head — no stale-head Running signal and
+/// no duplicate arm row.
+#[test]
+fn a_review_arm_successor_rebinds_arm_coverage_and_running_signal_to_moved_head() {
+    let root = tmp_root("review-arm-moved-before-consume");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external-1.txt", "external push 1", "external push 1");
+    let moved = commit_file(&src, "external-2.txt", "external push 2", "external push 2");
+    let (w, e, rid0) = admit(&store, "v2-reviewarm-moved-before-consume", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    seed_lane_target_past_handoff(&store, &w, &e, &rid0, &change, &base, &produced, &pushed);
+    fail_execution(&store, &e, "invariant_unproven");
+    let (_successor, request_id) =
+        arm_pushed_head_successor(&store, &w, &change, &pushed, &config());
+    let armed = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(armed.len(), 1, "one arm was recorded: {armed:?}");
+    assert_eq!(
+        armed[0].resolved_head.as_ref(),
+        Some(&CommitRevision::new(repo(), pushed.clone()).unwrap())
+    );
+
+    // External push lands between arming and request consumption.
+    let moved_rev = CommitRevision::new(repo(), moved.clone()).unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change.clone(),
+                head: moved_rev.clone(),
+            },
+            observed_unix_seconds: NOW + 20,
+        },
+        NOW + 20,
+    )
+    .unwrap();
+
+    sup.consume_requests(&store, NOW + 320).unwrap();
+    assert!(
+        dispatch_refusals(&store, &w).is_empty(),
+        "the review-arm successor dispatches on the moved head"
+    );
+    let wire = WorkerRequestV2::parse(&request_body(&store, &request_id).canonical_body).unwrap();
+    let TaskBody::CodeReview { target, .. } = &wire.task else {
+        panic!("expected code_review task: {:?}", wire.task)
+    };
+    assert_eq!(target.head, moved, "the wire body binds the moved head");
+
+    let arms_after_consume = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(arms_after_consume.len(), armed.len());
+    let arm = &arms_after_consume[0];
+    assert_eq!(arm.state, ArmState::Armed);
+    assert_eq!(
+        arm.armed_request_id.as_deref(),
+        Some(request_id.as_str()),
+        "the owning arm keeps the consumed Review request identity"
+    );
+    assert_eq!(
+        arm.resolved_head.as_ref(),
+        Some(&moved_rev),
+        "the owning arm follows the head its Review request binds"
+    );
+
+    let class = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change,
+                &moved_rev,
+                Some(&w),
+                &config(),
+                NOW + 320,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(class, CoverageClass::Covered),
+        "the rebinding arm covers the moved head: {class:?}"
+    );
+    let report = store
+        .transact(|tx| {
+            scan_repository_coverage(
+                tx,
+                &config(),
+                &repo(),
+                &[ObservedPull {
+                    change: change.clone(),
+                    head: moved_rev.clone(),
+                }],
+                &ScanBounds {
+                    max_repositories_per_tick: 4,
+                    max_pulls_per_repository: 16,
+                },
+                NOW + 320,
+                None,
+                &mut || NOW + 320,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        report.armed, 0,
+        "the covered moved head must not mint an extra arm row: {report:?}"
+    );
+    let arms_after_scan = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(arms_after_scan.len(), armed.len());
+
+    drive_to_done(&sup, &store, &request_id);
+    let signals = store
+        .transact(|tx| tx.signals_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert!(
+        signals.iter().all(|signal| {
+            !(signal.head.object == pushed
+                && (signal.artifact == "running" || signal.artifact.starts_with("status:running:")))
+        }),
+        "no Running lifecycle signal is emitted against the stale arm head: {signals:?}"
+    );
+    assert_eq!(
+        signals
+            .iter()
+            .filter(|signal| signal.head.object == moved && signal.artifact == "running")
+            .count(),
+        1,
+        "the Running lifecycle signal binds the actual moved head: {signals:?}"
+    );
+    assert!(
+        signals.iter().any(|signal| {
+            signal.head.object == moved && signal.artifact.starts_with("status:running:")
+        }),
+        "the running status artifact binds the actual moved head: {signals:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// FIND-001 (shadow review on #921): the coverage scan can run after a
+/// push observation and before the pending review-arm successor request
+/// is consumed (Phase 2 precedes Phase 4 consume in the pass). The
+/// pending successor arm already owns the moved head's review, so the
+/// scan must not classify it uncovered and mint a duplicate arm row.
+#[test]
+fn a_review_arm_successor_scan_between_observation_and_consume_does_not_duplicate_arm() {
+    let root = tmp_root("review-arm-scan-before-consume");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external-1.txt", "external push 1", "external push 1");
+    let moved = commit_file(&src, "external-2.txt", "external push 2", "external push 2");
+    let (w, e, rid0) = admit(&store, "v2-reviewarm-scan-before-consume", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    seed_lane_target_past_handoff(&store, &w, &e, &rid0, &change, &base, &produced, &pushed);
+    fail_execution(&store, &e, "invariant_unproven");
+    let (_successor, request_id) =
+        arm_pushed_head_successor(&store, &w, &change, &pushed, &config());
+    let moved_rev = CommitRevision::new(repo(), moved.clone()).unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change.clone(),
+                head: moved_rev.clone(),
+            },
+            observed_unix_seconds: NOW + 20,
+        },
+        NOW + 20,
+    )
+    .unwrap();
+
+    let before = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(before.len(), 1, "one armed successor exists: {before:?}");
+    let class = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change,
+                &moved_rev,
+                Some(&w),
+                &config(),
+                NOW + 25,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(class, CoverageClass::Covered),
+        "the pending successor arm covers the moved head before consume: {class:?}"
+    );
+    let report = store
+        .transact(|tx| {
+            scan_repository_coverage(
+                tx,
+                &config(),
+                &repo(),
+                &[ObservedPull {
+                    change: change.clone(),
+                    head: moved_rev.clone(),
+                }],
+                &ScanBounds {
+                    max_repositories_per_tick: 4,
+                    max_pulls_per_repository: 16,
+                },
+                NOW + 25,
+                None,
+                &mut || NOW + 25,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        report.armed, 0,
+        "a scan before consume must not mint a duplicate arm row: {report:?}"
+    );
+    let after_scan = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(after_scan.len(), 1);
+    assert_eq!(
+        after_scan[0].resolved_head.as_ref(),
+        Some(&CommitRevision::new(repo(), pushed.clone()).unwrap()),
+        "coverage reads the pending successor effect without prematurely rewriting the arm"
+    );
+    // The arm-time producer dedup (`head_covered`) uses the same shared
+    // predicate: a webhook re-emit for the moved head is recorded as a
+    // covered skip, never a second armed dispatch.
+    let reemit = arm_review(
+        &store,
+        &config(),
+        &ArmRequest {
+            change: change.clone(),
+            event_head: moved_rev.clone(),
+            source: ArmSource::Webhook,
+            author: Some("external-author".into()),
+            delivery: None,
+            emitted_at_unix_seconds: Some(NOW + 25),
+            source_branch: Some("work/x".into()),
+            target_branch: Some("main".into()),
+            base: None,
+            target_revision: None,
+        },
+        NOW + 25,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            reemit,
+            workloop_core::arm::ArmOutcome::Skipped { ref reason, .. } if reason == "covered"
+        ),
+        "the moved-head re-emit is covered before consume: {reemit:?}"
+    );
+    let after_reemit = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(
+        after_reemit
+            .iter()
+            .filter(|arm| arm.state == ArmState::Armed)
+            .count(),
+        1,
+        "the skipped covered receipt adds no second armed dispatch: {after_reemit:?}"
+    );
+
+    sup.consume_requests(&store, NOW + 320).unwrap();
+    let after_consume = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(
+        after_consume.len(),
+        after_reemit.len(),
+        "consume mints no extra arm row"
+    );
+    let armed = after_consume
+        .iter()
+        .find(|arm| arm.state == ArmState::Armed)
+        .expect("the armed successor row");
+    assert_eq!(armed.armed_request_id.as_deref(), Some(request_id.as_str()));
+    assert_eq!(armed.resolved_head.as_ref(), Some(&moved_rev));
+    let report_after_consume = store
+        .transact(|tx| {
+            scan_repository_coverage(
+                tx,
+                &config(),
+                &repo(),
+                &[ObservedPull {
+                    change: change.clone(),
+                    head: moved_rev.clone(),
+                }],
+                &ScanBounds {
+                    max_repositories_per_tick: 4,
+                    max_pulls_per_repository: 16,
+                },
+                NOW + 321,
+                None,
+                &mut || NOW + 321,
+            )
+        })
+        .unwrap();
+    assert_eq!(report_after_consume.armed, 0, "{report_after_consume:?}");
+    let after_second_scan = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(after_second_scan.len(), after_reemit.len());
+    drive_to_done(&sup, &store, &request_id);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The adopted review-only (D2) flavour follows the same pending
+/// successor coverage bridge and wire-target rebind before consume.
+#[test]
+fn a_review_adopted_review_only_scan_between_observation_and_consume_does_not_duplicate_arm() {
+    let root = tmp_root("adopted-review-scan-before-consume");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, _newer) = git_source(&root);
+    let pushed = commit_file(&src, "adopted-1.txt", "adopted push 1", "adopted push 1");
+    let moved = commit_file(&src, "adopted-2.txt", "adopted push 2", "adopted push 2");
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    let base_rev = CommitRevision::new(repo(), base.clone()).unwrap();
+    let req = ArmRequest {
+        change: change.clone(),
+        event_head: CommitRevision::new(repo(), pushed.clone()).unwrap(),
+        source: ArmSource::Webhook,
+        author: Some("external-author".into()),
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW + 10),
+        source_branch: Some("contrib/feature".into()),
+        target_branch: Some("main".into()),
+        base: Some(base_rev.clone()),
+        target_revision: Some(base_rev),
+    };
+    arm_review(&store, &config(), &req, NOW + 10).unwrap();
+    let at = NOW + 10 + 300;
+    service_review_arms(&store, &config(), at, &mut || at, None, None).unwrap();
+    let arm = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap()
+        .into_iter()
+        .last()
+        .expect("adopted arm");
+    assert_eq!(arm.state, ArmState::Armed, "{arm:?}");
+    let work_id = arm.bound_work_id.clone().expect("adopted work bound");
+    let request_id = arm
+        .armed_request_id
+        .clone()
+        .expect("adopted arm minted a Review request");
+    let work = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(work.provenance, WorkProvenance::Adopted);
+
+    let moved_rev = CommitRevision::new(repo(), moved.clone()).unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change.clone(),
+                head: moved_rev.clone(),
+            },
+            observed_unix_seconds: NOW + 20,
+        },
+        NOW + 20,
+    )
+    .unwrap();
+    let class = store
+        .transact(|tx| {
+            workloop_core::coverage::classify_coverage(
+                tx,
+                &change,
+                &moved_rev,
+                Some(&work_id),
+                &config(),
+                NOW + 25,
+            )
+        })
+        .unwrap();
+    assert!(
+        matches!(class, CoverageClass::Covered),
+        "the pending adopted Review request covers the moved head: {class:?}"
+    );
+    let report = store
+        .transact(|tx| {
+            scan_repository_coverage(
+                tx,
+                &config(),
+                &repo(),
+                &[ObservedPull {
+                    change: change.clone(),
+                    head: moved_rev.clone(),
+                }],
+                &ScanBounds {
+                    max_repositories_per_tick: 4,
+                    max_pulls_per_repository: 16,
+                },
+                NOW + 25,
+                None,
+                &mut || NOW + 25,
+            )
+        })
+        .unwrap();
+    assert_eq!(report.armed, 0, "{report:?}");
+    let before_consume = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(before_consume.len(), 1);
+
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    sup.consume_requests(&store, NOW + 320).unwrap();
+    assert!(
+        dispatch_refusals(&store, &work_id).is_empty(),
+        "the adopted review dispatches on the moved head: {:?}",
+        dispatch_refusals(&store, &work_id)
+    );
+    let after_consume = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(after_consume.len(), 1);
+    assert_eq!(
+        after_consume[0].armed_request_id.as_deref(),
+        Some(request_id.as_str())
+    );
+    assert_eq!(after_consume[0].resolved_head.as_ref(), Some(&moved_rev));
+    let wire = WorkerRequestV2::parse(&request_body(&store, &request_id).canonical_body).unwrap();
+    let TaskBody::CodeReview { target, .. } = &wire.task else {
+        panic!("expected code_review task: {:?}", wire.task)
+    };
+    assert_eq!(target.head, moved);
+    drive_to_done(&sup, &store, &request_id);
+    let signals = store
+        .transact(|tx| tx.signals_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert!(
+        signals.iter().all(|signal| {
+            !(signal.head.object == pushed
+                && (signal.artifact == "running" || signal.artifact.starts_with("status:running:")))
+        }),
+        "no adopted Running signal lands on the stale arm head: {signals:?}"
+    );
+    assert!(
+        signals
+            .iter()
+            .any(|signal| signal.head.object == moved && signal.artifact == "running"),
+        "the adopted Running lifecycle signal binds the moved head: {signals:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The remote consume path (supervisor remote branch before
+/// `port.dispatch`) must perform the same arm rebind as the local
+/// consume commit, so a remote review never emits Running against the
+/// stale arm head.
+#[test]
+fn a_review_arm_successor_remote_dispatch_rebinds_arm_and_running_signal_to_moved_head() {
+    let root = tmp_root("review-arm-remote-moved-before-consume");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let pushed = commit_file(&src, "external-1.txt", "external push 1", "external push 1");
+    let moved = commit_file(&src, "external-2.txt", "external push 2", "external push 2");
+    let (w, e, rid0) = admit(&store, "v2-reviewarm-remote-moved", vec![]);
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(1),
+    };
+    seed_lane_target_past_handoff(&store, &w, &e, &rid0, &change, &base, &produced, &pushed);
+    fail_execution(&store, &e, "invariant_unproven");
+    let mut cfg = config();
+    let mut policy = workloop_core::placement::PlacementPolicy {
+        endpoint: Some(bound_endpoint()),
+        review: PlacementTarget::Remote,
+        ..workloop_core::placement::PlacementPolicy::default()
+    };
+    policy.config_digest = policy.digest();
+    cfg.placement = Ok(policy);
+    let (_successor, request_id) = arm_pushed_head_successor(&store, &w, &change, &pushed, &cfg);
+    let request = store
+        .transact(|tx| tx.request(&request_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        request.placement.as_ref().map(|p| &p.target),
+        Some(&PlacementTarget::Remote)
+    );
+    let moved_rev = CommitRevision::new(repo(), moved.clone()).unwrap();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change.clone(),
+                head: moved_rev.clone(),
+            },
+            observed_unix_seconds: NOW + 20,
+        },
+        NOW + 20,
+    )
+    .unwrap();
+
+    let port = std::sync::Arc::new(CommitRemoteDispatch {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        expect_work: w.clone(),
+        expect_request: request_id.clone(),
+        expect_head: moved_rev.clone(),
+    });
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true)
+        .with_remote_dispatch(port.clone());
+    sup.consume_requests(&store, NOW + 320).unwrap();
+    assert_eq!(port.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        dispatch_refusals(&store, &w).is_empty(),
+        "remote dispatch succeeds: {:?}",
+        dispatch_refusals(&store, &w)
+    );
+    let arms = store
+        .transact(|tx| tx.arms_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert_eq!(arms.len(), 1);
+    assert_eq!(
+        arms[0].armed_request_id.as_deref(),
+        Some(request_id.as_str())
+    );
+    assert_eq!(
+        arms[0].resolved_head.as_ref(),
+        Some(&moved_rev),
+        "the remote dispatch path rebinds the arm to the wire target"
+    );
+    let signals = store
+        .transact(|tx| tx.signals_for_change(&repo(), change.change_request.as_str()))
+        .unwrap();
+    assert!(
+        signals.iter().all(|signal| {
+            !(signal.head.object == pushed
+                && (signal.artifact == "running" || signal.artifact.starts_with("status:running:")))
+        }),
+        "no remote Running lifecycle signal is emitted against the stale arm head: {signals:?}"
+    );
+    assert_eq!(
+        signals
+            .iter()
+            .filter(|signal| signal.head.object == moved && signal.artifact == "running")
+            .count(),
+        1,
+        "the remote Running lifecycle signal binds the moved head: {signals:?}"
+    );
+    assert!(
+        signals.iter().any(|signal| {
+            signal.head.object == moved && signal.artifact.starts_with("status:running:")
+        }),
+        "the remote running status artifact binds the moved head: {signals:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The remote dispatch port that commits the Invocation and consumed
+/// mark, then proves the remote start — the smallest port a supervisor
+/// remote branch test needs.
+struct CommitRemoteDispatch {
+    calls: std::sync::atomic::AtomicUsize,
+    expect_work: WorkId,
+    expect_request: String,
+    expect_head: CommitRevision,
+}
+
+impl workloop_exec::remote_dispatch::RemoteDispatch for CommitRemoteDispatch {
+    fn dispatch(
+        &self,
+        store: &dyn workloop_exec::remote_dispatch::RemoteStore,
+        request: &InvocationRequest,
+        invocation_id: &InvocationId,
+        body: &WorkerRequestBody,
+        _launch: &workloop_exec::remote_dispatch::RemoteLaunch<'_>,
+    ) -> Result<
+        workloop_exec::remote_dispatch::RemoteDispatchOutcome,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let arms = workloop_exec::remote_dispatch::remote_read(store, |tx| {
+            tx.arms_for_work(&self.expect_work)
+        })
+        .map_err(|e| workloop_exec::remote_dispatch::RemoteDispatchError::Fault(e.to_string()))?;
+        let arm = arms
+            .iter()
+            .find(|arm| arm.armed_request_id.as_deref() == Some(self.expect_request.as_str()))
+            .expect("the owning arm exists before remote dispatch");
+        assert_eq!(
+            arm.resolved_head.as_ref(),
+            Some(&self.expect_head),
+            "the arm is already rebound to the wire target before port.dispatch"
+        );
+        let wire = WorkerRequestV2::parse(&body.canonical_body).expect("wire body parses");
+        let TaskBody::CodeReview { target, .. } = &wire.task else {
+            panic!("expected code_review task: {:?}", wire.task)
+        };
+        assert_eq!(
+            target.head, self.expect_head.object,
+            "the arm target equals the wire body head at port entry"
+        );
+        let invocation = Invocation {
+            id: invocation_id.clone(),
+            request_id: request.request_id.clone(),
+            execution_id: request.execution_id.clone(),
+            role: request.role.clone(),
+            state: InvocationState::Running,
+            process_identity: None,
+            descendants: vec![],
+            required_artifacts: vec![],
+            evidence_refs: vec![],
+        };
+        store
+            .transact(&mut |tx: &mut dyn TxView| {
+                tx.apply(&Effect::InsertInvocation {
+                    invocation: invocation.clone(),
+                })?;
+                tx.apply(&Effect::MarkRequestConsumed {
+                    request_id: request.request_id.clone(),
+                })?;
+                Ok(())
+            })
+            .map_err(|e: StoreError| {
+                workloop_exec::remote_dispatch::RemoteDispatchError::Fault(e.to_string())
+            })?;
+        Ok(workloop_exec::remote_dispatch::RemoteDispatchOutcome {
+            invocation_id: invocation_id.clone(),
+            process_identity: "remote:pid-42".into(),
+            bound_incarnation_id: "inc-7".into(),
+        })
+    }
+
+    fn session(
+        &self,
+        _endpoint: &BoundEndpoint,
+        _now_unix_ms: i64,
+    ) -> Result<
+        Box<dyn workloop_exec::remote_reconcile::RemoteTransport>,
+        workloop_exec::remote_dispatch::RemoteDispatchError,
+    > {
+        Err(
+            workloop_exec::remote_dispatch::RemoteDispatchError::Unavailable {
+                detail: "the committing test dispatch opens no sessions".into(),
+            },
+        )
+    }
 }
 
 /// A scripted capability answer for the reviewer preflight (#321):
@@ -10630,6 +11829,277 @@ fn a_bound_verification_failure_auto_requeues_a_bounded_fix_round() {
         "the recorded decision names the spent bound: {decisions:?}"
     );
 }
+
+/// Park an Execution back in the settle lane with no active repair
+/// hold — the shape a preempted requeue leaves while a newer produced
+/// artifact waits on verification (#915).
+fn reopen_waiting_without_hold(store: &SqliteStore, execution_id: &ExecutionId) {
+    store
+        .transact(|tx| {
+            let mut next = tx.execution(execution_id)?.expect("execution exists");
+            let expected = next.state.clone();
+            next.state = ExecutionState::Waiting;
+            next.waiting_reason = Some(WaitingReason::Reconciliation);
+            next.pause_reason = None;
+            next.repair_prerequisites.clear();
+            next.next_role = None;
+            next.desired_action = None;
+            next.paused_since_unix_seconds = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+}
+
+/// Insert a newer v2 produced Fix handoff, leaving its verification
+/// pending — the shape the w-209/w-210 sequence reached before the
+/// stale assessment preempted the lane (#915).
+fn pending_v2_fix_produced(rig: &AssessRig, invocation_id: &str, produced: &str) -> String {
+    let request_id = format!("req-{invocation_id}");
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        InvocationRole::Fix,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let artifact_id = done_writer_named_role_with_handoff(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        invocation_id,
+        &request_id,
+        &rig.base,
+        produced,
+        InvocationRole::Fix,
+    );
+    save_v2_request_body(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        invocation_id,
+        &rig.base,
+    );
+    artifact_id
+}
+
+/// Insert the newest producing Fix writer with its v2 request body and
+/// `Present` artifact fact, but no acknowledged handoff row yet —
+/// `lane_assessed_artifact` reads `PendingNewest` for that in-flight
+/// production shape (#915).
+fn pending_handoff_v2_fix(rig: &AssessRig, invocation_id: &str) {
+    let request_id = format!("req-{invocation_id}");
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        InvocationRole::Fix,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    save_v2_request_body(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        invocation_id,
+        &rig.base,
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(invocation_id.into()),
+                    request_id: request_id.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::Fix,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed { request_id })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId(invocation_id.into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "cd".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Newest producing Fix writer with one acknowledged artifact naming
+/// `produced` and one still-importing artifact, so the writer reads
+/// `PendingNewest` while `produced_revision` still resolves — the lane
+/// gate runs with an in-flight production superseding the target.
+fn pending_newest_with_produced_revision(rig: &AssessRig, invocation_id: &str, produced: &str) {
+    let request_id = format!("req-{invocation_id}");
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        InvocationRole::Fix,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    save_v2_request_body(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        invocation_id,
+        &rig.base,
+    );
+    rig.store
+        .transact(|tx| {
+            let invocation = InvocationId(invocation_id.into());
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: invocation.clone(),
+                    request_id: request_id.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::Fix,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![
+                        RequiredArtifact {
+                            kind: "artifact.json".into(),
+                            path: "artifact.json".into(),
+                            expected_digest: None,
+                        },
+                        RequiredArtifact {
+                            kind: "manifest.json".into(),
+                            path: "manifest.json".into(),
+                            expected_digest: None,
+                        },
+                    ],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: request_id.clone(),
+            })?;
+            for kind in ["artifact.json", "manifest.json"] {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: None,
+                        subject_work_id: None,
+                        subject_execution_id: Some(rig.execution_id.clone()),
+                        fact: ObservationFact::Artifact {
+                            invocation_id: invocation.clone(),
+                            required_artifact: kind.into(),
+                            state: ArtifactFact::Present {
+                                digest: "cd".repeat(32),
+                            },
+                        },
+                        observed_unix_seconds: NOW,
+                    },
+                })?;
+            }
+            for (kind, state, handoff_produced) in [
+                (
+                    "artifact.json",
+                    HandoffState::Acknowledged,
+                    Some(produced.to_string()),
+                ),
+                ("manifest.json", HandoffState::Imported, None),
+            ] {
+                let seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertHandoff {
+                    handoff: ArtifactHandoff {
+                        artifact_id: format!("{invocation_id}/{kind}"),
+                        invocation_id: invocation.clone(),
+                        request_id: request_id.clone(),
+                        work_id: rig.work_id.clone(),
+                        execution_id: rig.execution_id.clone(),
+                        base: rig.base.clone(),
+                        produced: handoff_produced,
+                        manifest_digest: Some("cd".repeat(32)),
+                        state,
+                        invalid_reason: None,
+                        attempt: 0,
+                        verification_placement: None,
+                        recorded_seq: seq,
+                    },
+                    expected_seq: 0,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn invariant_violation_decisions(rig: &AssessRig) -> Vec<RecoveryDecision> {
+    rig.store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.classification == "invariant_violation")
+        .collect()
+}
+
+fn invariant_violation_requeue_intents(rig: &AssessRig) -> Vec<RecoveryIntent> {
+    rig.store
+        .transact(|tx| tx.recovery_intents())
+        .unwrap()
+        .into_iter()
+        .filter(|i| {
+            i.work_id == rig.work_id
+                && i.kind == "requeue"
+                && i.evidence_basis == "invariant_violation"
+        })
+        .collect()
+}
+
+fn mechanical_negative_rig(tag: &str, with_code_review: bool) -> (WorkloopConfig, AssessRig) {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    if !with_code_review {
+        cfg.lanes = LanePolicy {
+            invariant_check: true,
+            code_review: false,
+        };
+    }
+    let rig = assess_rig_full(tag, ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    (cfg, rig)
+}
+
+#[path = "request_v2_dispatch/issue_915_assessment.rs"]
+mod issue_915_assessment;
+
+#[path = "request_v2_dispatch/issue_915_direction.rs"]
+mod issue_915_direction;
 
 /// #713: an Execution admitted for a conflict repair keeps the
 /// episode's `conflict_repair` payload on `input.input` — nothing
@@ -19832,6 +21302,98 @@ fn save_v2_request_body(
             issues: vec![],
             constraints: vec![],
             verification_argv: vec![],
+        },
+    };
+    wire.request_digest = wire.digest();
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertWorkerRequestBody {
+                body: WorkerRequestBody {
+                    request_id: request_id.into(),
+                    format_version: WORKER_REQUEST_V2_FORMAT.into(),
+                    canonical_body: wire.to_canonical_bytes(),
+                    body_digest: wire.digest(),
+                },
+            })
+        })
+        .unwrap();
+}
+
+/// Persist a durable v2 InvariantCheck request body bound to a chosen
+/// produced revision — the synthetic trailing-check shape the stale
+/// positive gate test needs.
+#[allow(clippy::too_many_arguments)]
+fn save_v2_invariant_check_body(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    invocation_id: &str,
+    base: &str,
+    artifact_id: &str,
+    produced: &str,
+) {
+    let repository = WireRepository {
+        host: "fixture".into(),
+        repository: "repo".into(),
+    };
+    let mut wire = WorkerRequestV2 {
+        format_version: WORKER_REQUEST_V2_FORMAT.into(),
+        request_id: request_id.into(),
+        invocation_id: invocation_id.into(),
+        request_digest: String::new(),
+        store_id: store.transact(|tx| tx.store_id()).unwrap().0,
+        work_id: work_id.0.clone(),
+        execution_id: execution_id.0.clone(),
+        role: InvocationRole::InvariantCheck,
+        repository: repository.clone(),
+        base: RequestBase {
+            repository,
+            object: base.into(),
+        },
+        spec: SpecRef {
+            revision: 1,
+            digest: store
+                .transact(|tx| tx.spec(work_id, Some(1)))
+                .unwrap()
+                .unwrap()
+                .digest,
+        },
+        workspace: WorkspaceGrant {
+            workspace_id: format!("ws-{}", work_id.0),
+            mount: "/workspace".into(),
+            read_only: true,
+        },
+        budget: RequestBudget {
+            deadline_unix_seconds: NOW + 3600,
+            max_runtime_seconds: 1800,
+            max_turns: 200,
+            max_report_bytes: 1 << 20,
+            max_log_bytes: 1 << 25,
+            max_verification_commands: 8,
+            max_continuation_refs: 4,
+        },
+        required_capabilities: RequiredCapabilities {
+            role: InvocationRole::InvariantCheck,
+            protocol_versions: vec![WORKER_REQUEST_V2_FORMAT.into()],
+            capabilities: vec!["workspace_read_only".into()],
+            resume: "unsupported".into(),
+            verification_egress_hosts: vec![],
+            verification_writable_paths: vec![],
+        },
+        continuation: vec![],
+        task: TaskBody::InvariantCheck {
+            artifact: ArtifactRef {
+                artifact_id: artifact_id.into(),
+                manifest_digest: "ab".repeat(32),
+                produced: produced.into(),
+            },
+            invariant_set: InvariantSetRef {
+                id: "invariants-1".into(),
+                revision: 1,
+                digest: "0".repeat(64),
+            },
+            verification_evidence: vec![],
         },
     };
     wire.request_digest = wire.digest();

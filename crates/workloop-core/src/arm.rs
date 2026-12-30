@@ -1782,6 +1782,90 @@ pub(crate) fn latest_observed_head(
         .map(|(t, _, h, s)| (t, h.clone(), s.clone())))
 }
 
+/// Whether an armed arm's outstanding review covers `head`. An arm
+/// whose recorded `resolved_head` is `head` covers it while its review
+/// is outstanding. An arm whose resolved head is still the arming-time
+/// head also covers the current target head when its pending Review
+/// request will bind that moved head: a `kind: review_arm` successor's
+/// request skips only the produced-commit equality check (#912), and
+/// an adopted review-only Work's request binds its current target head
+/// by construction (D2). The pending request is durable before any
+/// launch, so the coverage scan and arm-time dedup must see that
+/// obligation before the consume pass builds the wire body; otherwise
+/// a push between arming and consumption mints a duplicate arm row.
+pub(crate) fn armed_arm_covers_head(
+    tx: &dyn ReadView,
+    arm: &ReviewArm,
+    head: &CommitRevision,
+) -> Result<bool, StoreError> {
+    if arm.state != ArmState::Armed {
+        return Ok(false);
+    }
+    let resolved = arm.resolved_head.as_ref() == Some(head);
+    let follows_target = pending_review_request_follows_target_head(tx, arm, head)?;
+    if !resolved && !follows_target {
+        return Ok(false);
+    }
+    armed_review_outstanding(tx, arm, head)
+}
+
+/// Whether `arm` holds a pending Review request whose later wire body
+/// will bind the current accepted target head `head` after a move.
+fn pending_review_request_follows_target_head(
+    tx: &dyn ReadView,
+    arm: &ReviewArm,
+    head: &CommitRevision,
+) -> Result<bool, StoreError> {
+    let Some(work_id) = arm.bound_work_id.as_ref() else {
+        return Ok(false);
+    };
+    let Some(execution_id) = arm.armed_execution_id.as_ref() else {
+        return Ok(false);
+    };
+    let Some(request_id) = arm.armed_request_id.as_deref() else {
+        return Ok(false);
+    };
+    let pending = tx.pending_requests()?;
+    let request_pending = pending.iter().any(|request| {
+        request.request_id == request_id
+            && request.execution_id == *execution_id
+            && request.work_id == *work_id
+            && request.role == InvocationRole::Review
+    });
+    if !request_pending {
+        return Ok(false);
+    }
+    let Some(work) = tx.work(work_id)? else {
+        return Ok(false);
+    };
+    let follows_target = work.provenance == WorkProvenance::Adopted
+        || tx
+            .execution(execution_id)?
+            .is_some_and(|execution| execution.is_review_arm_successor());
+    if !follows_target {
+        return Ok(false);
+    }
+    // A remote dispatch may have persisted the immutable wire body
+    // before a transport fault/Busy answer left the request pending.
+    // That body pins the head the retry will actually dispatch, so a
+    // later current-target move must not extend the pending request's
+    // coverage to a head it will never review. The already-built body
+    // is authoritative once present.
+    if let Some(body) = tx.worker_request_body(request_id)? {
+        let Ok(wire) = crate::worker_v2::WorkerRequestV2::parse(&body.canonical_body) else {
+            return Ok(false);
+        };
+        let crate::worker_v2::TaskBody::CodeReview { target, .. } = &wire.task else {
+            return Ok(false);
+        };
+        return Ok(target.change == arm.change.change_request.as_str()
+            && target.head == head.object
+            && head.repository == work.binding.repository);
+    }
+    Ok(crate::work::current_target(tx, work_id)?
+        .is_some_and(|target| target.change == arm.change && target.head == *head))
+}
+
 /// A sealed complete round or an armed arm whose review is still
 /// outstanding already covers this head — semantic dedup at the
 /// coverage level (§3). An armed arm whose review resolved without a
@@ -1793,10 +1877,7 @@ fn head_covered(
     head: &CommitRevision,
 ) -> Result<bool, StoreError> {
     for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
-        if arm.state == ArmState::Armed
-            && arm.resolved_head.as_ref() == Some(head)
-            && armed_review_outstanding(tx, &arm, head)?
-        {
+        if armed_arm_covers_head(tx, &arm, head)? {
             return Ok(true);
         }
     }

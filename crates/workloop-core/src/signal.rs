@@ -330,10 +330,7 @@ fn shadow_status_body(
     let mut judgment_while_running = false;
     if artifact.starts_with("status:judgment:") {
         for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
-            if arm.state == crate::arm::ArmState::Armed
-                && arm.resolved_head.as_ref() == Some(head)
-                && crate::arm::armed_review_outstanding(tx, &arm, head)?
-            {
+            if crate::arm::armed_arm_covers_head(tx, &arm, head)? {
                 judgment_while_running = true;
                 break;
             }
