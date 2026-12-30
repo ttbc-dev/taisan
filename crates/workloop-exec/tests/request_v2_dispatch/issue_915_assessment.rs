@@ -1,5 +1,50 @@
 use super::*;
 
+/// Seed a newer Execution (higher ordinal) with a completed Coding writer
+/// and acknowledged v2 handoff for `produced`. Returns the artifact id so
+/// callers can record verification evidence for it.
+fn seed_newer_coding_execution(rig: &AssessRig, tag: &str, produced: &str) -> String {
+    let mut newer = execution(&rig.store, &rig.execution_id);
+    newer.id = ExecutionId(format!("exec-{tag}"));
+    newer.ordinal += 1;
+    newer.state = ExecutionState::Succeeded;
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertExecution {
+                execution: newer.clone(),
+            })
+        })
+        .unwrap();
+    let request_id = format!("req-{tag}");
+    let invocation_id = format!("inv-{tag}");
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &newer.id,
+        &request_id,
+        InvocationRole::Coding,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let artifact_id = done_writer_named_with_handoff(
+        &rig.store,
+        &rig.work_id,
+        &newer.id,
+        &invocation_id,
+        &request_id,
+        &rig.base,
+        produced,
+    );
+    save_v2_request_body(
+        &rig.store,
+        &rig.work_id,
+        &newer.id,
+        &request_id,
+        &invocation_id,
+        &rig.base,
+    );
+    artifact_id
+}
+
 /// #915 / w-209-w-210: after the mechanical negative assessment
 /// authorized its #713 automatic requeue, a preempted requeue and a
 /// newer produced Fix artifact awaiting verification must hold the
@@ -592,6 +637,159 @@ fn stale_positive_assessment_on_superseded_produced_revision_never_satisfies_gat
         e.terminal_code.as_deref(),
         Some("succeeded"),
         "the lane never completes on the superseded positive head: {e:?}"
+    );
+}
+
+/// #915 shadow verdict b56b41362452: Work-wide mechanical proof from a
+/// newer Execution must not authorize an older Execution's stale produced
+/// revision. `mechanical_lane_settle` judges the Work-wide newest artifact
+/// (`head-915-mech-cross`), while the older Execution's own publish subject
+/// is still `rig.head`; the older lane holds instead of minting PushRef.
+#[test]
+fn mechanical_proven_from_newer_execution_never_publishes_stale_execution_revision() {
+    let items = bound_only_set("verification_argv[0]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-mech-cross-exec", ic_argv("[]"), true, &cfg, items);
+    let newer_artifact = seed_newer_coding_execution(&rig, "915-mech-cross", "head-915-mech-cross");
+    recorded_verification(&rig.store, &newer_artifact, "head-915-mech-cross");
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    authorize_push(&rig.store);
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    assert!(
+        work_intents(&rig)
+            .iter()
+            .all(|i| !matches!(i.action, HostAction::PushRef { .. })),
+        "a newer Execution's mechanical proof never authorizes the stale Execution's publish: {:?}",
+        work_intents(&rig)
+    );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_ne!(
+        e.terminal_code.as_deref(),
+        Some("succeeded"),
+        "the stale Execution never completes on the newer Execution's proof: {e:?}"
+    );
+}
+
+/// #915 shadow verdict b56b41362452: a PendingProduced success report from
+/// the older Execution must not authorize publication once a newer Execution
+/// has produced a superseding revision. `check_subject` still reads
+/// PendingProduced for the older Execution's own pending revision, so the
+/// success/override returns must consult the Work-wide newest producer.
+#[test]
+fn pending_produced_success_from_newer_execution_never_publishes_stale_execution_revision() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full(
+        "ic-915-pending-cross-exec",
+        ic_argv(IC_CONFORMS),
+        true,
+        &cfg,
+        items,
+    );
+    let pending_produced = "head-915-pending-stale";
+    let pending_artifact =
+        pending_v2_fix_produced(&rig, "inv-fix-915-pending-stale", pending_produced);
+    let check_request = "req-check-915-pending-stale".to_string();
+    let check_invocation = "inv-check-915-pending-stale".to_string();
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &check_request,
+        InvocationRole::InvariantCheck,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    save_v2_invariant_check_body(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &check_request,
+        &check_invocation,
+        &rig.base,
+        &pending_artifact,
+        pending_produced,
+    );
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(check_invocation.clone()),
+                    request_id: check_request.clone(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::InvariantCheck,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::MarkRequestConsumed {
+                request_id: check_request.clone(),
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::ProcessState {
+                        invocation_id: InvocationId(check_invocation.clone()),
+                        process_identity: "pid-check".into(),
+                        state: ProcessStateFact::Exited,
+                        exit_code: Some(0),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::WorkerReport {
+                        invocation_id: InvocationId(check_invocation.clone()),
+                        request_id: check_request.clone(),
+                        classification: ReportClassification::Success,
+                        reason_code: None,
+                        detail: None,
+                        report: None,
+                        log: None,
+                        violated_ids: vec![],
+                        inconclusive_ids: vec![],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    seed_newer_coding_execution(&rig, "915-pending-newer", "head-915-pending-newer");
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    authorize_push(&rig.store);
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    assert!(
+        work_intents(&rig)
+            .iter()
+            .all(|i| !matches!(i.action, HostAction::PushRef { .. })),
+        "a PendingProduced success from a superseded Execution never publishes its stale pending: {:?}",
+        work_intents(&rig)
+    );
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_ne!(
+        e.terminal_code.as_deref(),
+        Some("succeeded"),
+        "the superseded Execution never completes on its stale pending: {e:?}"
     );
 }
 

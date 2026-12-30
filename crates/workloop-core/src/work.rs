@@ -11177,6 +11177,22 @@ fn lane_pending_produced(
     }
 }
 
+/// Whether the current Execution's producing writer is still the
+/// Work-wide newest producing writer whose artifact owns the publish
+/// subject. A newer produced revision recorded in another Execution
+/// supersedes an older Execution's pending subject; Work-wide results
+/// (mechanical proof, `PendingProduced` report classes) must not
+/// authorize the older Execution to publish its stale revision (#915
+/// shadow review).
+fn publish_subject_is_newest_producer(
+    tx: &dyn ReadView,
+    work: &Work,
+    producing: Option<&Invocation>,
+) -> Result<bool, StoreError> {
+    let (_, newest) = newest_producing_artifact_with_writer(tx, &work.id)?;
+    Ok(newest.as_ref() == producing.map(|writer| &writer.id))
+}
+
 fn check_subject(
     tx: &dyn ReadView,
     work: &Work,
@@ -13179,8 +13195,9 @@ fn invariant_lane_gate(
     // the violation pause without waiting on an in-flight check, and
     // pending machine evidence holds every check mint — machine-owned
     // unresolved is never a reason for LLM re-evaluation (Stage B, D-1).
+    let subject_is_newest = publish_subject_is_newest_producer(tx, work, producing)?;
     let hold = match mechanical_lane_settle(tx, config, work, execution, now_unix_seconds)? {
-        MechanicalSettle::Proven => return Ok(true),
+        MechanicalSettle::Proven => return Ok(subject_is_newest),
         MechanicalSettle::Violated | MechanicalSettle::Nonpositive => return Ok(false),
         MechanicalSettle::Hold => true,
         MechanicalSettle::Checker => false,
@@ -13354,8 +13371,10 @@ fn invariant_lane_gate(
                         if classification == ReportClassification::Success {
                             // Publication lands the checked revision as
                             // the head; the post-publish bound
-                            // assessment decides completion.
-                            return Ok(true);
+                            // assessment decides completion. A newer
+                            // Work-wide produced revision owns the
+                            // publish subject instead.
+                            return Ok(subject_is_newest);
                         }
                         if classification == ReportClassification::Unproven {
                             // Machine evidence the judgment lacked can
@@ -13485,7 +13504,7 @@ fn invariant_lane_gate(
                                     )?;
                                     return Ok(false);
                                 }
-                                return Ok(true);
+                                return Ok(subject_is_newest);
                             }
                             let detail = if uncovered.len() < substantiated.len() {
                                 format!(
