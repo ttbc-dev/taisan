@@ -3887,6 +3887,10 @@ fn writer_stop_settlement_records_terminal_intent_and_closes_arms() {
         Some(WorkTerminalIntent::Cancelled),
         "settlement records the Work terminal intent"
     );
+    assert_eq!(
+        stored.version, 2,
+        "the Work mutation advances the optimistic-concurrency version"
+    );
     let arm = arms_of(&store, &cr)
         .into_iter()
         .find(|a| a.arm_id == "arm-settle-intent")
@@ -3897,6 +3901,256 @@ fn writer_stop_settlement_records_terminal_intent_and_closes_arms() {
         .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), Some(&work), &config(), NOW))
         .unwrap();
     assert_eq!(class, CoverageClass::Declined);
+}
+
+/// Finding (projection.rs:445): a live legacy successor under a durable
+/// terminal intent stays the current Execution, so an in-flight cancel
+/// reports `stopping`/`unknown`, never an older cancelled row.
+#[test]
+fn current_execution_keeps_an_in_flight_legacy_successor_visible() {
+    for (label, state, phase) in [
+        (
+            "stopping",
+            ExecutionState::Stopping,
+            workloop_core::projection::WorkPhase::Stopping,
+        ),
+        (
+            "uncertain",
+            ExecutionState::Uncertain,
+            workloop_core::projection::WorkPhase::Unknown,
+        ),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work, e1) = submit_work(&store, &format!("k-cur-{label}"));
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "ck8".into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(matches!(decision, CommandDecision::Accepted { .. }));
+        let legacy_id = ExecutionId(format!("e-cur-{label}"));
+        store
+            .transact(|tx| {
+                let seq = tx.alloc_seq()?;
+                let mut legacy = tx.execution(&e1)?.unwrap();
+                legacy.id = legacy_id.clone();
+                legacy.ordinal = 1;
+                legacy.state = state.clone();
+                legacy.terminal_code = None;
+                legacy.outcome = None;
+                legacy.desired_action = Some(DesiredAction::Cancel);
+                legacy.enqueued_seq = seq;
+                tx.apply(&Effect::InsertExecution { execution: legacy })
+            })
+            .unwrap();
+        let result = store
+            .transact(|tx| workloop_core::projection::work_list(tx, NOW))
+            .unwrap();
+        let workloop_core::projection::QueryResult::Found { value, .. } = result else {
+            panic!("work_list resolves")
+        };
+        let item = value
+            .items
+            .iter()
+            .find(|i| i.work_id == work)
+            .expect("the Work is listed");
+        assert_eq!(item.phase, phase, "{label}: {item:?}");
+        assert_eq!(item.current_execution_id.as_ref(), Some(&legacy_id));
+    }
+}
+
+/// Finding (work.rs:6136): admission and automatic recovery-requeue
+/// seams refuse a legacy Execution under a cancelled Work.
+#[test]
+fn cancelled_work_blocks_legacy_admission_and_recovery_requeue() {
+    // (a) queued legacy Execution cannot be admitted, restored, or
+    // explicitly re-admitted by role.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-admit-block");
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck9".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    let legacy_id = ExecutionId("e-legacy-admit".into());
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut legacy = tx.execution(&e1)?.unwrap();
+            legacy.id = legacy_id.clone();
+            legacy.ordinal = 1;
+            legacy.state = ExecutionState::Queued;
+            legacy.terminal_code = None;
+            legacy.outcome = None;
+            legacy.desired_action = None;
+            legacy.next_role = None;
+            legacy.paused_waiting_reason = Some(WaitingReason::Reconciliation);
+            legacy.enqueued_seq = seq;
+            tx.apply(&Effect::InsertExecution { execution: legacy })
+        })
+        .unwrap();
+    let admitted = store
+        .transact(|tx| workloop_core::work::admit_queued(tx, &config(), &legacy_id, NOW))
+        .unwrap();
+    assert!(
+        admitted.is_none(),
+        "cancelled Work blocks dispatch admission"
+    );
+    let explicit = store
+        .transact(|tx| {
+            workloop_core::work::admit_queued_role(
+                tx,
+                &config(),
+                &legacy_id,
+                InvocationRole::Coding,
+                NOW,
+            )
+        })
+        .unwrap();
+    assert!(
+        explicit.is_none(),
+        "cancelled Work blocks explicit role admission"
+    );
+    assert_eq!(
+        read_execution_state(&store, &legacy_id),
+        ExecutionState::Queued
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+
+    // (b) automatic recovery requeue/retry intents retire instead of
+    // firing on the cancelled Work, leaving the legacy Execution parked.
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work, e1) = submit_work(&store, "k-recovery-block");
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck10".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    let paused_id = ExecutionId("e-legacy-paused".into());
+    let mut intents = Vec::new();
+    store
+        .transact(|tx| {
+            let base = tx.execution(&e1)?.unwrap();
+            let seq = tx.alloc_seq()?;
+            let mut paused = base.clone();
+            paused.id = paused_id.clone();
+            paused.ordinal = 1;
+            paused.state = ExecutionState::Paused;
+            paused.pause_reason = Some("test pause".into());
+            paused.repair_prerequisites = vec![];
+            paused.paused_since_unix_seconds = Some(NOW);
+            paused.terminal_code = None;
+            paused.outcome = None;
+            paused.desired_action = None;
+            paused.enqueued_seq = seq;
+            // Replace the cancelled row's ordinal with a terminal one
+            // first so the unique per-Work order stays intact.
+            tx.apply(&Effect::InsertExecution { execution: paused })?;
+            let intent_id = tx.alloc_id("ri")?;
+            let scheduled_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryIntent {
+                intent: RecoveryIntent {
+                    intent_id: intent_id.clone(),
+                    work_id: work.clone(),
+                    execution_id: Some(paused_id.clone()),
+                    kind: "requeue".into(),
+                    due_at_unix_seconds: NOW - 1,
+                    generation: 2,
+                    evidence_basis: "test".into(),
+                    state: RecoveryIntentState::Pending,
+                    retirement_reason: None,
+                    retirement_generation: None,
+                    scheduled_seq,
+                },
+            })?;
+            intents.push((intent_id, "requeue".to_string(), paused_id.clone()));
+            Ok(())
+        })
+        .unwrap();
+    let scan = workloop_core::work::consume_due_recovery_intents(
+        &store,
+        &config(),
+        &mut || NOW,
+        None,
+        None,
+        16,
+    )
+    .unwrap();
+    assert_eq!(
+        scan.consumed, 0,
+        "cancelled Work consumes no recovery intent"
+    );
+    assert_eq!(scan.retired, 1, "the due requeue intent retires: {scan:?}");
+    assert_eq!(
+        read_execution_state(&store, &paused_id),
+        ExecutionState::Paused
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty()
+    );
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .recovery_intents()?
+                .into_iter()
+                .find(|i| i.intent_id == intents[0].0))
+        })
+        .unwrap()
+        .expect("intent exists");
+    assert_eq!(intent.state, RecoveryIntentState::Retired);
+    assert_eq!(intent.retirement_reason.as_deref(), Some("work_cancelled"));
 }
 
 /// Move an Execution to terminal `Failed` without an operator cancel:

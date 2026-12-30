@@ -2343,3 +2343,125 @@ fn an_episode_less_escalation_leaves_no_obligation_marker() {
         None
     );
 }
+
+/// Finding (work.rs:8615): a cancelled terminal Work never gets an
+/// automatic conflict-repair Fix successor; the conflict episode is
+/// suppressed by the durable Work terminal intent.
+#[test]
+fn a_cancelled_work_never_mints_a_conflict_repair_successor() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "cfix1");
+    finish(&store, &work_id);
+    let version = work_version(&store, &work_id);
+    let decision = handle_command(
+        &store,
+        &config,
+        &cmd(
+            "cc1",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: None,
+            },
+        ),
+        NOW + 1,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    let target = DiffTarget {
+        change: change(),
+        head: rev("head-1"),
+        base: Some(rev("base-2")),
+        target_revision: Some(rev("base-2")),
+    };
+    handle_observation(
+        &store,
+        &config,
+        &mergeability(
+            "conflict-cancelled-1",
+            &work_id,
+            target,
+            MergeabilityState::Conflicting,
+            &["src/a.rs"],
+        ),
+        NOW + 2,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "no Fix successor minted for the cancelled Work"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "no conflict-repair request minted"
+    );
+}
+
+/// Finding (work.rs:8615): the unbindable-conflict escalation path also
+/// never mints a paused successor under a cancelled Work.
+#[test]
+fn a_cancelled_work_never_mints_a_paused_conflict_successor() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let config = config();
+    let work_id = submit(&store, &config, "cesc1");
+    finish(&store, &work_id);
+    let version = work_version(&store, &work_id);
+    let decision = handle_command(
+        &store,
+        &config,
+        &cmd(
+            "cc2",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: None,
+            },
+        ),
+        NOW + 1,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    let target = DiffTarget {
+        change: change(),
+        head: rev("head-1"),
+        base: None,
+        target_revision: None,
+    };
+    handle_observation(
+        &store,
+        &config,
+        &mergeability(
+            "conflict-cancelled-2",
+            &work_id,
+            target,
+            MergeabilityState::Conflicting,
+            &["src/b.rs"],
+        ),
+        NOW + 2,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work_id))
+            .unwrap()
+            .len(),
+        1,
+        "no paused successor minted for the cancelled Work"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&work_id))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "conflict_unresolvable"),
+        "no automatic escalation decision raised for the cancelled Work"
+    );
+}

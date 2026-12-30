@@ -1033,6 +1033,12 @@ fn requeue_empty_produce(
     role: &InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    if tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        return Ok(());
+    }
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Queued;
@@ -6127,13 +6133,16 @@ pub fn admit_queued(
     let Some(execution) = tx.execution(execution_id)? else {
         return Ok(None);
     };
+    let work = tx.work(&execution.work_id)?;
+    if work.as_ref().is_some_and(|w| w.terminal_intent.is_some()) {
+        return Ok(None);
+    }
     if execution.state == ExecutionState::Queued
         && execution.next_role.is_none()
         && execution.paused_waiting_reason.is_some()
     {
         return restore_paused_waiting(tx, &execution, now_unix_seconds);
     }
-    let work = tx.work(&execution.work_id)?;
     // Both review-only flavors count as adopted — the `adopt` binding
     // (`change_binding`) and the review-arm Work (`provenance == Adopted`,
     // whose `change_binding` column is NULL, arm.rs D2).
@@ -6334,6 +6343,9 @@ fn admit_queued_role_with_review_credit(
         .ok_or_else(|| StoreError::Internal {
             detail: format!("execution {} has no work", execution.id.0),
         })?;
+    if work.terminal_intent.is_some() {
+        return Ok(None);
+    }
 
     // Targeted-move reassessment replaces a stale review round instead of
     // adding one: the effective ledger for the gate subtracts the refunded
@@ -8632,6 +8644,11 @@ fn trigger_conflict_repair(
             now_unix_seconds,
         );
     };
+    // A durable operator cancellation suppresses every automatic
+    // conflict-repair path: no Fix successor and no reopened pause.
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     // A conflict repair is a new automatic attempt charged against the
     // Work-wide automatic-time budget. When that budget is already
     // spent, admission would terminally fail the Execution with
@@ -8832,6 +8849,11 @@ fn escalate_conflict(
     let Some(work) = tx.work(work_id)? else {
         return Ok(());
     };
+    // A cancelled Work owes no automatic conflict escalation or paused
+    // successor; the operator terminal intent is already decided.
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     if let Some(active) = tx.active_execution(work_id)? {
         // A human-held pause is never overwritten by an automatic
         // repair — but the escalation must still be recorded, or the
@@ -10317,6 +10339,7 @@ fn settle_after_writer_gone(
         if work.terminal_intent.is_none() {
             let expected = work.version;
             work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            work.version += 1;
             tx.apply(&Effect::UpdateWork {
                 work: work.clone(),
                 expected,
@@ -17592,6 +17615,16 @@ fn fire_requeue_intent(
             }
         };
     }
+    if tx
+        .work(&intent.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        // Durable Work cancellation supersedes the automatic requeue — a
+        // legacy paused Execution under a cancelled Work is not re-entered.
+        clear_deferral(tx, &execution.id)?;
+        retire_intent(tx, intent, "work_cancelled")?;
+        return Ok(FireOutcome::Retired);
+    }
     // Equivalent-failure suppression: the Work's failure budget is
     // spent, so the automatic requeue is refused and recorded as
     // suppressed — never consumed, never silently held. A suppressed
@@ -17915,6 +17948,13 @@ fn fire_retry_intent(
         retire_intent(tx, intent, "work_missing")?;
         return Ok(FireOutcome::Retired);
     };
+    if work.terminal_intent.is_some() {
+        // Durable Work cancellation supersedes the automatic retry — no
+        // publication re-drive on a cancelled Work.
+        clear_deferral(tx, &execution.id)?;
+        retire_intent(tx, intent, "work_cancelled")?;
+        return Ok(FireOutcome::Retired);
+    }
     // The transport account is re-checked against the durable counter:
     // a budget spent after scheduling means the receipt path already
     // paused for a human — the intent is refused, never consumed.
