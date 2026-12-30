@@ -1,8 +1,8 @@
 # Per-change security review — PR #917 / issue #913 (bounded failure-identity evidence)
 
-- **Reviewed head**: `6d59ce4d14180a68e38669cd839aaa195c76d768` plus the
+- **Reviewed head**: `b851acf74f565d5ea906aab35f0b850158899f81` plus the
   working-tree correction for the shadow verdict on that head recorded
-  below (the record-only update lands in the correction commit).
+  below (the record-only update lands in the next commit).
 - **Verdict**: **pass after in-change corrections** — self-review against
   `docs/security/audit-checklist.md` and independent pi invariant reviews
   found trust-boundary defects (unbounded log scan, per-command cap bypass,
@@ -37,7 +37,7 @@ InvariantCheck evidence keep the failing test identity within
 `crates/workloop-executor/src/verify_run.rs:759-783`). A shared
 `workloop-core::verification_output`
 helper owns identity extraction, excerpt composition, and suffix cutting
-(`crates/workloop-core/src/verification_output.rs:32-113,201-230,265-406`);
+(`crates/workloop-core/src/verification_output.rs:32-113,196-260,270-411`);
 `request_v2` preserves identities in its 64 KiB evidence trim
 (`crates/workloop-exec/src/request_v2.rs:88-100,1630,1852`), and
 `taisan-worker-claude` renders the bounded identity list before the 2,000-char
@@ -61,13 +61,13 @@ gate semantics are unchanged: only `Pass` satisfies `checks-pass`
 - **Bounded excerpts stay inside both budgets.** `retained_excerpt` keeps
   identity lines and the trailing suffix within both the canonical-cost
   budget and the raw byte budget
-  (`crates/workloop-core/src/verification_output.rs:265-337`);
+  (`crates/workloop-core/src/verification_output.rs:270-342`);
   the fitting-output fast path matches truncated identities by their
   retained prefix, so a long failure line does not trigger a
-  needless rewrite (`crates/workloop-core/src/verification_output.rs:272-289`).
+  needless rewrite (`crates/workloop-core/src/verification_output.rs:277-295`).
   The multibyte boundary search in `retained_suffix` probes a monotone
   boundary-rounded predicate so no feasible trailing window is skipped
-  (`crates/workloop-core/src/verification_output.rs:366-406`). Both the
+  (`crates/workloop-core/src/verification_output.rs:371-411`). Both the
   endpoint share trim and the local budget composition pass through this
   helper (`crates/workloop-executor/src/verify_run.rs:764-783`,
   `crates/workloop-exec/src/handoff.rs:2917-2925`).
@@ -76,7 +76,7 @@ gate semantics are unchanged: only `Pass` satisfies `checks-pass`
   `neutralize_fences`, including the newly listed failure identities
   (`crates/taisan-worker-claude/src/main.rs:828-890`). Stored excerpts remain
   verbatim command data; no gate reads them as authority
-  (`crates/workloop-core/src/verification_output.rs:258-264`).
+  (`crates/workloop-core/src/verification_output.rs:270-342`).
 - **Local coordinator-side verification keeps the same identity contract.**
   `handoff::execute_verification_command` composes bounded identity lines
   with the retained output tail inside the v1 64 KiB / v2 8 MiB cap, merging
@@ -115,13 +115,13 @@ gate semantics are unchanged: only `Pass` satisfies `checks-pass`
   through the rewrite path and shrinking its suffix. **Resolved in-change**:
   prefix-based presence check and regression test
   `retained_excerpt_keeps_a_fitting_output_verbatim_with_a_long_failure_line`
-  (`crates/workloop-core/src/verification_output.rs:272-289,699-730`).
+  (`crates/workloop-core/src/verification_output.rs:277-295,704-737`).
 - **Multibyte suffix boundary skip** (shadow verdict `2913f079c201`, 🔴 bug,
   fixed in `233568e8`): `retained_suffix` could skip a feasible char boundary
   and return an empty suffix. **Resolved in-change**: monotone
   boundary-rounded binary search and regression test
   `retained_suffix_does_not_skip_feasible_multi_byte_boundaries`
-  (`crates/workloop-core/src/verification_output.rs:366-406,682-698`).
+  (`crates/workloop-core/src/verification_output.rs:371-411,687-703`).
 - **Missing per-change review record** (shadow verdict `0a255b908786`,
   🔵 docs): required tier triggered by executor/contract trust-boundary
   surfaces and the new log read. **Resolved in-change** by this record
@@ -157,7 +157,7 @@ gate semantics are unchanged: only `Pass` satisfies `checks-pass`
   240-character prefix was never recognised. **Resolved in-change**: classify
   the trimmed line first and bound only the retained identity, with regression
   test `recognizes_a_long_diagnostics_marker_beyond_the_character_bound`
-  (`crates/workloop-core/src/verification_output.rs:42-70,121-161,446-492`).
+  (`crates/workloop-core/src/verification_output.rs:42-70,121-161,451-498`).
 - **Local inconclusive output lost its synthetic diagnostic** (shadow verdict
   `98167c23eaad`, 🔴 bug): `handoff::execute_verification_command` applied
   `retained_excerpt` to the already-prefixed `settle_outcome` string, so
@@ -199,7 +199,7 @@ gate semantics are unchanged: only `Pass` satisfies `checks-pass`
   the evidence budget subtracts the prefix, with regression tests
   `synthetic_diagnostic_split_accepts_only_short_exact_forms` and
   `evidence_output_tail_bounds_a_long_artifact_synthetic_lookalike_first_line`
-  (`crates/workloop-core/src/verification_output.rs:193-230,595-666`;
+  (`crates/workloop-core/src/verification_output.rs:196-260,600-631`;
   `crates/workloop-exec/src/request_v2.rs:88-100,2618-2642`).
 - **Long diagnostic marker lost on re-extraction** (pi review FIND-002,
   medium): bounding took the first 240 characters, dropping a marker past the
@@ -208,7 +208,7 @@ gate semantics are unchanged: only `Pass` satisfies `checks-pass`
   diagnostic marker (idempotent, marker retained), with regression tests
   `long_diagnostic_identity_survives_a_second_excerpt_trim` and
   `evidence_output_tail_preserves_a_long_diagnostic_identity`
-  (`crates/workloop-core/src/verification_output.rs:121-161,560-593`;
+  (`crates/workloop-core/src/verification_output.rs:121-161,565-598`;
   `crates/workloop-exec/src/request_v2.rs:2644-2665`).
 - **Synthetic diagnostic not rendered in the fix prompt** (pi review FIND-003,
   low): the prompt only drew failure identities and the 2,000-char tail.
@@ -225,7 +225,7 @@ gate semantics are unchanged: only `Pass` satisfies `checks-pass`
   whenever the prefix-cut rendering no longer classifies as a diagnostic,
   with regression tests `long_diag_marker_straddling_the_prefix_cut_survives_bounding_and_reclassification`
   and `long_diagnostic_identity_keeps_a_bounded_path_hint`
-  (`crates/workloop-core/src/verification_output.rs:121-191,494-558`).
+  (`crates/workloop-core/src/verification_output.rs:121-191,499-563`).
 - **Streaming line cap hid late markers** (pi review round 2 FIND-002): the
   8 KiB per-line buffer dropped a marker later in a long log line.
   **Resolved in-change**: the line buffer is bounded by the scan cap
@@ -242,7 +242,7 @@ gate semantics are unchanged: only `Pass` satisfies `checks-pass`
   `synthetic_diagnostic_split_accepts_only_short_exact_forms`,
   `evidence_output_tail_keeps_a_remote_timeout_diagnostic_ahead_of_the_trim`
   and `fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail`
-  (`crates/workloop-core/src/verification_output.rs:201-230,595-666`;
+  (`crates/workloop-core/src/verification_output.rs:196-260,600-631`;
   `crates/workloop-exec/src/request_v2.rs:2594-2616`).
 - **Reused local verification log leaked stale identities on retry**
   (shadow verdict `ec33f8d66b6b`, 🔴 blocker): `execute_verification_command`
@@ -309,3 +309,13 @@ gate semantics are unchanged: only `Pass` satisfies `checks-pass`
   `docs/security/review-policy.md:126-131`. **Resolved in-change**: every
   invariant and finding above now cites the reviewed `file:line` references,
   and this disposition records the correction.
+- **Leading non-numeric `error TS` hid a real diagnostic** (shadow verdict
+  on `b851acf74f56`, 🔴 bug): `is_diagnostic` and
+  `diagnostic_marker_start` inspected only the first `error TS` occurrence
+  on a line, so an earlier non-numeric `error TS` substring suppressed the
+  later `error TS<digits>` marker and lost the failure identity.
+  **Resolved in-change**: a shared `error_ts_marker_start` scans every
+  occurrence for a digit after the marker, used by both classification and
+  marker-position bounding, with regression test
+  `a_leading_non_numeric_error_ts_does_not_hide_a_real_diagnostic`
+  (`crates/workloop-core/src/verification_output.rs:165-191,241-266,738-764`).

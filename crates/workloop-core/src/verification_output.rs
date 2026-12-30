@@ -170,12 +170,7 @@ fn diagnostic_marker_start(line: &str) -> Option<usize> {
             None => pos,
         });
     };
-    if let Some(pos) = line.find("error TS")
-        && line[pos + "error TS".len()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit())
-    {
+    if let Some(pos) = error_ts_marker_start(line) {
         record(pos);
     }
     if let Some(pos) = line.find("  error  ") {
@@ -245,14 +240,24 @@ fn is_fail_summary(line: &str) -> bool {
 
 fn is_diagnostic(line: &str) -> bool {
     // TypeScript: `path/to/file.ts(12,3): error TS6133: ...`
-    if let Some(pos) = line.find("error TS") {
-        let after = &line[pos + "error TS".len()..];
-        if after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            return true;
-        }
+    if error_ts_marker_start(line).is_some() {
+        return true;
     }
     // ESLint stylish/unix formatters and compiler diagnostics.
     line.contains("  error  ") || line.contains(" [Error/") || line.starts_with("error[")
+}
+
+/// Byte offset of the earliest `error TS<digits>` marker on a line.
+/// An earlier non-numeric `error TS` substring is not a marker and must
+/// not hide a later real diagnostic.
+fn error_ts_marker_start(line: &str) -> Option<usize> {
+    line.match_indices("error TS").find_map(|(pos, marker)| {
+        line[pos + marker.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+            .then_some(pos)
+    })
 }
 
 /// Build a bounded excerpt of `output` that keeps `identities` and as
@@ -727,5 +732,32 @@ mod tests {
         assert!(kept.len() <= 5000);
         assert!(kept.starts_with("not ok 1 - failing test\n...\n"));
         assert!(kept.ends_with("# fail 1\n"));
+    }
+
+    #[test]
+    fn a_leading_non_numeric_error_ts_does_not_hide_a_real_diagnostic() {
+        let line = "note: error TSX is not a marker; src/file.ts(1,1): error TS6133: unused";
+        let identities = failure_identities(line);
+        assert_eq!(identities.len(), 1, "{identities:?}");
+        assert!(
+            identities[0].contains("error TS6133"),
+            "the real TS marker is classified: {identities:?}"
+        );
+        // Marker position discovery must skip the same non-marker even
+        // when the real diagnostic sits past the prefix bound.
+        let long = format!(
+            "{} error TSX src/file.ts(1,1): error TS6133: unused",
+            "a".repeat(250)
+        );
+        let identities = failure_identities(&long);
+        assert_eq!(identities.len(), 1, "{identities:?}");
+        assert!(
+            identities[0].contains("error TS6133"),
+            "the real marker past the bound is retained: {identities:?}"
+        );
+        assert!(
+            identities[0].chars().count() <= MAX_FAILURE_IDENTITY_CHARS,
+            "the retained identity stays bounded: {identities:?}"
+        );
     }
 }
