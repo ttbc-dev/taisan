@@ -46,7 +46,7 @@ dispatch. This is their reconciliation as audited:
 
 | Surface | Locus | Content | Role |
 | --- | --- | --- | --- |
-| Structural floor | `workloop_core::identity::REVIEW_LANE_STRUCTURAL_FLOOR` (moved from `Supervisor::REVIEW_REQUIRED_CAPABILITIES`, #321) | `repository_read`, `branch_read`, `review_feedback`, `thread_reply`, `thread_resolve` | The review lane's mechanical minimum — composed by `reviewer_preflight` for every `review`/`discussion` bound identity, undeployable |
+| Structural floor | `workloop_core::identity::REVIEW_LANE_STRUCTURAL_FLOOR` (moved from `Supervisor::REVIEW_REQUIRED_CAPABILITIES`, #321) | `repository_read`, `branch_read`, `comment_write`, `review_feedback`, `thread_reply`, `thread_resolve` | The review lane's mechanical minimum — composed by `reviewer_preflight` for every `review`/`discussion` bound identity, undeployable |
 | Profile required | `config.toml` `[capabilities.required].{publication,review,discussion}` | Deployment-declared floor, TOML | What `check --probe` stage 8 probed before this change |
 | Record required | `store.config.json` `capabilities_required.{role}` | Deployment-declared floor, JSON record | What `reviewer_preflight` actually composes with the structural floor (`Installation::capability_floor`) |
 | Declared surface | `GitHubAdapter::declared_capabilities()` (adapter.rs) and per-fixture equivalents | What the adapter's transport implements | The probe's support axis and the launch gate's `supports`/`implements` gate |
@@ -218,9 +218,10 @@ backend also clears a stale marker.
 ### D-6 — HC-OPT-04 (`inline_comment`) disposition: not required by the current review lifecycle
 
 Disposition: **not required → requirement reconciliation**. The review
-lane's effects are `review_feedback`, `thread_reply`, and
-`thread_resolve` plus the repository/change-request reads — the
-structural floor dropped `inline_comment` under #768 because
+lane's effects are `review_feedback`, `thread_reply`, `thread_resolve`,
+and `comment_write` for advisory review comments, plus the
+repository/change-request reads — the structural floor dropped
+`inline_comment` under #768 because
 `post_inline_comment` has no `HostAction` variant, and no lane effect
 mints it. The deployment's `[capabilities.required].review` naming it
 was a requirement that could never be satisfied, not a lane need. The

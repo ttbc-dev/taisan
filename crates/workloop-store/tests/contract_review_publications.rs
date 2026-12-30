@@ -10,7 +10,7 @@
 //!   and a newer verdict supersedes the change's other still-pending
 //!   artifacts — a moved head's (`head_moved`) or a changed rendering's
 //!   on the same head (`verdict_changed`);
-//! - delivery is a bounded `PostComment` vehicle: `applied` marks
+//! - delivery is a bounded `PublishReviewFeedback` PR review vehicle: `applied` marks
 //!   `delivered`, a failed or dead vehicle leaves the row `pending`
 //!   and queryable (`attempts`, `last_failure`), and the bounded
 //!   service pass re-mints under the next live Execution until
@@ -66,6 +66,13 @@ fn publisher() -> HostActorRef {
     }
 }
 
+fn reviewer() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("review-bot[bot]"),
+    }
+}
+
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
@@ -76,11 +83,18 @@ fn config() -> WorkloopConfig {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
             contract_version: 1,
-            actors: vec![RoleBinding {
-                role: ActorRole::Publication,
-                actor: publisher(),
-                credential_ref: CredentialRef::trusted("cred-publication"),
-            }],
+            actors: vec![
+                RoleBinding {
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    credential_ref: CredentialRef::trusted("cred-publication"),
+                },
+                RoleBinding {
+                    role: ActorRole::Review,
+                    actor: reviewer(),
+                    credential_ref: CredentialRef::trusted("cred-review"),
+                },
+            ],
         },
         declared_capabilities: BTreeSet::from([
             HostCapability::RepositoryRead,
@@ -90,6 +104,7 @@ fn config() -> WorkloopConfig {
             HostCapability::ChecksRead,
             HostCapability::ReviewFindingsRead,
             HostCapability::CommentWrite,
+            HostCapability::ReviewFeedback,
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
@@ -165,9 +180,18 @@ fn emit(store: &SqliteStore, work_id: &WorkId, fact: ObservationFact) {
     .unwrap();
 }
 
-/// The capability report the mint gate reads: `comment_create` is the
-/// capability a `PostComment` vehicle requires.
-fn grant_comment_write(store: &SqliteStore) {
+/// The capability report the mint gates read: `review_feedback` is
+/// the capability a `PublishReviewFeedback` publication vehicle
+/// requires, while `comment_write` covers the signal vehicles the same
+/// seal commits.
+fn grant_publication_capabilities(store: &SqliteStore) {
+    grant_capabilities(
+        store,
+        &[HostCapability::ReviewFeedback, HostCapability::CommentWrite],
+    );
+}
+
+fn grant_capabilities(store: &SqliteStore, capabilities: &[HostCapability]) {
     handle_observation(
         store,
         &config(),
@@ -177,11 +201,14 @@ fn grant_comment_write(store: &SqliteStore) {
             subject_execution_id: None,
             fact: ObservationFact::CapabilityReport {
                 host: host(),
-                capabilities: vec![CapabilityEntry {
-                    capability: HostCapability::CommentWrite,
-                    support: CapabilityState::Supported,
-                    authorization: CapabilityState::Authorized,
-                }],
+                capabilities: capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    })
+                    .collect(),
             },
             observed_unix_seconds: NOW,
         },
@@ -199,7 +226,7 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &
         work_id,
         ObservationFact::Review {
             target: target(head),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: source_keys
@@ -233,10 +260,42 @@ fn observe_head(store: &SqliteStore, work_id: &WorkId, head: &str) {
     );
 }
 
-/// The adapter's applied receipt for the obligation's vehicle: the
+/// The adapter's applied receipt for a publication vehicle: the
+/// `ReviewPublished` effect must echo the intent's change and bound
+/// head, and the review author authenticates as the review actor.
+fn deliver_review(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    action_id: &str,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    body: &str,
+) {
+    let body_digest = sha256_hex(
+        "review-v1",
+        &canonical_json(&serde_json::json!({ "body": body })),
+    );
+    emit(
+        store,
+        work_id,
+        ObservationFact::HostActionResult {
+            action_id: action_id.into(),
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: change.clone(),
+                review_id: "rv-1".into(),
+                head: head.clone(),
+                body_digest,
+            }],
+        },
+    );
+}
+
+/// The adapter's applied receipt for a signal vehicle: the
 /// `CommentPosted` effect must echo the intent's change, marker, and
 /// body digest or the claim reconciles `unknown`, never `applied`.
-fn deliver(
+fn deliver_comment(
     store: &SqliteStore,
     work_id: &WorkId,
     action_id: &str,
@@ -273,14 +332,15 @@ fn deliver(
     );
 }
 
-/// The adapter's failed receipt for the obligation's vehicle.
+/// The adapter's failed receipt for the publication vehicle (bound to
+/// the review actor).
 fn fail_delivery(store: &SqliteStore, work_id: &WorkId, action_id: &str, reason: &str) {
     emit(
         store,
         work_id,
         ObservationFact::HostActionResult {
             action_id: action_id.into(),
-            authenticated_actor: Some(publisher()),
+            authenticated_actor: Some(reviewer()),
             status: HostActionStatus::Failed {
                 reason: reason.into(),
             },
@@ -381,7 +441,7 @@ fn force_terminal(store: &SqliteStore, execution_id: &ExecutionId) {
 fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     let store = store();
     let (work, execution) = submit(&store, "pub-1");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     seal_review(&store, &work, "head-1", &[]);
 
@@ -457,19 +517,19 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
         })
         .unwrap()
         .expect("vehicle intent recorded");
+    assert_eq!(intent.role, ActorRole::Review);
+    assert_eq!(intent.actor, reviewer());
     match &intent.action {
-        HostAction::PostComment {
-            change,
-            expected_head,
-            marker,
-            body,
-        } => {
+        HostAction::PublishReviewFeedback { change, head, body } => {
             assert_eq!(change.change_request.as_str(), "cr-1");
-            assert_eq!(*expected_head, rev("head-1"));
-            assert_eq!(*marker, row.marker);
+            assert_eq!(*head, rev("head-1"));
             assert_eq!(*body, row.body);
+            assert!(
+                !body.contains(&row.marker),
+                "the review body carries no transport marker envelope"
+            );
         }
-        other => panic!("the vehicle is a PostComment: {other:?}"),
+        other => panic!("the vehicle is a PublishReviewFeedback: {other:?}"),
     }
     assert_eq!(intent.status, HostActionStatus::Pending);
     assert_eq!(
@@ -482,7 +542,7 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
 fn a_sealed_findings_verdict_renders_the_count() {
     let store = store();
     let (work, _) = submit(&store, "pub-2");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     seal_review(&store, &work, "head-1", &["f-1", "f-2"]);
 
@@ -506,14 +566,14 @@ fn a_sealed_findings_verdict_renders_the_count() {
 fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
     let store = store();
     let (work, _) = submit(&store, "pub-2b");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     emit(
         &store,
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![
@@ -690,17 +750,19 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
         .map(String::as_str)
         .collect();
     assert_eq!(verdict_keys, vec!["snapshot_sha256", "verdict_sha256"]);
-    let posted = format!("{}\n\n<!-- {} -->", row.body, row.marker);
-    assert_eq!(posted.matches("<!-- wl-review-verdict-").count(), 1);
-    assert_eq!(posted.matches("<!-- shadow-review ").count(), 4);
+    assert_eq!(row.body.matches("<!-- shadow-review ").count(), 4);
     assert!(row.marker.starts_with("wl-review-verdict-"));
+    assert!(
+        !row.body.contains("<!-- wl-review-verdict-"),
+        "the review transport never embeds the durable obligation marker"
+    );
 }
 
 #[test]
 fn sealed_round_keeps_round_seq_before_publication_seq() {
     let store = store();
     let (work, _) = submit(&store, "pub-2c");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     seal_review(&store, &work, "head-1", &["f-1"]);
 
@@ -719,22 +781,83 @@ fn sealed_round_keeps_round_seq_before_publication_seq() {
     );
 }
 
+/// #903 shadow-review FIND-004: a `ReviewPublished` receipt carrying
+/// the right change and bound head but a different body digest never
+/// matches the review intent — the recorded body is the publication's
+/// identity, so a forged/mutated receipt cannot mark the obligation
+/// delivered.
+#[test]
+fn an_applied_review_receipt_with_a_different_body_digest_is_not_delivery() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-903-digest");
+    grant_publication_capabilities(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let row = publications(&store, &work).remove(0);
+    let action_id = row.action_id.clone().unwrap();
+    let wrong_digest = sha256_hex(
+        "review-v1",
+        &canonical_json(&serde_json::json!({ "body": "a different review body" })),
+    );
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: action_id.clone(),
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: row.change.clone(),
+                review_id: "rv-forged".into(),
+                head: row.head.clone(),
+                body_digest: wrong_digest,
+            }],
+        },
+    );
+
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(
+        row.state,
+        PublicationState::Pending,
+        "a mismatched body digest never settles the obligation delivered"
+    );
+    assert_eq!(row.action_id.as_deref(), Some(action_id.as_str()));
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id))
+        })
+        .unwrap()
+        .expect("vehicle intent");
+    assert_eq!(
+        intent.status,
+        HostActionStatus::Unknown {
+            reason: "applied claim carried no matching effect fact".into()
+        }
+    );
+
+    // The matching receipt for the recorded body still settles it.
+    deliver_review(&store, &work, &action_id, &row.change, &row.head, &row.body);
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.state, PublicationState::Delivered);
+}
+
 #[test]
 fn an_applied_receipt_marks_the_obligation_delivered() {
     let store = store();
     let (work, _) = submit(&store, "pub-3");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
     seal_review(&store, &work, "head-1", &[]);
     let row = publications(&store, &work).remove(0);
     let action_id = row.action_id.clone().unwrap();
 
-    deliver(
+    deliver_review(
         &store,
         &work,
         &action_id,
         &change(),
         &rev("head-1"),
-        &row.marker,
         &row.body,
     );
 
@@ -753,22 +876,22 @@ fn an_applied_receipt_marks_the_obligation_delivered() {
 }
 
 #[test]
-fn an_applied_claim_without_the_matching_comment_effect_is_not_delivery() {
+fn an_applied_claim_without_the_matching_review_effect_is_not_delivery() {
     let store = store();
     let (work, _) = submit(&store, "pub-4");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
     seal_review(&store, &work, "head-1", &[]);
     let row = publications(&store, &work).remove(0);
     let action_id = row.action_id.clone().unwrap();
 
-    // A bare `applied` claim carries no `CommentPosted` effect: the
+    // A bare `applied` claim carries no `ReviewPublished` effect: the
     // reconcile records `unknown`, the obligation stays open.
     emit(
         &store,
         &work,
         ObservationFact::HostActionResult {
             action_id: action_id.clone(),
-            authenticated_actor: Some(publisher()),
+            authenticated_actor: Some(reviewer()),
             status: HostActionStatus::Applied,
             effects: vec![],
         },
@@ -783,7 +906,7 @@ fn an_applied_claim_without_the_matching_comment_effect_is_not_delivery() {
 fn a_same_count_reseal_keeps_the_first_findings_body() {
     let store = store();
     let (work, _) = submit(&store, "pub-5b");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     let seal_with_summary = |key: &str, summary: &str| {
         emit(
@@ -791,7 +914,7 @@ fn a_same_count_reseal_keeps_the_first_findings_body() {
             &work,
             ObservationFact::Review {
                 target: target("head-1"),
-                source: "reviewer".into(),
+                source: reviewer().actor.as_str().into(),
                 source_revision: None,
                 completeness: Completeness::Complete,
                 occurrences: vec![OccurrenceInput {
@@ -824,7 +947,7 @@ fn a_same_count_reseal_keeps_the_first_findings_body() {
 fn an_identical_verdict_recommit_mints_nothing() {
     let store = store();
     let (work, _) = submit(&store, "pub-5");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     seal_review(&store, &work, "head-1", &["f-1"]);
     seal_review(&store, &work, "head-1", &["f-2"]);
@@ -845,7 +968,7 @@ fn an_identical_verdict_recommit_mints_nothing() {
 fn a_new_head_supersedes_the_stale_pending_artifact() {
     let store = store();
     let (work, _) = submit(&store, "pub-6");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     observe_head(&store, &work, "head-1");
     seal_review(&store, &work, "head-1", &[]);
@@ -890,7 +1013,7 @@ fn a_new_head_supersedes_the_stale_pending_artifact() {
 fn a_failed_vehicle_is_reissued_by_the_bounded_service_pass() {
     let store = store();
     let (work, _) = submit(&store, "pub-7");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
     seal_review(&store, &work, "head-1", &[]);
     let row = publications(&store, &work).remove(0);
     let vehicle = row.action_id.clone().unwrap();
@@ -918,7 +1041,7 @@ fn a_failed_vehicle_is_reissued_by_the_bounded_service_pass() {
 fn the_reissue_bound_leaves_the_obligation_pending_and_queryable() {
     let store = store();
     let (work, _) = submit(&store, "pub-8");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
     // The bound counts the commit-time mint: with 1 configured the
     // first failure already exhausts re-issue.
     store
@@ -964,7 +1087,7 @@ fn the_reissue_bound_leaves_the_obligation_pending_and_queryable() {
 fn a_same_head_verdict_change_supersedes_the_older_pending_rendering() {
     let store = store();
     let (work, _) = submit(&store, "pub-10");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     // Same-head growth the other way: a sealed pass that a later seal
     // overturns must never post beside the newer verdict (#312 review).
@@ -1010,7 +1133,7 @@ fn a_same_head_verdict_change_supersedes_the_older_pending_rendering() {
 fn a_same_head_findings_growth_posts_the_new_count() {
     let store = store();
     let (work, _) = submit(&store, "pub-11");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     seal_review(&store, &work, "head-1", &["f-1"]);
     let first = publications(&store, &work).remove(0);
@@ -1041,17 +1164,16 @@ fn a_same_head_findings_growth_posts_the_new_count() {
 fn a_delivered_artifact_stays_delivered_when_the_verdict_changes() {
     let store = store();
     let (work, _) = submit(&store, "pub-12");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     seal_review(&store, &work, "head-1", &[]);
     let pass = publications(&store, &work).remove(0);
-    deliver(
+    deliver_review(
         &store,
         &work,
         pass.action_id.as_deref().unwrap(),
         &change(),
         &rev("head-1"),
-        &pass.marker,
         &pass.body,
     );
     assert_eq!(
@@ -1070,7 +1192,7 @@ fn a_delivered_artifact_stays_delivered_when_the_verdict_changes() {
     assert_eq!(
         pass.state,
         PublicationState::Delivered,
-        "the posted comment is history — never rewritten"
+        "the posted review is history — never rewritten"
     );
     let fresh = rows
         .iter()
@@ -1083,7 +1205,7 @@ fn a_delivered_artifact_stays_delivered_when_the_verdict_changes() {
 fn a_stale_head_verdict_commits_superseded_and_keeps_the_current_pending() {
     let store = store();
     let (work, _) = submit(&store, "pub-13");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     // Head-2's verdict is on the ledger and the evidence already
     // shows the change moved head-1 → head-2; a verdict for head-1
@@ -1121,7 +1243,7 @@ fn a_stale_head_verdict_commits_superseded_and_keeps_the_current_pending() {
 fn a_late_applied_receipt_on_the_retired_vehicle_resolves_delivered() {
     let store = store();
     let (work, _) = submit(&store, "pub-14");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     // The head-1 verdict's vehicle retires with its obligation when
     // head-2's verdict commits — but the comment may already have
@@ -1143,13 +1265,12 @@ fn a_late_applied_receipt_on_the_retired_vehicle_resolves_delivered() {
         PublicationState::Superseded
     );
 
-    deliver(
+    deliver_review(
         &store,
         &work,
         &vehicle,
         &change(),
         &rev("head-1"),
-        &stale.marker,
         &stale.body,
     );
 
@@ -1182,7 +1303,7 @@ fn a_late_applied_receipt_on_the_retired_vehicle_resolves_delivered() {
 fn a_terminal_execution_still_commits_the_obligation_the_pass_waits_on() {
     let store = store();
     let (work, execution) = submit(&store, "pub-9");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
     force_terminal(&store, &execution);
 
     seal_review(&store, &work, "head-1", &[]);
@@ -1209,7 +1330,7 @@ fn a_terminal_execution_still_commits_the_obligation_the_pass_waits_on() {
 fn a_duplicate_applied_receipt_on_the_delivered_row_is_idempotent() {
     let store = store();
     let (work, _) = submit(&store, "pub-18");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     // The retired-vehicle repair resolves the row `delivered`; the
     // intent stays `Retired`, so a second identical `applied` receipt
@@ -1221,13 +1342,12 @@ fn a_duplicate_applied_receipt_on_the_delivered_row_is_idempotent() {
     let vehicle = stale.action_id.clone().unwrap();
     observe_head(&store, &work, "head-2");
     seal_review(&store, &work, "head-2", &[]);
-    deliver(
+    deliver_review(
         &store,
         &work,
         &vehicle,
         &change(),
         &rev("head-1"),
-        &stale.marker,
         &stale.body,
     );
     let delivered = publications(&store, &work)
@@ -1238,13 +1358,12 @@ fn a_duplicate_applied_receipt_on_the_delivered_row_is_idempotent() {
     let delivered_seq = delivered.delivered_seq.unwrap();
     let decisions_before = decisions(&store, &delivered.publication_id);
 
-    deliver(
+    deliver_review(
         &store,
         &work,
         &vehicle,
         &change(),
         &rev("head-1"),
-        &stale.marker,
         &stale.body,
     );
 
@@ -1261,7 +1380,7 @@ fn a_duplicate_applied_receipt_on_the_delivered_row_is_idempotent() {
 fn a_still_unavailable_vehicle_appends_the_decision_once_per_unbroken_run() {
     let store = store();
     let (work, _) = submit(&store, "pub-19");
-    // No capability report: `comment_write` is unconfirmed, so every
+    // No capability report: `review_feedback` is unconfirmed, so every
     // mint attempt refuses — the pass would otherwise grow the
     // append-only decision ledger with the tick rate.
     seal_review(&store, &work, "head-1", &[]);
@@ -1294,7 +1413,7 @@ fn a_retryable_pending_obligation_holds_the_terminal_settle() {
             Ok(())
         })
         .unwrap();
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
     seal_review(&store, &work, "head-1", &[]);
     let row = publications(&store, &work).remove(0);
     let vehicle = row.action_id.clone().unwrap();
@@ -1355,13 +1474,12 @@ fn a_retryable_pending_obligation_holds_the_terminal_settle() {
     assert_eq!(service(&store, None), 1);
     let row = publications(&store, &work).remove(0);
     let new_vehicle = row.action_id.clone().expect("re-issued vehicle");
-    deliver(
+    deliver_review(
         &store,
         &work,
         &new_vehicle,
         &change(),
         &rev("head-1"),
-        &row.marker,
         &row.body,
     );
     // The same seal minted the #334 signal obligations — their
@@ -1374,7 +1492,7 @@ fn a_retryable_pending_obligation_holds_the_terminal_settle() {
         .into_iter()
         .filter(|s| s.state == workloop_core::signal::SignalStatus::Pending)
     {
-        deliver(
+        deliver_comment(
             &store,
             &work,
             signal.action_id.as_deref().expect("signal vehicle"),
@@ -1418,7 +1536,7 @@ fn a_retryable_pending_obligation_holds_the_terminal_settle() {
 fn supersede_keeps_an_unknown_vehicle_reconcilable() {
     let store = store();
     let (work, _) = submit(&store, "pub-21");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
     observe_head(&store, &work, "head-1");
     seal_review(&store, &work, "head-1", &[]);
     let stale = publications(&store, &work).remove(0);
@@ -1433,7 +1551,7 @@ fn supersede_keeps_an_unknown_vehicle_reconcilable() {
         &work,
         ObservationFact::HostActionResult {
             action_id: vehicle.clone(),
-            authenticated_actor: Some(publisher()),
+            authenticated_actor: Some(reviewer()),
             status: HostActionStatus::Unknown {
                 reason: "transport lost".into(),
             },
@@ -1463,15 +1581,14 @@ fn supersede_keeps_an_unknown_vehicle_reconcilable() {
         intent.status
     );
 
-    // The comment may indeed have landed — its reconciled `applied`
+    // The review may indeed have landed — its reconciled `applied`
     // receipt resolves the superseded row `delivered`.
-    deliver(
+    deliver_review(
         &store,
         &work,
         &vehicle,
         &change(),
         &rev("head-1"),
-        &stale.marker,
         &stale.body,
     );
     let row = publications(&store, &work)
@@ -1485,7 +1602,7 @@ fn supersede_keeps_an_unknown_vehicle_reconcilable() {
 fn a_verdict_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
     let store = store();
     let (work, _) = submit(&store, "pub-22");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     // The webhook path seals the new commit's round before the pull
     // read lands its `ChangeHead` — the newest recorded head is still
@@ -1555,14 +1672,14 @@ fn a_verdict_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
 fn publication_metadata_is_recorded_and_survives_reissue_unchanged() {
     let store = store();
     let (work, _) = submit(&store, "pub-23");
-    grant_comment_write(&store);
+    grant_publication_capabilities(&store);
 
     emit(
         &store,
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![
@@ -1670,7 +1787,7 @@ fn a_v43_publication_row_upgrades_with_default_metadata() {
     let (work, old_body) = {
         let store = SqliteStore::open(&db, 1).unwrap();
         let (work, _) = submit(&store, "pub-24");
-        grant_comment_write(&store);
+        grant_publication_capabilities(&store);
         seal_review(&store, &work, "head-1", &["f-1"]);
         let row = publications(&store, &work).remove(0);
         (work, row)
@@ -1711,4 +1828,201 @@ fn a_v43_publication_row_upgrades_with_default_metadata() {
     );
     drop(store);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_verdict_publication_mints_a_review_vehicle_under_the_review_actor() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-903-review-vehicle");
+    grant_publication_capabilities(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation per verdict")
+    };
+    let action_id = row
+        .action_id
+        .clone()
+        .expect("live execution owns the vehicle");
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id))
+        })
+        .unwrap()
+        .expect("vehicle intent recorded");
+    assert_eq!(intent.role, ActorRole::Review);
+    assert_eq!(intent.actor, reviewer());
+    assert_ne!(
+        intent.actor,
+        publisher(),
+        "the publication actor never authors the verdict review"
+    );
+    match &intent.action {
+        HostAction::PublishReviewFeedback { change, head, body } => {
+            assert_eq!(*change, row.change);
+            assert_eq!(*head, row.head);
+            assert_eq!(*body, row.body);
+            assert!(!body.contains(&row.marker));
+        }
+        other => panic!("the publication vehicle must be a PR review: {other:?}"),
+    }
+    assert_eq!(
+        row.marker,
+        format!("wl-review-verdict-{}", row.publication_id)
+    );
+}
+
+#[test]
+fn a_publication_only_binding_or_missing_review_feedback_never_mints_a_comment_vehicle() {
+    // No review role bound, even with review_feedback granted: the
+    // publication role's comment channel is never a fallback.
+    let mut no_review = config();
+    no_review
+        .host
+        .actors
+        .retain(|binding| binding.role != ActorRole::Review);
+    let store = store();
+    let (work, _) = submit_with(&store, &no_review, "pub-903-no-review");
+    grant_publication_capabilities(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation")
+    };
+    assert!(row.action_id.is_none(), "no review actor means no vehicle");
+    assert_eq!(
+        decisions(&store, &row.publication_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.action_intents())
+            .unwrap()
+            .iter()
+            .any(|i| matches!(i.action, HostAction::PublishReviewFeedback { .. })),
+        "no review vehicle is recorded under an unbound review role"
+    );
+
+    // Review actor bound but only comment_write granted: the review
+    // publication needs review_feedback and mints no comment vehicle.
+    let store2 = SqliteStore::in_memory(1).unwrap();
+    let (work, _) = submit(&store2, "pub-903-comment-only");
+    grant_capabilities(&store2, &[HostCapability::CommentWrite]);
+    seal_review(&store2, &work, "head-1", &[]);
+    let [row] = &publications(&store2, &work)[..] else {
+        panic!("one obligation")
+    };
+    assert!(
+        row.action_id.is_none(),
+        "comment_write cannot authorize a review"
+    );
+    assert_eq!(
+        decisions(&store2, &row.publication_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+    assert!(
+        !store2
+            .transact(|tx| tx.action_intents())
+            .unwrap()
+            .iter()
+            .any(|i| matches!(i.action, HostAction::PublishReviewFeedback { .. })),
+        "no review vehicle is recorded without review_feedback"
+    );
+}
+
+#[test]
+fn a_legacy_obligation_without_review_actor_reissues_through_the_publication_comment_channel() {
+    let mut no_review = config();
+    no_review
+        .host
+        .actors
+        .retain(|binding| binding.role != ActorRole::Review);
+    let store = store();
+    let (legacy_work, _) = submit_with(&store, &no_review, "pub-903-legacy");
+    let (new_work, _) = submit_with(&store, &no_review, "pub-903-new");
+    grant_publication_capabilities(&store);
+    seal_review(&store, &legacy_work, "head-1", &[]);
+    seal_review(&store, &new_work, "head-2", &[]);
+    let legacy = publications(&store, &legacy_work).remove(0);
+    let new = publications(&store, &new_work).remove(0);
+    assert!(legacy.action_id.is_none() && new.action_id.is_none());
+
+    // Model a pre-#903 pending obligation whose legacy PostComment
+    // vehicle already failed and whose frozen binding has no review
+    // actor to reissue through the #903 review channel.
+    let legacy_action = format!("act-legacy-{}", legacy.publication_id);
+    store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: legacy_action.clone(),
+                    work_id: legacy_work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PostComment {
+                        change: legacy.change.clone(),
+                        expected_head: legacy.head.clone(),
+                        marker: legacy.marker.clone(),
+                        body: legacy.body.clone(),
+                    },
+                    payload_digest: "legacy".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "legacy transport failure".into(),
+                    },
+                    authenticated_actor: Some(publisher()),
+                    effects: vec![],
+                    created_seq,
+                },
+            })?;
+            let mut row = legacy.clone();
+            row.action_id = Some(legacy_action.clone());
+            row.attempts = 1;
+            tx.apply(&Effect::UpsertReviewPublication {
+                publication: row,
+                expected_seq: legacy.recorded_seq,
+            })
+        })
+        .unwrap();
+
+    assert_eq!(service(&store, None), 1);
+
+    // The new #903 obligation on a no-review binding still never falls
+    // back to a comment vehicle.
+    let new_after = publications(&store, &new_work).remove(0);
+    assert!(new_after.action_id.is_none());
+    assert_eq!(new_after.state, PublicationState::Pending);
+
+    // The legacy obligation reissues under its original publication
+    // comment channel.
+    let legacy_after = publications(&store, &legacy_work).remove(0);
+    let vehicle = legacy_after
+        .action_id
+        .clone()
+        .expect("legacy obligation reissued");
+    assert_ne!(vehicle, legacy_action);
+    assert_eq!(legacy_after.attempts, 2);
+    assert!(
+        decisions(&store, &legacy_after.publication_id)
+            .iter()
+            .any(|decision| decision == "reissued")
+    );
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    let intent = intents
+        .iter()
+        .find(|intent| intent.action_id == vehicle)
+        .expect("reissued intent exists");
+    assert_eq!(intent.role, ActorRole::Publication);
+    assert!(
+        matches!(
+            &intent.action,
+            HostAction::PostComment { marker, .. } if marker == &legacy.marker
+        ),
+        "the legacy publication comment vehicle keeps its marker: {:?}",
+        intent.action
+    );
 }

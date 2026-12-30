@@ -9930,13 +9930,25 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
                 && target.as_ref().is_none_or(|t| &t.head == expected_head)
         }
         (
-            HostAction::PublishReviewFeedback { change, head, .. },
+            HostAction::PublishReviewFeedback { change, head, body },
             NormalizedEffectFact::ReviewPublished {
                 change: reviewed,
                 head: reviewed_head,
+                body_digest,
                 ..
             },
-        ) => reviewed == change && reviewed_head == head,
+        ) => {
+            // The recorded body is the review's identity: a receipt
+            // carrying the right change/head but a different stored
+            // body never matches the intent.
+            reviewed == change
+                && reviewed_head == head
+                && *body_digest
+                    == sha256_hex(
+                        "review-v1",
+                        &canonical_json(&serde_json::json!({ "body": body })),
+                    )
+        }
         (
             HostAction::ReplyToThread {
                 change,
@@ -10347,6 +10359,11 @@ fn seal_round(
     if let Some(work) = tx.work(work_id)?
         && let Some(bound) = work.binding.actor_for(ActorRole::Review)
         && source.as_str() != bound.actor.as_str()
+        // The adapter-generated empty-review-stream fact is the
+        // complete-empty round for the head it examined (no submitted
+        // review): it seals even with a bound reviewer identity, while
+        // any foreign non-empty review source still never seals.
+        && !(source.as_str() == "github.reviews" && occurrences.is_empty())
     {
         return Ok(());
     }

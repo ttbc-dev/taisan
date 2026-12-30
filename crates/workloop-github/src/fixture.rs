@@ -1223,6 +1223,15 @@ impl FixtureGithub {
         });
     }
 
+    /// The remote's stored review records for `change` — the
+    /// post-effect state a reconcile/adoption assertion reads.
+    pub fn review_records(&self, change: &ChangeRequestRef) -> Vec<ReviewRecord> {
+        self.reviews
+            .get(change.change_request.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Test control: register an open thread on a change — the remote
     /// thread a reply or resolve effect targets.
     pub fn add_thread(&mut self, change: &ChangeRequestRef, thread_id: &str) {

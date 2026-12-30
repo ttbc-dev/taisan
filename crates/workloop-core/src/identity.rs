@@ -405,8 +405,8 @@ impl HostCapability {
 
 /// The review lane's structural capability floor (#321): what the
 /// review lane's effects mechanically require on the bound repository —
-/// read the repository and the change request, post the verdict, work
-/// the review threads. The launch gate composes this set with the
+/// read the repository and the change request, post the verdict and
+/// advisory comments, work the review threads. The launch gate composes this set with the
 /// deployment's configured `capabilities_required.<role>` floor — a
 /// deployment extends its requirement, never weakens what the lane's
 /// effects need. `check --probe` asks this set ∪ the profile's
@@ -421,9 +421,10 @@ impl HostCapability {
 /// no `HostAction` variant (host-conformance HC-OPT-04), so no adapter
 /// can implement it and no lane effect can mint it — asking for it
 /// would refuse every launch on every adapter, fixture included.
-pub const REVIEW_LANE_STRUCTURAL_FLOOR: [HostCapability; 5] = [
+pub const REVIEW_LANE_STRUCTURAL_FLOOR: [HostCapability; 6] = [
     HostCapability::RepositoryRead,
     HostCapability::BranchRead,
+    HostCapability::CommentWrite,
     HostCapability::ReviewFeedback,
     HostCapability::ThreadReply,
     HostCapability::ThreadResolve,
