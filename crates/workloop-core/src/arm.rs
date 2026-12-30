@@ -1820,6 +1820,22 @@ pub(crate) fn arm_bound_to_cancelled_work(
     Ok(cancelled_work_for_change(tx, &arm.change)?.is_some())
 }
 
+/// The Work a change resolves to for read-side coverage/arming checks:
+/// the durable `change_bindings` row and attribute fallback first, then
+/// an embedded `works.change_binding` adoption record when neither
+/// names a Work (#910).
+pub(crate) fn resolved_work_for_change(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Option<WorkId>, StoreError> {
+    if let Some(work_id) = resolve_change_work(tx, change)? {
+        return Ok(Some(work_id));
+    }
+    Ok(crate::work::adoption_record_works(tx, change)?
+        .into_iter()
+        .next())
+}
+
 /// The live Work a change resolves to, if that Work carries durable
 /// operator terminal intent. The durable `change_bindings` row and the
 /// attribute fallback answer first (a rebind to a new live Work wins);

@@ -2665,6 +2665,76 @@ fn a_v44_store_backfills_terminal_intent_for_a_cancelled_work() {
 
 // --- Schema v21 migration -------------------------------------------------
 
+/// Finding (sqlite.rs:1740): a v44 store whose Work was mid-cancel
+/// (`stopping` with desired `cancel`) backfills the durable Work
+/// terminal intent on upgrade, not only an already-settled cancelled
+/// Execution.
+#[test]
+fn a_v44_store_backfills_terminal_intent_for_an_in_flight_cancel() {
+    let dir = std::env::temp_dir().join(format!(
+        "workloop-terminal-intent-stop-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    let work;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (w, e) = submit(&store, "mig-stop");
+        work = w;
+        store
+            .transact(|tx| {
+                assert!(workloop_core::work::admit_queued(tx, &config(), &e, NOW)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "mig1".into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+        assert!(matches!(decision, CommandDecision::Accepted { .. }));
+        let execution = store.transact(|tx| tx.execution(&e)).unwrap().unwrap();
+        assert_eq!(execution.state, ExecutionState::Stopping);
+        assert_eq!(execution.desired_action, Some(DesiredAction::Cancel));
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE works DROP COLUMN terminal_intent; \
+             PRAGMA user_version=44;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let migrated = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("the in-flight cancel Work survives migration");
+    assert_eq!(migrated.version, 2);
+    assert_eq!(
+        migrated.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled),
+        "the v45 backfill recognizes an in-flight cancel stop"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A v20 store — `works` without `provenance`, no arm ledger — migrates
 /// forward: the existing row decodes to `lane` provenance and the new
 /// tables serve the arm surface.

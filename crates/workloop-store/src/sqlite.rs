@@ -1720,11 +1720,11 @@ impl SqliteStore {
                 }
             }
             // v44 → v45: the durable Work-level operator terminal intent
-            // (#910). Existing cancelled Works are backfilled from the
-            // durable cancellation evidence (`executions.state='cancelled'`)
+            // (#910). Existing cancelled Works are backfilled from durable
+            // cancellation evidence — a settled `cancelled` Execution or a
+            // nonterminal stop still carrying `desired_action='cancel'` —
             // so an already-observed cancelled Work cannot be re-opened by
-            // a later-created successor row. Rows written before the column
-            // that never carried a cancelled Execution stay NULL.
+            // a later-created successor row. Rows without either stay NULL.
             let has_work_terminal_intent: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('works') \
@@ -1739,7 +1739,11 @@ impl SqliteStore {
                 tx.execute_batch(
                     "UPDATE works SET terminal_intent='cancelled' \
                      WHERE EXISTS (SELECT 1 FROM executions e \
-                                   WHERE e.work_id = works.id AND e.state='cancelled')",
+                                   WHERE e.work_id = works.id \
+                                     AND (e.state='cancelled' \
+                                          OR (e.desired_action='cancel' \
+                                              AND e.state NOT IN \
+                                                  ('succeeded','failed','cancelled'))))",
                 )
                 .map_err(internal)?;
             }

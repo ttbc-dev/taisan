@@ -1315,17 +1315,12 @@ pub fn work_list(
     let mut items = Vec::new();
     for work in tx.works()? {
         let current = current_execution(tx, &work.id)?;
-        let terminal_intent = work.terminal_intent.is_some();
         let (phase, exec_id, outcome, attention_count) = match &current {
             Some(e) => {
                 let invs = tx.invocations_for_execution(&e.id)?;
                 let att = derive_attention(tx, &work.id, e, now_unix_seconds)?.len();
                 (
-                    if terminal_intent {
-                        WorkPhase::Stopped
-                    } else {
-                        phase_of(e, &invs)
-                    },
+                    phase_of(e, &invs),
                     Some(e.id.clone()),
                     e.outcome.clone(),
                     att,

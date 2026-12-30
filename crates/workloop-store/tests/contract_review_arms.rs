@@ -3452,6 +3452,453 @@ fn failed_and_succeeded_works_keep_the_review_successor_path() {
     }
 }
 
+/// Finding (coverage.rs:195): a change linked only through a Work's
+/// embedded adoption record still resolves that Work for coverage, so a
+/// sealed complete round remains `Covered` even when the Work is
+/// operator-cancelled; an uncovered head stays `Declined`.
+#[test]
+fn a_cancelled_adoption_record_work_keeps_its_sealed_round_covered() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work, _e1) = submit_work(&store, "k-embed");
+    let cr = change("cr-embed", 51);
+    let mut work_row = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+    let expected = work_row.version;
+    work_row.change_binding = Some(Box::new(workloop_core::domain::ChangeBinding {
+        change: cr.clone(),
+        source_branch: "src".into(),
+        target_branch: "main".into(),
+        head: rev("h-1"),
+        base: rev("h-0"),
+        adopted_by: Actor {
+            kind: ActorKind::Human,
+            external_id: "operator".into(),
+        },
+        adopted_seq: 1,
+    }));
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateWork {
+                work: work_row,
+                expected,
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck1".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewRound {
+                round: ReviewRound {
+                    id: "round-embed-910".into(),
+                    work_id: work.clone(),
+                    target: DiffTarget {
+                        change: cr.clone(),
+                        head: rev("h-1"),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: "reviewer".into(),
+                    source_revision: None,
+                    completeness: "complete".into(),
+                    set_digest: "digest-embed-910".into(),
+                    generation: 1,
+                    seq,
+                },
+                occurrences: vec![],
+            })
+        })
+        .unwrap();
+    let class = store
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), None, &config(), NOW))
+        .unwrap();
+    assert_eq!(
+        class,
+        CoverageClass::Covered,
+        "the embedded adoption Work's sealed round stays truthful evidence"
+    );
+    let uncovered = store
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-2"), None, &config(), NOW))
+        .unwrap();
+    assert_eq!(uncovered, CoverageClass::Declined);
+}
+
+/// Finding (projection.rs:1324): an in-flight cancel keeps its real
+/// phases — `stopping` while the writer stop is requested, `unknown`
+/// while uncertain — instead of reporting an already-stopped Work.
+#[test]
+fn work_list_reports_in_flight_cancel_phases() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-inflight");
+    store
+        .transact(|tx| {
+            assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck2".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Stopping);
+    let result = store
+        .transact(|tx| workloop_core::projection::work_list(tx, NOW))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value, .. } = result else {
+        panic!("work_list resolves")
+    };
+    let item = value
+        .items
+        .iter()
+        .find(|i| i.work_id == work)
+        .expect("the Work is listed");
+    assert_eq!(
+        item.phase,
+        workloop_core::projection::WorkPhase::Stopping,
+        "an in-flight cancel is not a stopped Work"
+    );
+
+    // The same rule holds for an `uncertain` cancellation.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work2, e2) = submit_work(&store, "k-inflight-unknown");
+    let mut execution = store.transact(|tx| tx.execution(&e2)).unwrap().unwrap();
+    execution.state = ExecutionState::Uncertain;
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck3".into(),
+            body: CommandBody::Cancel {
+                work_id: work2.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    assert_eq!(read_execution_state(&store, &e2), ExecutionState::Uncertain);
+    let result = store
+        .transact(|tx| workloop_core::projection::work_list(tx, NOW))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value, .. } = result else {
+        panic!("work_list resolves")
+    };
+    let item = value
+        .items
+        .iter()
+        .find(|i| i.work_id == work2)
+        .expect("the uncertain Work is listed");
+    assert_eq!(
+        item.phase,
+        workloop_core::projection::WorkPhase::Unknown,
+        "an uncertain cancellation stays unknown"
+    );
+}
+
+/// Finding (work.rs:4574): a legacy nonterminal successor under an
+/// already-cancelled Work is still stoppable through `cancel`; a repeat
+/// cancel after that in-flight stop remains the accepted no-op.
+#[test]
+fn cancel_stops_a_legacy_successor_under_durable_terminal_intent() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-legacy-active");
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck4".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    let legacy_id = ExecutionId("e-legacy-910".into());
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            let mut legacy = tx.execution(&e1)?.unwrap();
+            legacy.id = legacy_id.clone();
+            legacy.ordinal = 1;
+            legacy.state = ExecutionState::Running;
+            legacy.terminal_code = None;
+            legacy.outcome = None;
+            legacy.desired_action = None;
+            legacy.enqueued_seq = seq;
+            tx.apply(&Effect::InsertExecution { execution: legacy })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck5".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 2,
+                execution_id: None,
+            },
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    match decision {
+        CommandDecision::Accepted {
+            work_version: Some(3),
+            ..
+        } => {}
+        other => panic!("the legacy successor cancel records a stop: {other:?}"),
+    }
+    let legacy = store
+        .transact(|tx| tx.execution(&legacy_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.state, ExecutionState::Stopping);
+    assert_eq!(legacy.desired_action, Some(DesiredAction::Cancel));
+    let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+    assert_eq!(stored.version, 3);
+    assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
+
+    // Once the stop is in flight, a repeat cancel is the documented no-op.
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck6".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 3,
+                execution_id: None,
+            },
+        },
+        NOW + 200,
+    )
+    .unwrap();
+    assert!(matches!(
+        decision,
+        CommandDecision::Accepted {
+            work_version: Some(3),
+            ..
+        }
+    ));
+    assert_eq!(
+        store
+            .transact(|tx| tx.work(&work))
+            .unwrap()
+            .unwrap()
+            .version,
+        3
+    );
+}
+
+/// Finding (work.rs:4588): cancelling a terminal Work with no active
+/// Execution still records the durable terminal intent and closes its
+/// pending review arms, so the arm gate cannot mint a successor later.
+#[test]
+fn cancel_on_a_terminal_work_records_intent_and_closes_pending_arms() {
+    for (label, terminal) in [
+        ("failed", ExecutionState::Failed),
+        ("succeeded", ExecutionState::Succeeded),
+    ] {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (work, e1) = submit_work(&store, &format!("k-term-{label}"));
+        let cr = change(&format!("cr-term-{label}"), 52);
+        bind_change(&store, &work, &cr);
+        store
+            .transact(|tx| {
+                let mut execution = tx.execution(&e1)?.unwrap();
+                let from = execution.state.clone();
+                execution.state = terminal.clone();
+                execution.terminal_code = Some(label.into());
+                execution.outcome = Some(Outcome {
+                    state: terminal.clone(),
+                    code: Some(label.into()),
+                    detail: Some("terminal".into()),
+                    evidence_refs: vec![],
+                    recorded_seq: 0,
+                });
+                tx.apply(&Effect::UpdateExecution {
+                    execution,
+                    expected_state: from,
+                })
+            })
+            .unwrap();
+        let mut arm = arm_row("arm-pending-term", &cr, &rev("h-1"), ArmState::Pending);
+        arm.bound_work_id = Some(work.clone());
+        insert_arm(&store, arm);
+
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "ck7".into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        match decision {
+            CommandDecision::Accepted {
+                work_version: Some(2),
+                ..
+            } => {}
+            other => panic!("{label}: cancel records the Work intent: {other:?}"),
+        }
+        let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+        assert_eq!(stored.version, 2, "{label}");
+        assert_eq!(
+            stored.terminal_intent,
+            Some(WorkTerminalIntent::Cancelled),
+            "{label}"
+        );
+        let arm = arms_of(&store, &cr)
+            .into_iter()
+            .find(|a| a.arm_id == "arm-pending-term")
+            .expect("the pending arm remains as history");
+        assert_eq!(arm.state, ArmState::Skipped, "{label}: {arm:?}");
+        assert_eq!(arm.closed_reason.as_deref(), Some("work_cancelled"));
+
+        let outcome = arm_now(&store, &request(&cr, &rev("h-1")));
+        assert!(
+            matches!(&outcome, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+            "{label}: the arm gate never mints a successor: {outcome:?}"
+        );
+        service(&store, &config(), NOW + DEBOUNCE as i64);
+        assert_eq!(
+            store
+                .transact(|tx| tx.executions_for_work(&work))
+                .unwrap()
+                .len(),
+            1,
+            "{label}: no successor Execution after the terminal cancel"
+        );
+    }
+}
+
+/// Finding (sqlite.rs:1740 / work.rs:10220): cancellation that settles
+/// from an in-flight stop records the Work terminal intent and closes
+/// pending arms at writer-stop settlement, even when the Work row was
+/// written without intent (pre-v45 shape).
+#[test]
+fn writer_stop_settlement_records_terminal_intent_and_closes_arms() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-settle-intent");
+    let cr = change("cr-settle-intent", 53);
+    bind_change(&store, &work, &cr);
+    let mut arm = arm_row("arm-settle-intent", &cr, &rev("h-1"), ArmState::Pending);
+    arm.bound_work_id = Some(work.clone());
+    insert_arm(&store, arm);
+    let mut execution = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    execution.state = ExecutionState::Stopping;
+    execution.desired_action = Some(DesiredAction::Cancel);
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: ExecutionState::Queued,
+            })
+        })
+        .unwrap();
+    assert!(
+        workloop_core::work::settle_writerless_stop(&store, &config(), &e1, NOW).unwrap(),
+        "the writerless stop settles"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+    assert_eq!(
+        stored.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled),
+        "settlement records the Work terminal intent"
+    );
+    let arm = arms_of(&store, &cr)
+        .into_iter()
+        .find(|a| a.arm_id == "arm-settle-intent")
+        .expect("the arm remains");
+    assert_eq!(arm.state, ArmState::Skipped);
+    assert_eq!(arm.closed_reason.as_deref(), Some("work_cancelled"));
+    let class = store
+        .transact(|tx| classify_coverage(tx, &cr, &rev("h-1"), Some(&work), &config(), NOW))
+        .unwrap();
+    assert_eq!(class, CoverageClass::Declined);
+}
+
 /// Move an Execution to terminal `Failed` without an operator cancel:
 /// these #831 wait-linkage tests need a terminal Work that still has a
 /// live machinery continuation, which a cancelled Work deliberately no

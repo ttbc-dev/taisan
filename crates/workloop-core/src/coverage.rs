@@ -194,7 +194,7 @@ pub fn classify_coverage(
     let open = arms.iter().find(|a| a.state.is_open());
     let effective_work_id = match work_id {
         Some(id) => Some(id.clone()),
-        None => resolve_change_work(tx, change)?,
+        None => crate::arm::resolved_work_for_change(tx, change)?,
     };
     // Durable Work terminal intent (#910): an operator-cancelled Work
     // owes no automatic review arm, successor, or re-arm. A sealed

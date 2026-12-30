@@ -4567,38 +4567,60 @@ fn decide_cancel(
             return Ok((d, vec![]));
         }
     };
-    // Durable Work-level terminal intent (#910): once cancelled, a
-    // second cancel with any key is the documented accepted no-op with
-    // no new version — even if a legacy later-created Execution still
-    // sits nonterminal under the Work.
-    if work.terminal_intent.is_some() {
-        let command_id = CommandId(tx.alloc_id("cmd")?);
-        let seq = tx.alloc_seq()?;
-        return Ok((
-            CommandDecision::Accepted {
-                command_id,
-                work_id: Some(work_id.clone()),
-                work_version: Some(work.version),
-                effect: CommandEffect::StateChanged,
-                committed_at: seq,
-            },
-            vec![],
-        ));
-    }
     let Some(execution) = tx.active_execution(work_id)? else {
-        // Nothing to cancel: an already-terminal Work gets an accepted no-op
-        // with no new version.
-        let command_id = CommandId(tx.alloc_id("cmd")?);
+        // A second cancel against a Work already carrying the durable
+        // terminal intent is the documented accepted no-op with no new
+        // version. A terminal Work that has not yet recorded cancellation
+        // (for example `failed`/`succeeded` with a pending review arm, or
+        // a legacy row) records the intent and closes its open arms now
+        // (#910), so a later automatic arm evaluation cannot mint a
+        // review successor for the cancelled Work.
+        if work.terminal_intent.is_some() {
+            let command_id = CommandId(tx.alloc_id("cmd")?);
+            let seq = tx.alloc_seq()?;
+            return Ok((
+                CommandDecision::Accepted {
+                    command_id,
+                    work_id: Some(work_id.clone()),
+                    work_version: Some(work.version),
+                    effect: CommandEffect::StateChanged,
+                    committed_at: seq,
+                },
+                vec![],
+            ));
+        }
         let seq = tx.alloc_seq()?;
+        let command_id = CommandId(tx.alloc_id("cmd")?);
+        let mut next_work = work.clone();
+        next_work.version += 1;
+        next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+        let bump = Effect::UpdateWork {
+            work: next_work.clone(),
+            expected: work.version,
+        };
+        let release_claims = Effect::ReleaseIssueClaims {
+            work_id: work_id.clone(),
+        };
+        crate::arm::close_arms_for_cancelled_work(tx, &work)?;
+        let retire = retire_pending_intent_effects(tx, work_id)?;
+        let mut effects = vec![bump, release_claims];
+        effects.extend(retire);
+        effects.extend(settle_wait_effects(
+            tx,
+            work_id,
+            None,
+            None,
+            now_unix_seconds,
+        )?);
         return Ok((
             CommandDecision::Accepted {
                 command_id,
                 work_id: Some(work_id.clone()),
-                work_version: Some(work.version),
+                work_version: Some(next_work.version),
                 effect: CommandEffect::StateChanged,
                 committed_at: seq,
             },
-            vec![],
+            effects,
         ));
     };
     if let Some(named) = execution_id
@@ -10217,6 +10239,7 @@ fn settle_after_writer_gone(
     }
     let mut next = execution.clone();
     let seq = tx.alloc_seq()?;
+    let cancel_settled = matches!(desired, DesiredAction::Cancel);
     let release_reservations = match desired {
         DesiredAction::Cancel => {
             next.state = ExecutionState::Cancelled;
@@ -10290,6 +10313,17 @@ fn settle_after_writer_gone(
         execution: next,
         expected_state: execution.state.clone(),
     })?;
+    if cancel_settled && let Some(mut work) = tx.work(&execution.work_id)? {
+        if work.terminal_intent.is_none() {
+            let expected = work.version;
+            work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            tx.apply(&Effect::UpdateWork {
+                work: work.clone(),
+                expected,
+            })?;
+        }
+        crate::arm::close_arms_for_cancelled_work(tx, &work)?;
+    }
     tx.apply(&Effect::ReleaseSlot {
         execution_id: execution.id.clone(),
     })?;
