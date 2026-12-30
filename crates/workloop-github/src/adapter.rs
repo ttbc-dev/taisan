@@ -1718,26 +1718,29 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// scoped (`run --work`) pass issues a bounded report instead
     /// (#454): the probe reads the scoped Work's bound repository under
     /// each role's bound credential (publication for publication-class
-    /// capabilities, review for `ReviewFeedback`, and every bound
-    /// reviewer role — `review` and/or `discussion` — for thread
-    /// writes), and an entry is refreshed only when the capability sits
-    /// in the Work's required set or is a review-lane capability —
-    /// `ReviewFeedback`, `ThreadReply`, `ThreadResolve`, because
-    /// review-lane effects depend on them (#903) — and every role's
-    /// probe that capability uses proved the credential; every other
-    /// entry repeats the previous report's row verbatim, so the bounded
-    /// report can neither widen authorization beyond the scope's
-    /// granted set nor, when a role probe cannot prove its bound
-    /// credential, poison entries a stronger report recorded. A failed
-    /// probe for any role the in-scope set uses ingests no merged
-    /// report over an existing ledger, so a carried authorization never
-    /// looks freshly confirmed.
-    /// A scope whose frozen publication binding no longer matches the
-    /// configured one emits nothing: stale-generation evidence never
-    /// speaks for the current binding. The observation carries the
-    /// scoped Work as subject, bounding Core's `capability_held`
-    /// re-drive to it — the diagnostic pass mints no intents for
-    /// out-of-scope Works.
+    /// capabilities and `CommentWrite`, when bound; review for
+    /// `ReviewFeedback`; every bound reviewer role — `review` and/or
+    /// `discussion` — for thread writes and `CommentWrite`), and an
+    /// entry is refreshed only when the capability sits in the Work's
+    /// required set or is a declared implicit capability
+    /// (`SCOPED_IMPLICIT_CAPABILITIES`: `CommentWrite` for signal/status
+    /// and advisory review comments, plus `ReviewFeedback`,
+    /// `ThreadReply`, `ThreadResolve`) and every role's probe that
+    /// capability uses proved the credential; an implicit capability
+    /// with no applicable bound role records `unknown` rather than
+    /// carrying a stale authorization. Every other entry repeats the
+    /// previous report's row verbatim, so the bounded report can
+    /// neither widen authorization beyond the scope's granted set nor,
+    /// when a role probe cannot prove its bound credential, poison
+    /// entries a stronger report recorded. A failed probe for any role
+    /// the in-scope set uses ingests no merged report over an existing
+    /// ledger, so a carried authorization never looks freshly confirmed.
+    /// A scope whose frozen publication, review, or discussion binding
+    /// no longer matches the configured one emits nothing:
+    /// stale-generation evidence never speaks for the current binding.
+    /// The observation carries the scoped Work as subject, bounding
+    /// Core's `capability_held` re-drive to it — the diagnostic pass
+    /// mints no intents for out-of-scope Works.
     fn report_capabilities(
         &mut self,
         store: &impl Store,
@@ -1918,10 +1921,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     vec![publication_slot.1]
                 }
             };
-        let capability_proven = |capability: &HostCapability| {
-            let probes = capability_probes(capability);
-            !probes.is_empty() && probes.iter().all(|p| p.is_some())
-        };
+        // No applicable probe (a role-lane capability whose only role
+        // is unbound) is vacuously proven for gating: the entry still
+        // records unknown, but it cannot suppress every scoped pass.
+        let capability_proven =
+            |capability: &HostCapability| capability_probes(capability).iter().all(|p| p.is_some());
         let publication_probed = publication_permissions.is_some();
         let review_probed = review_permissions.is_some();
         let discussion_probed = discussion_permissions.is_some();

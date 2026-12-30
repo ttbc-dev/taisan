@@ -732,6 +732,101 @@ fn comment_write_is_probed_under_publication_and_every_bound_reviewer_role() {
     }
 }
 
+/// #903 shadow-review finding: a publication+discussion configuration
+/// with no `review` binding still refreshes and ingests its scoped
+/// report. `ReviewFeedback` has no applicable role, records `unknown`
+/// rather than carrying a stale Authorized row, and does not gate the
+/// fresh publication result or its `capability_held` re-drive.
+#[test]
+fn scoped_capability_refresh_without_review_binding_ingests_fresh_publication_rows() {
+    let write = r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors[0].actor = publisher_bot();
+    cfg.host.actors[0].credential_ref = CredentialRef::trusted("env:PUB_TOKEN");
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Discussion,
+        actor: discussion_bot(),
+        credential_ref: CredentialRef::trusted("env:DISCUSSION_TOKEN"),
+    });
+    let (work, execution) = submit(&store, &cfg, "scoped-no-review-binding");
+    handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: cfg
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: if *capability == HostCapability::PushRef {
+                            CapabilityState::Denied
+                        } else {
+                            CapabilityState::Authorized
+                        },
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    park_on_capability_gate(&store, &cfg, &work, &execution);
+    assert!(
+        intents(&store).is_empty(),
+        "the denied ledger holds the mint"
+    );
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "PUB_TOKEN",
+        &installation_envelope("ghs_pub_no_review_scoped", "pub-agent[bot]", write),
+    );
+    book.seat_env(
+        "DISCUSSION_TOKEN",
+        &installation_envelope("ghs_discussion_no_review_scoped", "disc-agent[bot]", write),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_pub_no_review_scoped", publisher_bot());
+    gh.seat_credential("ghs_discussion_no_review_scoped", discussion_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(
+        reports.len(),
+        2,
+        "the scoped pass is not permanently gated by the unbound review role"
+    );
+    let latest = reports.last().unwrap();
+    assert_eq!(
+        entry(latest, HostCapability::PushRef).authorization,
+        CapabilityState::Authorized,
+        "the fresh publication Authorization replaces the stale Denied row"
+    );
+    assert_eq!(
+        entry(latest, HostCapability::ReviewFeedback).authorization,
+        CapabilityState::Unknown,
+        "ReviewFeedback has no applicable review role and records unknown"
+    );
+    assert!(
+        intents(&store)
+            .iter()
+            .any(|intent| intent.work_id == work
+                && matches!(intent.action, HostAction::PushRef { .. })),
+        "the freshly confirmed scoped report re-drives the parked publish waiter"
+    );
+}
+
 /// #903 shadow-review finding: the legacy single-token publication
 /// fallback applies only when no dedicated reviewer binding exists at
 /// all. With only a `discussion` binding present (no `review` role),
