@@ -3480,7 +3480,7 @@ fn pending_successor_covering_moved_head_keeps_judgment_status_in_progress() {
         &work,
         ObservationFact::Review {
             target: target("head-2"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![OccurrenceInput {
