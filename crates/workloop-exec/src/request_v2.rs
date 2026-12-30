@@ -545,32 +545,45 @@ fn wire_target_adopted(
 /// `(change, base, head)` triple `DiffSnapshot` digests everywhere
 /// else. `base` is the recorded workspace fork point (the
 /// acknowledged handoff's base), never a live re-read.
+///
+/// An ordinary producing Review/Fix mint binds the accepted head to the
+/// acknowledged handoff's produced commit: a current target whose head
+/// moved past it names code the mounted workspace does not contain, so
+/// dispatch refuses `request.head_stale` (#589). A `kind: review_arm`
+/// successor instead owes the arm's current observed target head, which
+/// an external push may have advanced past the Work-wide predecessor
+/// handoff (#894); it binds that target head against the same recorded
+/// fork point and skips only the produced-commit equality check (#912).
 fn wire_target(
     work: &Work,
     target: &CoreDiffTarget,
     predecessor: &Predecessor,
+    review_arm_successor: bool,
 ) -> Result<workloop_core::worker_v2::DiffTarget, DispatchRefusal> {
     let base = predecessor.base();
-    let produced = predecessor
-        .produced()
-        .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
-            detail: format!(
-                "predecessor {} has no produced commit",
-                predecessor.artifact_id()
-            ),
-        })?;
-    // The workspace this request launches into is pinned at the
-    // acknowledged handoff's produced commit; a current target whose
-    // head has moved past it names code the mounted workspace does
-    // not contain — refuse HeadStale so a later pass binds the new
-    // head from a fresh handoff instead.
-    if target.head.object != produced {
-        return Err(DispatchRefusal::HeadStale {
-            detail: format!(
-                "the current target head {} moved past the produced commit {produced} the workspace pins",
-                target.head.object
-            ),
-        });
+    if !review_arm_successor {
+        let produced =
+            predecessor
+                .produced()
+                .ok_or_else(|| DispatchRefusal::ArtifactUnavailable {
+                    detail: format!(
+                        "predecessor {} has no produced commit",
+                        predecessor.artifact_id()
+                    ),
+                })?;
+        // The workspace this request launches into is pinned at the
+        // acknowledged handoff's produced commit; a current target whose
+        // head has moved past it names code the mounted workspace does
+        // not contain — refuse HeadStale so a later pass binds the new
+        // head from a fresh handoff instead.
+        if target.head.object != produced {
+            return Err(DispatchRefusal::HeadStale {
+                detail: format!(
+                    "the current target head {} moved past the produced commit {produced} the workspace pins",
+                    target.head.object
+                ),
+            });
+        }
     }
     if target.change.repository != work.binding.repository {
         return Err(DispatchRefusal::HeadStale {
@@ -1589,7 +1602,7 @@ pub fn build_request_body(
                                     })
                                 })?;
                                 Some(FixOrigin::Review {
-                                    target: wire_target(&durable.work, target, predecessor)?,
+                                    target: wire_target(&durable.work, target, predecessor, false)?,
                                     round: round.id.clone(),
                                     judgment: judgment.id.clone(),
                                     findings,
@@ -1911,7 +1924,12 @@ pub fn build_request_body(
                             .into(),
                     })
                 })?;
-                wire_target(&durable.work, target, predecessor)?
+                wire_target(
+                    &durable.work,
+                    target,
+                    predecessor,
+                    durable.execution.is_review_arm_successor(),
+                )?
             };
             // Prior-review context: the newest sealed round across all
             // targets, with its occurrence set and exact-set judgment —

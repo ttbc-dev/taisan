@@ -1412,6 +1412,60 @@ fn supersede_target_observation_wait(
     Ok(())
 }
 
+/// Bind the armed ReviewArm that recorded a durably built Review request
+/// to the exact `(change, head)` wire target that request body carries.
+/// An accepted head can move between arming and request consumption —
+/// the review-arm successor path deliberately dispatches on the moved
+/// target (#912) — so coverage classification and launch-signal
+/// correlation must follow the wire target, never the stale arm head.
+/// Only an arm that already records this request id is rebound: a
+/// paused-dispatch arm (`armed_request_id: None`) keeps its documented
+/// request-less continuation semantics, and older arms keep theirs.
+pub fn bind_armed_review_request_target(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    wire_target: &crate::worker_v2::DiffTarget,
+) -> Result<(), StoreError> {
+    let Some(work) = tx.work(work_id)? else {
+        return Ok(());
+    };
+    let target_change = ChangeRequestRef {
+        repository: work.binding.repository.clone(),
+        change_request: ChangeRequestId::new(wire_target.change.clone()).map_err(|detail| {
+            StoreError::Internal {
+                detail: format!("review wire target change: {detail}"),
+            }
+        })?,
+        display_number: None,
+    };
+    let target_head =
+        CommitRevision::new(work.binding.repository.clone(), wire_target.head.clone()).map_err(
+            |detail| StoreError::Internal {
+                detail: format!("review wire target head: {detail}"),
+            },
+        )?;
+    let claimed = tx.arms_for_work(work_id)?.iter().any(|arm| {
+        arm.state == crate::arm::ArmState::Armed
+            && arm.change == target_change
+            && arm.armed_execution_id.as_ref() == Some(execution_id)
+            && arm.armed_request_id.as_deref() == Some(request_id)
+    });
+    if !claimed {
+        return Ok(());
+    }
+    rebind_armed_review_request(
+        tx,
+        work_id,
+        execution_id,
+        request_id,
+        request_id,
+        &target_change,
+        &target_head,
+    )
+}
+
 /// Rebind armed review arms on the Execution to the freshly admitted
 /// Review request, so coverage and launch-signal correlation follow the
 /// live request instead of the refused request id that armed the arm
@@ -6459,9 +6513,7 @@ pub fn admit_queued(
         // judgment release would slip past the all-accept/dismiss
         // suppression below through `produce_owed = !adopted` (#618).
         None => {
-            if adopted
-                || execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm")
-            {
+            if adopted || execution.is_review_arm_successor() {
                 InvocationRole::Review
             } else {
                 InvocationRole::Coding
@@ -7381,8 +7433,7 @@ fn unpublished_produced_head(
     // The successor's custody is the current observed target, so the
     // produced-head gate abstains for it (the ordinary lane/converge
     // Review mint above still binds the Work-wide produced head).
-    let review_arm_successor =
-        execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm");
+    let review_arm_successor = execution.is_review_arm_successor();
     match role {
         InvocationRole::Review
             if work.provenance != WorkProvenance::Adopted && !review_arm_successor =>
@@ -16797,7 +16848,7 @@ fn assess_completion(
         // a sealed complete round on the current target — is its
         // completion (#618). Holding it to a `Coding|Fix` `Done` it
         // can never record parks it `waiting` forever.
-        if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm") {
+        if execution.is_review_arm_successor() {
             return assess_review_arm_discharge(tx, config, &work, execution, now_unix_seconds);
         }
         return Ok(());
