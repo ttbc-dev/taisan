@@ -1814,20 +1814,40 @@ pub(crate) fn armed_review_outstanding(
 ) -> Result<bool, StoreError> {
     // The recorded vehicle must still be able to deliver — a terminal
     // or missing Execution orphans whatever it was carrying.
-    if let Some(execution_id) = &arm.armed_execution_id {
+    let recorded_execution = if let Some(execution_id) = &arm.armed_execution_id {
         match tx.execution(execution_id)? {
             Some(execution) if execution.state.is_terminal() => return Ok(false),
             None => return Ok(false),
-            _ => {}
+            Some(execution) => Some(execution),
         }
+    } else {
+        None
+    };
+    // A Review whose target-branch revision was unobserved now waits
+    // for the observation under the same Execution, including a
+    // wait-preserving source/spec pause or the restored Waiting row
+    // with no next_role; that obligation still owns the arm's change
+    // head, so coverage does not re-arm duplicates while the wait is
+    // open.
+    let target_observation_wait = recorded_execution.as_ref().is_some_and(|execution| {
+        execution.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+            || (execution.waiting_reason == Some(WaitingReason::TargetObservation)
+                && matches!(
+                    execution.state,
+                    ExecutionState::Waiting | ExecutionState::Uncertain
+                ))
+    });
+    if target_observation_wait
+        && let Some(work_id) = &arm.bound_work_id
+        && crate::work::current_target(tx, work_id)?
+            .is_some_and(|target| target.change == arm.change && target.head == *head)
+    {
+        return Ok(true);
     }
     match &arm.armed_request_id {
         Some(request_id) => {
-            if tx
-                .pending_requests()?
-                .iter()
-                .any(|r| r.request_id == *request_id)
-            {
+            let pending = tx.pending_requests()?;
+            if pending.iter().any(|r| r.request_id == *request_id) {
                 return Ok(true);
             }
             let Some(invocation) = tx.invocation_for_request(request_id)? else {

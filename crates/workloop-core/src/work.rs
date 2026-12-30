@@ -1033,6 +1033,16 @@ fn requeue_empty_produce(
     role: &InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    if execution.state == ExecutionState::Waiting
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+    {
+        supersede_target_observation_wait(
+            tx,
+            &execution.work_id,
+            execution,
+            "empty-produce requeue closed the target-observation wait",
+        )?;
+    }
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Queued;
@@ -1214,6 +1224,393 @@ pub fn current_target(
         base: None,
         target_revision,
     }))
+}
+
+/// Classification of the durable decision that opens a bounded wait for
+/// a target-branch revision observation.
+const TARGET_OBSERVATION_WAIT: &str = "target_observation_wait";
+const TARGET_OBSERVATION_RESOLVED: &str = "target_observation_resolved";
+const TARGET_OBSERVATION_TIMEOUT: &str = "target_observation_timeout";
+const TARGET_OBSERVATION_SUPERSEDED: &str = "target_observation_superseded";
+const REVIEW_REASSESSMENT_REFUNDED: &str = "review_target_moved_reassessment_refunded";
+
+/// What `settle_target_observation_wait` decided for one Execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetObservationWaitOutcome {
+    /// The Execution is not waiting for a target-branch observation.
+    NotApplicable,
+    /// The wait is still open and within its deadline.
+    Pending,
+    /// The wait was resolved, escalated, or the admitting pass handled it.
+    Handled,
+}
+
+/// The active target-observation wait deadline for an Execution, derived
+/// from the newest target-observation decision row. `None` when the newest
+/// row resolved, timed out, or never existed. A malformed deadline fails
+/// closed to an already-expired instant so a corrupt row can never extend
+/// the wait unboundedly.
+fn active_target_observation_wait(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+) -> Result<Option<(i64, RecoveryDecision)>, StoreError> {
+    let mut latest: Option<RecoveryDecision> = None;
+    for decision in tx.recovery_decisions(work_id)? {
+        if decision.execution_id.as_ref() == Some(execution_id)
+            && matches!(
+                decision.classification.as_str(),
+                TARGET_OBSERVATION_WAIT
+                    | TARGET_OBSERVATION_RESOLVED
+                    | TARGET_OBSERVATION_TIMEOUT
+                    | TARGET_OBSERVATION_SUPERSEDED
+            )
+        {
+            latest = Some(decision);
+        }
+    }
+    match latest {
+        Some(decision) if decision.classification == TARGET_OBSERVATION_WAIT => {
+            let deadline = decision
+                .signature
+                .as_deref()
+                .and_then(|signature| serde_json::from_str::<serde_json::Value>(signature).ok())
+                .and_then(|value| value.get("deadline_unix_seconds").and_then(|v| v.as_i64()))
+                .unwrap_or(i64::MIN);
+            Ok(Some((deadline, decision)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Record the bounded wait decision when none is active yet. Re-delivered
+/// notices never extend an in-flight wait: the first recorded deadline
+/// governs the episode until it resolves or times out.
+fn ensure_target_observation_wait(
+    tx: &mut dyn TxView,
+    work: &Work,
+    execution: &Execution,
+    branch: &str,
+    opened_by_request: Option<&str>,
+    detail: &str,
+    now_unix_seconds: i64,
+) -> Result<i64, StoreError> {
+    if let Some((deadline, _)) = active_target_observation_wait(tx, &work.id, &execution.id)? {
+        return Ok(deadline);
+    }
+    let deadline = now_unix_seconds
+        .saturating_add(bounded_seconds(work.policy.target_observation_wait_seconds));
+    let usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work.id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: TARGET_OBSERVATION_WAIT.into(),
+            signature: Some(
+                serde_json::json!({
+                    "deadline_unix_seconds": deadline,
+                    "branch": branch,
+                    "role": "review",
+                    "request_id": opened_by_request,
+                })
+                .to_string(),
+            ),
+            prerequisites: vec![],
+            detail: detail.into(),
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(deadline)
+}
+
+/// Mark an active target-observation wait resolved once the Review was
+/// admitted against the observed revision. Does nothing when no wait is
+/// active so ordinary Review admissions record no extra decision.
+fn record_target_observation_resolved(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    detail: &str,
+) -> Result<(), StoreError> {
+    if active_target_observation_wait(tx, work_id, execution_id)?.is_none() {
+        return Ok(());
+    }
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work_id.clone(),
+            execution_id: Some(execution_id.clone()),
+            classification: TARGET_OBSERVATION_RESOLVED.into(),
+            signature: None,
+            prerequisites: vec![],
+            detail: detail.into(),
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
+}
+
+/// Close an active target-observation wait when another continuation
+/// (conflict repair, release judgment) requeues the Execution away from
+/// it, so a later wait episode cannot inherit the old deadline or opener
+/// request binding.
+fn supersede_target_observation_wait(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution: &Execution,
+    detail: &str,
+) -> Result<(), StoreError> {
+    if active_target_observation_wait(tx, work_id, &execution.id)?.is_none() {
+        return Ok(());
+    }
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    let seq = tx.alloc_seq()?;
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work_id.clone(),
+            execution_id: Some(execution.id.clone()),
+            classification: TARGET_OBSERVATION_SUPERSEDED.into(),
+            signature: None,
+            prerequisites: vec![],
+            detail: detail.into(),
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
+}
+
+/// Rebind armed review arms on the Execution to the freshly admitted
+/// Review request, so coverage and launch-signal correlation follow the
+/// live request instead of the refused request id that armed the arm
+/// originally.
+fn rebind_armed_review_request(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    opened_by_request: &str,
+    request_id: &str,
+    target_change: &ChangeRequestRef,
+    target_head: &CommitRevision,
+) -> Result<(), StoreError> {
+    let arms = tx.arms_for_work(work_id)?;
+    let has_opener = arms.iter().any(|arm| {
+        arm.state == crate::arm::ArmState::Armed
+            && arm.change == *target_change
+            && arm.armed_execution_id.as_ref() == Some(execution_id)
+            && arm.armed_request_id.as_deref() == Some(opened_by_request)
+    });
+    for mut arm in arms {
+        let owns_wait = arm.armed_request_id.as_deref() == Some(opened_by_request)
+            || (!has_opener && arm.armed_request_id.is_none());
+        if arm.state == crate::arm::ArmState::Armed
+            && arm.change == *target_change
+            && arm.armed_execution_id.as_ref() == Some(execution_id)
+            && owns_wait
+            && (arm.armed_request_id.as_deref() != Some(request_id)
+                || arm.resolved_head.as_ref() != Some(target_head))
+        {
+            let expected_seq = arm.recorded_seq;
+            arm.recorded_seq = tx.alloc_seq()?;
+            arm.armed_request_id = Some(request_id.to_string());
+            // The wait may have spanned a head move: the fresh Review
+            // request binds the current target head, so the arm's
+            // resolved head moves with it and the old head is no
+            // longer covered by it.
+            arm.resolved_head = Some(target_head.clone());
+            tx.apply(&Effect::UpsertReviewArm { arm, expected_seq })?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolve or expire one waiting Review whose target-branch revision was
+/// unobserved at dispatch. A fresh `BranchState::At` observation makes
+/// `current_target` carry a revision and releases the Review through the
+/// ordinary admission seam; until then the wait stays `waiting` with its
+/// deadline, and expiry pauses for an operator decision.
+fn settle_target_observation_wait(
+    tx: &mut dyn TxView,
+    config: &WorkloopConfig,
+    execution: &Execution,
+    now_unix_seconds: i64,
+) -> Result<TargetObservationWaitOutcome, StoreError> {
+    if execution.state != ExecutionState::Waiting
+        || execution.waiting_reason != Some(WaitingReason::TargetObservation)
+    {
+        return Ok(TargetObservationWaitOutcome::NotApplicable);
+    }
+    let Some(work) = tx.work(&execution.work_id)? else {
+        return Ok(TargetObservationWaitOutcome::NotApplicable);
+    };
+    let branch = resolve_target_branch_source(tx, &work)?
+        .map(|source| source.target_branch)
+        .unwrap_or_default();
+    let active = active_target_observation_wait(tx, &work.id, &execution.id)?;
+    let wait_operator_authorized = match active.as_ref() {
+        Some((_, decision)) => {
+            target_observation_wait_operator_authorized(tx, &execution.id, decision)?
+        }
+        None => false,
+    };
+    if current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_some())
+        && active
+            .as_ref()
+            .is_none_or(|(deadline, _)| now_unix_seconds < *deadline)
+    {
+        admit_queued_role_with_review_credit(
+            tx,
+            config,
+            &execution.id,
+            InvocationRole::Review,
+            false,
+            wait_operator_authorized,
+            now_unix_seconds,
+        )?;
+        let still_waiting = tx.execution(&execution.id)?.is_some_and(|execution| {
+            execution.state == ExecutionState::Waiting
+                && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+        });
+        return Ok(if still_waiting {
+            TargetObservationWaitOutcome::Pending
+        } else {
+            TargetObservationWaitOutcome::Handled
+        });
+    }
+    let Some((deadline, _)) = active else {
+        ensure_target_observation_wait(
+            tx,
+            &work,
+            execution,
+            &branch,
+            None,
+            &format!("review dispatch awaits the target-branch revision of {branch}"),
+            now_unix_seconds,
+        )?;
+        return Ok(TargetObservationWaitOutcome::Pending);
+    };
+    if now_unix_seconds < deadline {
+        return Ok(TargetObservationWaitOutcome::Pending);
+    }
+    // Terminal budget gates precede the operator handoff (the same
+    // budget-gate-first ordering admission and the sweep apply): a
+    // spent bound settles terminally instead of pausing an operator.
+    // Apply the same effective-ledger relaxation as admission: a
+    // credited target-move reassessment retains the stale round's
+    // `review_rounds_used` charge, so the raw counter at the bound must
+    // not terminally fail the expired wait. The wait's preserved
+    // operator authorization carries the same credit.
+    let review_credit = execution.review_rounds_used > 0
+        && (wait_operator_authorized
+            || review_target_move_reassessment_context(tx, &work, execution, false)?.is_some());
+    let budget_limit = admission_budget_limit(execution, &InvocationRole::Review, review_credit);
+    if let Some(limit) = budget_limit {
+        if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
+            return Ok(TargetObservationWaitOutcome::Pending);
+        }
+        fail_terminal(
+            tx,
+            execution,
+            limit.terminal_code(),
+            &limit.detail(),
+            now_unix_seconds,
+        )?;
+        return Ok(TargetObservationWaitOutcome::Handled);
+    }
+    if execution.runtime_spent(now_unix_seconds) {
+        let limit = BudgetLimit::Runtime;
+        if defer_terminal_while_outstanding(tx, &work.id, &execution.id, limit.terminal_code())? {
+            return Ok(TargetObservationWaitOutcome::Pending);
+        }
+        fail_terminal(
+            tx,
+            execution,
+            limit.terminal_code(),
+            &limit.detail(),
+            now_unix_seconds,
+        )?;
+        return Ok(TargetObservationWaitOutcome::Handled);
+    }
+    {
+        let usage = tx
+            .work_usage(&work.id)?
+            .unwrap_or_else(|| WorkUsage::new(&work.id));
+        if automatic_seconds_used(&usage, now_unix_seconds)
+            .is_some_and(|automatic| automatic > work.policy.automatic_time_limit_seconds)
+        {
+            if defer_terminal_while_outstanding(
+                tx,
+                &work.id,
+                &execution.id,
+                "automatic_time_exhausted",
+            )? {
+                return Ok(TargetObservationWaitOutcome::Pending);
+            }
+            fail_terminal(
+                tx,
+                execution,
+                "automatic_time_exhausted",
+                "Work-wide automatic time limit reached",
+                now_unix_seconds,
+            )?;
+            return Ok(TargetObservationWaitOutcome::Handled);
+        }
+    }
+    let detail = format!(
+        "review dispatch waited for the target-branch revision of {branch} but no \
+         timely branch_state observation arrived within {} seconds; the \
+         target-observation deadline elapsed and an operator decision is required",
+        work.policy.target_observation_wait_seconds
+    );
+    pause_for_repair_continuation(
+        tx,
+        execution,
+        TARGET_OBSERVATION_TIMEOUT,
+        &detail,
+        vec![RepairPrerequisite::OperatorDecision],
+        Some(RepairContinuation {
+            role: Some(InvocationRole::Review),
+            decision_signature: None,
+            preserve_waiting: false,
+        }),
+        now_unix_seconds,
+    )?;
+    tx.apply(&Effect::ClearDeferral {
+        execution_id: execution.id.clone(),
+    })?;
+    if let Some(mut current) = tx.execution(&execution.id)? {
+        if current.state == ExecutionState::Stopping
+            && current.waiting_reason == Some(WaitingReason::TargetObservation)
+        {
+            current.waiting_reason = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: current.clone(),
+                expected_state: ExecutionState::Stopping,
+            })?;
+        }
+        if current.state == ExecutionState::Stopping
+            && !tx
+                .invocations_for_execution(&execution.id)?
+                .iter()
+                .any(|invocation| invocation.state.is_unresolved_writer())
+        {
+            settle_after_writer_gone(tx, config, &current, now_unix_seconds)?;
+        }
+    }
+    Ok(TargetObservationWaitOutcome::Handled)
 }
 
 /// The latest sealed round binding this exact diff target, if any.
@@ -4005,7 +4402,12 @@ fn paused_requeue_effects(
     // lane; only the unarmed source-gate continuation restores it
     // (#892). A default Coding mint never silently replaces a
     // preserved verification/publication obligation.
-    if next.next_role.is_some() {
+    if next.paused_waiting_reason == Some(WaitingReason::TargetObservation) {
+        // The target-observation wait is the continuation: requeue
+        // restores Waiting(TargetObservation) instead of minting the
+        // Review recorded before the wait-preserving pause.
+        next.next_role = None;
+    } else if next.next_role.is_some() {
         next.paused_waiting_reason = None;
     }
     // An operator decision releasing a target-move Review continuation is
@@ -5680,6 +6082,12 @@ fn decide_release_judgment(
             vec![],
         ));
     };
+    supersede_target_observation_wait(
+        tx,
+        work_id,
+        &execution,
+        "release_judgment requeued the Execution",
+    )?;
     let seq = tx.alloc_seq()?;
     let mut next = execution.clone();
     next.state = ExecutionState::Queued;
@@ -6164,7 +6572,15 @@ pub fn admit_queued_role(
     role: InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
-    admit_queued_role_with_review_credit(tx, config, execution_id, role, false, now_unix_seconds)
+    admit_queued_role_with_review_credit(
+        tx,
+        config,
+        execution_id,
+        role,
+        false,
+        false,
+        now_unix_seconds,
+    )
 }
 
 /// Admission for a fresh Review that replaces a review result invalidated
@@ -6179,7 +6595,36 @@ pub(crate) fn admit_queued_reassessment(
     role: InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
-    admit_queued_role_with_review_credit(tx, config, execution_id, role, true, now_unix_seconds)
+    admit_queued_role_with_review_credit(
+        tx,
+        config,
+        execution_id,
+        role,
+        true,
+        false,
+        now_unix_seconds,
+    )
+}
+
+/// The admission seam's effective budget gate: a credited target-move
+/// reassessment replaced the stale round's charge instead of adding a
+/// new one, so the `ReviewRounds` bound is evaluated against the ledger
+/// net of that retained charge. Every other bound stays authoritative.
+fn admission_budget_limit(
+    execution: &Execution,
+    role: &InvocationRole,
+    review_credit: bool,
+) -> Option<BudgetLimit> {
+    match execution.budget_exhaustion(role) {
+        Some(BudgetLimit::ReviewRounds)
+            if review_credit
+                && execution.review_rounds_used.saturating_sub(1)
+                    < execution.budget.max_review_rounds =>
+        {
+            None
+        }
+        other => other,
+    }
 }
 
 fn admit_queued_role_with_review_credit(
@@ -6188,6 +6633,7 @@ fn admit_queued_role_with_review_credit(
     execution_id: &ExecutionId,
     role: InvocationRole,
     review_credit_allowed: bool,
+    wait_operator_authorized: bool,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
     let Some(execution) = tx.execution(execution_id)? else {
@@ -6239,10 +6685,16 @@ fn admit_queued_role_with_review_credit(
     // The marker authorizes only the queued admission it was recorded
     // for; an assess-completion mint on a waiting Execution is automatic
     // even if an earlier operator resume in this queueing is still later
-    // than `enqueued_seq`.
+    // than `enqueued_seq`. The exception is wait-resolution re-admission:
+    // a target-observation wait opened by an operator-authorized refused
+    // reassessment keeps that authorization across the wait, tied to the
+    // wait decision's opener request rather than the queueing marker.
     let operator_authorized = role == InvocationRole::Review
-        && execution.state == ExecutionState::Queued
-        && review_target_move_operator_authorized(tx, &execution)?;
+        && ((execution.state == ExecutionState::Queued
+            && review_target_move_operator_authorized(tx, &execution)?)
+            || (execution.state == ExecutionState::Waiting
+                && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+                && wait_operator_authorized));
     let review_credit = role == InvocationRole::Review
         && execution.review_rounds_used > 0
         && (review_credit_allowed || reassessment_context.is_some());
@@ -6250,16 +6702,7 @@ fn admit_queued_role_with_review_credit(
     // credited reassessment relaxes only the ReviewRounds bound when the
     // effective ledger (the stale round replaced) fits. Invocations,
     // runtime, and automatic-time gates all keep their ordinary handling.
-    let budget_limit = match execution.budget_exhaustion(&role) {
-        Some(BudgetLimit::ReviewRounds)
-            if review_credit
-                && execution.review_rounds_used.saturating_sub(1)
-                    < execution.budget.max_review_rounds =>
-        {
-            None
-        }
-        other => other,
-    };
+    let budget_limit = admission_budget_limit(&execution, &role, review_credit);
     // Budget gate first, before any reservation, deferral, or slot effect:
     // a spent bound is terminal for this Execution and must not be preceded
     // by partial mutation. No counter increments and no request is emitted.
@@ -6565,6 +7008,48 @@ fn admit_queued_role_with_review_credit(
         }
     };
 
+    // A Review already waiting for the target-branch observation stays
+    // waiting until the observation exists: other admission paths (an
+    // arm re-dispatch, a reassessment mint, or an InvariantCheck mint)
+    // must not mint a request that clears the wait or that the dispatch
+    // builder would refuse `request.target_unobserved`. A requeued
+    // preserved wait (`paused_waiting_reason == TargetObservation`) is
+    // also restored through `admit_queued`, never minted directly out of
+    // `queued`.
+    let waiting_for_target = execution.state == ExecutionState::Waiting
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation);
+    let preserved_target_wait = execution.state == ExecutionState::Queued
+        && execution.paused_waiting_reason == Some(WaitingReason::TargetObservation);
+    if waiting_for_target || preserved_target_wait {
+        let target_unobserved =
+            current_target(tx, &work.id)?.is_none_or(|target| target.target_revision.is_none());
+        let deadline_elapsed = active_target_observation_wait(tx, &work.id, &execution.id)?
+            .is_some_and(|(deadline, _)| now_unix_seconds >= deadline);
+        if preserved_target_wait
+            || role != InvocationRole::Review
+            || target_unobserved
+            || deadline_elapsed
+        {
+            let branch = resolve_target_branch_source(tx, &work)?
+                .map(|source| source.target_branch)
+                .unwrap_or_default();
+            tx.apply(&Effect::RecordDeferral {
+                execution_id: execution.id.clone(),
+                reason: "target_observation".into(),
+                diagnostic: if role == InvocationRole::Review && !preserved_target_wait {
+                    format!(
+                        "review dispatch awaits the target-branch observation for {branch}"
+                    )
+                } else {
+                    format!(
+                        "admission waits for the target-observation Review wait on {branch} to resolve"
+                    )
+                },
+            })?;
+            return Ok(None);
+        }
+    }
+
     // Atomic recheck: another writer may have claimed since acceptance. A
     // reservation this Execution itself holds (a paused/resumed Execution
     // retains its claims) is already-held, not a conflict.
@@ -6777,6 +7262,46 @@ fn admit_queued_role_with_review_credit(
     tx.apply(&Effect::ClearDeferral {
         execution_id: execution_id.clone(),
     })?;
+    if role == InvocationRole::Review
+        && execution.state == ExecutionState::Waiting
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+        && let Some(target) = current_target(tx, &work.id)?
+        && target.target_revision.is_some()
+    {
+        let opened_by = active_target_observation_wait(tx, &work.id, &execution.id)?.and_then(
+            |(_, decision)| {
+                decision
+                    .signature
+                    .as_deref()
+                    .and_then(|signature| serde_json::from_str::<serde_json::Value>(signature).ok())
+                    .and_then(|value| {
+                        value
+                            .get("request_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+            },
+        );
+        if let Some(opened_by) = opened_by.as_deref() {
+            rebind_armed_review_request(
+                tx,
+                &work.id,
+                &execution.id,
+                opened_by,
+                &request_id,
+                &target.change,
+                &target.head,
+            )?;
+        }
+        record_target_observation_resolved(
+            tx,
+            &work.id,
+            &execution.id,
+            &format!(
+                "target-branch revision observed; waiting Review dispatch admitted {request_id}"
+            ),
+        )?;
+    }
     if let Some(context) = reassessment_context.as_ref() {
         record_review_target_moved_reassessment(
             tx,
@@ -7296,9 +7821,51 @@ fn pause_for_repair_continuation(
     continuation: Option<RepairContinuation>,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
+    // A non-preserving pause abandons the active target-observation wait:
+    // close its decision so a later wait episode starts with a fresh
+    // deadline and opener request instead of inheriting the stale one.
+    // The timeout path records its own closing decision below. An
+    // `uncertain` Execution can still carry the wait it entered before
+    // liveness became unverifiable, and a requeued preserved wait sits in
+    // `queued`, so the same abandonment rule covers these states.
+    let carries_target_wait = match execution.state {
+        ExecutionState::Waiting => {
+            execution.waiting_reason == Some(WaitingReason::TargetObservation)
+        }
+        ExecutionState::Uncertain => {
+            execution.waiting_reason == Some(WaitingReason::TargetObservation)
+                || execution.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+        }
+        ExecutionState::Queued => {
+            execution.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+        }
+        _ => false,
+    };
+    let preserves_target_wait = continuation.as_ref().is_some_and(|c| c.preserve_waiting)
+        && matches!(
+            execution.state,
+            ExecutionState::Waiting | ExecutionState::Uncertain | ExecutionState::Queued
+        );
+    let abandons_target_wait = carries_target_wait
+        && !preserves_target_wait
+        && classification != TARGET_OBSERVATION_TIMEOUT;
+    if abandons_target_wait {
+        supersede_target_observation_wait(
+            tx,
+            &execution.work_id,
+            execution,
+            "a non-preserving pause closed the target-observation wait",
+        )?;
+    }
     match execution.state {
         ExecutionState::Queued => {
             let mut next = execution.clone();
+            if abandons_target_wait {
+                next.waiting_reason = None;
+                if next.paused_waiting_reason == Some(WaitingReason::TargetObservation) {
+                    next.paused_waiting_reason = None;
+                }
+            }
             next.state = ExecutionState::Paused;
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
@@ -7320,6 +7887,12 @@ fn pause_for_repair_continuation(
         }
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
             let mut next = execution.clone();
+            if abandons_target_wait {
+                next.waiting_reason = None;
+                if next.paused_waiting_reason == Some(WaitingReason::TargetObservation) {
+                    next.paused_waiting_reason = None;
+                }
+            }
             next.state = ExecutionState::Stopping;
             next.desired_action = Some(DesiredAction::Pause);
             next.pause_reason = Some(detail.to_string());
@@ -7344,6 +7917,12 @@ fn pause_for_repair_continuation(
         }
         ExecutionState::Uncertain => {
             let mut next = execution.clone();
+            if abandons_target_wait {
+                next.waiting_reason = None;
+                if next.paused_waiting_reason == Some(WaitingReason::TargetObservation) {
+                    next.paused_waiting_reason = None;
+                }
+            }
             next.desired_action = Some(DesiredAction::Pause);
             // The pause supersedes any fail intent the uncertainty
             // carried — its recorded cause goes with it.
@@ -7998,25 +8577,76 @@ fn assess(
                 // admission minted — `<eid>:inv:<invocations_used - 1>`
                 // since the counter never decrements. A refusal
                 // re-delivered under a fresh delivery id for an earlier
-                // attempt's durable request row must not refund a
-                // charged attempt a second time.
+                // attempt's durable request row is stale history for
+                // this live attempt: ignore it instead of refunding the
+                // live attempt or pausing the Execution.
                 let live_request = format!(
                     "{}:inv:{}",
                     execution.id.0,
                     execution.invocations_used.saturating_sub(1)
                 );
-                if *request_id == live_request
-                    && let Some(request) = tx
-                        .request(request_id)?
-                        .filter(|request| request.execution_id == execution.id)
-                {
+                if *request_id != live_request {
+                    return Ok(());
+                }
+                let live = tx
+                    .request(request_id)?
+                    .filter(|request| request.execution_id == execution.id);
+                if let Some(request) = &live {
                     refund_refused_attempt(
                         tx,
                         &mut next,
-                        request.role,
-                        request.resume_note,
+                        request.role.clone(),
+                        request.resume_note.clone(),
                         request_id,
                     )?;
+                }
+                // A Review whose target-branch revision is not yet
+                // observed waits for the next source refresh to record
+                // `branch_state` instead of parking the Work for an
+                // operator decision. A genuine head move keeps the
+                // `request.head_stale` refusal and operator pause below.
+                if *code == "request.target_unobserved"
+                    && let Some(request) = &live
+                    && request.role == InvocationRole::Review
+                    && let Some(work) = tx.work(&execution.work_id)?
+                {
+                    let branch = resolve_target_branch_source(tx, &work)?
+                        .map(|source| source.target_branch)
+                        .unwrap_or_default();
+                    next.state = ExecutionState::Waiting;
+                    next.waiting_reason = Some(WaitingReason::TargetObservation);
+                    next.next_role = Some(InvocationRole::Review);
+                    tx.apply(&Effect::UpdateExecution {
+                        execution: next,
+                        expected_state: ExecutionState::Ready,
+                    })?;
+                    tx.apply(&Effect::RecordDeferral {
+                        execution_id: execution.id.clone(),
+                        reason: "target_observation".into(),
+                        diagnostic: format!(
+                            "review dispatch awaits the target-branch observation for \
+                             {branch}: {code}: {detail}"
+                        ),
+                    })?;
+                    ensure_target_observation_wait(
+                        tx,
+                        &work,
+                        &execution,
+                        &branch,
+                        Some(request_id.as_str()),
+                        &format!(
+                            "review dispatch refused {code}: {detail}; awaiting \
+                             target-branch observation for {branch}"
+                        ),
+                        now_unix_seconds,
+                    )?;
+                    refund_target_move_reassessment_for_request(
+                        tx,
+                        &work.id,
+                        &execution.id,
+                        request_id,
+                    )?;
+                    return Ok(());
                 }
                 next.state = ExecutionState::Paused;
                 next.pause_reason = Some(format!("repair: dispatch refused {code}: {detail}"));
@@ -8065,7 +8695,10 @@ fn assess(
                 .is_some_and(|i| is_verdict_post_effect(&i.action));
             // The intent status was already updated above; only the
             // execution-facing transitions remain.
-            if status == &HostActionStatus::Applied && execution.state == ExecutionState::Waiting {
+            if status == &HostActionStatus::Applied
+                && execution.state == ExecutionState::Waiting
+                && execution.waiting_reason != Some(WaitingReason::TargetObservation)
+            {
                 let mut next = execution.clone();
                 next.waiting_reason = Some(WaitingReason::Ci);
                 tx.apply(&Effect::UpdateExecution {
@@ -8561,12 +9194,19 @@ fn trigger_conflict_repair(
     if let Some(active) = tx.active_execution(work_id)? {
         return match active.state {
             ExecutionState::Queued | ExecutionState::Waiting => {
+                supersede_target_observation_wait(
+                    tx,
+                    work_id,
+                    &active,
+                    "conflict repair queued a Fix continuation",
+                )?;
                 let payload = conflict_payload(&request.episode, &request.paths);
                 let seq = tx.alloc_seq()?;
                 let mut next = active.clone();
                 next.state = ExecutionState::Queued;
                 next.enqueued_seq = seq;
                 next.waiting_reason = None;
+                next.paused_waiting_reason = None;
                 next.next_role = Some(InvocationRole::Fix);
                 next.input.input = payload;
                 tx.apply(&Effect::UpdateExecution {
@@ -10315,10 +10955,12 @@ fn assess_artifact(
             }
             let mut next = execution.clone();
             next.state = ExecutionState::Waiting;
-            next.waiting_reason = Some(WaitingReason::ArtifactRecovery);
-            if next.recovery_deadline_unix_seconds.is_none() {
-                next.recovery_deadline_unix_seconds =
-                    Some(now_unix_seconds + execution.budget.artifact_recovery_seconds as i64);
+            if execution.waiting_reason != Some(WaitingReason::TargetObservation) {
+                next.waiting_reason = Some(WaitingReason::ArtifactRecovery);
+                if next.recovery_deadline_unix_seconds.is_none() {
+                    next.recovery_deadline_unix_seconds =
+                        Some(now_unix_seconds + execution.budget.artifact_recovery_seconds as i64);
+                }
             }
             tx.apply(&Effect::UpdateExecution {
                 execution: next,
@@ -13494,9 +14136,13 @@ fn maybe_publish(
     // already owns is left to it: the durable artifact store may still
     // hold the bound copy, and exhaustion names
     // `artifact_recovery_exhausted` on its own bound (#577 names the
-    // `waiting|reconciliation` wedge, not the recovery lane).
-    if execution.waiting_reason != Some(WaitingReason::ArtifactRecovery)
-        && settled_empty_produce(tx, latest)?
+    // `waiting|reconciliation` wedge, not the recovery lane). The
+    // target-observation wait is likewise its own bounded lane and must
+    // not be displaced by an old empty-produce re-drive.
+    if !matches!(
+        execution.waiting_reason,
+        Some(WaitingReason::ArtifactRecovery | WaitingReason::TargetObservation)
+    ) && settled_empty_produce(tx, latest)?
     {
         // A terminal report keeps its own disposition — `failure`
         // settles `failed`, `unavailable` pauses for environment
@@ -13803,12 +14449,16 @@ pub(crate) fn record_intent(
             created_seq: seq,
         },
     })?;
-    let mut next = execution.clone();
-    next.waiting_reason = Some(WaitingReason::HostWrite);
-    tx.apply(&Effect::UpdateExecution {
-        execution: next,
-        expected_state: execution.state.clone(),
-    })?;
+    if execution.waiting_reason != Some(WaitingReason::TargetObservation)
+        && execution.paused_waiting_reason != Some(WaitingReason::TargetObservation)
+    {
+        let mut next = execution.clone();
+        next.waiting_reason = Some(WaitingReason::HostWrite);
+        tx.apply(&Effect::UpdateExecution {
+            execution: next,
+            expected_state: execution.state.clone(),
+        })?;
+    }
     Ok(Some(action_id))
 }
 
@@ -14775,6 +15425,111 @@ fn review_target_move_reassessment_change(decision: &RecoveryDecision) -> Option
     })
 }
 
+fn recovery_decision_request_id(decision: &RecoveryDecision) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(decision.signature.as_deref()?).ok()?;
+    value
+        .get("request_id")
+        .and_then(|id| id.as_str())
+        .map(str::to_string)
+}
+
+/// A target-move reassessment admission that is refused before spawn
+/// (`request.target_unobserved`) never ran; refund its automatic
+/// reassessment slot so the wait-resolution re-admission does not trip
+/// the per-change bound or consume a second slot. An operator-authorized
+/// refusal also restores that authorization for the wait-resolution
+/// re-admission, recorded against the refused request so it cannot leak
+/// to a later wait episode.
+fn refund_target_move_reassessment_for_request(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+) -> Result<(), StoreError> {
+    let decisions = tx.recovery_decisions(work_id)?;
+    let Some(reassessment) = decisions.iter().find(|d| {
+        d.execution_id.as_ref() == Some(execution_id)
+            && d.classification == "review_target_moved_reassessment"
+            && recovery_decision_request_id(d).as_deref() == Some(request_id)
+    }) else {
+        return Ok(());
+    };
+    let operator_authorized = reassessment
+        .prerequisites
+        .iter()
+        .any(|p| matches!(p, RepairPrerequisite::OperatorDecision));
+    if decisions.iter().any(|d| {
+        d.execution_id.as_ref() == Some(execution_id)
+            && d.classification == REVIEW_REASSESSMENT_REFUNDED
+            && recovery_decision_request_id(d).as_deref() == Some(request_id)
+    }) {
+        return Ok(());
+    }
+    let usage = tx
+        .work_usage(work_id)?
+        .unwrap_or_else(|| WorkUsage::new(work_id));
+    let seq = tx.alloc_seq()?;
+    let detail = if operator_authorized {
+        format!(
+            "operator-authorized target-move reassessment for refused request \
+             {request_id} refunded: the authorization and the Review wait for \
+             the target-branch observation"
+        )
+    } else {
+        format!(
+            "target-move reassessment for refused request {request_id} refunded: \
+             the Review waits for the target-branch observation"
+        )
+    };
+    tx.apply(&Effect::InsertRecoveryDecision {
+        decision: RecoveryDecision {
+            id: new_id("rd"),
+            work_id: work_id.clone(),
+            execution_id: Some(execution_id.clone()),
+            classification: REVIEW_REASSESSMENT_REFUNDED.into(),
+            signature: Some(
+                serde_json::json!({
+                    "request_id": request_id,
+                    "operator_authorized": operator_authorized,
+                })
+                .to_string(),
+            ),
+            prerequisites: vec![],
+            detail,
+            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+            seq,
+        },
+    })?;
+    Ok(())
+}
+
+/// Whether the active target-observation wait was opened by an
+/// operator-authorized reassessment whose refused attempt refunded that
+/// authorization. Keyed to the wait decision's opener request id so a
+/// later automatic wait episode cannot inherit it.
+fn target_observation_wait_operator_authorized(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    wait_decision: &RecoveryDecision,
+) -> Result<bool, StoreError> {
+    let Some(request_id) = recovery_decision_request_id(wait_decision) else {
+        return Ok(false);
+    };
+    Ok(tx
+        .recovery_decisions(&wait_decision.work_id)?
+        .iter()
+        .any(|d| {
+            d.execution_id.as_ref() == Some(execution_id)
+                && d.classification == REVIEW_REASSESSMENT_REFUNDED
+                && recovery_decision_request_id(d).as_deref() == Some(request_id.as_str())
+                && d.signature
+                    .as_deref()
+                    .and_then(|signature| serde_json::from_str::<serde_json::Value>(signature).ok())
+                    .and_then(|value| value.get("operator_authorized").and_then(|v| v.as_bool()))
+                    == Some(true)
+        }))
+}
+
 /// The automatic target-move reassessments recorded for one exact
 /// `(repository, change_request)` change on this Work. The bound is per
 /// change request, matching the review-arm bound `max_review_arms_per_change`
@@ -14786,8 +15541,13 @@ fn review_target_move_reassessment_count(
     work_id: &WorkId,
     change: &ChangeRequestRef,
 ) -> Result<u32, StoreError> {
-    Ok(tx
-        .recovery_decisions(work_id)?
+    let decisions = tx.recovery_decisions(work_id)?;
+    let refunded: std::collections::BTreeSet<String> = decisions
+        .iter()
+        .filter(|d| d.classification == REVIEW_REASSESSMENT_REFUNDED)
+        .filter_map(recovery_decision_request_id)
+        .collect();
+    Ok(decisions
         .iter()
         .filter(|d| {
             d.classification == "review_target_moved_reassessment"
@@ -14795,6 +15555,8 @@ fn review_target_move_reassessment_count(
                     .prerequisites
                     .iter()
                     .any(|p| matches!(p, RepairPrerequisite::OperatorDecision))
+                && recovery_decision_request_id(d)
+                    .is_none_or(|request_id| !refunded.contains(&request_id))
                 && review_target_move_reassessment_change(d)
                     .is_some_and(|recorded| recorded == *change)
         })
@@ -15769,6 +16531,12 @@ fn assess_completion(
     // stale pass, owns the completion decision.
     let invocations = tx.invocations_for_execution(&execution.id)?;
     if invocations.iter().any(|i| i.state.is_unresolved_writer()) {
+        return Ok(());
+    }
+    if !matches!(
+        settle_target_observation_wait(tx, config, execution, now_unix_seconds)?,
+        TargetObservationWaitOutcome::NotApplicable
+    ) {
         return Ok(());
     }
     // The producing writer for both the refusal and the declared-set
@@ -17112,6 +17880,18 @@ fn sweep_one(
         clear_deferral(tx, execution_id)?;
         return Ok(SweepOutcome::Absent);
     };
+    if matches!(
+        settle_target_observation_wait(tx, config, &execution, now_unix_seconds)?,
+        TargetObservationWaitOutcome::Handled
+    ) {
+        let settled = tx.execution(execution_id)?.map(|e| e.state);
+        clear_sweep_conflict(tx, execution_id)?;
+        return Ok(match settled {
+            Some(ExecutionState::Failed) => SweepOutcome::TerminalFailure,
+            Some(ExecutionState::Succeeded) => SweepOutcome::Completed,
+            _ => SweepOutcome::Unchanged,
+        });
+    }
     match execution.state {
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
             // Recovery bound is separate from the runtime budget.
