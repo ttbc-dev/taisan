@@ -216,7 +216,12 @@ fn hermes_watcher_verdict(body: &str) -> Option<(String, String)> {
         (6..=64).contains(&value.len()) && value.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
     };
     if hex_len(verdict) && hex_len(head) {
-        Some((verdict[..12].to_string(), head[..12].to_string()))
+        // Mirror Python's `[:12]` slice: a valid 6..=11 hex token has
+        // no panic and yields the whole token.
+        Some((
+            verdict[..verdict.len().min(12)].to_string(),
+            head[..head.len().min(12)].to_string(),
+        ))
     } else {
         None
     }
@@ -2366,6 +2371,35 @@ fn a_foreign_review_with_the_verdict_body_is_never_adopted() {
             .any(|a| a.starts_with("publish_review_feedback:")),
         "no write ran: {:?}",
         gh.applied()
+    );
+}
+
+/// #903 shadow-review finding: the mirrored VERDICT_RE accepts hex
+/// tokens of length 6..=64, so short tokens (6-11 chars) must yield
+/// the whole token rather than panicking on a fixed 12-byte slice.
+#[test]
+fn hermes_watcher_verdict_truncates_short_hex_tokens_without_panicking() {
+    assert_eq!(
+        hermes_watcher_verdict("verdict `abcdef` on `123456`"),
+        Some(("abcdef".to_string(), "123456".to_string()))
+    );
+    assert_eq!(
+        hermes_watcher_verdict("verdict `abcdef12` on `12345678`"),
+        Some(("abcdef12".to_string(), "12345678".to_string()))
+    );
+    assert_eq!(
+        hermes_watcher_verdict("verdict `abcdef1234567` on `1234567890abc`"),
+        Some(("abcdef123456".to_string(), "1234567890ab".to_string()))
+    );
+    assert_eq!(
+        hermes_watcher_verdict(&format!("verdict `{}` on `abcdef`", "a".repeat(65))),
+        None,
+        "over-long tokens stay rejected"
+    );
+    assert_eq!(
+        hermes_watcher_verdict("verdict `abcde` on `123456`"),
+        None,
+        "tokens shorter than six hex characters stay rejected"
     );
 }
 
