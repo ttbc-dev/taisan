@@ -1719,14 +1719,17 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// (#454): the probe reads the scoped Work's bound repository under
     /// each role's bound credential (publication vs review for the
     /// capabilities that role performs), and an entry is refreshed
-    /// only when the capability sits in the Work's required set and
-    /// its role's probe proved the credential — every other entry
-    /// repeats the previous report's row verbatim, so the bounded
-    /// report can neither widen authorization beyond the scope's
-    /// granted set nor, when a role probe cannot prove its bound
-    /// credential, poison entries a stronger report recorded. A
-    /// failed probe for an unrelated role never discards the required
-    /// role's fresh result.
+    /// only when the capability sits in the Work's required set —
+    /// which always includes `ReviewFeedback`, because review-verdict
+    /// publication depends on it (#903) — and its role's probe proved
+    /// the credential; every other entry repeats the previous report's
+    /// row verbatim, so the bounded report can neither widen
+    /// authorization beyond the scope's granted set nor, when a role
+    /// probe cannot prove its bound credential, poison entries a
+    /// stronger report recorded. A failed probe for any role the
+    /// in-scope set uses ingests no merged report over an existing
+    /// ledger, so a carried authorization never looks freshly
+    /// confirmed.
     /// A scope whose frozen publication binding no longer matches the
     /// configured one emits nothing: stale-generation evidence never
     /// speaks for the current binding. The observation carries the
@@ -1842,21 +1845,39 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         };
         let publication_probed = publication_permissions.is_some();
         let review_probed = review_permissions.is_some();
-        // A scoped pass must prove every role its required capability
+        // The scope's in-scope capability set is the Work's required
+        // set plus `ReviewFeedback`: review-verdict publication depends
+        // on `ReviewFeedback` (under the review binding when one is
+        // configured, or the legacy publication-probe fallback), so an
+        // accepted Work whose frozen required set predates #903 still
+        // cannot treat that row as out-of-scope carried evidence.
+        let scoped_refresh_capability = |capability: HostCapability| match &scoped_work {
+            Some(work) => {
+                work.binding.required_capabilities.contains(&capability)
+                    || capability == HostCapability::ReviewFeedback
+            }
+            None => true,
+        };
+        // A scoped pass must prove every role its in-scope capability
         // set actually uses before it may ingest a merged report: an
         // unproven required role carrying its previous authorization
         // into a newly ingested host-global report would look freshly
         // confirmed to Core's redrive and release parked writes on an
-        // unverified grant. A failed probe of a role the scope does not
-        // use never gates the required role's fresh result.
+        // unverified grant. An unproven review role therefore gates a
+        // reported `ReviewFeedback` row exactly like any required role.
         let scoped_required_proven = scoped_work.as_ref().is_none_or(|work| {
-            work.binding.required_capabilities.iter().all(|capability| {
-                if capability_requires_review_role(capability) {
-                    review_probed
-                } else {
-                    publication_probed
-                }
-            })
+            work.binding
+                .required_capabilities
+                .iter()
+                .copied()
+                .chain(std::iter::once(HostCapability::ReviewFeedback))
+                .all(|capability| {
+                    if capability_requires_review_role(&capability) {
+                        review_probed
+                    } else {
+                        publication_probed
+                    }
+                })
         });
         let latest = latest_capability_entries(store, &host)?;
         if scoped_work.is_some() && !scoped_required_proven && latest.is_some() {
@@ -1886,9 +1907,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 // included — so the failed probe can neither promote
                 // a carried grant through a fresh support bit nor
                 // downgrade what a stronger report recorded.
-                let scoped_refresh = scoped_work
-                    .as_ref()
-                    .is_none_or(|work| work.binding.required_capabilities.contains(capability));
+                let scoped_refresh = scoped_refresh_capability(*capability);
                 let capability_permissions = if capability_requires_review_role(capability) {
                     review_permissions.as_ref()
                 } else {

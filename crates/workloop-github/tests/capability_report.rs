@@ -463,19 +463,26 @@ fn review_lane_capabilities_are_probed_with_the_review_role_credential() {
     }
 }
 
-/// #903/FIND-008: a scoped refresh proves each role independently.
-/// A failed review-role probe must not discard the publication role's
-/// fresh Denial (leaving a stale authorized row) or its fresh
-/// Authorization (suppressing the re-drive of a parked waiter).
+/// #903/FIND-006/FIND-008/FIND-010: a scoped refresh probes each role
+/// under its own credential and refreshes `ReviewFeedback` under the
+/// review role even when the frozen required set predates the verdict
+/// publication dependency. A review-role Denial replaces a stale
+/// Authorized row, and a review-role Authorization replaces a stale
+/// Denial, each without borrowing the other role's proof.
 #[test]
 fn scoped_capability_refresh_gates_proof_per_role() {
     let pub_read_only =
         r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
     let pub_write =
         r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
-    // Phase 1: publication probe proves Denial while the review
-    // credential is unresolvable; the stale authorized row must be
-    // replaced by the fresh Denial.
+    let review_read_only =
+        r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    let review_write =
+        r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+
+    // Phase 1: publication proves Authorization while the review
+    // credential proves Denial. The stale Authorized ReviewFeedback
+    // row must be replaced by the fresh review-role Denial.
     let store = SqliteStore::in_memory(1).unwrap();
     let cfg = config_with_review_role();
     let (work, _execution) = submit(&store, &cfg, "scoped-per-role-deny");
@@ -506,12 +513,17 @@ fn scoped_capability_refresh_gates_proof_per_role() {
     let mut book = workloop_github::fixture::CredentialBook::new();
     book.seat_env(
         "PUB_TOKEN",
-        &installation_envelope("ghs_pub_scoped", "pub-agent[bot]", pub_read_only),
+        &installation_envelope("ghs_pub_scoped", "pub-agent[bot]", pub_write),
+    );
+    book.seat_env(
+        "REVIEW_TOKEN",
+        &installation_envelope("ghs_review_scoped", "review-agent[bot]", review_read_only),
     );
     let mut gh = InMemoryGitHub::new();
     gh.set_host_instance("test-host");
     gh.seed_branch(&repo(), "main", "head-1");
     gh.seat_credential("ghs_pub_scoped", publisher_bot());
+    gh.seat_credential("ghs_review_scoped", reviewer_bot());
     let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
     adapter
         .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work))
@@ -520,20 +532,25 @@ fn scoped_capability_refresh_gates_proof_per_role() {
     assert_eq!(
         reports.len(),
         2,
-        "the scoped pass records the publication role's fresh result"
+        "the scoped pass records both roles' fresh results"
+    );
+    let latest = reports.last().unwrap();
+    assert_eq!(
+        entry(latest, HostCapability::PushRef).authorization,
+        CapabilityState::Authorized,
+        "publication Authorization rides the publication role's proof"
     );
     assert_eq!(
-        entry(reports.last().unwrap(), HostCapability::PushRef).authorization,
+        entry(latest, HostCapability::ReviewFeedback).authorization,
         CapabilityState::Denied,
-        "review probe failure must not discard the publication role's Denial"
+        "the review-role Denial replaces the stale Authorized review grant"
     );
 
-    // Phase 2: publication probe proves Authorization while the review
-    // credential is unresolvable; the fresh Authorization must be
-    // recorded and re-drive the parked publish waiter.
+    // Phase 2: publication proves Denial while the review credential
+    // proves Authorization. The stale Denied ReviewFeedback row must
+    // take the review role's fresh Authorization.
     let store = SqliteStore::in_memory(2).unwrap();
-    let (work2, execution2) = submit(&store, &cfg, "scoped-per-role-allow");
-    park_on_capability_gate(&store, &cfg, &work2, &execution2);
+    let (work2, _execution2) = submit(&store, &cfg, "scoped-per-role-allow");
     handle_observation(
         &store,
         &cfg,
@@ -549,47 +566,142 @@ fn scoped_capability_refresh_gates_proof_per_role() {
                     .map(|capability| CapabilityEntry {
                         capability: *capability,
                         support: CapabilityState::Supported,
-                        authorization: if *capability == HostCapability::PushRef {
-                            CapabilityState::Denied
-                        } else {
-                            CapabilityState::Authorized
-                        },
+                        authorization: CapabilityState::Denied,
                     })
                     .collect(),
             },
-            observed_unix_seconds: NOW + 1,
+            observed_unix_seconds: NOW,
         },
-        NOW + 1,
+        NOW,
     )
     .unwrap();
-    assert!(intents(&store).is_empty(), "the denied row holds the gate");
     let mut book = workloop_github::fixture::CredentialBook::new();
     book.seat_env(
         "PUB_TOKEN",
-        &installation_envelope("ghs_pub_scoped2", "pub-agent[bot]", pub_write),
+        &installation_envelope("ghs_pub_scoped2", "pub-agent[bot]", pub_read_only),
+    );
+    book.seat_env(
+        "REVIEW_TOKEN",
+        &installation_envelope("ghs_review_scoped2", "review-agent[bot]", review_write),
     );
     let mut gh = InMemoryGitHub::new();
     gh.set_host_instance("test-host");
     gh.seed_branch(&repo(), "main", "head-1");
     gh.seat_credential("ghs_pub_scoped2", publisher_bot());
+    gh.seat_credential("ghs_review_scoped2", reviewer_bot());
     let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
     adapter
-        .refresh_sources(&store, &cfg, &mut || NOW + 2, None, Some(&work2))
+        .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work2))
         .unwrap();
     let reports = capability_reports(&store);
-    assert_eq!(reports.len(), 2);
     assert_eq!(
-        entry(reports.last().unwrap(), HostCapability::PushRef).authorization,
+        reports.len(),
+        2,
+        "the scoped pass records both roles' fresh results"
+    );
+    let latest = reports.last().unwrap();
+    assert_eq!(
+        entry(latest, HostCapability::PushRef).authorization,
+        CapabilityState::Denied,
+        "publication Denial rides the publication role's proof"
+    );
+    assert_eq!(
+        entry(latest, HostCapability::ReviewFeedback).authorization,
         CapabilityState::Authorized,
-        "review probe failure must not discard the publication role's fresh Authorization"
+        "the review-role Authorization replaces the stale Denial"
     );
-    assert!(
-        intents(&store)
-            .iter()
-            .any(|intent| intent.work_id == work2
-                && matches!(intent.action, HostAction::PushRef { .. })),
-        "the fresh required-role Authorization still re-drives the parked waiter"
-    );
+}
+
+/// #903/FIND-010: verdict publication depends on `ReviewFeedback`, so
+/// a scoped pass whose review-role probe is unproven never ingests a
+/// merged report carrying the previous Authorized review grant — even
+/// when the publication probe succeeds and proves a fresh Denial for
+/// other rows. The stale grant must not be freshly stamped into
+/// host-global evidence Core's redrive could trust.
+#[test]
+fn an_unproven_review_role_probe_never_ingests_the_stale_review_grant() {
+    let pub_read_only =
+        r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    let cases: &[(&str, bool)] = &[
+        ("unresolvable-review-slot", false),
+        ("foreign-review-credential", true),
+    ];
+    for (index, (label, seat_foreign_review)) in cases.iter().enumerate() {
+        let store = SqliteStore::in_memory(index as u32 + 1).unwrap();
+        let cfg = config_with_review_role();
+        let (work, _execution) = submit(&store, &cfg, label);
+        handle_observation(
+            &store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::CapabilityReport {
+                    host: host(),
+                    capabilities: cfg
+                        .declared_capabilities
+                        .iter()
+                        .map(|capability| CapabilityEntry {
+                            capability: *capability,
+                            support: CapabilityState::Supported,
+                            authorization: CapabilityState::Authorized,
+                        })
+                        .collect(),
+                },
+                observed_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .unwrap();
+        // Publication resolves and proves a fresh Denial; the review
+        // credential is either unresolvable or authenticates as a
+        // foreign actor, so the review role stays unproven.
+        let mut book = workloop_github::fixture::CredentialBook::new();
+        book.seat_env(
+            "PUB_TOKEN",
+            &installation_envelope("ghs_pub", "pub-agent[bot]", pub_read_only),
+        );
+        if *seat_foreign_review {
+            book.seat_env(
+                "REVIEW_TOKEN",
+                &installation_envelope("ghs_review", "foreign-reviewer[bot]", pub_read_only),
+            );
+        }
+        let mut gh = InMemoryGitHub::new();
+        gh.set_host_instance("test-host");
+        gh.seed_branch(&repo(), "main", "head-1");
+        gh.seat_credential("ghs_pub", publisher_bot());
+        if *seat_foreign_review {
+            gh.seat_credential(
+                "ghs_review",
+                HostActorRef {
+                    host: host(),
+                    actor: HostActorId::trusted("foreign-reviewer[bot]"),
+                },
+            );
+        } else {
+            gh.seat_credential("ghs_review", reviewer_bot());
+        }
+        let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+        adapter
+            .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work))
+            .unwrap();
+        let reports = capability_reports(&store);
+        assert_eq!(
+            reports.len(),
+            1,
+            "{label}: an unproven required review role ingests no merged report"
+        );
+        let observations = store.transact(|tx| tx.all_observations()).unwrap();
+        assert!(
+            observations.iter().all(|o| !matches!(
+                &o.fact,
+                ObservationFact::CapabilityReport { .. }
+            ) || o.observed_unix_seconds <= NOW),
+            "{label}: no newly stamped report carries the stale review grant"
+        );
+    }
 }
 
 /// #903/FIND-009: a scoped pass whose required publication role probe
