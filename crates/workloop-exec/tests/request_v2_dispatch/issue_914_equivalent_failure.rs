@@ -937,7 +937,11 @@ fn required_check_failure_counts_only_new_failed_validation() {
         &cfg,
         items,
     );
-    let post = |check_id: &str, head: CommitRevision, conclusion: CheckConclusion, at: i64| {
+    let post_with = |check_id: &str,
+                     head: CommitRevision,
+                     conclusion: CheckConclusion,
+                     actor: &str,
+                     at: i64| {
         handle_observation(
             &rig.store,
             &cfg,
@@ -949,7 +953,10 @@ fn required_check_failure_counts_only_new_failed_validation() {
                     change: rig.change.clone(),
                     head,
                     check_id: check_id.into(),
-                    producer: cfg.host.actors[0].actor.clone(),
+                    producer: HostActorRef {
+                        host: host(),
+                        actor: HostActorId::trusted(actor),
+                    },
                     conclusion,
                 },
                 observed_unix_seconds: at,
@@ -957,6 +964,9 @@ fn required_check_failure_counts_only_new_failed_validation() {
             at,
         )
         .unwrap();
+    };
+    let post = |check_id: &str, head: CommitRevision, conclusion: CheckConclusion, at: i64| {
+        post_with(check_id, head, conclusion, "poll", at);
     };
 
     post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 10);
@@ -1001,13 +1011,32 @@ fn required_check_failure_counts_only_new_failed_validation() {
     );
     assert!(equivalent_failure_decisions(&rig).is_empty());
 
-    // A failure after another required check's intervening failure is
-    // a new failed validation even from the same producer.
+    // Periodic polling re-emits the same failing checks unchanged;
+    // those re-reads must not increment the streak.
     post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 20);
+    post("sec", rig.head.clone(), CheckConclusion::Failure, NOW + 22);
+    let polled = usage(&rig);
+    assert_eq!(
+        polled.equivalent_failure_streak, 1,
+        "unchanged periodic poll re-reads are not new failed validations"
+    );
+    assert_eq!(
+        polled.equivalent_signature.as_deref(),
+        Some("checks:ci+sec:failure")
+    );
+
+    // A distinct producer's recurring failure is a new validation.
+    post_with(
+        "ci",
+        rig.head.clone(),
+        CheckConclusion::Failure,
+        "ci-agent-2",
+        NOW + 24,
+    );
     let recurring = usage(&rig);
     assert_eq!(
         recurring.equivalent_failure_streak, 2,
-        "an intervening other-check failure makes this a new failed validation"
+        "a distinct producer's recurring failure counts toward the limit"
     );
     assert_eq!(
         recurring.equivalent_signature.as_deref(),

@@ -11060,27 +11060,11 @@ fn assess_check_failure(
         .unwrap_or_else(|| WorkUsage::new(&work.id));
     // Only a duplicate re-read of the same unchanged still-failing check
     // from the same producer is not a new failed validation. A distinct
-    // producer's recurring failure, or a failure after another required
-    // check's intervening failure, is a new failed validation and counts.
+    // producer's recurring failure, a check that turned failing again
+    // after a non-failure observation, or a changed failing set counts.
     let duplicate_reread = usage.equivalent_signature.as_deref() == Some(signature_key.as_str())
-        && prior_latest.is_some_and(|(_, prior_index, conclusion, prior_producer)| {
-            conclusion == &CheckConclusion::Failure
-                && prior_producer == producer
-                && !observations[(prior_index + 1)..current].iter().any(|o| {
-                    matches!(
-                        &o.fact,
-                        ObservationFact::Check {
-                            change: c,
-                            head: h,
-                            check_id: id,
-                            conclusion: CheckConclusion::Failure,
-                            ..
-                        } if c == &target.change
-                            && h == &target.head
-                            && id != check_id
-                            && spec.payload.required_checks.iter().any(|required| required == id)
-                    )
-                })
+        && prior_latest.is_some_and(|(_, _, conclusion, prior_producer)| {
+            conclusion == &CheckConclusion::Failure && prior_producer == producer
         });
     if duplicate_reread {
         return Ok(());

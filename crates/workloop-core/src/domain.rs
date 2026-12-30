@@ -609,11 +609,13 @@ pub struct WorkUsage {
     pub advisory_transport_retries_used: u32,
     /// Consecutive equivalent failed validations across validation
     /// paths (required checks and bound verification). A passing
-    /// validation (a required check turning passing or a bound
-    /// verification resolving all-positive) resets the streak;
-    /// accepting a new produced artifact does not (#914), so the same
-    /// failure keeps accumulating across fix revisions. It never
-    /// returns spent attempts.
+    /// validation resets only the streak recorded by the same path: a
+    /// required check turning passing clears a required-checks streak
+    /// whose failing set names that check, and a bound verification
+    /// resolving all-positive clears a bound-verification streak.
+    /// Accepting a new produced artifact does not reset either (#914),
+    /// so the same failure keeps accumulating across fix revisions. It
+    /// never returns spent attempts.
     pub equivalent_failure_streak: u32,
     /// The normalized signature of the last counted failure.
     pub equivalent_signature: Option<String>,

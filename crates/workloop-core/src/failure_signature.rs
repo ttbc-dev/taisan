@@ -118,15 +118,24 @@ pub fn is_bound_verification_signature_key(key: &str) -> bool {
 /// its failing set. Bound-verification keys and malformed keys answer
 /// false.
 pub fn required_checks_signature_contains(key: &str, check_id: &str) -> bool {
+    let bounded = bound_normalized_identity(check_id);
+    let matches = |id: &str| id == check_id || id == bounded;
     if let Some(json) = key.strip_prefix("checks-json:") {
         return serde_json::from_str::<Vec<String>>(json)
-            .is_ok_and(|ids| ids.iter().any(|id| id == check_id));
+            .is_ok_and(|ids| ids.iter().any(|id| matches(id)));
     }
     if let Some(checks) = key
         .strip_prefix("checks:")
         .and_then(|rest| rest.strip_suffix(":failure"))
     {
-        return checks.split('+').any(|id| id == check_id);
+        if checks.starts_with("!overflow:identities:") {
+            // The bounded overflow marker only carries the set digest;
+            // the caller requires this check to have turned passing from
+            // a prior Failure, so the overflowed failing set cannot be
+            // dismembered further here.
+            return true;
+        }
+        return checks.split('+').any(matches);
     }
     false
 }
@@ -307,6 +316,26 @@ mod tests {
             .unwrap()
             .canonical_key();
         assert_eq!(left, left_dup);
+    }
+
+    #[test]
+    fn required_checks_membership_handles_bounded_and_overflowed_ids() {
+        let long = "x".repeat(300);
+        let long_key = FailureSignature::required_checks([long.clone()])
+            .unwrap()
+            .canonical_key();
+        assert!(required_checks_signature_contains(&long_key, &long));
+        assert!(!required_checks_signature_contains(&long_key, "other"));
+
+        let many: Vec<String> = (0..20).map(|i| format!("check-{i:02}")).collect();
+        let overflow_key = FailureSignature::required_checks(many)
+            .unwrap()
+            .canonical_key();
+        assert!(overflow_key.contains("!overflow:identities:"));
+        assert!(required_checks_signature_contains(
+            &overflow_key,
+            "check-00"
+        ));
     }
 
     #[test]
