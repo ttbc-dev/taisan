@@ -9985,6 +9985,128 @@ fn wait_preserving_pause_requeue_restores_target_observation_wait() {
     );
 }
 
+/// A requeued preserved target-observation wait sits in `queued` with
+/// `paused_waiting_reason == TargetObservation`. Direct Review admission
+/// from that row (the arm-dispatch path on an adopted Work) must defer
+/// instead of minting past the wait or recording a false resolution while
+/// the target revision is unobserved/expired; the ordinary restore path
+/// still owns the wait and its timeout escalation.
+#[test]
+fn queued_preserved_wait_blocks_direct_review_admission_and_resolution() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut config = budget_config(10, 5);
+    config.policy.target_observation_wait_seconds = 30;
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "queued-preserved-wait");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.waiting_reason = None;
+            e.paused_waiting_reason = Some(WaitingReason::TargetObservation);
+            e.pause_reason = Some("source_unavailable".into());
+            e.paused_since_unix_seconds = Some(NOW + 1);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "queued-preserved-wait-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: w.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 2,
+    )
+    .unwrap();
+    accepted(&resumed);
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(
+        queued.paused_waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    assert_eq!(queued.next_role, None);
+
+    for intake in [NOW + 2, NOW + 31] {
+        store
+            .transact(|tx| {
+                assert!(
+                    workloop_core::work::admit_queued_role(
+                        tx,
+                        &config,
+                        &e1,
+                        InvocationRole::Review,
+                        intake,
+                    )?
+                    .is_none(),
+                    "a preserved target-observation wait must not admit Review directly from queued"
+                );
+                Ok(())
+            })
+            .unwrap();
+        let held = read_execution(&store, &e1);
+        assert_eq!(held.state, ExecutionState::Queued, "{held:?}");
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .is_empty(),
+            "no Review request is minted past the preserved wait"
+        );
+        let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+        assert!(
+            !decisions
+                .iter()
+                .any(|d| d.classification == "target_observation_resolved"),
+            "the preserved wait is not falsely resolved: {decisions:?}"
+        );
+    }
+
+    // The ordinary restore path re-enters waiting, and the expired wait
+    // still escalates to its operator timeout.
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 31)?.is_some(),
+                "admit_queued restores the preserved waiting row"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let restored = read_execution(&store, &e1);
+    assert_eq!(restored.state, ExecutionState::Waiting, "{restored:?}");
+    assert_eq!(
+        restored.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    sweep(&store, &config, NOW + 31).unwrap();
+    let expired = read_execution(&store, &e1);
+    assert_eq!(expired.state, ExecutionState::Paused, "{expired:?}");
+    assert_eq!(
+        expired.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&w)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "target_observation_timeout"),
+        "the expired preserved wait escalates to the operator timeout: {decisions:?}"
+    );
+}
+
 /// A non-Review admission (e.g. InvariantCheck) cannot resolve or
 /// bypass the target-observation Review wait: it defers, leaves the
 /// wait and arm binding intact, and mints no request.

@@ -7001,22 +7001,31 @@ fn admit_queued_role_with_review_credit(
     // waiting until the observation exists: other admission paths (an
     // arm re-dispatch, a reassessment mint, or an InvariantCheck mint)
     // must not mint a request that clears the wait or that the dispatch
-    // builder would refuse `request.target_unobserved`.
-    if execution.state == ExecutionState::Waiting
-        && execution.waiting_reason == Some(WaitingReason::TargetObservation)
-    {
+    // builder would refuse `request.target_unobserved`. A requeued
+    // preserved wait (`paused_waiting_reason == TargetObservation`) is
+    // also restored through `admit_queued`, never minted directly out of
+    // `queued`.
+    let waiting_for_target = execution.state == ExecutionState::Waiting
+        && execution.waiting_reason == Some(WaitingReason::TargetObservation);
+    let preserved_target_wait = execution.state == ExecutionState::Queued
+        && execution.paused_waiting_reason == Some(WaitingReason::TargetObservation);
+    if waiting_for_target || preserved_target_wait {
         let target_unobserved =
             current_target(tx, &work.id)?.is_none_or(|target| target.target_revision.is_none());
         let deadline_elapsed = active_target_observation_wait(tx, &work.id, &execution.id)?
             .is_some_and(|(deadline, _)| now_unix_seconds >= deadline);
-        if role != InvocationRole::Review || target_unobserved || deadline_elapsed {
+        if preserved_target_wait
+            || role != InvocationRole::Review
+            || target_unobserved
+            || deadline_elapsed
+        {
             let branch = resolve_target_branch_source(tx, &work)?
                 .map(|source| source.target_branch)
                 .unwrap_or_default();
             tx.apply(&Effect::RecordDeferral {
                 execution_id: execution.id.clone(),
                 reason: "target_observation".into(),
-                diagnostic: if role == InvocationRole::Review {
+                diagnostic: if role == InvocationRole::Review && !preserved_target_wait {
                     format!(
                         "review dispatch awaits the target-branch observation for {branch}"
                     )
@@ -7243,8 +7252,10 @@ fn admit_queued_role_with_review_credit(
         execution_id: execution_id.clone(),
     })?;
     if role == InvocationRole::Review
+        && execution.state == ExecutionState::Waiting
         && execution.waiting_reason == Some(WaitingReason::TargetObservation)
         && let Some(target) = current_target(tx, &work.id)?
+        && target.target_revision.is_some()
     {
         let opened_by = active_target_observation_wait(tx, &work.id, &execution.id)?.and_then(
             |(_, decision)| {
