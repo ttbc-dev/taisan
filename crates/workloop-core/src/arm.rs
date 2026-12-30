@@ -332,13 +332,31 @@ fn skip_delivery_marker(delivery: &DeliveryId) -> DeliveryId {
     }
 }
 
+/// Canonical content fingerprint for a cancelled-Work skip delivery.
+/// Covers every request field that defines the event (raw emit stamp
+/// included, never the ingest-clamped one), so a redelivery reusing the
+/// id with any changed content is refused while a faithful redelivery
+/// at a later observed clock still matches.
+fn request_content_digest(req: &ArmRequest) -> String {
+    let value = serde_json::json!({
+        "change": req.change,
+        "event_head": req.event_head,
+        "source": req.source,
+        "author": req.author,
+        "source_branch": req.source_branch,
+        "target_branch": req.target_branch,
+        "base": req.base,
+        "target_revision": req.target_revision,
+        "emitted_at_unix_seconds": req.emitted_at_unix_seconds,
+    });
+    sha256_hex("arm-skip-content-v1", &canonical_json(&value))
+}
+
 fn observation_matches_request(obs: &Observation, req: &ArmRequest) -> bool {
-    // Compare the durable claim identity (change + head), never the
-    // ingest-clamped timestamp: a faithful redelivery re-clamps with a
-    // later `now`, and an event with no emit stamp or a future stamp
-    // was already clamped at its first ingest.
     matches!(&obs.fact, ObservationFact::ChangeHead { change, head }
         if change == &req.change && head == &req.event_head)
+        && obs.subject_execution_id.as_ref().map(|id| id.0.as_str())
+            == Some(request_content_digest(req).as_str())
 }
 
 /// Record the incoming arm request's head claim as a durable
@@ -395,7 +413,7 @@ fn record_head_claim(
             observation: Observation {
                 delivery: Some(delivery.clone()),
                 subject_work_id: claim_work,
-                subject_execution_id: None,
+                subject_execution_id: Some(ExecutionId(request_content_digest(req))),
                 fact: ObservationFact::ChangeHead {
                     change: req.change.clone(),
                     head: req.event_head.clone(),

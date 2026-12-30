@@ -6457,6 +6457,17 @@ fn cancelled_work_delivery_skip_rejects_reused_delivery_id() {
         matches!(&rejected_dedup, ArmOutcome::Rejected { reason } if reason.contains("delivery")),
         "a conflicting reuse after a deduped claim is rejected: {rejected_dedup:?}"
     );
+
+    // Same change+head but different arm content is still the same
+    // delivery-id conflict class.
+    let mut content_conflict = req.clone();
+    content_conflict.author = Some("different-author".into());
+    content_conflict.source_branch = Some("other/branch".into());
+    let rejected_content = arm_now(&store, &content_conflict);
+    assert!(
+        matches!(&rejected_content, ArmOutcome::Rejected { reason } if reason.contains("delivery")),
+        "changed arm content under the delivery id is rejected: {rejected_content:?}"
+    );
 }
 
 /// Finding (arm.rs:470): a delivery id first recorded by a cancelled-Work

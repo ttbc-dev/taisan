@@ -1341,8 +1341,18 @@ fn attention_views(
             }
         }
     }
+    let work_cancelled = tx
+        .work(work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     Ok(out
         .into_iter()
+        // A durably cancelled Work derives no actionable operator
+        // Attention off a legacy nonterminal Execution left under it
+        // (paused judgment, conflict escalation, remote fence,
+        // no-progress, ...); only the #910 fresh arm-drop obligation
+        // keeps its own derivation. A terminal-analysis snapshot is
+        // unaffected because it carries no nonterminal legacy row.
+        .filter(|(view, _)| !work_cancelled || view.reason == "review_arm_dropped")
         .map(|(view, legacy_ack_ids)| {
             let bound_supersession = arm_drop_supersessions.remove(&view.attention_id);
             let work_terminal_proof = arm_drop_terminal_proofs

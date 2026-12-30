@@ -25583,6 +25583,49 @@ fn cancelled_work_observation_handlers_do_not_mutate_legacy_execution() {
     assert_eq!(read_execution(&store, &e).state, ExecutionState::Queued);
 }
 
+/// Finding (projection.rs:899): a durably cancelled Work with a legacy
+/// paused/stopping nonterminal Execution derives no actionable
+/// operator Attention (pause, conflict, fence, no-progress) off it.
+#[test]
+fn cancelled_work_legacy_paused_execution_derives_no_actionable_attention() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("cw-attn"), NOW).unwrap(),
+    );
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Paused;
+            execution.pause_reason = Some("legacy paused hold".into());
+            execution.paused_since_unix_seconds = Some(NOW);
+            execution.repair_prerequisites = vec![RepairPrerequisite::OperatorDecision];
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    mark_work_cancelled(&store, &w);
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW + 3600))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention resolves")
+    };
+    assert!(
+        views.is_empty(),
+        "a cancelled Work's legacy paused Execution derives no Attention: {views:?}"
+    );
+    let detail = store
+        .transact(|tx| workloop_core::projection::work_detail(tx, &w, NOW + 3600))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: detail, .. } = detail else {
+        panic!("work_detail resolves")
+    };
+    assert!(detail.attention.is_empty(), "{:?}", detail.attention);
+}
+
 /// Regression: `display_number` is presentation metadata — a source read
 /// that omits or renumbers it still identifies the same issue and
 /// resolves the gate.
