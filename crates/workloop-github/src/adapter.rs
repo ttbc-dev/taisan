@@ -1879,7 +1879,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let dedicated_reviewer_bound = review_slot.0 || discussion_slot.0;
         let capability_probes =
             |capability: &HostCapability| -> Vec<Option<&RepositoryPermissions>> {
-                if capability_is_review_lane(capability) {
+                if matches!(capability, HostCapability::CommentWrite) {
+                    // CommentWrite covers publication-role signal/status
+                    // comments and advisory review comments posted by the
+                    // review/discussion identities: the publication
+                    // credential and every bound reviewer credential that
+                    // can perform the write must grant it.
+                    let mut probes = vec![publication_slot.1];
+                    if review_slot.0 {
+                        probes.push(review_slot.1);
+                    }
+                    if discussion_slot.0 {
+                        probes.push(discussion_slot.1);
+                    }
+                    probes
+                } else if capability_is_review_lane(capability) {
                     let mut probes = Vec::new();
                     if capability_is_discussion_thread_write(capability) && discussion_slot.0 {
                         probes.push(discussion_slot.1);

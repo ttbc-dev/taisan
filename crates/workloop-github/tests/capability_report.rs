@@ -594,6 +594,122 @@ fn discussion_role_thread_capabilities_are_probed_with_the_discussion_role_crede
     }
 }
 
+/// #903 shadow-review finding: `CommentWrite` covers publication-role
+/// signal/status comments and advisory Review/Discussion-role
+/// `PostComment` writes, so it is authorized only when the publication
+/// credential and every bound reviewer credential that can perform the
+/// write grant it. A read-only reviewer credential denies it even
+/// under a write-capable publication token (and the reverse), while a
+/// reviewer binding with no discussion/review does not widen or narrow
+/// the publication-only legacy probe.
+#[test]
+fn comment_write_is_probed_under_publication_and_every_bound_reviewer_role() {
+    let write = r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+    let read_only = r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    // (label, publication, review: Option, discussion: Option, expected)
+    type Case = (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        CapabilityState,
+    );
+    let cases: [Case; 5] = [
+        (
+            "publication-and-review-grant",
+            write,
+            Some(write),
+            None,
+            CapabilityState::Authorized,
+        ),
+        (
+            "review-read-only-denies",
+            write,
+            Some(read_only),
+            None,
+            CapabilityState::Denied,
+        ),
+        (
+            "discussion-read-only-denies",
+            write,
+            Some(write),
+            Some(read_only),
+            CapabilityState::Denied,
+        ),
+        (
+            "publication-read-only-denies",
+            read_only,
+            Some(write),
+            Some(write),
+            CapabilityState::Denied,
+        ),
+        (
+            "discussion-only-grants",
+            write,
+            None,
+            Some(write),
+            CapabilityState::Authorized,
+        ),
+    ];
+    for (index, (label, publication, review, discussion, expected)) in cases.iter().enumerate() {
+        let store = SqliteStore::in_memory(index as u32 + 1).unwrap();
+        let mut cfg = config();
+        cfg.host.actors[0].actor = publisher_bot();
+        cfg.host.actors[0].credential_ref = CredentialRef::trusted("env:PUB_TOKEN");
+        if review.is_some() {
+            cfg.host.actors.push(RoleBinding {
+                role: ActorRole::Review,
+                actor: reviewer_bot(),
+                credential_ref: CredentialRef::trusted("env:REVIEW_TOKEN"),
+            });
+        }
+        if discussion.is_some() {
+            cfg.host.actors.push(RoleBinding {
+                role: ActorRole::Discussion,
+                actor: discussion_bot(),
+                credential_ref: CredentialRef::trusted("env:DISCUSSION_TOKEN"),
+            });
+        }
+        let mut book = workloop_github::fixture::CredentialBook::new();
+        let pub_token = format!("ghs_pub_comment_{index}");
+        book.seat_env(
+            "PUB_TOKEN",
+            &installation_envelope(&pub_token, "pub-agent[bot]", publication),
+        );
+        let mut gh = InMemoryGitHub::new();
+        gh.set_host_instance("test-host");
+        gh.seed_branch(&repo(), "main", "head-1");
+        gh.seat_credential(&pub_token, publisher_bot());
+        if let Some(permissions) = review {
+            let token = format!("ghs_review_comment_{index}");
+            book.seat_env(
+                "REVIEW_TOKEN",
+                &installation_envelope(&token, "review-agent[bot]", permissions),
+            );
+            gh.seat_credential(&token, reviewer_bot());
+        }
+        if let Some(permissions) = discussion {
+            let token = format!("ghs_discussion_comment_{index}");
+            book.seat_env(
+                "DISCUSSION_TOKEN",
+                &installation_envelope(&token, "disc-agent[bot]", permissions),
+            );
+            gh.seat_credential(&token, discussion_bot());
+        }
+        let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+        adapter
+            .refresh_sources(&store, &cfg, &mut || NOW + index as i64, None, None)
+            .unwrap();
+        let reports = capability_reports(&store);
+        assert_eq!(reports.len(), 1, "{label}: one unscoped report");
+        assert_eq!(
+            entry(&reports[0], HostCapability::CommentWrite).authorization,
+            *expected,
+            "{label}: CommentWrite must reflect publication and every bound reviewer role"
+        );
+    }
+}
+
 /// #903 shadow-review finding: the legacy single-token publication
 /// fallback applies only when no dedicated reviewer binding exists at
 /// all. With only a `discussion` binding present (no `review` role),
