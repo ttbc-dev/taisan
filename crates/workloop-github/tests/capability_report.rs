@@ -614,7 +614,7 @@ fn comment_write_is_probed_under_publication_and_every_bound_reviewer_role() {
         Option<&'static str>,
         CapabilityState,
     );
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         (
             "publication-and-review-grant",
             Some(write),
@@ -646,6 +646,13 @@ fn comment_write_is_probed_under_publication_and_every_bound_reviewer_role() {
         (
             "discussion-only-grants",
             Some(write),
+            None,
+            Some(write),
+            CapabilityState::Authorized,
+        ),
+        (
+            "discussion-only-without-publication-grants",
+            None,
             None,
             Some(write),
             CapabilityState::Authorized,

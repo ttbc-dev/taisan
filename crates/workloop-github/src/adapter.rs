@@ -1630,12 +1630,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         Ok(())
     }
 
-    /// The credential the capability probe runs under — the
-    /// publication role's bound slot when a credential book is
-    /// installed. The ambient slot and an absent book probe under the
-    /// transport's own login; a slot that cannot resolve probes
-    /// nothing, so the report records `unknown` rather than an
-    /// authorization the adapter cannot prove.
+    /// The credential a role's capability probe runs under — the
+    /// bound role slot's `credential_ref` (`publication`, `review`,
+    /// or `discussion`, as selected by `probe_role_permissions`) when
+    /// a credential book is installed. The ambient/default slot and an
+    /// absent book probe under the transport's own login; a slot that
+    /// cannot resolve probes nothing, so the report records `unknown`
+    /// rather than an authorization the adapter cannot prove.
     fn capability_probe_credential(
         &self,
         credential_ref: Option<&CredentialRef>,
