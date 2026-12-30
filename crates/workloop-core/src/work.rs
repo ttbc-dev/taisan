@@ -13628,8 +13628,11 @@ fn invariant_lane_gate(
         // to the current head: the pass is the bound positive
         // Assessment — `None` means the deferred bind still owes the
         // verdict, and the lane waits on the collection rather than
-        // minting a recheck the bind may stale.
-        let Some(target) = current_target(tx, &work.id)? else {
+        // minting a recheck the bind may stale. A target the newest
+        // produced revision superseded owes that revision its own
+        // assessment; its displaced positive fact never opens the
+        // publish gate (#915 shadow review).
+        let Some(target) = lane_assessment_target(tx, work)? else {
             return Ok(false);
         };
         // Item-level satisfaction under operator override (#772): a
@@ -17050,6 +17053,12 @@ fn assess_completion(
         );
     let mut overridden_items: Vec<String> = Vec::new();
     if spec.payload.lanes.invariant_check && !mechanical_satisfied {
+        // A target the newest produced revision superseded cannot settle
+        // completion on its displaced positive assessment (#915 shadow
+        // review); the superseding revision owns the lane evidence.
+        if lane_assessment_target(tx, &work)? != Some(target.clone()) {
+            return Ok(());
+        }
         let producing_pos = invocations.iter().rposition(|i| {
             matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
                 && i.state == InvocationState::Done
