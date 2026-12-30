@@ -336,7 +336,7 @@ fn decide_attempts(
                     // revert rolls the obligation back with the
                     // decision, so a retried attempt emits under its
                     // own command id.
-                    if let Err(e) = emit_resolution_signal(tx, req, &decision) {
+                    if let Err(e) = emit_resolution_signal(tx, req, &decision, now_unix_seconds) {
                         tx.revert_attempt()?;
                         return Err(e);
                     }
@@ -395,6 +395,7 @@ fn emit_resolution_signal(
     tx: &mut dyn TxView,
     req: &CommandRequest,
     decision: &CommandDecision,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let CommandDecision::Accepted { command_id, .. } = decision else {
         return Ok(());
@@ -517,7 +518,25 @@ fn emit_resolution_signal(
             command_id.0
         )),
         None,
+        now_unix_seconds,
     )?;
+    // #902: an accepted judge-findings decision changes the open-finding
+    // set, so refresh the one shadow-status comment in the same
+    // transaction (keyed by the command so a later re-decision also
+    // refreshes instead of replaying the older stored body).
+    if kind == "judge_findings" {
+        crate::signal::commit_signal(
+            tx,
+            &work,
+            &target.change,
+            &target.head,
+            &format!("status:judgment:{}", command_id.0),
+            &run_id,
+            None,
+            None,
+            now_unix_seconds,
+        )?;
+    }
     Ok(())
 }
 
@@ -8347,6 +8366,20 @@ fn assess(
             now_unix_seconds,
         )?;
     }
+    // #902: a new-head observation refreshes the shadow-status comment
+    // once status tracking exists for the change — making the modeled
+    // new-head states observable (`Stale` for an unreviewed moved head,
+    // `FixPending` when the prior verdict's findings are all closed).
+    // Before any status artifact exists there is no comment to refresh.
+    if let ObservationFact::ChangeHead { change, head } = &obs.fact {
+        crate::signal::refresh_status_on_change_head(
+            tx,
+            change,
+            head,
+            obs.subject_work_id.as_ref(),
+            now_unix_seconds,
+        )?;
+    }
     // Material progress resets the equivalent-failure streak and stamps
     // the no-progress clock with its durable basis.
     if let Some(basis) = material_progress_basis(&obs.fact)
@@ -10242,7 +10275,7 @@ fn seal_round(
     tx: &mut dyn TxView,
     obs: &Observation,
     work_id: &WorkId,
-    _now: i64,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let ObservationFact::Review {
         target,
@@ -10290,12 +10323,30 @@ fn seal_round(
         }))
         .as_slice(),
     );
+    let publication_verdict = if occurrences.is_empty() {
+        crate::publication::PublicationVerdict::Pass
+    } else {
+        crate::publication::PublicationVerdict::Findings
+    };
+    let finding_count = occurrences.len() as u32;
     if let Some(latest) = latest_round_for_target(tx, work_id, target)?
         && latest.set_digest == set_digest
         && latest.completeness == "complete"
     {
-        // Idempotent redelivery of the identical set for this target;
-        // an unrelated newer round must not force a duplicate seal.
+        // Idempotent redelivery of the identical set for this target; an
+        // unrelated newer round must not force a duplicate seal. A
+        // same-head re-review that returned the identical set still
+        // re-settles an in-progress shadow-status comment.
+        if let Some(work) = tx.work(work_id)? {
+            crate::publication::resettle_status_if_in_progress(
+                tx,
+                &work,
+                target,
+                publication_verdict,
+                finding_count,
+                now_unix_seconds,
+            )?;
+        }
         return Ok(());
     }
     let seq = tx.alloc_seq()?;
@@ -10338,12 +10389,6 @@ fn seal_round(
     // on an empty set, `findings` otherwise — an artifact the run can
     // never complete without at least recording, and whose delivery
     // retries survive this Execution.
-    let publication_verdict = if occurrences.is_empty() {
-        crate::publication::PublicationVerdict::Pass
-    } else {
-        crate::publication::PublicationVerdict::Findings
-    };
-    let finding_count = occurrences.len() as u32;
     let round_id = round.id.clone();
     // Insert the round first, preserving the pre-#845 effect/sequence
     // order (round + occurrences allocate before the publication
@@ -10368,6 +10413,7 @@ fn seal_round(
                 .as_str(),
             Some(&round_id),
             None,
+            now_unix_seconds,
         )?;
     }
     // Evidence for the CURRENT diff target changed: bump the Work
@@ -10598,7 +10644,7 @@ fn assess_process(
                 // transaction as the transition. A re-reported
                 // `Running` (uncertain recovery) finds the row
                 // already committed and mints nothing.
-                emit_launch_signal(tx, &next, invocation_id)
+                emit_launch_signal(tx, &next, invocation_id, now_unix_seconds)
             }
             // A writer re-confirmed alive resolves `uncertain(continue)`.
             ExecutionState::Uncertain
@@ -10613,7 +10659,7 @@ fn assess_process(
                     execution: next.clone(),
                     expected_state: execution.state.clone(),
                 })?;
-                emit_launch_signal(tx, &next, invocation_id)
+                emit_launch_signal(tx, &next, invocation_id, now_unix_seconds)
             }
             _ => Ok(()),
         },
@@ -10693,6 +10739,7 @@ fn emit_launch_signal(
     tx: &mut dyn TxView,
     execution: &Execution,
     invocation_id: &InvocationId,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let Some(invocation) = tx
         .invocations_for_execution(&execution.id)?
@@ -10732,6 +10779,8 @@ fn emit_launch_signal(
         &invocation.request_id,
         None,
         Some(execution),
+        now_unix_seconds,
+        Some(invocation.request_id.as_str()),
     )
 }
 
@@ -15787,6 +15836,7 @@ fn park_review_failure(
         &execution.id.0,
         None,
         Some(execution),
+        now_unix_seconds,
     )?;
     let classification = match class {
         ReviewFailureClass::Transient => "review_transient_exhausted",
@@ -16808,6 +16858,7 @@ fn assess_completion(
             &execution.id.0,
             None,
             Some(execution),
+            now_unix_seconds,
         )?;
         if defer_terminal_while_outstanding(
             tx,
@@ -17271,6 +17322,7 @@ fn assess_review_arm_discharge(
             &execution.id.0,
             None,
             Some(execution),
+            now_unix_seconds,
         )?;
         if defer_terminal_while_outstanding(
             tx,

@@ -2,8 +2,9 @@
 //! every head-bound review lifecycle transition — arm, launch, settle
 //! — commits a durable signal obligation in the same transaction as
 //! the transition, so a running or armed review is visible on the PR
-//! itself. One upserted status comment per change request tracks the
-//! current-head state; accepted halt/judgment resolution Commands
+//! itself. One upserted status comment per change request, rendered in
+//! the hermes shadow-status format (#902), tracks the current-head
+//! state; accepted halt/judgment resolution Commands
 //! publish a comment carrying the decision and its evidence ref.
 //! The ledger row outlives the outbox intent that is its current
 //! delivery vehicle, the same contract `review_publications` (#312)
@@ -14,9 +15,14 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::command::FindingChoice;
 use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
 use crate::identity::{ActorRole, ChangeRequestRef, CommitRevision, HostCapability, RepositoryRef};
 use crate::observation::HostActionStatus;
+use crate::publication::{PublicationState, ReviewPublication};
+use crate::shadow_status::{
+    SHADOW_STATUS_MARKER, ShadowStatusRow, ShadowStatusView, derive_state, render_status,
+};
 use crate::store::{Effect, HostAction, ReadView, Store, StoreError, TxView};
 use crate::work::WorkloopConfig;
 
@@ -78,9 +84,14 @@ pub struct ReviewSignal {
     /// guard and its stated subject.
     pub head: CommitRevision,
     /// The `(head, state)` idempotency tag: `armed` | `running` |
-    /// `settled` for lifecycle signals, `status:<state>` for the
-    /// upserted status artifact, `resolution:<kind>:<command_id>` for
-    /// a halt/judgment resolution comment.
+    /// `settled` for lifecycle signals, `status:armed:<arm_id>` |
+    /// `status:running:<request_id>` | `status:settled:<publication_id>` |
+    /// `status:judgment:<command_id>` | `status:head[:<n>]` for the
+    /// upserted status artifact, and
+    /// `resolution:<kind>:<command_id>` for a halt/judgment resolution
+    /// comment. The settled key carries the verdict publication id so
+    /// same-head verdict publication changes refresh the comment; the
+    /// judgment/head keys refresh open rows or new-head state.
     pub artifact: String,
     /// Run identity: the Invocation request id (`<execution>:inv:<n>`)
     /// for lifecycle artifacts, the resolved Execution id for
@@ -92,8 +103,8 @@ pub struct ReviewSignal {
     pub detail: Option<String>,
     /// The idempotency marker the artifact carries. Signal and
     /// resolution artifacts name a per-obligation marker; status
-    /// artifacts share the per-change `wl-review-status-<key>` marker
-    /// that names the one upserted comment.
+    /// artifacts carry the hermes `shadow-status` marker that locates
+    /// the one upserted status comment per change request (#902).
     pub marker: String,
     /// The exact artifact body the vehicle writes.
     pub body: String,
@@ -149,21 +160,6 @@ fn marker_for(signal_id: &str, artifact: &str) -> String {
     }
 }
 
-/// The marker the upserted status comment carries — stable per
-/// change, so every status artifact names the same remote comment.
-fn status_marker_for(repository: &RepositoryRef, change_request: &str) -> String {
-    format!(
-        "wl-review-status-{}",
-        &sha256_hex(
-            "wl-status-v1",
-            &canonical_json(&serde_json::json!({
-                "repository": repository,
-                "change_request": change_request,
-            })),
-        )[..16]
-    )
-}
-
 /// Whether the artifact tag names the upserted status comment — the
 /// kind whose vehicle is `UpsertComment` and whose pending rows
 /// supersede on a newer `(head, state)` commit.
@@ -199,9 +195,7 @@ fn signal_id(
 /// the acceptance criteria require; resolutions add the decision and
 /// evidence lines inside `detail`.
 fn artifact_body(signal: &ReviewSignal) -> String {
-    let title = if is_status_artifact(&signal.artifact) {
-        format!("review status: {}", &signal.artifact["status:".len()..])
-    } else if let Some(resolution) = signal.artifact.strip_prefix("resolution:") {
+    let title = if let Some(resolution) = signal.artifact.strip_prefix("resolution:") {
         let kind = resolution.split(':').next().unwrap_or(resolution);
         format!("resolution: {kind}")
     } else {
@@ -215,6 +209,176 @@ fn artifact_body(signal: &ReviewSignal) -> String {
         body.push_str(&format!("\n{detail}"));
     }
     body
+}
+
+/// The latest committed verdict publication relevant to a status
+/// render. Candidates are non-superseded publications in the store's
+/// insertion order (`publications_for_change` returns oldest-first by
+/// commit, independent of `recorded_seq` updates). A publication whose
+/// head is the status head wins when one exists (a reverted head shows
+/// its own valid earlier verdict, not a newer head's verdict); otherwise
+/// the newest non-superseded publication across the change wins (so a
+/// newer round-less `inconclusive` publication or a publication on a
+/// head not yet observed in `ChangeHead` evidence still beats an older
+/// round-backed/observed publication).
+fn newest_verdict_publication<'a>(
+    publications: &'a [ReviewPublication],
+    current_head: &CommitRevision,
+) -> Option<&'a ReviewPublication> {
+    let live: Vec<&ReviewPublication> = publications
+        .iter()
+        .filter(|publication| publication.state != PublicationState::Superseded)
+        .collect();
+    live.iter()
+        .rev()
+        .find(|publication| publication.head == *current_head)
+        .copied()
+        .or_else(|| live.last().copied())
+}
+
+fn latest_verdict_publication(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+    current_head: &CommitRevision,
+) -> Result<Option<ReviewPublication>, StoreError> {
+    let publications =
+        tx.publications_for_change(&change.repository, change.change_request.as_str())?;
+    Ok(newest_verdict_publication(&publications, current_head).cloned())
+}
+
+/// The open findings of the latest verdict's sealed round: an
+/// occurrence whose newest recorded decision is `accept` or `dismiss`
+/// is closed; `fix`, `wait`, and undispositioned occurrences stay open.
+fn open_status_rows(
+    tx: &dyn ReadView,
+    publication: Option<&ReviewPublication>,
+) -> Result<Vec<ShadowStatusRow>, StoreError> {
+    let Some(round_id) = publication.and_then(|p| p.round_id.as_deref()) else {
+        return Ok(vec![]);
+    };
+    // `finding_decisions` is append-only; pick the newest seq per
+    // occurrence explicitly so open/closed never depends on iteration
+    // order (re-decisions append a newer row superseding the older).
+    let mut latest_choice: std::collections::HashMap<String, (EventSequence, FindingChoice)> =
+        std::collections::HashMap::new();
+    for decision in tx.finding_decisions(round_id)? {
+        let newer = latest_choice
+            .get(&decision.occurrence_id)
+            .is_none_or(|(seq, _)| decision.seq >= *seq);
+        if newer {
+            latest_choice.insert(decision.occurrence_id, (decision.seq, decision.choice));
+        }
+    }
+    let mut rows = vec![];
+    for occurrence in tx.occurrences(round_id)? {
+        if matches!(
+            latest_choice.get(&occurrence.id).map(|(_, choice)| choice),
+            Some(FindingChoice::Accept | FindingChoice::Dismiss)
+        ) {
+            continue;
+        }
+        rows.push(ShadowStatusRow {
+            severity: occurrence.severity,
+            position: occurrence.position,
+            summary: occurrence.summary,
+            thread_id: occurrence.thread_id,
+        });
+    }
+    Ok(rows)
+}
+
+/// Whether a status artifact tag represents an in-flight review
+/// attempt (`status:armed[:...]` / `status:running[:...]`).
+pub(crate) fn is_in_progress_status_artifact(artifact: &str) -> bool {
+    artifact == "status:armed"
+        || artifact.starts_with("status:armed:")
+        || artifact == "status:running"
+        || artifact.starts_with("status:running:")
+}
+
+/// Whether a stored status signal currently renders the InProgress
+/// headline — either by its per-attempt armed/running artifact tag or
+/// by a judgment refresh whose body preserved InProgress while the
+/// review was still outstanding.
+pub(crate) fn status_signal_shows_in_progress(signal: &ReviewSignal) -> bool {
+    is_in_progress_status_artifact(&signal.artifact)
+        || signal
+            .body
+            .lines()
+            .any(|line| line == format!("**{}**", crate::shadow_status::IN_PROGRESS_HEADLINE))
+}
+
+/// Render the one upserted status artifact body in the hermes
+/// shadow-status format (#902). The body is derived from the recorded
+/// transition and latest verdict publication in this same transaction
+/// and stored on the signal row, so retries reuse identical bytes.
+fn shadow_status_body(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    artifact: &str,
+    now_unix_seconds: i64,
+) -> Result<String, StoreError> {
+    let publication = latest_verdict_publication(tx, change, head)?;
+    let open = open_status_rows(tx, publication.as_ref())?;
+    let result = publication.as_ref().map(|p| p.verdict);
+    let head_moved = publication.as_ref().is_some_and(|p| p.head != *head);
+    // A judgment refresh does not change the current review lifecycle:
+    // if the latest live status on this same head is an in-flight review
+    // attempt, preserve InProgress rather than letting the judgment's
+    // Clean/Open body supersede the running status.
+    let mut judgment_while_running = false;
+    if artifact.starts_with("status:judgment:") {
+        for arm in tx.arms_for_change(&change.repository, change.change_request.as_str())? {
+            if arm.state == crate::arm::ArmState::Armed
+                && arm.resolved_head.as_ref() == Some(head)
+                && crate::arm::armed_review_outstanding(tx, &arm, head)?
+            {
+                judgment_while_running = true;
+                break;
+            }
+        }
+        if !judgment_while_running {
+            judgment_while_running = tx
+                .signals_for_change(&change.repository, change.change_request.as_str())?
+                .iter()
+                .rev()
+                .find(|signal| {
+                    signal.artifact.starts_with("status:")
+                        && signal.state != SignalStatus::Superseded
+                        && signal.head == *head
+                })
+                .is_some_and(|signal| is_in_progress_status_artifact(&signal.artifact));
+        }
+    }
+    let in_flight = is_in_progress_status_artifact(artifact) || judgment_while_running;
+    let reported = publication.as_ref().map(|p| p.findings_count).unwrap_or(0);
+    let state = derive_state(result, head_moved, in_flight, open.len(), reported);
+    let verdict_digest = publication.as_ref().map(|p| {
+        if p.verdict_sha256.is_empty() {
+            sha256_hex("wl-shadow-verdict-v1", p.body.as_bytes())
+        } else {
+            p.verdict_sha256.clone()
+        }
+    });
+    let snapshot_id = publication.as_ref().map(|p| {
+        if p.snapshot_id.is_empty() {
+            p.round_id.clone().unwrap_or_default()
+        } else {
+            p.snapshot_id.clone()
+        }
+    });
+    let verdict_head = publication.as_ref().map(|p| p.head.object.clone());
+    Ok(render_status(&ShadowStatusView {
+        state,
+        current_head: head.object.clone(),
+        verdict_head,
+        verdict_digest,
+        snapshot_id,
+        open,
+        note: None,
+        updated_unix_seconds: now_unix_seconds,
+    }))
 }
 
 fn record_decision(
@@ -305,9 +469,10 @@ fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execut
 ///   addresses the existing row and mints nothing;
 /// - a pending sibling under a different head is `head_moved`-
 ///   superseded — its head-guarded vehicle could never land;
-/// - a pending `status:` sibling under a different `(head, state)` is
-///   `state_moved`-superseded — the upserted comment reflects only
-///   the newest state. Lifecycle and resolution rows are historical:
+/// - a pending `status:` sibling on the same head (older state or
+///   older verdict publication) is `state_moved`-superseded — the
+///   upserted comment reflects only the newest state. Lifecycle and
+///   resolution rows are historical:
 ///   a newer state never retires them;
 /// - an artifact committed for a head the recorded `ChangeHead`
 ///   evidence already moved past commits `superseded` itself — no
@@ -325,6 +490,7 @@ pub(crate) fn commit_signal(
     run_id: &str,
     detail: Option<String>,
     execution: Option<&Execution>,
+    now_unix_seconds: i64,
 ) -> Result<ReviewSignal, StoreError> {
     let change_request = change.change_request.as_str().to_string();
     let signal_id = signal_id(&change.repository, &change_request, head, artifact);
@@ -390,7 +556,7 @@ pub(crate) fn commit_signal(
         run_id,
         detail,
         marker: if is_status_artifact(artifact) {
-            status_marker_for(&change.repository, change.change_request.as_str())
+            SHADOW_STATUS_MARKER.to_string()
         } else {
             marker_for(&signal_id, artifact)
         },
@@ -402,7 +568,11 @@ pub(crate) fn commit_signal(
         recorded_seq: 0,
         delivered_seq: None,
     };
-    signal.body = artifact_body(&signal);
+    signal.body = if is_status_artifact(artifact) {
+        shadow_status_body(tx, change, head, artifact, now_unix_seconds)?
+    } else {
+        artifact_body(&signal)
+    };
     upsert_signal(tx, &mut signal, 0)?;
     record_decision(tx, &signal_id, "committed", None)?;
     if stale_head {
@@ -441,6 +611,10 @@ pub(crate) fn commit_signal(
 /// Commit the paired lifecycle artifacts one transition owes — the
 /// append-only `armed`/`running`/`settled` signal comment plus the
 /// upserted `status:<state>` artifact for the same `(change, head)`.
+/// A settled status is keyed by its verdict publication
+/// (`status:settled:<publication_id>`) so a same-head verdict
+/// publication change commits a fresh status obligation that refreshes
+/// the comment (same-count re-seals keep the existing publication).
 /// The two are one logical emission: a caller never commits one
 /// without the other.
 #[allow(clippy::too_many_arguments)]
@@ -453,6 +627,8 @@ pub(crate) fn commit_lifecycle(
     run_id: &str,
     detail: Option<String>,
     execution: Option<&Execution>,
+    now_unix_seconds: i64,
+    status_discriminant: Option<&str>,
 ) -> Result<(), StoreError> {
     commit_signal(
         tx,
@@ -463,16 +639,129 @@ pub(crate) fn commit_lifecycle(
         run_id,
         detail.clone(),
         execution,
+        now_unix_seconds,
     )?;
+    // A settled status displays the verdict publication's content, so
+    // a same-head verdict publication change (e.g. finding growth) keys
+    // its status artifact by the publication id: each distinct verdict
+    // publication commits a fresh `UpsertComment` that patches the one
+    // shadow-status comment in place instead of returning the older
+    // verdict's stored body (same-count re-seals keep the publication).
+    let status_artifact = match (state, status_discriminant) {
+        (SignalState::Settled, Some(publication_id)) => {
+            // A duplicate verdict publication can re-settle after a later
+            // same-head review attempt moved the comment to in-progress:
+            // each settlement episode gets a distinct suffix so the
+            // `(change, head, artifact)` dedup never replays an earlier
+            // settled row and leaves InProgress behind.
+            let base = format!("status:settled:{publication_id}");
+            let prefix = format!("{base}:");
+            let episodes = tx
+                .signals_for_change(&change.repository, change.change_request.as_str())?
+                .iter()
+                .filter(|signal| signal.artifact == base || signal.artifact.starts_with(&prefix))
+                .count();
+            if episodes == 0 {
+                base
+            } else {
+                format!("{base}:{}", episodes + 1)
+            }
+        }
+        (SignalState::Armed, Some(arm_id)) => format!("status:armed:{arm_id}"),
+        (SignalState::Running, Some(request_id)) => format!("status:running:{request_id}"),
+        _ => format!("status:{}", state.as_str()),
+    };
     commit_signal(
         tx,
         work,
         change,
         head,
-        &format!("status:{}", state.as_str()),
+        &status_artifact,
         run_id,
         detail,
         execution,
+        now_unix_seconds,
+    )?;
+    Ok(())
+}
+
+/// Refresh the upserted shadow-status comment for an observed head
+/// move. Shared by the observation ingest path (`work::assess`) and
+/// the arm path, which writes a head-claim `ChangeHead` observation
+/// directly without running `assess`.
+pub(crate) fn refresh_status_on_change_head(
+    tx: &mut dyn TxView,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    subject_work_id: Option<&WorkId>,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let work = match subject_work_id {
+        Some(work_id) => tx.work(work_id)?,
+        None => match tx.change_binding(&change.repository, change.change_request.as_str())? {
+            Some(binding) => tx.work(&binding.work_id)?,
+            None => None,
+        },
+    };
+    let Some(work) = work else {
+        return Ok(());
+    };
+    let status_signals =
+        tx.signals_for_change(&change.repository, change.change_request.as_str())?;
+    let tracked = status_signals
+        .iter()
+        .any(|signal| signal.artifact.starts_with("status:"));
+    // Only the latest committed *non-superseded* status artifact counts
+    // as tracking a head: historical Delivered rows left behind after
+    // the single comment moved on do not block a revert, and a late
+    // stale-head status row that was itself inserted Superseded must
+    // not hide the live status row.
+    let head_tracked = status_signals
+        .iter()
+        .rev()
+        .find(|signal| {
+            signal.artifact.starts_with("status:") && signal.state != SignalStatus::Superseded
+        })
+        .is_some_and(|signal| signal.head == *head);
+    let work_live = tx
+        .executions_for_work(&work.id)?
+        .iter()
+        .any(|execution| !execution.state.is_terminal());
+    if !tracked || head_tracked || !work_live {
+        return Ok(());
+    }
+    // Each revisit episode gets a distinct artifact key: the signal
+    // ledger dedups on `(change, head, artifact)`, so a plain
+    // `status:head` would replay the row from an earlier visit to this
+    // head and never refresh the comment on A->B->A reverts.
+    let head_visits = status_signals
+        .iter()
+        .filter(|signal| {
+            signal.head == *head
+                && (signal.artifact == "status:head" || signal.artifact.starts_with("status:head:"))
+        })
+        .count();
+    let artifact = if head_visits == 0 {
+        "status:head".to_string()
+    } else {
+        format!("status:head:{}", head_visits + 1)
+    };
+    let run_id = tx
+        .executions_for_work(&work.id)?
+        .into_iter()
+        .max_by_key(|execution| execution.ordinal)
+        .map(|execution| execution.id.0)
+        .unwrap_or_else(|| work.id.0.clone());
+    commit_signal(
+        tx,
+        &work,
+        change,
+        head,
+        &artifact,
+        &run_id,
+        None,
+        None,
+        now_unix_seconds,
     )?;
     Ok(())
 }
@@ -859,5 +1148,139 @@ fn service_one(tx: &mut dyn TxView, signal: &ReviewSignal) -> Result<ServiceOutc
             }
             Ok(ServiceOutcome::Unchanged)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{ChangeRequestId, HostInstanceId, RepositoryId};
+    use crate::publication::PublicationVerdict;
+
+    fn publication(
+        id: &str,
+        head: &str,
+        state: PublicationState,
+        verdict: PublicationVerdict,
+        round_id: Option<&str>,
+        recorded_seq: i64,
+    ) -> ReviewPublication {
+        let repository = RepositoryRef::new(
+            HostInstanceId::trusted("test-host"),
+            RepositoryId::trusted("test-repo"),
+        );
+        let change = ChangeRequestRef {
+            repository: repository.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        ReviewPublication {
+            publication_id: id.into(),
+            work_id: WorkId("work-1".into()),
+            repository,
+            change_request: "cr-1".into(),
+            change,
+            head: CommitRevision::new(
+                RepositoryRef::new(
+                    HostInstanceId::trusted("test-host"),
+                    RepositoryId::trusted("test-repo"),
+                ),
+                head,
+            )
+            .unwrap(),
+            verdict,
+            findings_count: 0,
+            verdict_sha256: format!("{id}-verdict"),
+            snapshot_id: "review-snapshot-test".into(),
+            snapshot_sha256: "snapshot-sha".into(),
+            category_counts: Vec::new(),
+            reconciled_counts: crate::publication::ReconciledCounts::default(),
+            run_id: "run-1".into(),
+            round_id: round_id.map(str::to_string),
+            marker: format!("wl-review-verdict-{id}"),
+            body: format!("body-{id}"),
+            action_id: None,
+            state,
+            attempts: 1,
+            last_failure: None,
+            recorded_seq,
+            delivered_seq: None,
+        }
+    }
+
+    fn head(name: &str) -> CommitRevision {
+        CommitRevision::new(
+            RepositoryRef::new(
+                HostInstanceId::trusted("test-host"),
+                RepositoryId::trusted("test-repo"),
+            ),
+            name,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn newest_publication_uses_commit_insertion_order_not_recorded_seq_or_round() {
+        let head_a = head("head-a");
+        // Same current head: the newer round-less inconclusive pub wins
+        // by insertion/commit order despite an older round-backed
+        // publication's delivered recorded_seq bump.
+        let old = publication(
+            "old-round",
+            "head-a",
+            PublicationState::Delivered,
+            PublicationVerdict::Pass,
+            Some("round-1"),
+            999,
+        );
+        let new = publication(
+            "new-inconclusive",
+            "head-a",
+            PublicationState::Pending,
+            PublicationVerdict::Inconclusive,
+            None,
+            5,
+        );
+        assert_eq!(
+            newest_verdict_publication(&[old.clone(), new.clone()], &head_a)
+                .map(|p| p.publication_id.as_str()),
+            Some("new-inconclusive")
+        );
+
+        // Reverted current head prefers that head's own valid earlier
+        // verdict over a newer-head publication.
+        let newer_head = publication(
+            "newer-head",
+            "head-b",
+            PublicationState::Delivered,
+            PublicationVerdict::Pass,
+            None,
+            2,
+        );
+        let superseded = publication(
+            "superseded",
+            "head-a",
+            PublicationState::Superseded,
+            PublicationVerdict::Pass,
+            Some("round-2"),
+            1000,
+        );
+        assert_eq!(
+            newest_verdict_publication(
+                &[old.clone(), new, newer_head.clone(), superseded],
+                &head_a
+            )
+            .map(|p| p.publication_id.as_str()),
+            Some("new-inconclusive")
+        );
+
+        // Current head with no publication of its own falls back to the
+        // newest non-superseded publication across the change.
+        let head_c = head("head-c");
+        assert_eq!(
+            newest_verdict_publication(&[old, newer_head], &head_c)
+                .map(|p| p.publication_id.as_str()),
+            Some("newer-head")
+        );
     }
 }
