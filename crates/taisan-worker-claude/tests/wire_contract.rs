@@ -1888,6 +1888,7 @@ fn fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail() {
                     {"evidence_id": "ev-lint", "kind": "verification", "digest": hex(0x1a)},
                     {"evidence_id": "ev-timeout", "kind": "verification", "digest": hex(0x1b)},
                     {"evidence_id": "ev-long-lint", "kind": "verification", "digest": hex(0x1c)},
+                    {"evidence_id": "ev-remote-timeout", "kind": "verification", "digest": hex(0x1d)},
                 ],
             },
             "constraints": [],
@@ -1961,6 +1962,22 @@ fn fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail() {
         "result": "fail",
         "output": long_lint_output,
     }));
+    let remote_timeout_output = format!(
+        "runner exceeded 30000ms\nnot ok 1 - remote timeout failure\n{}\n# fail 1\n",
+        "noise line\n".repeat(1000)
+    );
+    let remote_timeout_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-remote-timeout",
+        "kind": "verification",
+        "requirement": "verification_argv[4]",
+        "argv": ["npm", "test"],
+        "produced": hex(0x15),
+        "result": "inconclusive",
+        "output": remote_timeout_output,
+    }));
     let (request_path, _, out_dir) = dispatch(
         "fix-ev-identities",
         &req,
@@ -1981,6 +1998,10 @@ fn fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail() {
             (
                 "evidence-3.json",
                 std::str::from_utf8(&long_lint_evidence).unwrap(),
+            ),
+            (
+                "evidence-4.json",
+                std::str::from_utf8(&remote_timeout_evidence).unwrap(),
             ),
         ],
     );
@@ -2012,6 +2033,10 @@ fn fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail() {
     assert!(
         prompt.contains("runner exceeded 5s"),
         "the local synthetic diagnostic reaches the fix prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("runner exceeded 30000ms"),
+        "the endpoint timeout diagnostic reaches the fix prompt: {prompt}"
     );
     assert!(
         prompt.contains("error TS6133"),

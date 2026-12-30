@@ -1,8 +1,7 @@
 # Per-change security review — PR #917 / issue #913 (bounded failure-identity evidence)
 
-- **Reviewed head**: `c748d160124d27877dc20f5f410b320bf8353991` plus the
-  working-tree corrections for shadow verdict `98167c23eaad` and pi review
-  rounds 1–2 recorded below.
+- **Reviewed head**: `b3c6f1840d0f6444b5b8f8445d320473c22f26a7` plus the
+  working-tree correction for shadow verdict `649adb6c98a4` recorded below.
 - **Verdict**: **pass after in-change corrections** — self-review against
   `docs/security/audit-checklist.md` and independent pi invariant reviews
   found trust-boundary defects (unbounded log scan, per-command cap bypass,
@@ -49,31 +48,32 @@ prompt tail. Proof-bound gate semantics are unchanged: only `Pass` satisfies
   most 8 MiB — within a 2-second wall-clock bound
   (`crates/workloop-exec/src/verify_cmd.rs`). The retained
   tail uses the same no-follow regular-file gate
-  (`crates/workloop-exec/src/verify_cmd.rs:115-140`), and `verify_run`'s
+  (`read_log_tail` in `crates/workloop-exec/src/verify_cmd.rs`), and `verify_run`'s
   honest `output_bytes` reads `symlink_metadata` as a regular file only
-  (`crates/workloop-executor/src/verify_run.rs:462-467`).
+  (`crates/workloop-executor/src/verify_run.rs`).
 - **Bounded excerpts stay inside both budgets.** `retained_excerpt` keeps
   identity lines and the trailing suffix within both the canonical-cost
-  budget and the raw byte budget (`crates/workloop-core/src/verification_output.rs:146-211`);
+  budget and the raw byte budget (`retained_excerpt` in
+  `crates/workloop-core/src/verification_output.rs`);
   the fitting-output fast path matches truncated identities by their
-  retained prefix (`:157-163`), so a long failure line does not trigger a
+  retained prefix, so a long failure line does not trigger a
   needless rewrite. The multibyte boundary search in `retained_suffix`
-  (`:240-280`) probes a monotone boundary-rounded predicate so no feasible
+  (`retained_suffix`) probes a monotone boundary-rounded predicate so no feasible
   trailing window is skipped.
 - **Prompt and evidence consumers receive data, not instructions.** Recorded
   output in fix / InvariantCheck prompts still passes through
   `neutralize_fences`, including the newly listed failure identities
-  (`crates/taisan-worker-claude/src/main.rs:869-884`). Stored excerpts remain
+  (`push_recorded_output` in `crates/taisan-worker-claude/src/main.rs`). Stored excerpts remain
   verbatim command data; no gate reads them as authority.
 - **Local coordinator-side verification keeps the same identity contract.**
   `handoff::execute_verification_command` composes bounded identity lines
   with the retained output tail inside the v1 64 KiB / v2 8 MiB cap
-  (`crates/workloop-exec/src/handoff.rs:2845-2875`), so local runs do not
+  (`handoff::execute_verification_command`), so local runs do not
   lose an early failing identity before the request builder sees them.
 - **Failed-evidence bodies share the same bounded excerpt.** Prepublication
   `FailedEvidenceBody.output` now applies the same identity-preserving
   64 KiB excerpt as InvariantCheck evidence
-  (`crates/workloop-exec/src/request_v2.rs:1625`), so one noisy 8 MiB
+  (`request_v2::evidence_output_tail`), so one noisy 8 MiB
   result cannot permanently refuse Fix dispatch with `BodyOversize`.
 - **No credential, mount, env, containment, or transport guarantee weakens.**
   The diff adds no credential path, no mount/env passthrough, and no wire
@@ -200,3 +200,13 @@ prompt tail. Proof-bound gate semantics are unchanged: only `Pass` satisfies
   **Resolved in-change**: the line buffer is bounded by the scan cap
   (<=8 MiB) so the whole scanned prefix is classified, covered by
   `streaming_scan_keeps_a_diagnostic_marker_beyond_a_long_line`.
+- **Endpoint millisecond timeout diagnostic was dropped by the splitter**
+  (shadow verdict `649adb6c98a4`, 🔴 bug): `split_synthetic_diagnostic` only
+  recognised `runner exceeded <digits>s`, while the endpoint verifier emits
+  `runner exceeded <digits>ms`; noisy remote timeout evidence lost its
+  timeout line when `request_v2::evidence_output_tail` trimmed to 64 KiB.
+  **Resolved in-change**: the splitter recognises both exact bounded forms
+  (`s` and `ms`), with regression tests
+  `synthetic_diagnostic_split_accepts_only_short_exact_forms`,
+  `evidence_output_tail_keeps_a_remote_timeout_diagnostic_ahead_of_the_trim`
+  and `fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail`.

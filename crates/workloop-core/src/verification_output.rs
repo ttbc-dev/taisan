@@ -37,8 +37,8 @@ pub struct FailureIdentityCollector {
 
 impl FailureIdentityCollector {
     /// Feed one line of recorded output. The line may be arbitrarily
-    /// long: matching happens on the trimmed prefix and the retained
-    /// identity is bounded to [`MAX_FAILURE_IDENTITY_CHARS`].
+    /// long: matching happens on the whole trimmed line and the
+    /// retained identity is bounded to [`MAX_FAILURE_IDENTITY_CHARS`].
     pub fn push_line(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -178,10 +178,11 @@ fn diagnostic_marker_start(line: &str) -> Option<usize> {
     earliest
 }
 
-/// Split the short synthetic diagnostic `settle_outcome` prepends ahead
-/// of captured output (`runner exceeded <seconds>s` or an
-/// out-of-contract exit code line) from the captured body. Only the
-/// exact short forms are recognised so artifact output that merely
+/// Split the short synthetic diagnostic `settle_outcome` (local:
+/// `runner exceeded <seconds>s`) or the endpoint verifier report
+/// (`runner exceeded <milliseconds>ms`), or an out-of-contract exit
+/// code line, ahead of captured output from the captured body. Only
+/// the exact short forms are recognised so artifact output that merely
 /// looks like a diagnostic can never escape excerpt bounds. The
 /// returned prefix includes its trailing newline and is empty when
 /// `output` carries only captured bytes.
@@ -198,10 +199,10 @@ pub fn split_synthetic_diagnostic(output: &str) -> (&str, &str) {
 
 fn is_synthetic_diagnostic_line(line: &str) -> bool {
     if let Some(rest) = line.strip_prefix("runner exceeded ") {
-        let Some(seconds) = rest.strip_suffix('s') else {
+        let Some(duration) = rest.strip_suffix("ms").or_else(|| rest.strip_suffix('s')) else {
             return false;
         };
-        return !seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit());
+        return !duration.is_empty() && duration.bytes().all(|b| b.is_ascii_digit());
     }
     if let Some(rest) = line.strip_prefix("exit code ") {
         let Some(code) = rest.strip_suffix(" is outside the typed verification exit contract")
@@ -584,6 +585,14 @@ mod tests {
         let (prefix, body) = split_synthetic_diagnostic(output);
         assert_eq!(prefix, "runner exceeded 5s\n");
         assert_eq!(body, "not ok 1 - x\n");
+        let output = "runner exceeded 30000ms\nnot ok 1 - x\n";
+        let (prefix, body) = split_synthetic_diagnostic(output);
+        assert_eq!(prefix, "runner exceeded 30000ms\n");
+        assert_eq!(body, "not ok 1 - x\n");
+        let wrong_unit = "runner exceeded 5mss\nbody\n";
+        let (prefix, body) = split_synthetic_diagnostic(wrong_unit);
+        assert_eq!(prefix, "");
+        assert_eq!(body, wrong_unit);
         let output = "exit code 7 is outside the typed verification exit contract\nbody\n";
         let (prefix, body) = split_synthetic_diagnostic(output);
         assert!(prefix.starts_with("exit code 7 is outside"));

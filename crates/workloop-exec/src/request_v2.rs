@@ -2591,6 +2591,30 @@ mod tests {
     }
 
     #[test]
+    fn evidence_output_tail_keeps_a_remote_timeout_diagnostic_ahead_of_the_trim() {
+        let output = format!(
+            "runner exceeded 30000ms\nnot ok 1 - noisy remote timeout\n{}\n# fail 1\n",
+            "noise line\n".repeat(20_000)
+        );
+        let kept = evidence_output_tail(&output);
+        assert!(
+            kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+            "{} bytes",
+            kept.len()
+        );
+        assert!(
+            kept.starts_with("runner exceeded 30000ms\n"),
+            "the endpoint timeout diagnostic stays ahead of the excerpt: {:?}",
+            &kept[..kept.len().min(120)]
+        );
+        assert!(
+            kept.contains("not ok 1 - noisy remote timeout"),
+            "identity survives: {kept:?}"
+        );
+        assert!(kept.contains("# fail 1"), "summary survives: {kept:?}");
+    }
+
+    #[test]
     fn evidence_output_tail_bounds_a_long_artifact_synthetic_lookalike_first_line() {
         for first in [
             format!("runner exceeded {}s", "9".repeat(70_000)),

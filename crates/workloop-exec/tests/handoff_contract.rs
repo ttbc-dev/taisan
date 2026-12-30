@@ -863,6 +863,50 @@ fn local_verification_keeps_failure_identity_beyond_the_retained_tail() {
 }
 
 #[test]
+fn local_identity_scan_stays_inside_the_negotiated_output_cap() {
+    let root = tmp_root("verify-identity-cap");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-identity-cap");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-identity-cap");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let command = "head -c 70000 /dev/zero | tr '\\0' a; \
+        printf '\\nnot ok 1 - beyond scan cap\\n'; \
+        head -c 70000 /dev/zero | tr '\\0' b; \
+        printf '\\n# fail 1\\n'; exit 1";
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command.into()],
+        &scratch,
+        &[],
+        &[],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Fail, "{res:?}");
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the excerpt stays inside the v1 output cap: {} bytes",
+        res.output.len()
+    );
+    assert!(
+        !res.output.contains("beyond scan cap"),
+        "an identity outside the negotiated cap and the retained tail is never injected"
+    );
+}
+
+#[test]
 fn local_inconclusive_verification_keeps_its_synthetic_diagnostic_in_the_excerpt() {
     let root = tmp_root("verify-timeout-diagnostic");
     let store = SqliteStore::in_memory(1).unwrap();

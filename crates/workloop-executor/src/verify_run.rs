@@ -1125,6 +1125,35 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_timeout_records_millisecond_detail_separate_from_raw_tail() {
+        // #917 shadow verdict: the endpoint's timeout reason is the
+        // `detail` member (`runner exceeded <ms>ms`), not a prefix on
+        // `output_tail`; remote collection joins them after the
+        // bounded body is collected.
+        let dir = fixture_dir("timeout-detail");
+        let script = "printf 'not ok 1 - timeout identity\\n'; \
+            head -c 70000 /dev/zero | tr '\\0' x; sleep 5";
+        let mut task = task(vec![vec!["sh".into(), "-c".into(), script.into()]]);
+        task.bounds.per_command_timeout_ms = 500;
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "inconclusive");
+        assert_eq!(entry.detail, "runner exceeded 500ms");
+        assert!(
+            !entry.output_tail.starts_with("runner exceeded"),
+            "the synthetic diagnostic stays in detail, not output_tail"
+        );
+        assert!(
+            entry.output_tail.contains("not ok 1 - timeout identity"),
+            "the failure identity is retained ahead of the tail"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_lint_failure_retains_its_typescript_diagnostic() {
         let dir = fixture_dir("lint-identity");
         let task = task(vec![vec![
