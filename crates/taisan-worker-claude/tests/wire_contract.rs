@@ -1868,6 +1868,107 @@ fn fix_failed_evidence_output_is_fence_neutralized() {
 }
 
 #[test]
+fn fix_failed_evidence_prompt_keeps_failure_identities_beyond_the_tail() {
+    let dir = tmp("fix-ev-identities");
+    let fake = fake_runtime(&dir);
+    let ws = workspace(&dir);
+    let events = events_file(&dir, "fixed", json!({}));
+    let capture = dir.join("prompt.txt");
+    let req = request_json(
+        "fix",
+        json!({
+            "kind": "fix",
+            "goal": goal_ref(),
+            "issues": [],
+            "predecessor": {"artifact_id": "art-9", "manifest_digest": hex(0x14), "produced": hex(0x15)},
+            "origin": {
+                "kind": "prepublication",
+                "failed_evidence": [
+                    {"evidence_id": "ev-test", "kind": "verification", "digest": hex(0x19)},
+                    {"evidence_id": "ev-lint", "kind": "verification", "digest": hex(0x1a)},
+                ],
+            },
+            "constraints": [],
+            "verification_argv": [["sh", "-c", "exit 0"]],
+        }),
+        &ws,
+        false,
+    );
+    let test_output = format!(
+        "not ok 2208 - the readiness deadline starts after the version probe, not at function entry (issue #249 review)\n{}\n# tests 3523\n# pass 3521\n# fail 2\n",
+        "noise line\n".repeat(1000)
+    );
+    let test_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-test",
+        "kind": "verification",
+        "requirement": "verification_argv[0]",
+        "argv": ["npm", "test"],
+        "produced": hex(0x15),
+        "result": "fail",
+        "output": test_output,
+    }));
+    let lint_output = format!(
+        "src/worker.ts(42,7): error TS6133: 'outDir' is declared but its value is never read.\n{}",
+        "noise line\n".repeat(1000)
+    );
+    let lint_evidence = canonical_json(&json!({
+        "format": "taisan.failed-evidence/1",
+        "work_id": "w-1",
+        "artifact_id": "art-9",
+        "evidence_id": "ev-lint",
+        "kind": "verification",
+        "requirement": "verification_argv[1]",
+        "argv": ["npm", "run", "lint"],
+        "produced": hex(0x15),
+        "result": "fail",
+        "output": lint_output,
+    }));
+    let (request_path, _, out_dir) = dispatch(
+        "fix-ev-identities",
+        &req,
+        &[
+            ("goal.md", "Repair it.\n"),
+            (
+                "evidence-0.json",
+                std::str::from_utf8(&test_evidence).unwrap(),
+            ),
+            (
+                "evidence-1.json",
+                std::str::from_utf8(&lint_evidence).unwrap(),
+            ),
+        ],
+    );
+    let out = run_shim(
+        &fake,
+        &request_path,
+        &out_dir,
+        &ws,
+        &[
+            ("FAKE_EVENTS", events.to_str().unwrap()),
+            ("FAKE_COMMIT", "1"),
+            ("FAKE_PROMPT_CAPTURE", capture.to_str().unwrap()),
+        ],
+    );
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let r = report(&out_dir);
+    assert_eq!(r["status"], "success");
+    let prompt = fs::read_to_string(&capture).unwrap();
+    assert!(
+        prompt.contains("not ok 2208 - the readiness deadline starts after the version probe"),
+        "failing test identity reaches the fix prompt: {prompt}"
+    );
+    assert!(prompt.contains("# fail 2"), "{prompt}");
+    assert!(prompt.contains("failure identities:"), "{prompt}");
+    assert!(
+        prompt.contains("src/worker.ts(42,7): error TS6133"),
+        "lint diagnostic reaches the fix prompt: {prompt}"
+    );
+}
+
+#[test]
 fn missing_required_input_reports_unavailable() {
     let dir = tmp("no-input");
     let fake = fake_runtime(&dir);

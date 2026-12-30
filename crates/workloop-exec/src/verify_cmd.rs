@@ -19,6 +19,7 @@ use workloop_core::domain::{
     VerificationExitContract, VerificationOutcome, canonical_json, sha256_hex,
 };
 use workloop_core::ports::WorkerEnv;
+use workloop_core::verification_output::FailureIdentityCollector;
 
 use crate::spawn_retry::spawn_with_retry;
 
@@ -112,6 +113,49 @@ pub fn read_log_tail(log_path: &Path, output_cap: u64) -> String {
         }
         Err(_) => String::new(),
     }
+}
+
+/// Read the whole verification log in bounded chunks and collect its
+/// bounded failure identities. Unlike [`read_log_tail`], this scans
+/// the head too — a failing test can sit megabytes before the final
+/// summary — while keeping memory bounded by a fixed line cap.
+pub fn read_log_failure_identities(log_path: &Path) -> Vec<String> {
+    const CHUNK: usize = 8 * 1024;
+    const MAX_LINE_BYTES: usize = 8 * 1024;
+    let Ok(file) = std::fs::File::open(log_path) else {
+        return Vec::new();
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut collector = FailureIdentityCollector::default();
+    let mut chunk = [0u8; CHUNK];
+    let mut line = Vec::with_capacity(256);
+    let mut line_overflow = false;
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        for &byte in &chunk[..n] {
+            if byte == b'\n' {
+                let text = String::from_utf8_lossy(&line);
+                collector.push_line(&text);
+                line.clear();
+                line_overflow = false;
+            } else if !line_overflow {
+                if line.len() < MAX_LINE_BYTES {
+                    line.push(byte);
+                } else {
+                    line_overflow = true;
+                }
+            }
+        }
+    }
+    if !line.is_empty() {
+        let text = String::from_utf8_lossy(&line);
+        collector.push_line(&text);
+    }
+    collector.finish()
 }
 
 /// The honest `(outcome, output)` a settled [`VerificationRun`]

@@ -20,8 +20,10 @@ use workloop_core::executor::{
     verify_environment_digest, verify_result_set_digest,
 };
 use workloop_core::ports::WorkerEnv;
+use workloop_core::verification_output::retained_excerpt;
 use workloop_exec::verify_cmd::{
-    VerificationRun, read_log_tail, run_verification_command, verification_path_digest,
+    VerificationRun, read_log_failure_identities, read_log_tail, run_verification_command,
+    verification_path_digest,
 };
 
 use crate::state::write_atomic;
@@ -348,6 +350,10 @@ pub fn run(params: &VerifyRun) -> i32 {
     }
 
     let mut results: Vec<VerifyCommandEvidence> = Vec::new();
+    // Failure identities per command, extracted from the full log
+    // (`read_log_tail` keeps only the end, so an early failing test
+    // is otherwise out of reach for every later consumer).
+    let mut identity_lists: Vec<Vec<String>> = Vec::new();
     let mut status = "complete";
     let mut refusal_reason = refusal;
     if refusal_reason.is_none() {
@@ -553,6 +559,12 @@ pub fn run(params: &VerifyRun) -> i32 {
                 Ok(d) => d,
                 Err(_) => break,
             };
+            let identities = if outcome == "pass" {
+                Vec::new()
+            } else {
+                read_log_failure_identities(&log_path)
+            };
+            identity_lists.push(identities);
             results.push(VerifyCommandEvidence {
                 argv_digest,
                 argv: argv.clone(),
@@ -579,6 +591,7 @@ pub fn run(params: &VerifyRun) -> i32 {
                 },
                 refusal_reason.clone(),
                 &results,
+                &identity_lists,
             ) {
                 return code;
             }
@@ -593,6 +606,7 @@ pub fn run(params: &VerifyRun) -> i32 {
         status,
         refusal_reason,
         &results,
+        &identity_lists,
     ) {
         Ok(()) => 0,
         Err(code) => code,
@@ -611,6 +625,7 @@ fn commit(
     status: &str,
     refusal_reason: Option<String>,
     results: &[VerifyCommandEvidence],
+    identity_lists: &[Vec<String>],
 ) -> Result<(), i32> {
     let bytes = render_body(
         task,
@@ -619,6 +634,7 @@ fn commit(
         status,
         refusal_reason,
         results,
+        identity_lists,
     )?;
     write_atomic(&out_dir.join("verification.json"), &bytes).map_err(|_| 2)
 }
@@ -626,16 +642,17 @@ fn commit(
 /// Serialize the evidence body under the wire `verify-result/1`
 /// bound (`MAX_VERIFY_RESULT_BYTES`). The negotiated `output_cap`
 /// bounds each command's *capture*, not the collected body: the
-/// retained tails are the slack — the tail-less body is measured
-/// first, then every command keeps the largest trailing window its
-/// equal share of the remaining budget buys. `output_bytes` stays
-/// the honest total and `output_digest` covers the retained window,
-/// so a trimmed tail is recorded, never silent, and the incremental
-/// commits divide the same declared-command budget rather than
-/// drifting with how much has run. A body whose members alone exceed
-/// the bound cannot carry per-command evidence at all — the verdict
-/// degrades to a bounded `refused` body instead of an unparseable
-/// collection member.
+/// retained excerpts are the slack — the tail-less body is measured
+/// first, then every command keeps bounded failure-identity lines
+/// scanned from its whole log ahead of the largest trailing window its
+/// equal share of the remaining budget buys. `output_bytes` stays the
+/// honest total and `output_digest` covers the retained excerpt, so a
+/// trimmed tail is recorded, never silent, and the incremental commits
+/// divide the same declared-command budget rather than drifting with
+/// how much has run. A body whose members alone exceed the bound
+/// cannot carry per-command evidence at all — the verdict degrades to
+/// a bounded `refused` body instead of an unparseable collection
+/// member.
 #[allow(clippy::too_many_arguments)]
 fn render_body(
     task: &VerifyTaskV1,
@@ -644,6 +661,7 @@ fn render_body(
     status: &str,
     refusal_reason: Option<String>,
     results: &[VerifyCommandEvidence],
+    identity_lists: &[Vec<String>],
 ) -> Result<Vec<u8>, i32> {
     let environment_digest = verify_environment_digest(
         environment,
@@ -696,11 +714,23 @@ fn render_body(
     // trailing suffix whose JSON-serialized cost fits the share, so
     // escaped renderings cannot drift the body over the bound.
     let share = (MAX_VERIFY_RESULT_BYTES - fixed_len) / task.argv.len().max(1) as u64;
-    for (entry, source) in trimmed.iter_mut().zip(results.iter()) {
+    let canonical_cost = |s: &str| {
+        executor_canonical_json(&serde_json::json!(s))
+            .map(|w| w.len() as u64 - 2)
+            .unwrap_or(u64::MAX)
+    };
+    for (index, (entry, source)) in trimmed.iter_mut().zip(results.iter()).enumerate() {
         if source.output_tail.is_empty() {
             continue;
         }
-        let kept = retained_tail(&source.output_tail, share);
+        let identities = identity_lists.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        let kept = retained_excerpt(
+            &source.output_tail,
+            identities,
+            share,
+            usize::try_from(source.output_bytes).unwrap_or(usize::MAX),
+            canonical_cost,
+        );
         entry.output_digest = item_content_digest(kept.as_bytes());
         entry.output_tail = kept;
     }
@@ -713,50 +743,17 @@ fn render_body(
     Ok(body)
 }
 
-/// The largest trailing window of `tail` whose canonical-serialized
-/// cost fits `serialized_budget` — contract-canonical escapes expand
-/// bytes on the wire (a `\n` renders as `\u000a`), so the budget is
-/// measured through the same canonical renderer the body uses, not
-/// the raw length.
+/// Test shim over the shared suffix selector: the verifier's
+/// production path composes identities through `retained_excerpt`,
+/// while the suffix-cost contract stays pinned here.
+#[cfg(test)]
 fn retained_tail(tail: &str, serialized_budget: u64) -> String {
     let cost = |s: &str| {
         executor_canonical_json(&serde_json::json!(s))
             .map(|w| w.len() as u64 - 2)
             .unwrap_or(u64::MAX)
     };
-    if cost(tail) <= serialized_budget {
-        return tail.to_string();
-    }
-    // Binary search the longest suffix (fewest leading bytes
-    // dropped) whose rendered cost fits: the cost is non-increasing
-    // in `start`. Only char-boundary positions are evaluated — a mid
-    // inside a multi-byte char says nothing about feasibility, so it
-    // rounds to a boundary instead of counting as infeasible (a
-    // non-monotone probe would skip the smallest feasible start).
-    let mut lo = 0usize; // infeasible: cost(tail[lo..]) > budget
-    let mut hi = tail.len(); // feasible: the empty suffix always fits
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        let mut probe = mid;
-        while !tail.is_char_boundary(probe) {
-            probe -= 1;
-        }
-        if probe <= lo {
-            probe = mid;
-            while !tail.is_char_boundary(probe) {
-                probe += 1;
-            }
-            if probe >= hi {
-                break;
-            }
-        }
-        if cost(&tail[probe..]) <= serialized_budget {
-            hi = probe;
-        } else {
-            lo = probe;
-        }
-    }
-    tail[hi..].to_string()
+    workloop_core::verification_output::retained_suffix(tail, serialized_budget, usize::MAX, cost)
 }
 
 /// The in-sandbox relay entry point — `taisan-verifier
@@ -1045,6 +1042,68 @@ mod tests {
     }
 
     #[test]
+    fn a_long_noisy_test_failure_retains_its_identity_within_the_result_bound() {
+        // #913: the failing TAP line sits ~0.7 MB into a 1.5 MB log —
+        // far outside the retained trailing window once two commands
+        // share the result bound. The stored evidence must still carry
+        // the failing test identity alongside the hidden summary tail.
+        let dir = fixture_dir("long-failure-identity");
+        let noisy_fail = "head -c 700000 /dev/zero | tr '\\0' x; \
+            printf '\\nnot ok 1 - long noisy failing test\\n'; \
+            head -c 800000 /dev/zero | tr '\\0' y; \
+            printf '\\n# tests 2\\n# pass 1\\n# fail 1\\n'; exit 1";
+        let mut task = task(vec![
+            vec!["sh".into(), "-c".into(), noisy_fail.into()],
+            vec!["sh".into(), "-c".into(), "exit 0".into()],
+        ]);
+        task.bounds.output_cap_bytes = 8 * 1024 * 1024;
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let bytes = std::fs::read(dir.join("out").join("verification.json")).unwrap();
+        assert!(
+            bytes.len() as u64 <= MAX_VERIFY_RESULT_BYTES,
+            "the collected member fits the wire result bound: {} bytes",
+            bytes.len()
+        );
+        let result = VerifyResultV1::parse(&bytes, 64).unwrap();
+        assert_eq!(result.status, "complete");
+        assert_eq!(result.results[0].outcome, "fail");
+        let kept = &result.results[0].output_tail;
+        assert!(
+            kept.contains("not ok 1 - long noisy failing test"),
+            "the failing test identity survives retention: {kept:?}"
+        );
+        assert!(kept.contains("# fail 1"), "summary stays: {kept:?}");
+        assert!(
+            kept.len() as u64 <= result.results[0].output_bytes,
+            "excerpt stays inside the command's honest output byte count"
+        );
+        assert_eq!(result.results[1].outcome, "pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lint_failure_retains_its_typescript_diagnostic() {
+        let dir = fixture_dir("lint-identity");
+        let task = task(vec![vec![
+            "sh".into(),
+            "-c".into(),
+            "printf \"src/worker.ts(42,7): error TS6133: 'outDir' is declared but its value is never read.\\n\"; exit 1"
+                .into(),
+        ]]);
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.results[0].outcome, "fail");
+        assert!(
+            result.results[0].output_tail.contains("error TS6133"),
+            "lint diagnostic survives: {:?}",
+            result.results[0].output_tail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn evidence_members_alone_over_the_bound_refuse_bounded() {
         // The floor: fixed members alone — a maximal argv echo plus
         // bounded details — over the wire bound yields a `refused`
@@ -1085,6 +1144,7 @@ mod tests {
             "complete",
             None,
             &results,
+            &[],
         )
         .unwrap();
         assert!(

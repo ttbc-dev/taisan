@@ -33,6 +33,7 @@ use workloop_core::identity::{
 };
 use workloop_core::observation::{IssueState, ObservationFact};
 use workloop_core::store::{BodyCatalog, Effect, ReadView, Store, StoreError};
+use workloop_core::verification_output::{failure_identities, retained_excerpt};
 use workloop_core::worker_v2::{
     ArtifactRef, DispatchRefusal, FAILED_EVIDENCE_FORMAT, FailedEvidence, FailedEvidenceBody,
     FixOrigin, GoalRef, GroupedIssue, InvariantItem, InvariantSetBody, InvariantSetRef,
@@ -56,12 +57,12 @@ const MAX_INPUT_BODY_BYTES: u64 = 8 * 1024 * 1024;
 /// Total retained-input bound across one request: the sum of every
 /// resolved body the Invocation will read.
 const MAX_INPUT_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-/// The bounded tail of a recorded verification `output` one evidence
-/// body carries. A recorded output is already a bounded tail — but up
-/// to 8 MiB each — so a handful of noisy runs would push the request
-/// inputs past `MAX_INPUT_TOTAL_BYTES` and refuse the check dispatch
-/// forever. The tail is what a judge reads: the failure summary lives
-/// at the end of a test run's output.
+/// The bounded excerpt of a recorded verification `output` one
+/// evidence body carries. A recorded output is already a bounded
+/// excerpt — but up to 8 MiB each — so a handful of noisy runs would
+/// push the request inputs past `MAX_INPUT_TOTAL_BYTES` and refuse the
+/// check dispatch forever. The excerpt keeps both the failure identity
+/// lines and the trailing verdict summary within this budget.
 const VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 
 /// The wire/evidence token a durable verification outcome renders as
@@ -77,18 +78,18 @@ fn verification_outcome_token(outcome: &VerificationOutcome) -> String {
     }
 }
 
-/// The tail an evidence body carries of a recorded `output`, cut on a
-/// char boundary — the recorded value is already a bounded tail, and
-/// the end is where a failed run's summary lives.
+/// The bounded excerpt an evidence body carries of a recorded
+/// `output`: failure identities plus the trailing window, cut on char
+/// boundaries inside the raw byte budget.
 fn evidence_output_tail(output: &str) -> String {
-    if output.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES {
-        return output.to_string();
-    }
-    let mut start = output.len() - VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES;
-    while !output.is_char_boundary(start) {
-        start += 1;
-    }
-    output[start..].to_string()
+    let identities = failure_identities(output);
+    retained_excerpt(
+        output,
+        &identities,
+        VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES as u64,
+        VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+        |s| s.len() as u64,
+    )
 }
 
 /// The static budget bounds every v2 request carries; the deadline
@@ -2537,5 +2538,24 @@ mod tests {
             invocation_io_root(Path::new("/state/ws")),
             PathBuf::from("/state/ws/.invocations")
         );
+    }
+
+    #[test]
+    fn evidence_output_tail_keeps_failure_identity_within_its_bound() {
+        let output = format!(
+            "not ok 2208 - the readiness deadline starts after the version probe, not at function entry (issue #249 review)\n{}\n# tests 3523\n# pass 3521\n# fail 2\n",
+            "noise line\n".repeat(20_000)
+        );
+        let kept = evidence_output_tail(&output);
+        assert!(
+            kept.len() <= VERIFICATION_EVIDENCE_OUTPUT_TAIL_BYTES,
+            "{} bytes",
+            kept.len()
+        );
+        assert!(
+            kept.contains("not ok 2208 - the readiness deadline"),
+            "identity survives the evidence-body trim"
+        );
+        assert!(kept.contains("# fail 2"), "summary survives: {kept:?}");
     }
 }

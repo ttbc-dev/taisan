@@ -862,6 +862,26 @@ fn output_tail(output: &str) -> &str {
     &output[start..]
 }
 
+/// Append one recorded verification output to a prompt: the bounded
+/// failure identities extracted from the whole recorded output, then
+/// the trailing 2,000-char window. Both are artifact-controlled text,
+/// so every rendered line is fence-neutralized.
+fn push_recorded_output(p: &mut String, output: &str) {
+    let identities = workloop_core::verification_output::failure_identities(output);
+    if !identities.is_empty() {
+        p.push_str("  failure identities:\n");
+        for line in identities {
+            p.push_str("    ");
+            p.push_str(&neutralize_fences(&line));
+            p.push('\n');
+        }
+        p.push_str("  output tail:\n");
+    }
+    p.push_str("  ");
+    p.push_str(&neutralize_fences(output_tail(output)));
+    p.push('\n');
+}
+
 fn build_prompt(
     request: &WorkerRequestV2,
     input_dir: &Path,
@@ -950,17 +970,16 @@ fn build_prompt(
                             .ok()
                             .and_then(|b| FailedEvidenceBody::parse(b.as_bytes()).ok())
                         {
-                            // The recorded output is a bounded tail
-                            // already; keep its end — a run's verdict
-                            // summary lives there, the head does not.
-                            Some(body) => p.push_str(&format!(
-                                "- {}. requirement `{}` ran `{:?}` → {}:\n  {}\n",
-                                i + 1,
-                                body.requirement,
-                                body.argv,
-                                body.result,
-                                neutralize_fences(output_tail(&body.output))
-                            )),
+                            Some(body) => {
+                                p.push_str(&format!(
+                                    "- {}. requirement `{}` ran `{:?}` → {}:\n",
+                                    i + 1,
+                                    body.requirement,
+                                    body.argv,
+                                    body.result,
+                                ));
+                                push_recorded_output(&mut p, &body.output);
+                            }
                             None => p.push_str(&format!(
                                 "- {}. sealed evidence {} ({})\n",
                                 i + 1,
@@ -1094,16 +1113,16 @@ fn build_prompt(
                 );
                 for (i, evidence) in verification_evidence.iter().enumerate() {
                     match &evidence_bodies[i] {
-                        // The output is a bounded tail already; keep its
-                        // end — a run's verdict summary lives there.
-                        Some(body) => p.push_str(&format!(
-                            "- {}. requirement `{}` ran `{:?}` → {}:\n  {}\n",
-                            i + 1,
-                            body.requirement,
-                            body.argv,
-                            body.result,
-                            neutralize_fences(output_tail(&body.output))
-                        )),
+                        Some(body) => {
+                            p.push_str(&format!(
+                                "- {}. requirement `{}` ran `{:?}` → {}:\n",
+                                i + 1,
+                                body.requirement,
+                                body.argv,
+                                body.result,
+                            ));
+                            push_recorded_output(&mut p, &body.output);
+                        }
                         None => p.push_str(&format!(
                             "- {}. sealed evidence {} ({})\n",
                             i + 1,

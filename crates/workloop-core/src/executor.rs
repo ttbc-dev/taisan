@@ -1356,9 +1356,10 @@ pub const MAX_VERIFY_TASK_BYTES: u64 = 256 * 1024;
 /// Canonical body bound for collected verification evidence — one
 /// documented bound rule, producer and consumer alike: the endpoint
 /// verifier bounds the body it writes to this limit (retained
-/// `output_tail` windows are the slack, trimmed to fit), and the
-/// collection parses with it. The negotiated `output_cap` bounds each
-/// command's capture, never the collected body.
+/// `output_tail` excerpts — failure identities plus trailing window —
+/// are the slack, trimmed to fit), and the collection parses with it.
+/// The negotiated `output_cap` bounds each command's capture, never
+/// the collected body.
 pub const MAX_VERIFY_RESULT_BYTES: u64 = 1024 * 1024;
 /// The declared command set bound — one slot per requirement.
 pub const MAX_VERIFY_COMMANDS: usize = 64;
@@ -1673,8 +1674,8 @@ pub struct VerifyCommandEvidence {
     pub output_bytes: u64,
     /// `item_content_digest` over `output_tail`'s captured bytes.
     pub output_digest: String,
-    /// The bounded captured tail — the same trailing-window rule the
-    /// local runner records.
+    /// The bounded captured excerpt — failure identities extracted
+    /// from the whole log ahead of the retained trailing window (#913).
     pub output_tail: String,
 }
 
