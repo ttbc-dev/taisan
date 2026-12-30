@@ -1925,14 +1925,21 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // confirmed to Core's redrive and release parked writes on an
         // unverified grant. An unproven publication/review/discussion
         // role therefore gates a reported row exactly like any required
-        // role.
+        // role — but only capabilities the installation declares, since
+        // an undeclared implicit capability is not in the report and
+        // its unrelated role's unproven credential must not suppress a
+        // fresh publication result.
         let scoped_required_proven = scoped_work.as_ref().is_none_or(|work| {
             work.binding
                 .required_capabilities
                 .iter()
                 .copied()
-                .chain(SCOPED_IMPLICIT_CAPABILITIES)
                 .all(|capability| capability_proven(&capability))
+                && SCOPED_IMPLICIT_CAPABILITIES
+                    .iter()
+                    .copied()
+                    .filter(|capability| config.declared_capabilities.contains(capability))
+                    .all(|capability| capability_proven(&capability))
         });
         let latest = latest_capability_entries(store, &host)?;
         if scoped_work.is_some() && !scoped_required_proven && latest.is_some() {

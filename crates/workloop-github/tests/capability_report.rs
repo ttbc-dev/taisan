@@ -90,6 +90,31 @@ fn config_with_discussion_role() -> WorkloopConfig {
 
 type Adapter = GitHubAdapter<InMemoryGitHub>;
 
+/// A configuration whose declared capability set omits every implicit
+/// capability (comment/review/thread writes) while still binding a
+/// discussion role whose credential is unresolvable. An undeclared
+/// implicit capability must not let that unrelated unproven role gate
+/// the scoped publication probe.
+fn config_with_undeclared_implicit_and_unproven_discussion() -> WorkloopConfig {
+    let mut cfg = config();
+    cfg.host.actors[0].actor = publisher_bot();
+    cfg.host.actors[0].credential_ref = CredentialRef::trusted("env:PUB_TOKEN");
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Discussion,
+        actor: discussion_bot(),
+        credential_ref: CredentialRef::trusted("env:DISCUSSION_TOKEN"),
+    });
+    for capability in [
+        HostCapability::CommentWrite,
+        HostCapability::ReviewFeedback,
+        HostCapability::ThreadReply,
+        HostCapability::ThreadResolve,
+    ] {
+        cfg.declared_capabilities.remove(&capability);
+    }
+    cfg
+}
+
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
@@ -713,6 +738,140 @@ fn scoped_capability_refresh_refreshes_thread_grants_under_the_discussion_role()
         entry(latest, HostCapability::PushRef).authorization,
         CapabilityState::Denied,
         "publication read-only still denies publication writes"
+    );
+}
+
+/// #903 shadow-review finding: scoped capability refresh gates on the
+/// implicit capabilities the installation actually declares, not on
+/// undeclared review-lane rows. With the implicit capabilities absent
+/// from `declared_capabilities` and an unrelated discussion binding
+/// whose credential cannot be proven, a scoped pass still ingests the
+/// fresh publication probe result (Denial over stale Authorized) and
+/// re-drives a parked publish waiter (Authorization over stale Denied).
+#[test]
+fn scoped_capability_refresh_ignores_undeclared_implicit_capabilities_of_unproven_roles() {
+    let read_only = r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    let write = r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+
+    // Phase 1: stale Authorized report, fresh publication probe read-only.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config_with_undeclared_implicit_and_unproven_discussion();
+    let (work, _execution) = submit(&store, &cfg, "undeclared-implicit-deny");
+    handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: cfg
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "PUB_TOKEN",
+        &installation_envelope("ghs_pub_undeclared", "pub-agent[bot]", read_only),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_pub_undeclared", publisher_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(
+        reports.len(),
+        2,
+        "the undeclared unproven discussion role never gates the fresh publication result"
+    );
+    assert_eq!(
+        entry(reports.last().unwrap(), HostCapability::PushRef).authorization,
+        CapabilityState::Denied,
+        "the fresh publication Denial replaces the stale Authorized row"
+    );
+
+    // Phase 2: stale Denied report with a parked publish waiter, fresh
+    // publication probe write-capable — the scoped pass ingests and
+    // re-drives the waiter.
+    let store = SqliteStore::in_memory(2).unwrap();
+    let cfg = config_with_undeclared_implicit_and_unproven_discussion();
+    let (work2, execution2) = submit(&store, &cfg, "undeclared-implicit-allow");
+    handle_observation(
+        &store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: None,
+            subject_execution_id: None,
+            fact: ObservationFact::CapabilityReport {
+                host: host(),
+                capabilities: cfg
+                    .declared_capabilities
+                    .iter()
+                    .map(|capability| CapabilityEntry {
+                        capability: *capability,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Denied,
+                    })
+                    .collect(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    park_on_capability_gate(&store, &cfg, &work2, &execution2);
+    assert!(
+        intents(&store).is_empty(),
+        "the denied ledger holds the mint"
+    );
+    let mut book = workloop_github::fixture::CredentialBook::new();
+    book.seat_env(
+        "PUB_TOKEN",
+        &installation_envelope("ghs_pub_undeclared2", "pub-agent[bot]", write),
+    );
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    gh.seed_branch(&repo(), "main", "head-1");
+    gh.seat_credential("ghs_pub_undeclared2", publisher_bot());
+    let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+    adapter
+        .refresh_sources(&store, &cfg, &mut || NOW + 1, None, Some(&work2))
+        .unwrap();
+    let reports = capability_reports(&store);
+    assert_eq!(
+        reports.len(),
+        2,
+        "the undeclared unproven discussion role never gates the fresh publication result"
+    );
+    assert_eq!(
+        entry(reports.last().unwrap(), HostCapability::PushRef).authorization,
+        CapabilityState::Authorized,
+        "the fresh publication Authorization replaces the stale Denied row"
+    );
+    let minted = intents(&store);
+    assert!(
+        minted
+            .iter()
+            .any(|intent| intent.work_id == work2
+                && matches!(intent.action, HostAction::PushRef { .. })),
+        "the freshly confirmed scoped report re-drives the parked publish waiter: {minted:?}"
     );
 }
 
