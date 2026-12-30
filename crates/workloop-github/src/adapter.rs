@@ -1885,7 +1885,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     // review/discussion identities: the publication
                     // credential and every bound reviewer credential that
                     // can perform the write must grant it.
-                    let mut probes = vec![publication_slot.1];
+                    let mut probes = Vec::new();
+                    if publication_slot.0 {
+                        probes.push(publication_slot.1);
+                    }
                     if review_slot.0 {
                         probes.push(review_slot.1);
                     }

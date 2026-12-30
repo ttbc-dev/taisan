@@ -606,56 +606,76 @@ fn discussion_role_thread_capabilities_are_probed_with_the_discussion_role_crede
 fn comment_write_is_probed_under_publication_and_every_bound_reviewer_role() {
     let write = r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
     let read_only = r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
-    // (label, publication, review: Option, discussion: Option, expected)
+    // (label, publication: Option, review: Option, discussion: Option, expected)
     type Case = (
         &'static str,
-        &'static str,
+        Option<&'static str>,
         Option<&'static str>,
         Option<&'static str>,
         CapabilityState,
     );
-    let cases: [Case; 5] = [
+    let cases: [Case; 7] = [
         (
             "publication-and-review-grant",
-            write,
+            Some(write),
             Some(write),
             None,
             CapabilityState::Authorized,
         ),
         (
             "review-read-only-denies",
-            write,
+            Some(write),
             Some(read_only),
             None,
             CapabilityState::Denied,
         ),
         (
             "discussion-read-only-denies",
-            write,
+            Some(write),
             Some(write),
             Some(read_only),
             CapabilityState::Denied,
         ),
         (
             "publication-read-only-denies",
-            read_only,
+            Some(read_only),
             Some(write),
             Some(write),
             CapabilityState::Denied,
         ),
         (
             "discussion-only-grants",
-            write,
+            Some(write),
             None,
             Some(write),
             CapabilityState::Authorized,
+        ),
+        (
+            "review-only-without-publication-grants",
+            None,
+            Some(write),
+            None,
+            CapabilityState::Authorized,
+        ),
+        (
+            "review-only-without-publication-read-only-denies",
+            None,
+            Some(read_only),
+            None,
+            CapabilityState::Denied,
         ),
     ];
     for (index, (label, publication, review, discussion, expected)) in cases.iter().enumerate() {
         let store = SqliteStore::in_memory(index as u32 + 1).unwrap();
         let mut cfg = config();
-        cfg.host.actors[0].actor = publisher_bot();
-        cfg.host.actors[0].credential_ref = CredentialRef::trusted("env:PUB_TOKEN");
+        cfg.host.actors.clear();
+        if publication.is_some() {
+            cfg.host.actors.push(RoleBinding {
+                role: ActorRole::Publication,
+                actor: publisher_bot(),
+                credential_ref: CredentialRef::trusted("env:PUB_TOKEN"),
+            });
+        }
         if review.is_some() {
             cfg.host.actors.push(RoleBinding {
                 role: ActorRole::Review,
@@ -671,15 +691,17 @@ fn comment_write_is_probed_under_publication_and_every_bound_reviewer_role() {
             });
         }
         let mut book = workloop_github::fixture::CredentialBook::new();
-        let pub_token = format!("ghs_pub_comment_{index}");
-        book.seat_env(
-            "PUB_TOKEN",
-            &installation_envelope(&pub_token, "pub-agent[bot]", publication),
-        );
         let mut gh = InMemoryGitHub::new();
         gh.set_host_instance("test-host");
         gh.seed_branch(&repo(), "main", "head-1");
-        gh.seat_credential(&pub_token, publisher_bot());
+        if let Some(publication) = publication {
+            let pub_token = format!("ghs_pub_comment_{index}");
+            book.seat_env(
+                "PUB_TOKEN",
+                &installation_envelope(&pub_token, "pub-agent[bot]", publication),
+            );
+            gh.seat_credential(&pub_token, publisher_bot());
+        }
         if let Some(permissions) = review {
             let token = format!("ghs_review_comment_{index}");
             book.seat_env(
