@@ -3030,6 +3030,90 @@ fn an_older_bindings_open_arm_keeps_the_wait_closed() {
     );
 }
 
+/// Finding (arm.rs:1892): an operator cancellation that closes a stale
+/// open arm bound to the cancelled Work re-settles the execution-less
+/// wait of every Work the arm links to — including the change's live
+/// `change_bindings` Work — so its marker opens in the same commit
+/// instead of waiting on an unrelated transition.
+#[test]
+fn cancelling_a_work_settles_the_live_bound_works_wait_after_closing_a_stale_arm() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (cancelled_work, cancelled_exec) = submit_work(&store, "k-cancel-live-wait");
+    let (live_work, live_exec) = submit_work(&store, "k-live-wait");
+    let cr = change("cr-live-wait", 60);
+    bind_change(&store, &live_work, &cr);
+    let mut stale = arm_row(
+        "arm-stale-bound-cancelled",
+        &cr,
+        &rev("h-1"),
+        ArmState::Pending,
+    );
+    stale.bound_work_id = Some(cancelled_work.clone());
+    insert_arm(&store, stale);
+    fail_execution(&store, &live_exec);
+    assert_eq!(
+        read_execution_state(&store, &live_exec),
+        ExecutionState::Failed
+    );
+    assert!(
+        !store
+            .transact(|tx| workloop_core::work::execution_less_wait_opens(tx, &live_work, None))
+            .unwrap(),
+        "the stale open arm holds the live-bound Work's wait closed"
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&live_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(usage.human_wait_open_since_unix_seconds, None);
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "cancel-live-wait".into(),
+            body: CommandBody::Cancel {
+                work_id: cancelled_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    match decision {
+        CommandDecision::Accepted {
+            work_version: Some(2),
+            ..
+        } => {}
+        other => panic!("cancel commits: {other:?}"),
+    }
+    assert_eq!(
+        read_execution_state(&store, &cancelled_exec),
+        ExecutionState::Cancelled
+    );
+    let closed = arms_of(&store, &cr)
+        .into_iter()
+        .find(|a| a.arm_id.as_str() == "arm-stale-bound-cancelled")
+        .expect("the stale arm remains as history");
+    assert_eq!(closed.state, ArmState::Skipped);
+    assert_eq!(closed.closed_reason.as_deref(), Some("work_cancelled"));
+    let usage = store
+        .transact(|tx| tx.work_usage(&live_work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.human_wait_open_since_unix_seconds,
+        Some(NOW),
+        "closing the arm in the cancel commit re-settles the live-bound Work's wait"
+    );
+}
+
 /// #910: operator cancellation is a durable Work-level terminal intent.
 /// It closes open arms with a recorded reason, declines coverage on
 /// repeated scans, mints no successor or arm under external movement,

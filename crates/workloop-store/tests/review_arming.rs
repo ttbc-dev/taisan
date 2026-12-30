@@ -2605,6 +2605,119 @@ fn an_explicit_adopt_recovers_a_cancelled_work_and_reopens_review_arming() {
     );
 }
 
+/// Finding (coverage.rs:292/314): a dropped
+/// `automatic_time_exhausted` arm bound to the operator-cancelled Work
+/// must not keep the unchanged head declined after explicit recovery
+/// re-binds the change to a new Work via `adopt`; the scan un-declines
+/// and re-arms it.
+#[test]
+fn explicit_adopt_un_declines_a_ceiling_drop_bound_to_the_cancelled_work() {
+    let store = store();
+    let head = hex40('d');
+    let (w1, e1, _seq1) = adopt(&store, "adopt-decline-1", &head);
+    let limit = config().policy.automatic_time_limit_seconds;
+    store
+        .transact(|tx| {
+            let mut usage = tx.work_usage(&w1)?.unwrap_or_else(|| WorkUsage::new(&w1));
+            usage.first_dispatch_unix_seconds = Some(NOW - limit as i64 - 3600);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
+    set_execution_state(&store, &e1, ExecutionState::Queued, ExecutionState::Failed);
+    arm_review(
+        &store,
+        &config(),
+        &request(Some("contrib/feature"), &head),
+        NOW,
+    )
+    .unwrap();
+    service(&store, NOW + DEBOUNCE as i64 + 1);
+    let dropped = arm_latest(&store, "cr-1").expect("the dropped arm exists");
+    assert_eq!(dropped.state, ArmState::Dropped, "{dropped:?}");
+    assert_eq!(
+        dropped.closed_reason.as_deref(),
+        Some("automatic_time_exhausted")
+    );
+    assert_eq!(dropped.bound_work_id.as_ref(), Some(&w1));
+
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "cancel-decline-1".into(),
+            body: CommandBody::Cancel {
+                work_id: w1.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW + DEBOUNCE as i64 + 2,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, CommandDecision::Accepted { .. }),
+        "cancel commits: {decision:?}"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.work(&w1))
+            .unwrap()
+            .unwrap()
+            .terminal_intent,
+        Some(WorkTerminalIntent::Cancelled)
+    );
+
+    let scan_at = |at: i64| {
+        store
+            .transact(|tx| {
+                scan_repository_coverage(
+                    tx,
+                    &config(),
+                    &repo(),
+                    &[ObservedPull {
+                        change: change(),
+                        head: rev(&head),
+                    }],
+                    &ScanBounds {
+                        max_repositories_per_tick: 4,
+                        max_pulls_per_repository: 16,
+                    },
+                    at,
+                    None,
+                    &mut || at,
+                )
+            })
+            .unwrap()
+    };
+    let report = scan_at(NOW + DEBOUNCE as i64 + 10);
+    assert_eq!(
+        report.armed, 0,
+        "the cancelled Work keeps the unchanged head declined: {report:?}"
+    );
+
+    let (w2, _e2, _seq2) = adopt(&store, "adopt-decline-2", &head);
+    assert_ne!(w2, w1);
+    let report = scan_at(NOW + DEBOUNCE as i64 + 20);
+    assert_eq!(
+        report.armed, 1,
+        "explicit recovery un-declines the head: {report:?}"
+    );
+    let rows = store.transact(|tx| tx.review_coverage(&repo())).unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r.change == change())
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Failed, "{row:?}");
+    assert!(row.decision.starts_with("rearm:"), "{row:?}");
+    let recovered = arm_latest(&store, "cr-1").expect("the re-armed row exists");
+    assert_ne!(recovered.arm_id, dropped.arm_id);
+}
+
 /// #910 migration: a v44 store has no `works.terminal_intent` column.
 /// Opening it adds the column and backfills `cancelled` for a Work that
 /// already carries durable cancellation evidence, so a later-created

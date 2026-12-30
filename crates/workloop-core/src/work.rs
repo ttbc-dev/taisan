@@ -4607,7 +4607,7 @@ fn decide_cancel(
         let release_claims = Effect::ReleaseIssueClaims {
             work_id: work_id.clone(),
         };
-        crate::arm::close_arms_for_cancelled_work(tx, &work)?;
+        crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
         let retire = retire_pending_intent_effects(tx, work_id)?;
         let mut effects = vec![bump, release_claims];
         effects.extend(retire);
@@ -4683,7 +4683,7 @@ fn decide_cancel(
     // review obligation alive for the terminal Work. Applied directly
     // so the settle-wait effects below observe the arms already closed
     // (the attempt savepoint rolls them back with any apply failure).
-    crate::arm::close_arms_for_cancelled_work(tx, &work)?;
+    crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
     // A cancel revokes the Work's unattempted writes with the decision:
     // the tombstone commits with the terminal transition (or the
     // stopping intent), so a `pending` intent can never outlive its
@@ -10345,7 +10345,7 @@ fn settle_after_writer_gone(
                 expected,
             })?;
         }
-        crate::arm::close_arms_for_cancelled_work(tx, &work)?;
+        crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
     }
     tx.apply(&Effect::ReleaseSlot {
         execution_id: execution.id.clone(),

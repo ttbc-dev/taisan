@@ -309,8 +309,12 @@ pub fn classify_coverage(
 /// Whether the Work a dropped arm bound still sits past its
 /// automatic-time ceiling — the same rule [`dispatch`](crate::arm)
 /// applies at the mint seam. An arm that dropped before binding (no
-/// `bound_work_id`) or whose bound Work vanished is not evidence of a
-/// spent budget — it stays on the `failed` re-arm path.
+/// `bound_work_id`), whose bound Work vanished, or whose bound Work
+/// carries durable operator terminal intent is not evidence of a live
+/// spent budget — it stays on the `failed` re-arm path. Cancelled-bound
+/// arms are excluded the same way `arm_bound_still_exhausted` excludes
+/// them (#910): explicit recovery rebinds the change to a new Work, and
+/// the old Work's spent ceiling must not decline the recovered head.
 fn automatic_ceiling_still_spent(
     tx: &mut dyn TxView,
     arm: &ReviewArm,
@@ -322,6 +326,9 @@ fn automatic_ceiling_still_spent(
     let Some(work) = tx.work(work_id)? else {
         return Ok(false);
     };
+    if work.terminal_intent.is_some() {
+        return Ok(false);
+    }
     let usage = tx
         .work_usage(&work.id)?
         .unwrap_or_else(|| WorkUsage::new(&work.id));

@@ -1887,11 +1887,14 @@ fn close_open_arm_cancelled(
 /// operator cancels it (#910). Armed rows stay in the ledger as history
 /// but are excluded from D7 and coverage by `arm_bound_to_cancelled_work`
 /// and `is_work_cancelled`; arms of other live-bound or unowned changes
-/// are untouched. The caller's same-transaction settles open the Work's
-/// execution-less wait once the arms close.
+/// are untouched. Each closed arm re-settles every Work it links to
+/// (`settle_linked_works`), so a live-bound Work whose wait the arm was
+/// holding closed opens in the same commit — not only the cancelled
+/// Work the caller also settles.
 pub(crate) fn close_arms_for_cancelled_work(
     tx: &mut dyn TxView,
     work: &Work,
+    now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     let mut candidates: Vec<ReviewArm> = Vec::new();
     let mut push = |arm: ReviewArm| {
@@ -1956,6 +1959,7 @@ pub(crate) fn close_arms_for_cancelled_work(
             "skipped",
             Some("work_cancelled"),
         )?;
+        settle_linked_works(tx, &arm, now_unix_seconds)?;
     }
     Ok(())
 }
