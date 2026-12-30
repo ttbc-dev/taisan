@@ -3623,23 +3623,32 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let findings = self
             .client
             .review_findings(&change.repository, &change.change_request);
-        let (publications, bound_review_actor) = store.transact(|tx| {
-            Ok((
-                tx.publications_for_change(&change.repository, change.change_request.as_str())?,
-                tx.work(work_id)?.and_then(|work| {
+        // Each recorded publication carries the actor its owning Work
+        // bound for the review role at admission: that Work's binding
+        // is frozen across credential rotation and review-actor
+        // replacement, so the artifact is matched against the actor
+        // that posted the publication, never the current Work's actor.
+        let publications = store.transact(|tx| {
+            let mut publications = Vec::new();
+            for publication in
+                tx.publications_for_change(&change.repository, change.change_request.as_str())?
+            {
+                let posted_actor = tx.work(&publication.work_id)?.and_then(|work| {
                     work.binding
                         .actor_for(ActorRole::Review)
                         .map(|actor| actor.actor.as_str().to_string())
-                }),
-            ))
+                });
+                publications.push((publication, posted_actor));
+            }
+            Ok(publications)
         })?;
         let matches_publication = |review: &RemoteReview, own_work_only: bool| {
-            bound_review_actor.as_deref() == Some(review.author.as_str())
-                && publications.iter().any(|publication| {
-                    (!own_work_only || &publication.work_id == work_id)
-                        && publication.head.object == review.commit_sha
-                        && publication.body == review.body
-                })
+            publications.iter().any(|(publication, posted_actor)| {
+                posted_actor.as_deref() == Some(review.author.as_str())
+                    && (!own_work_only || &publication.work_id == work_id)
+                    && publication.head.object == review.commit_sha
+                    && publication.body == review.body
+            })
         };
         let is_verdict_publication_artifact =
             |review: &RemoteReview| matches_publication(review, false);

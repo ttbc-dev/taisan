@@ -300,10 +300,13 @@ vehicle's own review is therefore adopted without a duplicate post.
 
 The production review poll never ingests taisan's own posted
 verdict-publication review as independent review evidence: a remote
-review authored by the bound review actor whose exact body and bound
-`commit_id` match a recorded publication obligation for the change is
-skipped as an own artifact by `ingest_review_state` (a genuine review
-by the same actor with different content is still ingested). Without
+review authored by the review actor bound to the Work that recorded the
+matching publication — resolved through that owning Work's frozen
+binding, so a review-actor replacement does not make an older Work's
+artifact look independent — whose exact body and bound `commit_id` match
+a recorded publication obligation for the change is skipped as an own
+artifact by `ingest_review_state` (a genuine review by the same actor
+with different content is still ingested). Without
 that exclusion, the findings-free verdict review body would be read as
 a complete clean review on the same head and could seal a pass round
 that supersedes an inconclusive or findings verdict. When the remote
