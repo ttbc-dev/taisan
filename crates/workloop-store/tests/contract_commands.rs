@@ -8991,8 +8991,7 @@ fn redelivered_target_unobserved_refusal_keeps_target_observation_wait() {
 /// A target-bound Fix with the same unobserved revision refuses the new
 /// code too, but non-Review roles keep the existing operator pause.
 #[test]
-fn fix_review_whose_target_branch_revision_is_unobserved_refuses_target_unobserved_and_keeps_operator_pause()
- {
+fn unobserved_fix_review_refuses_and_keeps_operator_pause() {
     let store = SqliteStore::in_memory(1).unwrap();
     let config = budget_config(10, 5);
     let (w, e1) = accepted_with_execution(
@@ -10570,6 +10569,220 @@ fn refused_target_move_reassessment_does_not_consume_wait_resolution_bound() {
         .filter(|d| d.classification == "review_target_moved_reassessment_refunded")
         .count();
     assert_eq!(refunds, 1, "stale refusal never records a second refund");
+}
+
+/// An operator-authorized target-move reassessment refused
+/// `request.target_unobserved` keeps its authorization across the
+/// target-observation wait: wait-resolution re-admission must not
+/// re-pause at the spent per-change bound or consume a new automatic
+/// slot, and the refund records the restored operator authorization.
+#[test]
+fn operator_authorized_reassessment_refused_target_unobserved_keeps_authorization_across_wait() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = WorkloopConfig {
+        policy: WorkPolicy {
+            max_review_arms_per_change: 1,
+            target_observation_wait_seconds: 30,
+            ..WorkPolicy::default()
+        },
+        ..budget_config(20, 1)
+    };
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("w905-op-wait"), NOW).unwrap(),
+    );
+    seed_change(&store, &work_id, "h1", NOW);
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r1"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 1, 1);
+
+    // The first automatic reassessment spends the per-change bound.
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    assert_eq!(read_execution(&store, &e1).state, ExecutionState::Ready);
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r2"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 4, 1);
+
+    // The next target move pauses at the bound for an operator decision
+    // with a Review continuation.
+    emit_branch_state(&store, &work_id, "r3", NOW + 3);
+    let held = read_execution(&store, &e1);
+    assert_eq!(held.state, ExecutionState::Paused, "{held:?}");
+    assert_eq!(
+        held.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert_eq!(held.next_role, Some(InvocationRole::Review));
+
+    let version = store
+        .transact(|tx| tx.work(&work_id))
+        .unwrap()
+        .unwrap()
+        .version;
+    let resumed = handle_command(
+        &store,
+        &config,
+        &req(
+            "w905-op-wait-resume",
+            CommandBody::Resume {
+                override_invariant: None,
+                rationale: None,
+                note: None,
+                work_id: work_id.clone(),
+                expected_work_version: version,
+                execution_id: e1.clone(),
+            },
+        ),
+        NOW + 4,
+    )
+    .unwrap();
+    accepted(&resumed);
+    store
+        .transact(|tx| {
+            assert!(
+                workloop_core::work::admit_queued(tx, &config, &e1, NOW + 5)?.is_some(),
+                "the operator-authorized reassessment admits from queued"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let refused_rid = store
+        .transact(|tx| tx.pending_requests())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.execution_id == e1 && r.role == InvocationRole::Review)
+        .expect("the operator-authorized reassessment minted a Review request")
+        .request_id;
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Ready,
+        "the operator-authorized reassessment is admitted before dispatch"
+    );
+
+    // The dispatch is refused before spawn because the target-branch
+    // revision is not observed yet: it enters the bounded wait and the
+    // refusal refunds the reassessment while preserving the operator
+    // authorization for the wait resolution.
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::DispatchRefused {
+                request_id: refused_rid.clone(),
+                code: "request.target_unobserved".into(),
+                detail: "the target-branch revision is not yet observed".into(),
+            },
+            observed_unix_seconds: NOW + 6,
+        },
+        NOW + 6,
+    )
+    .unwrap();
+    apply_effects(
+        &store,
+        &[Effect::MarkRequestConsumed {
+            request_id: refused_rid.clone(),
+        }],
+    );
+    let waiting = read_execution(&store, &e1);
+    assert_eq!(waiting.state, ExecutionState::Waiting);
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let refund = decisions
+        .iter()
+        .find(|d| {
+            d.classification == "review_target_moved_reassessment_refunded"
+                && d.signature.as_deref().is_some_and(|signature| {
+                    let value: serde_json::Value = serde_json::from_str(signature).unwrap();
+                    value.get("request_id").and_then(|v| v.as_str()) == Some(refused_rid.as_str())
+                })
+        })
+        .unwrap_or_else(|| panic!("the refused reassessment is refunded: {decisions:?}"));
+    let refund_signature: serde_json::Value =
+        serde_json::from_str(refund.signature.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        refund_signature
+            .get("operator_authorized")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "the refund restores the operator authorization: {refund:?}"
+    );
+
+    // The branch observation resolves the wait: the re-admission stays
+    // operator-authorized, so it neither re-pauses at the spent bound nor
+    // consumes another automatic reassessment slot.
+    emit_branch_state(&store, &work_id, "r4", NOW + 7);
+    let resumed = read_execution(&store, &e1);
+    assert_eq!(resumed.state, ExecutionState::Ready, "{resumed:?}");
+    assert_eq!(resumed.terminal_code, None);
+    assert_eq!(resumed.review_rounds_used, 1);
+    let pending = store.transact(|tx| tx.pending_requests()).unwrap();
+    let fresh = pending
+        .iter()
+        .find(|r| {
+            r.execution_id == e1 && r.role == InvocationRole::Review && r.request_id != refused_rid
+        })
+        .unwrap_or_else(|| panic!("wait resolution mints a fresh Review: {pending:?}"));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert!(
+        decisions.iter().any(|d| {
+            d.classification == "review_target_moved_reassessment"
+                && d.prerequisites == vec![RepairPrerequisite::OperatorDecision]
+                && recovery_decision_request_id_for_test(d).as_deref()
+                    == Some(fresh.request_id.as_str())
+        }),
+        "wait resolution keeps the operator-authorized reassessment decision: {decisions:?}"
+    );
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| {
+                d.classification == "review_target_moved_reassessment" && d.prerequisites.is_empty()
+            })
+            .count(),
+        1,
+        "wait resolution consumes no new automatic slot: {decisions:?}"
+    );
+
+    // The authorization does not leak to a later automatic target move:
+    // the spent bound still pauses that reassessment for the operator.
+    consume_pending_review_request(&store, &e1);
+    seal_review_for_target(&store, &config, &work_id, &moved_target("h1", "r4"), &[]);
+    set_review_execution_state(&store, &e1, ExecutionState::Waiting, 7, 1);
+    emit_branch_state(&store, &work_id, "r5", NOW + 8);
+    let paused_again = read_execution(&store, &e1);
+    assert_eq!(
+        paused_again.state,
+        ExecutionState::Paused,
+        "{paused_again:?}"
+    );
+    assert_eq!(
+        paused_again.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .is_empty(),
+        "the later automatic target move stays bounded"
+    );
+}
+
+fn recovery_decision_request_id_for_test(decision: &RecoveryDecision) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(decision.signature.as_deref()?)
+        .ok()?
+        .get("request_id")
+        .and_then(|id| id.as_str())
+        .map(str::to_string)
 }
 
 /// Existing overlay waiting-reason writers (applied host result, missing

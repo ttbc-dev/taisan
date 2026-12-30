@@ -1450,16 +1450,24 @@ fn settle_target_observation_wait(
         .map(|source| source.target_branch)
         .unwrap_or_default();
     let active = active_target_observation_wait(tx, &work.id, &execution.id)?;
+    let wait_operator_authorized = match active.as_ref() {
+        Some((_, decision)) => {
+            target_observation_wait_operator_authorized(tx, &execution.id, decision)?
+        }
+        None => false,
+    };
     if current_target(tx, &work.id)?.is_some_and(|target| target.target_revision.is_some())
         && active
             .as_ref()
             .is_none_or(|(deadline, _)| now_unix_seconds < *deadline)
     {
-        admit_queued_role(
+        admit_queued_role_with_review_credit(
             tx,
             config,
             &execution.id,
             InvocationRole::Review,
+            false,
+            wait_operator_authorized,
             now_unix_seconds,
         )?;
         let still_waiting = tx.execution(&execution.id)?.is_some_and(|execution| {
@@ -6545,7 +6553,15 @@ pub fn admit_queued_role(
     role: InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
-    admit_queued_role_with_review_credit(tx, config, execution_id, role, false, now_unix_seconds)
+    admit_queued_role_with_review_credit(
+        tx,
+        config,
+        execution_id,
+        role,
+        false,
+        false,
+        now_unix_seconds,
+    )
 }
 
 /// Admission for a fresh Review that replaces a review result invalidated
@@ -6560,7 +6576,15 @@ pub(crate) fn admit_queued_reassessment(
     role: InvocationRole,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
-    admit_queued_role_with_review_credit(tx, config, execution_id, role, true, now_unix_seconds)
+    admit_queued_role_with_review_credit(
+        tx,
+        config,
+        execution_id,
+        role,
+        true,
+        false,
+        now_unix_seconds,
+    )
 }
 
 fn admit_queued_role_with_review_credit(
@@ -6569,6 +6593,7 @@ fn admit_queued_role_with_review_credit(
     execution_id: &ExecutionId,
     role: InvocationRole,
     review_credit_allowed: bool,
+    wait_operator_authorized: bool,
     now_unix_seconds: i64,
 ) -> Result<Option<Execution>, StoreError> {
     let Some(execution) = tx.execution(execution_id)? else {
@@ -6620,10 +6645,16 @@ fn admit_queued_role_with_review_credit(
     // The marker authorizes only the queued admission it was recorded
     // for; an assess-completion mint on a waiting Execution is automatic
     // even if an earlier operator resume in this queueing is still later
-    // than `enqueued_seq`.
+    // than `enqueued_seq`. The exception is wait-resolution re-admission:
+    // a target-observation wait opened by an operator-authorized refused
+    // reassessment keeps that authorization across the wait, tied to the
+    // wait decision's opener request rather than the queueing marker.
     let operator_authorized = role == InvocationRole::Review
-        && execution.state == ExecutionState::Queued
-        && review_target_move_operator_authorized(tx, &execution)?;
+        && ((execution.state == ExecutionState::Queued
+            && review_target_move_operator_authorized(tx, &execution)?)
+            || (execution.state == ExecutionState::Waiting
+                && execution.waiting_reason == Some(WaitingReason::TargetObservation)
+                && wait_operator_authorized));
     let review_credit = role == InvocationRole::Review
         && execution.review_rounds_used > 0
         && (review_credit_allowed || reassessment_context.is_some());
@@ -15012,7 +15043,10 @@ fn recovery_decision_request_id(decision: &RecoveryDecision) -> Option<String> {
 /// A target-move reassessment admission that is refused before spawn
 /// (`request.target_unobserved`) never ran; refund its automatic
 /// reassessment slot so the wait-resolution re-admission does not trip
-/// the per-change bound or consume a second slot.
+/// the per-change bound or consume a second slot. An operator-authorized
+/// refusal also restores that authorization for the wait-resolution
+/// re-admission, recorded against the refused request so it cannot leak
+/// to a later wait episode.
 fn refund_target_move_reassessment_for_request(
     tx: &mut dyn TxView,
     work_id: &WorkId,
@@ -15020,14 +15054,17 @@ fn refund_target_move_reassessment_for_request(
     request_id: &str,
 ) -> Result<(), StoreError> {
     let decisions = tx.recovery_decisions(work_id)?;
-    let reassessed = decisions.iter().any(|d| {
+    let Some(reassessment) = decisions.iter().find(|d| {
         d.execution_id.as_ref() == Some(execution_id)
             && d.classification == "review_target_moved_reassessment"
             && recovery_decision_request_id(d).as_deref() == Some(request_id)
-    });
-    if !reassessed {
+    }) else {
         return Ok(());
-    }
+    };
+    let operator_authorized = reassessment
+        .prerequisites
+        .iter()
+        .any(|p| matches!(p, RepairPrerequisite::OperatorDecision));
     if decisions.iter().any(|d| {
         d.execution_id.as_ref() == Some(execution_id)
             && d.classification == REVIEW_REASSESSMENT_REFUNDED
@@ -15039,23 +15076,65 @@ fn refund_target_move_reassessment_for_request(
         .work_usage(work_id)?
         .unwrap_or_else(|| WorkUsage::new(work_id));
     let seq = tx.alloc_seq()?;
+    let detail = if operator_authorized {
+        format!(
+            "operator-authorized target-move reassessment for refused request \
+             {request_id} refunded: the authorization and the Review wait for \
+             the target-branch observation"
+        )
+    } else {
+        format!(
+            "target-move reassessment for refused request {request_id} refunded: \
+             the Review waits for the target-branch observation"
+        )
+    };
     tx.apply(&Effect::InsertRecoveryDecision {
         decision: RecoveryDecision {
             id: new_id("rd"),
             work_id: work_id.clone(),
             execution_id: Some(execution_id.clone()),
             classification: REVIEW_REASSESSMENT_REFUNDED.into(),
-            signature: Some(serde_json::json!({"request_id": request_id}).to_string()),
-            prerequisites: vec![],
-            detail: format!(
-                "target-move reassessment for refused request {request_id} refunded: \
-                 the Review waits for the target-branch observation"
+            signature: Some(
+                serde_json::json!({
+                    "request_id": request_id,
+                    "operator_authorized": operator_authorized,
+                })
+                .to_string(),
             ),
+            prerequisites: vec![],
+            detail,
             usage_after: serde_json::to_value(&usage).unwrap_or_default(),
             seq,
         },
     })?;
     Ok(())
+}
+
+/// Whether the active target-observation wait was opened by an
+/// operator-authorized reassessment whose refused attempt refunded that
+/// authorization. Keyed to the wait decision's opener request id so a
+/// later automatic wait episode cannot inherit it.
+fn target_observation_wait_operator_authorized(
+    tx: &dyn ReadView,
+    execution_id: &ExecutionId,
+    wait_decision: &RecoveryDecision,
+) -> Result<bool, StoreError> {
+    let Some(request_id) = recovery_decision_request_id(wait_decision) else {
+        return Ok(false);
+    };
+    Ok(tx
+        .recovery_decisions(&wait_decision.work_id)?
+        .iter()
+        .any(|d| {
+            d.execution_id.as_ref() == Some(execution_id)
+                && d.classification == REVIEW_REASSESSMENT_REFUNDED
+                && recovery_decision_request_id(d).as_deref() == Some(request_id.as_str())
+                && d.signature
+                    .as_deref()
+                    .and_then(|signature| serde_json::from_str::<serde_json::Value>(signature).ok())
+                    .and_then(|value| value.get("operator_authorized").and_then(|v| v.as_bool()))
+                    == Some(true)
+        }))
 }
 
 /// The automatic target-move reassessments recorded for one exact
