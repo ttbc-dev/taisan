@@ -358,9 +358,12 @@ The vehicle is minted through `record_intent` under `ActorRole::Review`,
 gated by the binding's review actor and the capability report's
 `ReviewFeedback` grant (the capability report probes `ReviewFeedback` under the review role's credential, not the publication role's), and head-guarded by the review's `head`
 (`PublishReviewFeedback` binds `commit_id` to it and aborts before
-writing when the head moved). A Work binding with no review actor, or a
-capability report without `ReviewFeedback`, mints no vehicle at all —
-there is no fallback to the publication role's comment channel. At
+writing when the head moved). A new #903 Work binding with no review
+actor, or a capability report without `ReviewFeedback`, mints no
+vehicle at all — there is no fallback to the publication role's comment
+channel. (A pre-#903 legacy obligation whose frozen binding has no
+review actor keeps its original publication-role `PostComment` channel
+below so the upgrade does not strand it.) At
 commit time the Work's live `host_write` Execution owns the mint when
 one exists; the fresh pending vehicle itself counts among
 `settlement_blocking_actions`, so a terminal settle that would retire
@@ -380,7 +383,7 @@ it every pass, appending the `vehicle_unavailable` decision only once
 per unbroken run so the append-only log does not grow with the tick
 rate.
 
-Pending obligations minted before #903 keep whatever vehicle their row already names: a legacy `PostComment` vehicle still pending or `unknown` settles through its own receipt (`applied` → `delivered`, absent reconcile → `failed`), and only a failed or dead legacy vehicle is reissued — through the review channel above. A legacy `unknown` vehicle reconciles before any reissue, so an upgrade cannot post both a legacy comment and a review for one obligation.
+Pending obligations minted before #903 keep whatever vehicle their row already names: a legacy `PostComment` vehicle still pending or `unknown` settles through its own receipt (`applied` → `delivered`, absent reconcile → `failed`), and only a failed or dead legacy vehicle is reissued — through the review channel when the frozen binding names a review actor, and through its original publication-role `PostComment` channel when that binding has no review actor, so the upgrade never strands it. A legacy `unknown` vehicle reconciles before any reissue, so an upgrade cannot post both a legacy comment and a review for one obligation.
 
 ## 4. Receipts, retry, supersede, exhaustion
 

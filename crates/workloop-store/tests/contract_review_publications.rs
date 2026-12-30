@@ -1931,3 +1931,98 @@ fn a_publication_only_binding_or_missing_review_feedback_never_mints_a_comment_v
         "no review vehicle is recorded without review_feedback"
     );
 }
+
+#[test]
+fn a_legacy_obligation_without_review_actor_reissues_through_the_publication_comment_channel() {
+    let mut no_review = config();
+    no_review
+        .host
+        .actors
+        .retain(|binding| binding.role != ActorRole::Review);
+    let store = store();
+    let (legacy_work, _) = submit_with(&store, &no_review, "pub-903-legacy");
+    let (new_work, _) = submit_with(&store, &no_review, "pub-903-new");
+    grant_publication_capabilities(&store);
+    seal_review(&store, &legacy_work, "head-1", &[]);
+    seal_review(&store, &new_work, "head-2", &[]);
+    let legacy = publications(&store, &legacy_work).remove(0);
+    let new = publications(&store, &new_work).remove(0);
+    assert!(legacy.action_id.is_none() && new.action_id.is_none());
+
+    // Model a pre-#903 pending obligation whose legacy PostComment
+    // vehicle already failed and whose frozen binding has no review
+    // actor to reissue through the #903 review channel.
+    let legacy_action = format!("act-legacy-{}", legacy.publication_id);
+    store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: legacy_action.clone(),
+                    work_id: legacy_work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::PostComment {
+                        change: legacy.change.clone(),
+                        expected_head: legacy.head.clone(),
+                        marker: legacy.marker.clone(),
+                        body: legacy.body.clone(),
+                    },
+                    payload_digest: "legacy".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "legacy transport failure".into(),
+                    },
+                    authenticated_actor: Some(publisher()),
+                    effects: vec![],
+                    created_seq,
+                },
+            })?;
+            let mut row = legacy.clone();
+            row.action_id = Some(legacy_action.clone());
+            row.attempts = 1;
+            tx.apply(&Effect::UpsertReviewPublication {
+                publication: row,
+                expected_seq: legacy.recorded_seq,
+            })
+        })
+        .unwrap();
+
+    assert_eq!(service(&store, None), 1);
+
+    // The new #903 obligation on a no-review binding still never falls
+    // back to a comment vehicle.
+    let new_after = publications(&store, &new_work).remove(0);
+    assert!(new_after.action_id.is_none());
+    assert_eq!(new_after.state, PublicationState::Pending);
+
+    // The legacy obligation reissues under its original publication
+    // comment channel.
+    let legacy_after = publications(&store, &legacy_work).remove(0);
+    let vehicle = legacy_after
+        .action_id
+        .clone()
+        .expect("legacy obligation reissued");
+    assert_ne!(vehicle, legacy_action);
+    assert_eq!(legacy_after.attempts, 2);
+    assert!(
+        decisions(&store, &legacy_after.publication_id)
+            .iter()
+            .any(|decision| decision == "reissued")
+    );
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    let intent = intents
+        .iter()
+        .find(|intent| intent.action_id == vehicle)
+        .expect("reissued intent exists");
+    assert_eq!(intent.role, ActorRole::Publication);
+    assert!(
+        matches!(
+            &intent.action,
+            HostAction::PostComment { marker, .. } if marker == &legacy.marker
+        ),
+        "the legacy publication comment vehicle keeps its marker: {:?}",
+        intent.action
+    );
+}

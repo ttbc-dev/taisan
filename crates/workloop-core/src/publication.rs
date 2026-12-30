@@ -933,6 +933,34 @@ fn upsert_publication(
     })
 }
 
+/// Whether this pending obligation predates the #903 review channel:
+/// a recorded `PostComment`/`UpsertComment` intent bearing its marker
+/// or a pre-#903 vehicle-unavailable decision ("comment_create" /
+/// "publication actor") identifies its legacy channel. New obligations
+/// never carry either signal and never fall back to comments.
+fn is_legacy_comment_obligation(
+    tx: &dyn ReadView,
+    publication: &ReviewPublication,
+) -> Result<bool, StoreError> {
+    if tx.action_intents()?.iter().any(|intent| {
+        matches!(
+            &intent.action,
+            HostAction::PostComment { marker, .. } | HostAction::UpsertComment { marker, .. }
+                if marker == &publication.marker
+        )
+    }) {
+        return Ok(true);
+    }
+    Ok(tx
+        .publication_decisions(&publication.publication_id)?
+        .iter()
+        .any(|decision| {
+            decision.reason.as_deref().is_some_and(|reason| {
+                reason.contains("comment_create") || reason.contains("publication actor")
+            })
+        }))
+}
+
 /// Mint the delivery vehicle — a `PublishReviewFeedback` PR review
 /// intent under the review role (the Work binding's configured review
 /// App identity), head-guarded through the review's `head` and
@@ -940,24 +968,42 @@ fn upsert_publication(
 /// `None` when the binding names no review actor or the capability
 /// report does not authorize `review_feedback` — the row stays
 /// `pending` vehicle-less and the service pass re-offers it every
-/// pass. The publication role's issue-comment channel is never used:
-/// the verdict is published as a PR review, not a comment.
+/// pass. A pre-#903 obligation whose frozen binding has no review actor
+/// keeps its original publication-role `PostComment` channel so the
+/// upgrade does not strand it; a new #903 obligation never falls back
+/// to the publication role's issue-comment channel.
 fn mint_vehicle(
     tx: &mut dyn TxView,
     work: &Work,
     publication: &ReviewPublication,
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
-    if work.binding.actor_for(ActorRole::Review).is_none() {
+    if work.binding.actor_for(ActorRole::Review).is_some() {
+        return crate::work::record_intent(
+            tx,
+            work,
+            ActorRole::Review,
+            HostAction::PublishReviewFeedback {
+                change: publication.change.clone(),
+                head: publication.head.clone(),
+                body: publication.body.clone(),
+            },
+            execution,
+        );
+    }
+    if !is_legacy_comment_obligation(tx, publication)?
+        || work.binding.actor_for(ActorRole::Publication).is_none()
+    {
         return Ok(None);
     }
     crate::work::record_intent(
         tx,
         work,
-        ActorRole::Review,
-        HostAction::PublishReviewFeedback {
+        ActorRole::Publication,
+        HostAction::PostComment {
             change: publication.change.clone(),
-            head: publication.head.clone(),
+            expected_head: publication.head.clone(),
+            marker: publication.marker.clone(),
             body: publication.body.clone(),
         },
         execution,
@@ -1342,35 +1388,52 @@ pub(crate) fn note_publication_receipt(
 /// An obligation defers exactly while a vehicle could still deliver —
 /// attempts unspent, the Work's latest Execution live and
 /// write-granted, a review actor bound, `review_feedback` reported
-/// usable. An unmintable or exhausted row cannot defer: there is no
-/// in-flight effect to wait for, the same rule a pending intent under
-/// a denied grant follows.
+/// usable (a pre-#903 obligation whose frozen binding has no review
+/// actor defers while its legacy publication-role comment channel can
+/// still deliver). An unmintable or exhausted row cannot defer: there
+/// is no in-flight effect to wait for, the same rule a pending intent
+/// under a denied grant follows.
 pub(crate) fn settle_blocking_publications(
     tx: &dyn ReadView,
     work: &Work,
 ) -> Result<Vec<String>, StoreError> {
-    let mintable = tx
+    let live_execution = tx
         .executions_for_work(&work.id)?
         .into_iter()
         .max_by_key(|e| e.ordinal)
-        .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write)
-        && work.binding.actor_for(ActorRole::Review).is_some()
+        .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write);
+    if !live_execution {
+        return Ok(vec![]);
+    }
+    let review_actor = work.binding.actor_for(ActorRole::Review).is_some();
+    let review_deliverable = review_actor
         && crate::work::capability_held(
             tx,
             &work.binding.repository.host,
             &HostCapability::ReviewFeedback,
         )?;
-    if !mintable {
-        return Ok(vec![]);
+    let comment_deliverable = !review_actor
+        && work.binding.actor_for(ActorRole::Publication).is_some()
+        && crate::work::capability_held(
+            tx,
+            &work.binding.repository.host,
+            &HostCapability::CommentWrite,
+        )?;
+    let mut blocking = Vec::new();
+    for p in tx.pending_publications()? {
+        if p.work_id != work.id || p.attempts >= work.policy.max_review_publication_attempts {
+            continue;
+        }
+        let deliverable = if review_actor {
+            review_deliverable
+        } else {
+            comment_deliverable && is_legacy_comment_obligation(tx, &p)?
+        };
+        if deliverable {
+            blocking.push(p.publication_id);
+        }
     }
-    Ok(tx
-        .pending_publications()?
-        .into_iter()
-        .filter(|p| {
-            p.work_id == work.id && p.attempts < work.policy.max_review_publication_attempts
-        })
-        .map(|p| p.publication_id)
-        .collect())
+    Ok(blocking)
 }
 
 /// Whether recorded `ChangeHead` evidence proves `head` is moved-past:
