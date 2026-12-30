@@ -88,8 +88,8 @@ casualty of a stale verdict, and an unproven head's vehicle lets its
 ## 3. The artifact and its vehicle
 
 The artifact body uses the hermes-setup shadow-review summary format
-(#882/#900/#901) so the same comment stream is readable by the hermes
-shadow-verdict consumers:
+(#882/#900/#901) so the same review-verdict body is readable on the
+review stream by the hermes shadow-verdict consumers:
 
 ```text
 🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).
@@ -111,8 +111,8 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
 <!-- shadow-review {"snapshot_sha256":"<full>","verdict_sha256":"<full>"} -->
 ```
 
-- The heading marks the comment as machine-generated candidate findings
-  — advisory content, never a merge gate.
+- The heading marks the review artifact as machine-generated candidate
+  findings — advisory content, never a merge gate.
 - The **state line** names the verdict class:
   ``✅ clean — reviewed `<head12>`, no findings, nothing to converge``
   for `pass`; `🔍 <N> finding(s) posted — converge loop running` for

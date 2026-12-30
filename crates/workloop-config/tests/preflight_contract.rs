@@ -3462,7 +3462,7 @@ fn probe_asks_the_union_the_launch_gate_composes_for_every_bound_role() {
     assert!(report.success, "{report:?}");
 
     // The review role's question set is the union the launch gate
-    // composes: the structural floor (all five lane requirements)
+    // composes: the structural floor (all six lane requirements)
     // joined with the configured floors.
     let review: BTreeSet<&str> = probe.requested["review"]
         .iter()

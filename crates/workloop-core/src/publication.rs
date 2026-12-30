@@ -131,9 +131,9 @@ pub struct ReviewPublication {
     pub run_id: String,
     /// The sealed round a pass/findings verdict came from.
     pub round_id: Option<String>,
-    /// The idempotency marker the artifact carries — unique per
-    /// obligation, so the reconcile scan can only ever adopt this
-    /// row's own comment.
+    /// The obligation's durable delivery marker — unique per
+    /// obligation, kept on the ledger/query surface; the PR review
+    /// body omits it and reconciles by exact body, head, and author.
     pub marker: String,
     /// The exact artifact body the vehicle posts.
     pub body: String,

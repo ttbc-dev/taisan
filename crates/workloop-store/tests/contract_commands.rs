@@ -2379,12 +2379,6 @@ fn config_with_reviewer() -> WorkloopConfig {
     cfg
 }
 
-/// S-5 (#149): the review lane binds the configured reviewer App
-/// identity. Under a binding that names a review actor, only a review
-/// reported under that actor seals a round — the generic automation
-/// identity's review stays recorded as an observation but never becomes
-/// authoritative review evidence, and the sealed round carries the App
-/// slug, never `github-actions[bot]`.
 /// The adapter-generated complete-empty stream fact
 /// (`source = "github.reviews"`, zero occurrences) is the complete-empty
 /// round for the examined head even with a bound reviewer identity;
@@ -2420,6 +2414,12 @@ fn an_empty_review_stream_round_seals_for_the_bound_reviewer_actor() {
     assert_eq!(rounds[0].source, "github.reviews");
 }
 
+/// S-5 (#149): the review lane binds the configured reviewer App
+/// identity. Under a binding that names a review actor, only a review
+/// reported under that actor seals a round — the generic automation
+/// identity's review stays recorded as an observation but never becomes
+/// authoritative review evidence, and the sealed round carries the App
+/// slug, never `github-actions[bot]`.
 #[test]
 fn review_rounds_seal_only_for_the_bound_reviewer_actor() {
     let store = SqliteStore::in_memory(1).unwrap();
