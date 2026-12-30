@@ -2666,6 +2666,7 @@ fn documented_required_capabilities() -> BTreeMap<&'static str, Vec<&'static str
             "review_feedback",
             "thread_reply",
             "thread_resolve",
+            "comment_write",
         ],
     );
     required.insert("discussion", vec!["comment_read", "comment_write"]);

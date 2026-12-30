@@ -173,6 +173,9 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// (`verdict_sha256`, `snapshot_id`, `snapshot_sha256`,
 /// `category_counts`, `reconciled_counts`) so the hermes summary body
 /// (#900) is derived from fields recorded on the durable obligation.
+/// `45` adds `work_usage.advisory_transport_retries_used`, the separate
+/// cumulative account for advisory/review-delivery host-effect failures
+/// so they never exhaust the publication transport retry bound (#911).
 /// Older files upgrade additively at open.
 pub(crate) const FORMAT_VERSION: i64 = 46;
 
@@ -1719,12 +1722,31 @@ impl SqliteStore {
                     tx.execute_batch(definition).map_err(internal)?;
                 }
             }
-            // v44 → v45: the durable Work-level operator terminal intent
-            // (#910). Existing cancelled Works are backfilled from durable
-            // cancellation evidence — a settled `cancelled` Execution or a
-            // nonterminal stop still carrying `desired_action='cancel'` —
-            // so an already-observed cancelled Work cannot be re-opened by
-            // a later-created successor row. Rows without either stay NULL.
+            // v44 → v45: the separate cumulative account for definite
+            // no-effect failures of advisory/review-delivery host
+            // effects (#911). Existing rows decode to 0 — no historical
+            // failure is retroactively reclassified.
+            let has_advisory_transport_retries: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_usage') \
+                     WHERE name='advisory_transport_retries_used')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_advisory_transport_retries {
+                tx.execute_batch(
+                    "ALTER TABLE work_usage ADD COLUMN advisory_transport_retries_used INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(internal)?;
+            }
+            // v45 → v46: the durable Work-level operator terminal intent
+            // and its committed boundary sequence (#910). Existing
+            // cancelled Works are backfilled from durable cancellation
+            // evidence — a settled `cancelled` Execution or a nonterminal
+            // stop still carrying `desired_action='cancel'` — so an
+            // already-observed cancelled Work cannot be re-opened by a
+            // later-created successor row. Rows without either stay NULL.
             let has_work_terminal_intent: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('works') \
@@ -1747,11 +1769,11 @@ impl SqliteStore {
                 )
                 .map_err(internal)?;
             }
-            // v45 → v46: the committed sequence that recorded the Work
-            // terminal intent (#910). Pre-v46 cancelled Works have no
-            // recorded command boundary; pin it at the upgrade's last
-            // committed sequence so historical arm drops retire and only
-            // fresh post-upgrade drops stay actionable.
+            // The committed sequence that recorded the Work terminal
+            // intent: pre-v46 cancelled Works have no recorded command
+            // boundary, so pin it at the upgrade's last committed
+            // sequence — historical arm drops retire and only fresh
+            // post-upgrade drops stay actionable.
             let has_work_terminal_intent_seq: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('works') \
@@ -4187,6 +4209,9 @@ fn usage_from_row(row: &rusqlite::Row<'_>) -> Result<WorkUsage, rusqlite::Error>
             .map(|s| de_row(&s))
             .transpose()?
             .unwrap_or_default(),
+        advisory_transport_retries_used: row.get::<_, Option<i64>>(16)?.map_or(Ok(0), |v| {
+            u32::try_from(v).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(16, v))
+        })?,
     })
 }
 
@@ -4196,7 +4221,8 @@ const USAGE_COLS: &str = "work_id, fix_invocations_used, transport_retries_used,
     last_progress_unix_seconds, \
     human_wait_seconds_total, last_progress_basis, merge_check_services, \
     source_refresh_services, human_wait_open_since_unix_seconds, \
-    human_wait_seconds_at_first_dispatch, change_poll_services, poll_enqueues";
+    human_wait_seconds_at_first_dispatch, change_poll_services, poll_enqueues, \
+    advisory_transport_retries_used";
 
 fn write_execution(tx: &Tx<'_>, e: &Execution) -> Result<(), StoreError> {
     tx.exec(
@@ -5883,10 +5909,16 @@ impl ReadView for Tx<'_> {
         repository: &RepositoryRef,
         change_request: &str,
     ) -> Result<Vec<ReviewPublication>, StoreError> {
+        // `recorded_seq` is the optimistic version and bumps on every
+        // delivery/reissue update, so it is not commit order. The
+        // implicit rowid preserves insert order across those updates
+        // (the table is a rowid table with a TEXT primary key) and
+        // satisfies the ReadView "oldest first" contract the status
+        // selection depends on.
         self.query_all(
             &format!(
                 "SELECT {PUB_COLS} FROM review_publications \
-                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+                 WHERE repository=?1 AND change_request=?2 ORDER BY rowid"
             ),
             params![json(repository)?, change_request],
             publication_from_row,
@@ -5946,10 +5978,14 @@ impl ReadView for Tx<'_> {
         repository: &RepositoryRef,
         change_request: &str,
     ) -> Result<Vec<ReviewSignal>, StoreError> {
+        // Commit/insertion order (implicit rowid), not the mutable
+        // optimistic version `recorded_seq`: delivery/reissue updates
+        // bump recorded_seq, while status refresh selection needs the
+        // latest committed status artifact.
         self.query_all(
             &format!(
                 "SELECT {SIG_COLS} FROM review_signals \
-                 WHERE repository=?1 AND change_request=?2 ORDER BY recorded_seq"
+                 WHERE repository=?1 AND change_request=?2 ORDER BY rowid"
             ),
             params![json(repository)?, change_request],
             signal_from_row,
@@ -5968,10 +6004,12 @@ impl ReadView for Tx<'_> {
     }
 
     fn signals_for_work(&self, work_id: &WorkId) -> Result<Vec<ReviewSignal>, StoreError> {
+        // Commit/insertion order (implicit rowid), matching
+        // signals_for_change; recorded_seq bumps on delivery/reissue.
         self.query_all(
             &format!(
                 "SELECT {SIG_COLS} FROM review_signals \
-                 WHERE work_id=?1 ORDER BY recorded_seq"
+                 WHERE work_id=?1 ORDER BY rowid"
             ),
             params![work_id.0],
             signal_from_row,
@@ -6695,8 +6733,9 @@ impl TxView for Tx<'_> {
                      merge_check_services, source_refresh_services, \
                      human_wait_open_since_unix_seconds, \
                      human_wait_seconds_at_first_dispatch, \
-                     change_poll_services, poll_enqueues) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                     change_poll_services, poll_enqueues, \
+                     advisory_transport_retries_used) \
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                     params![
                         usage.work_id.0,
                         usage.fix_invocations_used,
@@ -6714,6 +6753,7 @@ impl TxView for Tx<'_> {
                         usage.human_wait_seconds_at_first_dispatch.map(|v| v as i64),
                         json(&usage.change_poll_services)?,
                         json(&usage.poll_enqueues)?,
+                        usage.advisory_transport_retries_used,
                     ],
                 )?;
             }
@@ -7995,7 +8035,8 @@ impl TxView for Tx<'_> {
                      merge_check_services=?11, source_refresh_services=?12, \
                      human_wait_open_since_unix_seconds=?13, \
                      human_wait_seconds_at_first_dispatch=?14, \
-                     change_poll_services=?15, poll_enqueues=?16 \
+                     change_poll_services=?15, poll_enqueues=?16, \
+                     advisory_transport_retries_used=?17 \
                      WHERE work_id=?1",
                     params![
                         usage.work_id.0,
@@ -8014,6 +8055,7 @@ impl TxView for Tx<'_> {
                         usage.human_wait_seconds_at_first_dispatch.map(|v| v as i64),
                         json(&usage.change_poll_services)?,
                         json(&usage.poll_enqueues)?,
+                        usage.advisory_transport_retries_used,
                     ],
                 )?;
             }

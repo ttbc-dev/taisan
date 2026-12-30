@@ -173,6 +173,27 @@ pub enum CommandBody {
         additional_invocations: u32,
         rationale: String,
     },
+    /// Extend the Work's recorded `transport_max_retries` — the
+    /// recorded operator answer to a `transport_exhausted` pause
+    /// (#579; the same authorized policy-change class as
+    /// `extend-budget`/`extend-fix-budget`).
+    /// `additional_retries` adds to the recorded bound so the
+    /// decision never needs to restate a counter the operator cannot
+    /// read off the ledger; it must be positive and the sum must fit
+    /// `u32`. The widened bound must be at least
+    /// `transport_retries_used` at decision time — the publish gates
+    /// pause only when used > max, so an equal bound clears them and a
+    /// bound still below the consumed figure is `invalid_request`,
+    /// naming the consumed figure in the refusal evidence. `rationale` is the
+    /// human justification recorded with the decision — non-blank and
+    /// at most `MAX_EXTEND_BUDGET_RATIONALE_BYTES` UTF-8 bytes.
+    /// Consumed `transport_retries_used` is preserved untouched.
+    ExtendTransportBudget {
+        work_id: WorkId,
+        expected_work_version: WorkVersion,
+        additional_retries: u32,
+        rationale: String,
+    },
     Cancel {
         work_id: WorkId,
         expected_work_version: WorkVersion,
@@ -232,6 +253,7 @@ impl CommandBody {
             | Self::Resume { work_id, .. }
             | Self::ExtendBudget { work_id, .. }
             | Self::ExtendFixBudget { work_id, .. }
+            | Self::ExtendTransportBudget { work_id, .. }
             | Self::Cancel { work_id, .. }
             | Self::JudgeFindings { work_id, .. }
             | Self::ReleaseJudgment { work_id, .. } => Some(work_id),
@@ -261,6 +283,10 @@ impl CommandBody {
                 ..
             }
             | Self::ExtendFixBudget {
+                expected_work_version,
+                ..
+            }
+            | Self::ExtendTransportBudget {
                 expected_work_version,
                 ..
             }
@@ -384,6 +410,14 @@ pub enum CommandEffect {
     FixInvocationLimitExtended {
         previous_invocations: u32,
         new_invocations: u32,
+    },
+    /// The Work's recorded `transport_max_retries` was extended by an
+    /// operator decision — names the previous and new values so the
+    /// answer is self-describing (#579/#911; halt-recovery-policy.md
+    /// §8: a policy change names old and new values).
+    TransportRetryLimitExtended {
+        previous_retries: u32,
+        new_retries: u32,
     },
     /// A judged invariant violation was discharged by a recorded
     /// operator override (#772): names the discharged item and any

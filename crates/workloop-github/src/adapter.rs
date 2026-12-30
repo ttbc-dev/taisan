@@ -47,8 +47,8 @@ use workloop_core::domain::{
 };
 use workloop_core::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, CredentialRef, DiffTarget,
-    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef, SourceSnapshot,
-    canonical_host_instance,
+    HostActorId, HostActorRef, HostCapability, HostInstanceId, RepositoryRef, RoleBinding,
+    SourceSnapshot, canonical_host_instance,
 };
 use workloop_core::mergeability::{
     MAX_CONFLICT_RECHECKS_PER_PASS, MAX_MERGE_CHECKS_PER_PASS, MAX_MERGE_RECHECKS_PER_PASS,
@@ -1630,12 +1630,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         Ok(())
     }
 
-    /// The credential the capability probe runs under — the
-    /// publication role's bound slot when a credential book is
-    /// installed. The ambient slot and an absent book probe under the
-    /// transport's own login; a slot that cannot resolve probes
-    /// nothing, so the report records `unknown` rather than an
-    /// authorization the adapter cannot prove.
+    /// The credential a role's capability probe runs under — the
+    /// bound role slot's `credential_ref` (`publication`, `review`,
+    /// or `discussion`, as selected by `probe_role_permissions`) when
+    /// a credential book is installed. The ambient/default slot and an
+    /// absent book probe under the transport's own login; a slot that
+    /// cannot resolve probes nothing, so the report records `unknown`
+    /// rather than an authorization the adapter cannot prove.
     fn capability_probe_credential(
         &self,
         credential_ref: Option<&CredentialRef>,
@@ -1653,6 +1654,58 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         }
     }
 
+    /// Resolve one role binding's credential at the probe boundary,
+    /// prove it authenticates as the bound actor, and read the
+    /// repository permissions under it. `None` means unproven —
+    /// unresolved slot, failed attestation, or a failed permission
+    /// read — never a guessed grant. The credential is cleared before
+    /// returning so no probe credential leaks into the rest of the pass.
+    fn probe_role_permissions(
+        &mut self,
+        repository: &RepositoryRef,
+        binding: Option<&RoleBinding>,
+    ) -> Option<RepositoryPermissions> {
+        let bound_actor = binding.map(|binding| binding.actor.clone());
+        let permissions = match self
+            .capability_probe_credential(binding.map(|binding| &binding.credential_ref))
+        {
+            ProbeCredential::Resolved(credential) => {
+                let proven = self.client.authenticate(&credential).ok();
+                match (bound_actor, proven) {
+                    (Some(bound), Some(actor)) if actor == bound => {
+                        self.client.set_credential(Some(credential));
+                        self.client.read_permissions(repository).ok()
+                    }
+                    _ => {
+                        self.client.set_credential(None);
+                        None
+                    }
+                }
+            }
+            ProbeCredential::Ambient => {
+                self.client.set_credential(None);
+                let proven = self.client.viewer().ok().flatten().and_then(|login| {
+                    HostActorId::new(login).ok().map(|actor| HostActorRef {
+                        host: self.client.configured_host_instance(),
+                        actor,
+                    })
+                });
+                match (bound_actor, proven) {
+                    (Some(bound), Some(actor)) if actor == bound => {
+                        self.client.read_permissions(repository).ok()
+                    }
+                    _ => None,
+                }
+            }
+            ProbeCredential::Unresolvable => {
+                self.client.set_credential(None);
+                None
+            }
+        };
+        self.client.set_credential(None);
+        permissions
+    }
+
     /// The capability report this adapter can honestly emit, refreshed
     /// once per source pass. `support` is the adapter's own declared
     /// operation surface — the same names `attempt` gates on, mapped
@@ -1665,18 +1718,30 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// An unscoped pass issues the host's complete declaration. A
     /// scoped (`run --work`) pass issues a bounded report instead
     /// (#454): the probe reads the scoped Work's bound repository under
-    /// its bound publication credential, and an entry is refreshed
-    /// only when the capability sits in the Work's required set —
-    /// every other entry repeats the previous report's row verbatim,
-    /// so the bounded report can neither widen authorization beyond
-    /// the scope's granted set nor, when its probe cannot prove the
-    /// bound credential, poison entries a stronger report recorded.
-    /// A scope whose frozen publication binding no longer matches the
-    /// configured one emits nothing: stale-generation evidence never
-    /// speaks for the current binding. The observation carries the
-    /// scoped Work as subject, bounding Core's `capability_held`
-    /// re-drive to it — the diagnostic pass mints no intents for
-    /// out-of-scope Works.
+    /// each role's bound credential (publication for publication-class
+    /// capabilities and `CommentWrite`, when bound; review for
+    /// `ReviewFeedback`; every bound reviewer role — `review` and/or
+    /// `discussion` — for thread writes and `CommentWrite`), and an
+    /// entry is refreshed only when the capability sits in the Work's
+    /// required set or is a declared implicit capability
+    /// (`SCOPED_IMPLICIT_CAPABILITIES`: `CommentWrite` for signal/status
+    /// and advisory review comments, plus `ReviewFeedback`,
+    /// `ThreadReply`, `ThreadResolve`) and every role's probe that
+    /// capability uses proved the credential; an implicit capability
+    /// with no applicable bound role records `unknown` rather than
+    /// carrying a stale authorization. Every other entry repeats the
+    /// previous report's row verbatim, so the bounded report can
+    /// neither widen authorization beyond the scope's granted set nor,
+    /// when a role probe cannot prove its bound credential, poison
+    /// entries a stronger report recorded. A failed probe for any role
+    /// the in-scope set uses ingests no merged report over an existing
+    /// ledger, so a carried authorization never looks freshly confirmed.
+    /// A scope whose frozen publication, review, or discussion binding
+    /// no longer matches the configured one emits nothing:
+    /// stale-generation evidence never speaks for the current binding.
+    /// The observation carries the scoped Work as subject, bounding
+    /// Core's `capability_held` re-drive to it — the diagnostic pass
+    /// mints no intents for out-of-scope Works.
     fn report_capabilities(
         &mut self,
         store: &impl Store,
@@ -1722,6 +1787,26 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                 .actors
                                 .iter()
                                 .find(|binding| binding.role == ActorRole::Publication)
+                        && work
+                            .binding
+                            .actors
+                            .iter()
+                            .find(|binding| binding.role == ActorRole::Review)
+                            == config
+                                .host
+                                .actors
+                                .iter()
+                                .find(|binding| binding.role == ActorRole::Review)
+                        && work
+                            .binding
+                            .actors
+                            .iter()
+                            .find(|binding| binding.role == ActorRole::Discussion)
+                            == config
+                                .host
+                                .actors
+                                .iter()
+                                .find(|binding| binding.role == ActorRole::Discussion)
                 });
                 if !served {
                     return Ok(());
@@ -1730,7 +1815,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             }
             None => None,
         };
-        let (host, repository, publication) = match &scoped_work {
+        let (host, repository, publication, review, discussion) = match &scoped_work {
             Some(work) => (
                 work.binding.repository.host.clone(),
                 work.binding.repository.clone(),
@@ -1738,6 +1823,14 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .actors
                     .iter()
                     .find(|binding| binding.role == ActorRole::Publication),
+                work.binding
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Review),
+                work.binding
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Discussion),
             ),
             None => (
                 config.host.repository.host.clone(),
@@ -1747,79 +1840,145 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     .actors
                     .iter()
                     .find(|binding| binding.role == ActorRole::Publication),
+                config
+                    .host
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Review),
+                config
+                    .host
+                    .actors
+                    .iter()
+                    .find(|binding| binding.role == ActorRole::Discussion),
             ),
         };
         // Authorization is probed under the credential that owns the
-        // publish path — the publication role's bound slot — never the
+        // operation's role: publication-class capabilities under the
+        // publication role's bound slot (as before), `ReviewFeedback`
+        // under the review role binding that mints verdict reviews,
+        // and thread writes (`ThreadReply`/`ThreadResolve`) under
+        // every bound reviewer role the adapter executes them under —
+        // both `review` and `discussion` when both are bound — so a
+        // Discussion-role thread write can never ride a Review
+        // credential's grant (nor the reverse). When no dedicated
+        // reviewer binding is configured, the single-token legacy
+        // configuration falls back to the publication probe. Never the
         // ambient login or a credential a previous intent left bound.
         // `default` is the ambient slot; an unresolvable slot reports
-        // `unknown` for every entry: unconfirmed is never granted.
-        let bound_actor = publication.map(|binding| binding.actor.clone());
-        let permissions = match self
-            .capability_probe_credential(publication.map(|binding| &binding.credential_ref))
-        {
-            ProbeCredential::Resolved(credential) => {
-                // The authorization axis is the bound publication
-                // actor's rights: the resolved credential must
-                // authenticate as that actor or its permission bits
-                // are a foreign account's — reported `unknown`, never
-                // granted.
-                let proven = self.client.authenticate(&credential).ok();
-                match (bound_actor, proven) {
-                    (Some(bound), Some(actor)) if actor == bound => {
-                        self.client.set_credential(Some(credential));
-                        self.client.read_permissions(&repository).ok()
-                    }
-                    _ => None,
-                }
-            }
-            ProbeCredential::Ambient => {
-                // `default` is the shared ambient slot: the
-                // permission bits belong to the publication actor
-                // only when the ambient login proves to be that
-                // actor — the same attestation
-                // `bind_intent_credential` requires before a
-                // default-slot write. An unprovable or foreign
-                // ambient identity reports `unknown`, never a
-                // guessed grant.
-                self.client.set_credential(None);
-                // The proven host is the transport's configured
-                // instance — `viewer()` only ever answers for the host
-                // the transport serves; a repository pinned elsewhere
-                // fabricates nothing.
-                let proven = self.client.viewer().ok().flatten().and_then(|login| {
-                    HostActorId::new(login).ok().map(|actor| HostActorRef {
-                        host: self.client.configured_host_instance(),
-                        actor,
-                    })
-                });
-                match (bound_actor, proven) {
-                    (Some(bound), Some(actor)) if actor == bound => {
-                        self.client.read_permissions(&repository).ok()
-                    }
-                    _ => None,
-                }
-            }
-            ProbeCredential::Unresolvable => None,
+        // `unknown`, never a guessed grant.
+        let publication_permissions = self.probe_role_permissions(&repository, publication);
+        let review_permissions = if review.is_some() {
+            self.probe_role_permissions(&repository, review)
+        } else {
+            None
         };
-        // The probe's credential must not leak into the rest of the
-        // pass: source and issue reads after the report run under the
-        // ambient identity, exactly as before the probe.
-        self.client.set_credential(None);
+        let discussion_permissions = if discussion.is_some() {
+            self.probe_role_permissions(&repository, discussion)
+        } else {
+            None
+        };
+        let publication_slot = (publication.is_some(), publication_permissions.as_ref());
+        let review_slot = (review.is_some(), review_permissions.as_ref());
+        let discussion_slot = (discussion.is_some(), discussion_permissions.as_ref());
+        let dedicated_reviewer_bound = review_slot.0 || discussion_slot.0;
+        let capability_probes =
+            |capability: &HostCapability| -> Vec<Option<&RepositoryPermissions>> {
+                if matches!(capability, HostCapability::CommentWrite) {
+                    // CommentWrite covers publication-role signal/status
+                    // comments and advisory review comments posted by the
+                    // review/discussion identities: the publication
+                    // credential and every bound reviewer credential that
+                    // can perform the write must grant it.
+                    let mut probes = Vec::new();
+                    if publication_slot.0 {
+                        probes.push(publication_slot.1);
+                    }
+                    if review_slot.0 {
+                        probes.push(review_slot.1);
+                    }
+                    if discussion_slot.0 {
+                        probes.push(discussion_slot.1);
+                    }
+                    probes
+                } else if capability_is_review_lane(capability) {
+                    let mut probes = Vec::new();
+                    if capability_is_discussion_thread_write(capability) && discussion_slot.0 {
+                        probes.push(discussion_slot.1);
+                    }
+                    if review_slot.0 {
+                        probes.push(review_slot.1);
+                    }
+                    if probes.is_empty() && !dedicated_reviewer_bound {
+                        // Legacy single-token configuration: no dedicated
+                        // reviewer binding exists at all, so the
+                        // publication probe stands in as before. Any bound
+                        // reviewer role disables the fallback: a missing
+                        // role for this capability stays unknown rather
+                        // than borrowing the publication credential.
+                        probes.push(publication_slot.1);
+                    }
+                    probes
+                } else {
+                    vec![publication_slot.1]
+                }
+            };
+        // No applicable probe (a role-lane capability whose only role
+        // is unbound) is vacuously proven for gating: the entry still
+        // records unknown, but it cannot suppress every scoped pass.
+        let capability_proven =
+            |capability: &HostCapability| capability_probes(capability).iter().all(|p| p.is_some());
+        let publication_probed = publication_permissions.is_some();
+        let review_probed = review_permissions.is_some();
+        let discussion_probed = discussion_permissions.is_some();
+        // The scope's in-scope capability set is the Work's required
+        // set plus every implicit capability (`SCOPED_IMPLICIT_CAPABILITIES`:
+        // the review-lane effects `ReviewFeedback`, `ThreadReply`,
+        // `ThreadResolve` and the publication-role signal/status
+        // comment vehicle `CommentWrite`): accepted Work bindings never
+        // record these in `required_capabilities`, yet Work-driven
+        // effects depend on them, so a scoped pass must re-probe and
+        // refresh them instead of carrying a stale
+        // publication-credential-derived Authorized row verbatim.
+        let scoped_refresh_capability = |capability: HostCapability| match &scoped_work {
+            Some(work) => {
+                work.binding.required_capabilities.contains(&capability)
+                    || SCOPED_IMPLICIT_CAPABILITIES.contains(&capability)
+            }
+            None => true,
+        };
+        // A scoped pass must prove every role its in-scope capability
+        // set actually uses before it may ingest a merged report: an
+        // unproven required role carrying its previous authorization
+        // into a newly ingested host-global report would look freshly
+        // confirmed to Core's redrive and release parked writes on an
+        // unverified grant. An unproven publication/review/discussion
+        // role therefore gates a reported row exactly like any required
+        // role — but only capabilities the installation declares, since
+        // an undeclared implicit capability is not in the report and
+        // its unrelated role's unproven credential must not suppress a
+        // fresh publication result.
+        let scoped_required_proven = scoped_work.as_ref().is_none_or(|work| {
+            work.binding
+                .required_capabilities
+                .iter()
+                .copied()
+                .all(|capability| capability_proven(&capability))
+                && SCOPED_IMPLICIT_CAPABILITIES
+                    .iter()
+                    .copied()
+                    .filter(|capability| config.declared_capabilities.contains(capability))
+                    .all(|capability| capability_proven(&capability))
+        });
         let latest = latest_capability_entries(store, &host)?;
-        // A scoped pass whose probe could not prove the bound
-        // credential is a no-op over an existing report: every merged
-        // entry would carry or synthesize nothing the pass confirmed,
-        // and recording it or re-driving waiters on it would release
-        // parked publishes on carried grants the pass never proved —
-        // a revoked credential's stale `authorized` kept current by
-        // verbatim carry. An empty ledger still gets the honest
-        // `unknown` synthesis the unscoped failure path records; a
-        // partial ledger (a capability first declared after the last
-        // report) defers that synthesis to the next proving pass.
-        if scoped_work.is_some() && permissions.is_none() && latest.is_some() {
+        if scoped_work.is_some() && !scoped_required_proven && latest.is_some() {
             return Ok(());
         }
+        // A deduped pass re-drives waiters only for capabilities this
+        // pass freshly confirmed for the scope's required roles.
+        let confirmed_for_scope = match &scoped_work {
+            Some(_) => scoped_required_proven,
+            None => publication_probed || review_probed || discussion_probed,
+        };
         let mut capabilities: Vec<CapabilityEntry> = config
             .declared_capabilities
             .iter()
@@ -1838,11 +1997,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 // included — so the failed probe can neither promote
                 // a carried grant through a fresh support bit nor
                 // downgrade what a stronger report recorded.
-                let scoped_refresh = scoped_work
-                    .as_ref()
-                    .is_none_or(|work| work.binding.required_capabilities.contains(capability));
-                let carries_previous =
-                    !scoped_refresh || (scoped_work.is_some() && permissions.is_none());
+                let scoped_refresh = scoped_refresh_capability(*capability);
+                let probes = capability_probes(capability);
+                let proven = probes.iter().all(|permissions| permissions.is_some());
+                let carries_previous = !scoped_refresh || (scoped_work.is_some() && !proven);
                 if carries_previous
                     && let Some(previous) = latest
                         .as_ref()
@@ -1850,6 +2008,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 {
                     return previous.clone();
                 }
+                let authorization = if scoped_refresh {
+                    capability_authorization(*capability, &probes)
+                } else {
+                    CapabilityState::Unknown
+                };
                 CapabilityEntry {
                     capability: *capability,
                     support: if Self::implements(*capability) {
@@ -1857,19 +2020,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     } else {
                         CapabilityState::Denied
                     },
-                    authorization: if permissions.is_some() && scoped_refresh {
-                        capability_authorization(*capability, permissions.as_ref())
-                    } else if scoped_work.is_some() {
-                        latest
-                            .as_ref()
-                            .and_then(|entries| {
-                                entries.iter().find(|e| e.capability == *capability)
-                            })
-                            .map(|entry| entry.authorization)
-                            .unwrap_or(CapabilityState::Unknown)
-                    } else {
-                        capability_authorization(*capability, permissions.as_ref())
-                    },
+                    authorization,
                 }
             })
             .collect();
@@ -1889,7 +2040,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             // a bounded pass, host-wide for an unscoped one. A pass
             // that proved nothing re-drives nothing: the released rows
             // are always ones this pass freshly confirmed.
-            if permissions.is_some() {
+            if confirmed_for_scope {
                 workloop_core::work::reassess_capability_waiters(
                     store,
                     config,
@@ -3458,6 +3609,15 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// change with zero submitted reviews still seals the
     /// complete-empty round the enabled review lane needs instead of
     /// showing the review source unavailable with no round at all.
+    ///
+    /// Taisan's own posted verdict-publication reviews are never
+    /// ingested as review evidence (#903): a review authored by the
+    /// Work's bound review actor whose exact body and bound commit
+    /// match a recorded `review_publications` obligation is the
+    /// artifact the obligation itself posted, not an independent review.
+    /// Letting it through would seal a clean empty round from the
+    /// artifact body (which carries no inline findings) and could
+    /// supersede an inconclusive obligation or mask findings.
     #[allow(clippy::too_many_arguments)]
     fn ingest_review_state(
         &mut self,
@@ -3498,12 +3658,47 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let findings = self
             .client
             .review_findings(&change.repository, &change.change_request);
-        if reviews.is_empty() {
-            // The stream answered with no reviews: one fact for the
-            // stream itself, bound to the head GitHub reports now —
-            // the caller's fresh pull read when it has one, otherwise
-            // a pull read of our own. With no head the empty state
-            // binds to nothing and records nothing.
+        // Each recorded publication carries the actor its owning Work
+        // bound for the review role at admission: that Work's binding
+        // is frozen across credential rotation and review-actor
+        // replacement, so the artifact is matched against the actor
+        // that posted the publication, never the current Work's actor.
+        let publications = store.transact(|tx| {
+            let mut publications = Vec::new();
+            for publication in
+                tx.publications_for_change(&change.repository, change.change_request.as_str())?
+            {
+                let posted_actor = tx.work(&publication.work_id)?.and_then(|work| {
+                    work.binding
+                        .actor_for(ActorRole::Review)
+                        .map(|actor| actor.actor.as_str().to_string())
+                });
+                publications.push((publication, posted_actor));
+            }
+            Ok(publications)
+        })?;
+        let matches_publication = |review: &RemoteReview, own_work_only: bool| {
+            publications.iter().any(|(publication, posted_actor)| {
+                posted_actor.as_deref() == Some(review.author.as_str())
+                    && (!own_work_only || &publication.work_id == work_id)
+                    && publication.head.object == review.commit_sha
+                    && publication.body == review.body
+            })
+        };
+        let is_verdict_publication_artifact =
+            |review: &RemoteReview| matches_publication(review, false);
+        let is_own_verdict_publication = |review: &RemoteReview| matches_publication(review, true);
+        let has_independent_review = reviews
+            .iter()
+            .any(|review| !is_verdict_publication_artifact(review));
+        if !has_independent_review {
+            // The stream answered with no independent reviews (either
+            // zero remote reviews, or only taisan's own posted
+            // verdict-publication reviews): one fact for the stream
+            // itself, bound to the head GitHub reports now — the
+            // caller's fresh pull read when it has one, otherwise a
+            // pull read of our own. With no head the empty state binds
+            // to nothing and records nothing.
             let head = match poll_head {
                 Some(head) => head.clone(),
                 None => {
@@ -3538,6 +3733,23 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         .map_err(|detail| StoreError::Internal { detail })?
                 }
             };
+            // A verdict-publication review this Work itself posted on
+            // this head is the artifact itself, not an independent
+            // empty stream: never record a complete-empty round for
+            // that head (it would re-ingest the artifact as a clean
+            // review and could supersede its own inconclusive/findings
+            // verdict). When the own reviews sit only on prior heads,
+            // this head still gets its empty-stream fact. A verdict
+            // publication recorded for a *different* Work on this head
+            // (a terminal Work's obligation beside a re-adopted Work)
+            // is still excluded from independent review evidence, but
+            // it never suppresses this Work's complete-empty stream
+            // round.
+            if reviews.iter().any(|review| {
+                is_own_verdict_publication(review) && review.commit_sha == head.object
+            }) {
+                return Ok(());
+            }
             let (completeness, occurrences) = match &findings {
                 Ok(findings) => (
                     Completeness::Complete,
@@ -3600,6 +3812,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             return Ok(());
         }
         for review in &reviews {
+            if is_verdict_publication_artifact(review) {
+                continue;
+            }
             let review_head =
                 CommitRevision::new(change.repository.clone(), review.commit_sha.clone())
                     .map_err(|detail| StoreError::Internal { detail })?;
@@ -6914,20 +7129,82 @@ pub(crate) fn capability_grant(
     }
 }
 
+/// Every review-lane capability: the effects the review lane's
+/// dedicated reviewer identities perform rather than the publication
+/// role. Used by scoped capability refresh to keep these rows in
+/// scope even when an accepted Work's frozen `required_capabilities`
+/// set predates them.
+const REVIEW_LANE_CAPABILITIES: [HostCapability; 3] = [
+    HostCapability::ReviewFeedback,
+    HostCapability::ThreadReply,
+    HostCapability::ThreadResolve,
+];
+
+/// Capabilities a Work's frozen `required_capabilities` omits yet
+/// Work-driven effects depend on: every review-lane capability plus
+/// `CommentWrite`, which the publication-role signal/status comment
+/// vehicles require. A scoped capability refresh must re-probe and
+/// refresh these rows rather than carry a stale Authorized row
+/// verbatim under a downgraded credential.
+const SCOPED_IMPLICIT_CAPABILITIES: [HostCapability; 4] = [
+    HostCapability::CommentWrite,
+    HostCapability::ReviewFeedback,
+    HostCapability::ThreadReply,
+    HostCapability::ThreadResolve,
+];
+
+/// Whether a capability's operation is performed under a dedicated
+/// reviewer identity (review-lane effects: verdict feedback and
+/// thread reply/resolve) rather than the publication role.
+fn capability_is_review_lane(capability: &HostCapability) -> bool {
+    REVIEW_LANE_CAPABILITIES.contains(capability)
+}
+
+/// Whether a review-lane capability's write is also executable under
+/// the `discussion` role binding (thread reply/resolve), so its
+/// authorization must hold on the discussion credential too — never
+/// borrowed from the `review` credential that actually performed it.
+fn capability_is_discussion_thread_write(capability: &HostCapability) -> bool {
+    matches!(
+        capability,
+        HostCapability::ThreadReply | HostCapability::ThreadResolve
+    )
+}
+
 /// One entry's authorization state: `unknown` when the permission
 /// read could not confirm the grant — unconfirmed is never granted.
+/// When a capability is executable under more than one bound role
+/// (thread writes under `review` and `discussion`), every role's
+/// probe must grant it: a definite denial on any role is `denied`,
+/// an unproven or unconfirmable role leaves it `unknown`, and only
+/// all-granted is `authorized`.
 fn capability_authorization(
     capability: HostCapability,
-    permissions: Option<&RepositoryPermissions>,
+    probes: &[Option<&RepositoryPermissions>],
 ) -> CapabilityState {
-    let Some(permissions) = permissions else {
+    if probes.is_empty() {
         return CapabilityState::Unknown;
-    };
-    match capability_grant(&capability, permissions) {
-        Some(true) => CapabilityState::Authorized,
-        Some(false) => CapabilityState::Denied,
-        None => CapabilityState::Unknown,
     }
+    let mut state = CapabilityState::Authorized;
+    for permissions in probes {
+        match permissions {
+            None => {
+                if state != CapabilityState::Denied {
+                    state = CapabilityState::Unknown;
+                }
+            }
+            Some(permissions) => match capability_grant(&capability, permissions) {
+                Some(true) => {}
+                Some(false) => state = CapabilityState::Denied,
+                None => {
+                    if state != CapabilityState::Denied {
+                        state = CapabilityState::Unknown;
+                    }
+                }
+            },
+        }
+    }
+    state
 }
 
 /// The latest capability report recorded for `host`, on canonical

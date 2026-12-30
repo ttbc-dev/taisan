@@ -96,11 +96,15 @@
 -- summary-body metadata columns (verdict_sha256, snapshot_id,
 -- snapshot_sha256, category_counts, reconciled_counts) so the hermes
 -- shadow-review summary body is derived from durable obligation fields
--- (#900); v45 adds works.terminal_intent, the durable Work-level
--- operator terminal intent so cancellation cannot be inferred away by a
--- later-created Execution (#910); v46 adds works.terminal_intent_seq, the
--- committed Command sequence that recorded that intent — the durable
--- `work_terminal` Attention boundary (#910).
+-- (#900); v45 adds work_usage.advisory_transport_retries_used, the
+-- separate cumulative account for definite no-effect failures of
+-- advisory/review-delivery host effects so they can never exhaust the
+-- publication-gating transport retry bound (#911); v46 adds
+-- works.terminal_intent, the durable Work-level operator terminal
+-- intent so cancellation cannot be inferred away by a later-created
+-- Execution, and works.terminal_intent_seq, the committed Command
+-- sequence that recorded that intent — the durable `work_terminal`
+-- Attention boundary (#910).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -180,6 +184,7 @@ CREATE TABLE IF NOT EXISTS work_usage (
     work_id TEXT PRIMARY KEY REFERENCES works(id),
     fix_invocations_used INTEGER NOT NULL DEFAULT 0,
     transport_retries_used INTEGER NOT NULL DEFAULT 0,
+    advisory_transport_retries_used INTEGER NOT NULL DEFAULT 0,
     equivalent_failure_streak INTEGER NOT NULL DEFAULT 0,
     equivalent_signature TEXT,
     -- Retired slot (#817): consumed automatic seconds are derived at

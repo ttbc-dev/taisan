@@ -342,11 +342,17 @@ coverage scan ──(reconciler)───────────────┤
   when an external head push supersedes that handoff,
   `unpublished_produced_head` abstains for the `kind: review_arm`
   successor instead of parking it on a head observation the old commit
-  can never satisfy, and a pending requeue intent whose bound pin left
-  the Work's produced lineage retires `bound_pin_moved` ahead of any
-  explicit operator or conflict hold (#894). A `cancelled` terminal
-  Execution never mints a successor: `cancelled` is deliberately not a
-  contract-eligible terminal state for this vehicle (#910).
+  can never satisfy, a pending requeue intent whose bound pin left the
+  Work's produced lineage retires `bound_pin_moved` ahead of any
+  explicit operator or conflict hold (#894), and the successor's
+  Review request binds the arm's accepted target head against the
+  recorded handoff fork point rather than refusing `request.head_stale`
+  on the predecessor handoff's older produced commit; its review
+  binding still seals only while the accepted target matches the exact
+  `(change, base, head, target_revision)` wire triple (#912). A
+  `cancelled` terminal Execution never mints a successor: `cancelled`
+  is deliberately not a contract-eligible terminal state for this
+  vehicle (#910).
 - **Operator-cancelled Work** — `cancel` records a durable Work-level
   terminal intent (not inferred from an Execution row), closes every open
   arm bound to that Work as `skipped{work_cancelled}`, and blocks all

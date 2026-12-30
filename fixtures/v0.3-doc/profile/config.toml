@@ -3,7 +3,7 @@ schema_version = 1
 [capabilities.required]
 discussion = ["comment_read", "comment_write"]
 publication = ["repository_read", "branch_read", "push_ref", "change_request_read", "change_request_create", "change_request_update", "comment_write", "ready"]
-review = ["repository_read", "branch_read", "review_feedback", "thread_reply", "thread_resolve"]
+review = ["repository_read", "branch_read", "comment_write", "review_feedback", "thread_reply", "thread_resolve"]
 
 [hosts.h1]
 adapter = "github"
@@ -35,7 +35,7 @@ host_instance = "github.com"
 login = "example-reviewer"
 observed_unix_seconds = 1795180769
 probe_unix_seconds = 1795180769
-probe_binding = "40f8652b2c3d03f700d166dccf67a61b159e82b75b1ce473a86789d689fef749"
+probe_binding = "4f322d50a10037065b89fc5e6e0f0ba46b2c318b47ab23fcaad7e29db4610d8b"
 repository = "owner/reference-repository"
 
 [installation]

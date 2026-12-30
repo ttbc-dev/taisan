@@ -87,6 +87,8 @@ type CommandEffect =
 	    new_seconds: number }
 	| { kind: "fix_invocation_limit_extended"; previous_invocations: number;
 	    new_invocations: number }
+	| { kind: "transport_retry_limit_extended"; previous_retries: number;
+	    new_retries: number }
 	| { kind: "bulk_attention_acknowledged"; acknowledged: number;
 	    remaining: number };
 
@@ -100,6 +102,7 @@ type CommandRequest = CommandMeta & (
 		| { kind: "resume"; execution_id: ExecutionId }
 		| { kind: "extend_budget"; additional_seconds: number; rationale: string }
 		| { kind: "extend_fix_budget"; additional_invocations: number; rationale: string }
+		| { kind: "extend_transport_budget"; additional_retries: number; rationale: string }
 		| { kind: "cancel"; execution_id?: ExecutionId }
 		| { kind: "acknowledge"; attention_id: string }
 		| { kind: "judge_findings"; expected_head: CommitRevision; decisions: FindingDecision[] }

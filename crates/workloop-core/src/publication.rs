@@ -131,9 +131,9 @@ pub struct ReviewPublication {
     pub run_id: String,
     /// The sealed round a pass/findings verdict came from.
     pub round_id: Option<String>,
-    /// The idempotency marker the artifact carries — unique per
-    /// obligation, so the reconcile scan can only ever adopt this
-    /// row's own comment.
+    /// The obligation's durable delivery marker — unique per
+    /// obligation, kept on the ledger/query surface; the PR review
+    /// body omits it and reconciles by exact body, head, and author.
     pub marker: String,
     /// The exact artifact body the vehicle posts.
     pub body: String,
@@ -180,14 +180,13 @@ pub struct PublicationServiceReport {
     pub deferred_scan: bool,
 }
 
-/// The artifact's dedup marker. Unique per obligation, so a retried
-/// vehicle's comment is recognized by the reconcile scan as this
-/// row's own — never a duplicate post and never a foreign comment.
-///
-/// The live transports append this marker as the trailing
-/// `<!-- wl-review-verdict-<publication_id> -->` envelope; the
-/// shadow-review markers embedded in the body are advisory content
-/// and never replace this dedup identity.
+/// The artifact's durable obligation marker. Unique per obligation,
+/// kept on the ledger row and query surface as the obligation's
+/// delivery identity. The review vehicle itself does not append it to
+/// the PR review body: the GitHub review transport reconciles by the
+/// exact recorded body on the bound head and verifies the review
+/// author is the bound review actor, so a foreign review is never
+/// adopted and a retried vehicle never posts a duplicate.
 fn marker_for(publication_id: &str) -> String {
     format!("wl-review-verdict-{publication_id}")
 }
@@ -252,7 +251,7 @@ const FIRST_ENTRY_MARKER_FIELD_CAPS: [usize; 7] = [MAX_MARKER_FIELD_BYTES, 100, 
 /// visible text while breaking the pattern, so field text can neither
 /// link to arbitrary URLs/issues nor mention-notify users through the
 /// posted comment.
-fn sanitize_finding_field(value: &str) -> String {
+pub(crate) fn sanitize_finding_field(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     let mut cleaned = String::with_capacity(value.len());
     for (i, &ch) in chars.iter().enumerate() {
@@ -305,7 +304,7 @@ fn sanitize_finding_field(value: &str) -> String {
 
 /// Truncate one field to the per-field char bound, keeping the
 /// ellipsis inside the bound and never splitting a UTF-8 scalar.
-fn truncate_finding_field(value: &str) -> String {
+pub(crate) fn truncate_finding_field(value: &str) -> String {
     let sanitized = sanitize_finding_field(value.trim());
     if sanitized.chars().count() <= MAX_FINDING_FIELD_CHARS {
         return sanitized;
@@ -316,6 +315,18 @@ fn truncate_finding_field(value: &str) -> String {
         .collect();
     out.push('…');
     out
+}
+
+/// Severity/category icon for status-comment severity fields (legacy
+/// severity vocabulary such as `high`/`low`).
+pub(crate) fn severity_icon(severity: &str) -> &'static str {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "critical" | "high" | "blocker" | "error" | "bug" | "security" => "🔴",
+        "medium" | "moderate" | "warning" | "warn" | "data" | "concurrency" => "🟡",
+        "low" | "minor" | "info" | "nit" | "style" | "docs" => "🔵",
+        "other" => "🔍",
+        _ => "🔍",
+    }
 }
 
 /// Category icon matching the shadow-review category marker set
@@ -346,7 +357,7 @@ fn advisory_field(value: Option<&str>, placeholder: &str) -> String {
 /// literal `--` sequence, which CommonMark rejects inside an HTML
 /// comment and could otherwise make the supposedly hidden marker
 /// render visibly.
-fn escape_marker_json_text(json: &str) -> String {
+pub(crate) fn escape_marker_json_text(json: &str) -> String {
     json.replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('@', "\\u0040")
@@ -372,7 +383,7 @@ fn marker_escaped_field_len(value: &str) -> usize {
 /// hyphens). Measuring the emitted encoding keeps the per-field bound
 /// and lets the first finding entry shrink its marker fields if needed
 /// to stay under the 4000-byte findings-block cap.
-fn truncate_marker_field_to(value: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_marker_field_to(value: &str, max_bytes: usize) -> String {
     if marker_escaped_field_len(value) <= max_bytes {
         return value.to_string();
     }
@@ -829,8 +840,11 @@ fn summary_counts_text(publication: &ReviewPublication) -> String {
 /// marker carrying the hermes verdict payload (`verdict_sha256`,
 /// `snapshot_sha256`, plus degraded-body fields when inconclusive).
 /// Every summary value comes from the recorded obligation fields. The
-/// delivery idempotency marker (`wl-review-verdict-<publication_id>`)
-/// stays the adapter-appended trailing envelope, unchanged.
+/// durable obligation marker (`wl-review-verdict-<publication_id>`)
+/// stays on the ledger row; the review transport posts this body
+/// verbatim and reconciles it by exact body, bound head, and reviewer
+/// author, so the body carries only the advisory shadow-review
+/// markers.
 fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
     let state_line = summary_state_line(publication);
     let verdict_line = format!(
@@ -919,19 +933,67 @@ fn upsert_publication(
     })
 }
 
-/// Mint the delivery vehicle — a `PostComment` intent under the
-/// publication role, head-guarded and carrying the obligation's
-/// marker. Returns the action id, or `None` when the capability
-/// report does not authorize `comment_create` or the binding names no
-/// publication actor — the row stays `pending` vehicle-less and the
-/// service pass re-offers it every pass.
+/// Whether this pending obligation predates the #903 review channel:
+/// a recorded `PostComment`/`UpsertComment` intent bearing its marker
+/// or a pre-#903 vehicle-unavailable decision ("comment_create" /
+/// "publication actor") identifies its legacy channel. New obligations
+/// never carry either signal and never fall back to comments.
+fn is_legacy_comment_obligation(
+    tx: &dyn ReadView,
+    publication: &ReviewPublication,
+) -> Result<bool, StoreError> {
+    if tx.action_intents()?.iter().any(|intent| {
+        matches!(
+            &intent.action,
+            HostAction::PostComment { marker, .. } | HostAction::UpsertComment { marker, .. }
+                if marker == &publication.marker
+        )
+    }) {
+        return Ok(true);
+    }
+    Ok(tx
+        .publication_decisions(&publication.publication_id)?
+        .iter()
+        .any(|decision| {
+            decision.reason.as_deref().is_some_and(|reason| {
+                reason.contains("comment_create") || reason.contains("publication actor")
+            })
+        }))
+}
+
+/// Mint the delivery vehicle — a `PublishReviewFeedback` PR review
+/// intent under the review role (the Work binding's configured review
+/// App identity), head-guarded through the review's `head` and
+/// carrying the obligation's artifact body. Returns the action id, or
+/// `None` when the binding names no review actor or the capability
+/// report does not authorize `review_feedback` — the row stays
+/// `pending` vehicle-less and the service pass re-offers it every
+/// pass. A pre-#903 obligation whose frozen binding has no review actor
+/// keeps its original publication-role `PostComment` channel so the
+/// upgrade does not strand it; a new #903 obligation never falls back
+/// to the publication role's issue-comment channel.
 fn mint_vehicle(
     tx: &mut dyn TxView,
     work: &Work,
     publication: &ReviewPublication,
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
-    if work.binding.actor_for(ActorRole::Publication).is_none() {
+    if work.binding.actor_for(ActorRole::Review).is_some() {
+        return crate::work::record_intent(
+            tx,
+            work,
+            ActorRole::Review,
+            HostAction::PublishReviewFeedback {
+                change: publication.change.clone(),
+                head: publication.head.clone(),
+                body: publication.body.clone(),
+            },
+            execution,
+        );
+    }
+    if !is_legacy_comment_obligation(tx, publication)?
+        || work.binding.actor_for(ActorRole::Publication).is_none()
+    {
         return Ok(None);
     }
     crate::work::record_intent(
@@ -958,6 +1020,71 @@ fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execut
         .into_iter()
         .filter(|e| e.state.is_live() && e.allowed_effects.host_write)
         .max_by_key(|e| e.ordinal))
+}
+
+/// Re-settle the shadow-status comment for an already-committed
+/// verdict publication when a later same-head review attempt moved the
+/// comment to a per-attempt in-progress status (`status:armed:*` /
+/// `status:running:*`). Mints no publication row decision or vehicle;
+/// only a fresh settled status episode (`status:settled:<pub>:<n>`)
+/// restores the verdict readout.
+pub(crate) fn resettle_status_if_in_progress(
+    tx: &mut dyn TxView,
+    work: &Work,
+    target: &DiffTarget,
+    verdict: PublicationVerdict,
+    findings_count: u32,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let change_request = target.change.change_request.as_str().to_string();
+    let publication_id = publication_id(
+        &target.change.repository,
+        &change_request,
+        &target.head,
+        verdict,
+        findings_count,
+    );
+    let existing = tx
+        .publications_for_change(&target.change.repository, &change_request)?
+        .into_iter()
+        .find(|publication| publication.publication_id == publication_id);
+    let Some(existing) = existing else {
+        return Ok(());
+    };
+    if existing.state == PublicationState::Superseded {
+        return Ok(());
+    }
+    let in_progress = tx
+        .signals_for_change(&target.change.repository, &change_request)?
+        .iter()
+        .rev()
+        .find(|signal| {
+            signal.artifact.starts_with("status:")
+                && signal.state != crate::signal::SignalStatus::Superseded
+                && signal.head == target.head
+        })
+        .is_some_and(crate::signal::status_signal_shows_in_progress);
+    if !in_progress {
+        return Ok(());
+    }
+    let settle_run_id =
+        crate::signal::signal_run_id(tx, work, &target.change, &target.head, &existing.run_id)?;
+    crate::signal::commit_lifecycle(
+        tx,
+        work,
+        &target.change,
+        &target.head,
+        crate::signal::SignalState::Settled,
+        &settle_run_id,
+        existing
+            .round_id
+            .as_deref()
+            .map(|id| format!("round: {id}")),
+        None,
+        now_unix_seconds,
+        Some(&publication_id),
+    )?;
+    Ok(())
 }
 
 /// Commit the durable publication obligation for a terminal review
@@ -990,6 +1117,7 @@ pub(crate) fn commit_publication(
     run_id: &str,
     round_id: Option<&str>,
     execution: Option<&Execution>,
+    now_unix_seconds: i64,
 ) -> Result<ReviewPublication, StoreError> {
     let change_request = target.change.change_request.as_str().to_string();
     let publication_id = publication_id(
@@ -1001,9 +1129,19 @@ pub(crate) fn commit_publication(
     );
     let siblings = tx.publications_for_change(&target.change.repository, &change_request)?;
     if let Some(existing) = siblings.iter().find(|p| p.publication_id == publication_id) {
-        // The identical verdict is already committed — the artifact's
-        // own idempotency: whatever its delivery state, this commit
+        // The identical verdict publication is already committed; if a
+        // later same-head review attempt moved the status comment to a
+        // per-attempt in-progress artifact, re-settle the status comment
+        // for this verdict. The publication obligation itself still
         // mints nothing and supersedes nothing.
+        resettle_status_if_in_progress(
+            tx,
+            work,
+            target,
+            verdict,
+            findings_count,
+            now_unix_seconds,
+        )?;
         return Ok(existing.clone());
     }
     let execution = match execution {
@@ -1080,7 +1218,7 @@ pub(crate) fn commit_publication(
     record_decision(tx, &publication_id, "committed", None)?;
     // #334 (docs/review-signals.md §2): the terminal verdict settling
     // is itself a head-bound signal — the `settled` +
-    // `status:settled` obligations commit in the same transaction as
+    // `status:settled:<publication_id>` obligations commit in the same transaction as
     // the verdict's publication obligation. The signal's own
     // staleness check mirrors this verdict's: a stale-head commit
     // closes superseded rather than minting a doomed vehicle. Its run
@@ -1098,6 +1236,8 @@ pub(crate) fn commit_publication(
         &settle_run_id,
         round_id.map(|id| format!("round: {id}")),
         execution.as_ref(),
+        now_unix_seconds,
+        Some(&publication_id),
     )?;
     if stale_head {
         // The recorded head already moved past this verdict — the
@@ -1125,7 +1265,7 @@ pub(crate) fn commit_publication(
                 tx,
                 &publication_id,
                 "vehicle_unavailable",
-                Some("no live execution, publication actor, or comment_create grant".into()),
+                Some("no live execution, review actor, or review_feedback grant".into()),
             )?;
         }
     }
@@ -1247,36 +1387,53 @@ pub(crate) fn note_publication_receipt(
 /// carry the re-issue and the obligation strands `pending` forever.
 /// An obligation defers exactly while a vehicle could still deliver —
 /// attempts unspent, the Work's latest Execution live and
-/// write-granted, a publication actor bound, `comment_write` reported
-/// usable. An unmintable or exhausted row cannot defer: there is no
-/// in-flight effect to wait for, the same rule a pending intent under
-/// a denied grant follows.
+/// write-granted, a review actor bound, `review_feedback` reported
+/// usable (a pre-#903 obligation whose frozen binding has no review
+/// actor defers while its legacy publication-role comment channel can
+/// still deliver). An unmintable or exhausted row cannot defer: there
+/// is no in-flight effect to wait for, the same rule a pending intent
+/// under a denied grant follows.
 pub(crate) fn settle_blocking_publications(
     tx: &dyn ReadView,
     work: &Work,
 ) -> Result<Vec<String>, StoreError> {
-    let mintable = tx
+    let live_execution = tx
         .executions_for_work(&work.id)?
         .into_iter()
         .max_by_key(|e| e.ordinal)
-        .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write)
+        .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write);
+    if !live_execution {
+        return Ok(vec![]);
+    }
+    let review_actor = work.binding.actor_for(ActorRole::Review).is_some();
+    let review_deliverable = review_actor
+        && crate::work::capability_held(
+            tx,
+            &work.binding.repository.host,
+            &HostCapability::ReviewFeedback,
+        )?;
+    let comment_deliverable = !review_actor
         && work.binding.actor_for(ActorRole::Publication).is_some()
         && crate::work::capability_held(
             tx,
             &work.binding.repository.host,
             &HostCapability::CommentWrite,
         )?;
-    if !mintable {
-        return Ok(vec![]);
+    let mut blocking = Vec::new();
+    for p in tx.pending_publications()? {
+        if p.work_id != work.id || p.attempts >= work.policy.max_review_publication_attempts {
+            continue;
+        }
+        let deliverable = if review_actor {
+            review_deliverable
+        } else {
+            comment_deliverable && is_legacy_comment_obligation(tx, &p)?
+        };
+        if deliverable {
+            blocking.push(p.publication_id);
+        }
     }
-    Ok(tx
-        .pending_publications()?
-        .into_iter()
-        .filter(|p| {
-            p.work_id == work.id && p.attempts < work.policy.max_review_publication_attempts
-        })
-        .map(|p| p.publication_id)
-        .collect())
+    Ok(blocking)
 }
 
 /// Whether recorded `ChangeHead` evidence proves `head` is moved-past:
@@ -1514,7 +1671,7 @@ fn service_one(
                     tx,
                     &publication.publication_id,
                     "vehicle_unavailable",
-                    Some("no publication actor or comment_create grant".into()),
+                    Some("no review actor or review_feedback grant".into()),
                 )?;
             }
             Ok(ServiceOutcome::Unchanged)
@@ -2802,8 +2959,8 @@ mod tests {
         let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
         let body = artifact_body(&p, &findings);
         // The body carries only shadow-review markers (finding +
-        // verdict-level); the wl-review-verdict-* marker remains the
-        // adapter-appended trailing envelope.
+        // verdict-level); the wl-review-verdict-* marker stays on the
+        // ledger row and is never embedded in the review body.
         assert!(!body.contains("wl-review-verdict-"));
         assert_eq!(body.matches("<!-- shadow-review ").count(), 2);
         assert_eq!(finding_markers(&body).len(), 1);

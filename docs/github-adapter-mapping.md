@@ -41,12 +41,37 @@ The `post_comment` body and its marker are separate layers: the body is
 opaque to the transport, which appends the intent's marker as a trailing
 `<!-- <marker> -->` envelope for reconciliation (`logical_comment_body`
 strips exactly that tail before comparing the stored body). A
-review-verdict publication body uses the hermes shadow-review summary
+review-verdict publication is delivered through
+`publish_review_feedback` (`pulls/{n}/reviews`, `commit_id` bound to the
+verdict head, `event: COMMENT`) under the configured review role actor,
+not through `post_comment`: its body is the hermes shadow-review summary
 format (state/verdict/reconciled/snapshot lines) with advisory
-`<!-- shadow-review {...} -->` markers while its transport marker
-remains `wl-review-verdict-<publication_id>` — the dedup envelope
-is never replaced by the advisory markers; see
+`<!-- shadow-review {...} -->` markers, while its durable obligation
+marker `wl-review-verdict-<publication_id>` stays on the ledger row and
+is never appended to the review body. The review reconcile path matches
+the exact recorded body on the bound head and verifies the host-reported
+author equals the bound review actor (a foreign author records
+`reviewer_actor_mismatch`; multiple matches stay indeterminate), and
+the applied receipt's body digest must match the recorded body. The
+review-state poll skips a remote review that matches a recorded
+publication obligation's exact body, bound head, and review actor: it
+is taisan's own verdict artifact, not independent review evidence. When
+only own prior-head publication reviews remain, the poll still records
+the complete-empty stream fact for the current head; an own review on
+the poll head itself records nothing. See
 [review-publication](review-publication.md) §3.
+
+The upserted review status comment (`HostAction::UpsertComment`,
+#334/#902) uses the transport marker `shadow-status` and its body starts
+with the locating `<!-- shadow-status -->` line plus the hidden
+`<!-- shadow-status {...} -->` heads marker. The transport appends its
+own trailing `<!-- shadow-status -->` envelope; `logical_comment_body`
+strips that tail, so the body's leading locating marker keeps
+`find_comment`/`update_comment` patching the one status comment per PR in
+place. `find_comment` matches only that exact trailing envelope, so a
+marker string embedded inside another comment's body (such as a
+resolution reason quoting `<!-- shadow-status -->`) is never adopted;
+see [review-signals](review-signals.md) §3.1.
 
 ## Change-request payload derivation (#702)
 

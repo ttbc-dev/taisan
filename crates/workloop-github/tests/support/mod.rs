@@ -523,6 +523,21 @@ impl InMemoryGitHub {
         commit_sha: &str,
         author: &str,
     ) {
+        self.seed_review_with_body(repository, change_id, review_id, commit_sha, author, "");
+    }
+
+    /// Test control: seed a non-blocking review carrying `body` — e.g.
+    /// an own verdict-publication review the poll must not ingest as
+    /// independent review evidence.
+    pub fn seed_review_with_body(
+        &mut self,
+        repository: &RepositoryRef,
+        change_id: &str,
+        review_id: &str,
+        commit_sha: &str,
+        author: &str,
+        body: &str,
+    ) {
         self.reviews
             .entry((repository.to_string(), change_id.to_string()))
             .or_default()
@@ -530,7 +545,7 @@ impl InMemoryGitHub {
                 review_id: review_id.to_string(),
                 commit_sha: commit_sha.to_string(),
                 author: author.to_string(),
-                body: String::new(),
+                body: body.to_string(),
                 changes_requested: false,
             });
     }

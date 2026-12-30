@@ -3,18 +3,20 @@
 Status: normative design for #312 (comment format aligned with the
 hermes-setup shadow-review comment format for #882; summary body
 aligned for #900; shadow-review marker payloads and finding entry
-rendering aligned for #901), implemented in
-`crates/workloop-core/src/publication.rs` (schema v44). Every terminal
-review verdict commits a durable publication obligation in the same
-transaction as the verdict itself; delivery is a bounded retried
-`HostAction`, never an inline best-effort post the Execution's
-termination can lose.
+rendering aligned for #901; delivery channel and author identity
+aligned to the PR review surface under the configured review App for
+#903), implemented in `crates/workloop-core/src/publication.rs`
+(schema v44). Every terminal review verdict commits a durable publication
+obligation in the same transaction as the verdict itself; delivery is a
+bounded retried `HostAction`, never an inline best-effort post the
+Execution's termination can lose.
 
 Date: 2026-12-20 (comment format aligned with the hermes-setup
 shadow-review comment format for #882 on 2026-12-26; verdict comment
 body aligned to the hermes summary shape for #900 on 2026-12-29;
 finding and verdict shadow-review markers aligned to the worker repo's
-review-post payloads for #901 on 2026-12-29)
+review-post payloads for #901 on 2026-12-29; publication delivery moved
+to PR reviews under the review App identity for #903 on 2026-12-29)
 
 ## 1. Terms
 
@@ -26,12 +28,14 @@ review-post payloads for #901 on 2026-12-29)
   `pending`/`delivered`/`superseded` state. The row, not the outbox
   intent, is the obligation: intents die with their Execution, the row
   does not.
-- **Vehicle** — the `HostAction::PostComment` intent the obligation
-  currently delivers through. `PostComment` is the comment-write the
-  GitHub adapter actually implements
-  (`docs/github-adapter-mapping.md`); `PublishReviewFeedback` remains
-  the unimplemented declarative action and no vehicle is minted through
-  it.
+- **Vehicle** — the `HostAction::PublishReviewFeedback` intent the
+  obligation currently delivers through: a PR review (`pulls/{n}/reviews`,
+  `commit_id` bound to the verdict head, `event: COMMENT`) minted under
+  `ActorRole::Review` — the Work binding's configured review App
+  identity (for example `coding-worker-shadow-review[bot]`), never the
+  publication role's issue-comment actor. `PostComment` remains the
+  delivery vehicle for review head-signal comments
+  (`docs/review-signals.md`), not for verdict publication.
 - **Receipt** — the `HostActionResult` the adapter records for a
   vehicle, folded into the ledger by `reconcile_intent`'s
   `note_publication_receipt` hook.
@@ -66,7 +70,7 @@ not a dedup hit: same-head round growth (a 1-finding verdict → a
 behind a sealed verdict each commit a fresh row, and the newest commit
 supersedes the change's other still-pending rows — `head_moved` when
 the stale row's head differs, `verdict_changed` when it shares the
-head. A `delivered` row is never rewritten: the posted comment is
+head. A `delivered` row is never rewritten: the posted review is
 history, and the newer verdict's own artifact posts beside it.
 
 Head staleness is *evidenced*, never inferred from inequality: a head
@@ -84,8 +88,8 @@ casualty of a stale verdict, and an unproven head's vehicle lets its
 ## 3. The artifact and its vehicle
 
 The artifact body uses the hermes-setup shadow-review summary format
-(#882/#900/#901) so the same comment stream is readable by the hermes
-shadow-verdict consumers:
+(#882/#900/#901) so the same review-verdict body is readable on the
+review stream by the hermes shadow-verdict consumers:
 
 ```text
 🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).
@@ -107,8 +111,8 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
 <!-- shadow-review {"snapshot_sha256":"<full>","verdict_sha256":"<full>"} -->
 ```
 
-- The heading marks the comment as machine-generated candidate findings
-  — advisory content, never a merge gate.
+- The heading marks the review artifact as machine-generated candidate
+  findings — advisory content, never a merge gate.
 - The **state line** names the verdict class:
   ``✅ clean — reviewed `<head12>`, no findings, nothing to converge``
   for `pass`; `🔍 <N> finding(s) posted — converge loop running` for
@@ -244,8 +248,8 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   field text emits neither HTML entities nor elements — inline HTML such
   as `<br>` cannot fabricate rendered line breaks or elements, and
   `<!--` / `-->` cannot spoof either the body's advisory
-  `<!-- shadow-review {...} -->` markers or the transport's trailing
-  `<!-- wl-review-verdict-<publication_id> -->` dedup envelope; and the
+  `<!-- shadow-review {...} -->` markers or the durable obligation
+  marker `wl-review-verdict-<publication_id>`; and the
   ASCII punctuation GFM turns into inline constructs
   (`\` `` ` `` `*` `_` `[` `]` `~` — emphasis, code spans, links, images,
   strikethrough, escape sequences) is backslash-escaped so markup
@@ -258,7 +262,7 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   between `GH` and a digit (`GH-<n>` issue references, also matched
   case-insensitively) — keeping the visible text while
   breaking the pattern, so field text can neither link to arbitrary
-  URLs or issues nor mention-notify users through the posted comment.
+  URLs or issues nor mention-notify users through the posted review.
   The visible shape uses a bold category label, never a `- [ ]`
   wrapper, so no category value — a lone `x`/`X`, `x] foo`, or any
   other shape — can compose a GFM task-list checkbox, and the escaped
@@ -270,17 +274,53 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
 
 The `<!-- shadow-review {...} -->` markers embedded in the body are
 advisory content for the hermes consumers and are never the delivery
-identity. Each obligation's idempotency marker is unique
-(`wl-review-verdict-<publication_id>`); the GitHub transport appends it
-as the trailing `<!-- wl-review-verdict-<publication_id> -->` envelope
-after the body. The GitHub reconcile path finds the obligation's own
-comment with `find_comment`, which matches the trailing marker envelope
-with `body.contains`; `logical_comment_body` strips exactly that tail
-to compare the stored body. A retried vehicle's comment can therefore
-only ever be adopted as this row's own delivery — never a duplicate
-post and never a foreign comment. The renderer never puts the
-`<!-- wl-review-verdict-... -->` envelope inside the body, and finding
-field text cannot emit the `<!--`/`-->` delimiters that would forge it.
+identity. Each obligation's durable idempotency marker is unique
+(`wl-review-verdict-<publication_id>`) and stays on the ledger row and
+query surface. The PR-review vehicle posts the artifact body verbatim —
+no transport marker envelope is appended and the renderer never embeds
+`wl-review-verdict-...` in the body (finding field text cannot emit the
+`<!--`/`-->` delimiters that would forge it). A legacy `PostComment`
+vehicle still carries the trailing
+`\n\n<!-- wl-review-verdict-<publication_id> -->` envelope, and
+`find_comment` matches only that exact trailing envelope — never an
+embedded marker substring elsewhere in another comment's body;
+`logical_comment_body` strips exactly that tail to compare the stored
+body. The GitHub reconcile path
+matches the recorded body on the bound head and then binds the
+host-reported review author: a review is adopted as this row's own only
+when body, `commit_id`, and author all match the obligation's recorded
+artifact and bound review actor, and the receipt's `body_digest` equals
+the recorded body digest (a receipt with the right change/head but a
+different body never matches the intent). A foreign-authored review
+with the same body/head never settles `applied` (the durable ingest
+records `reviewer_actor_mismatch`), multiple matching reviews stay
+indeterminate and authorize no second write, and a body-identical
+review on another head is not this obligation's effect. A retried
+vehicle's own review is therefore adopted without a duplicate post.
+
+The production review poll never ingests taisan's own posted
+verdict-publication review as independent review evidence: a remote
+review authored by the review actor bound to the Work that recorded the
+matching publication — resolved through that owning Work's frozen
+binding, so a review-actor replacement does not make an older Work's
+artifact look independent — whose exact body and bound `commit_id` match
+a recorded publication obligation for the change is skipped as an own
+artifact by `ingest_review_state` (a genuine review by the same actor
+with different content is still ingested). Without
+that exclusion, the findings-free verdict review body would be read as
+a complete clean review on the same head and could seal a pass round
+that supersedes an inconclusive or findings verdict. When the remote
+stream holds only own verdict-publication reviews from a prior head and
+the current poll head has no independent review, the poll still records
+the complete-empty stream round for the current head; an own review
+sitting on the poll head itself never produces a complete-empty round
+*for the Work whose publication it is*. A recorded publication belonging
+to a different (for example, terminal) Work on that head — a Work
+re-adopted on the same head — is still excluded from independent review
+evidence, but it does not suppress the new Work's complete-empty stream
+round. The adapter-generated `github.reviews` complete-empty stream fact
+seals for a bound reviewer identity as well, while foreign non-empty
+review sources never seal.
 
 The dedup key `(repository, change_request, head, verdict,
 findings_count)` and its `publication_id` are unchanged — the
@@ -293,44 +333,64 @@ finding content needs a changed count or head. A `pass` or
 `inconclusive` verdict body carries no findings block, only the summary
 lines, snapshot line, and its verdict-level marker.
 
-**Author identity (cross-repo follow-up).** taisan posts the artifact
-as the publication actor bound in the Work's binding (for example
-`shimpeiws`), not as the GitHub App login
-`coding-worker-shadow-review[bot]` that the hermes shadow review lane
-uses. The hermes watcher filters candidate comments by that bot
-author, so this format alignment alone
-does not make the taisan-posted verdict visible to the watcher.
-Accepting the taisan actor/marker in the hermes watcher is a
-hermes-setup cross-repo follow-up, out of scope for #882/#900/#901.
+**Reviewer identity and the watcher channel.** The review-verdict
+publication is posted as a PR review authored by the configured review
+App identity: the `roles.review` binding's actor and credential slot
+(the worker-repo App config `github-app:coding-worker-review` — slug
+`coding-worker-shadow-review` — acts as the GitHub login
+`coding-worker-shadow-review[bot]`, minted through the review role's
+`command:` credential slot). The hermes watcher
+(`shadow_verdict_watch_lib._latest_verdict`) reads
+`pulls/{n}/reviews`, filters reviews to author login
+`coding-worker-shadow-review[bot]`, and parses
+`verdict `<verdict_sha12>` on `<head_sha12>`` with its `VERDICT_RE`; a
+taisan-posted verdict satisfies all three criteria (#900/#901 shaped the
+body; #903 posts it as the review under that actor), so no hermes-side
+change is needed once the deployment binds `roles.review.actor` to that
+App login. Decision: the review App bot identity is the single channel
+— the hermes watcher is not changed to accept the publication actor,
+a taisan marker, or a second author; a deployment that configures a
+different review App slug must align the watcher's author filter and
+the taisan review binding (a cross-repo operator alignment, not a code
+path).
 
-The vehicle is minted through `record_intent` under
-`ActorRole::Publication`, gated by the binding's publication actor and
-the capability report's `CommentWrite` grant, and head-guarded by
-`expected_head`. At commit time the Work's live `host_write` Execution
-owns the mint when one exists; the fresh pending vehicle itself counts
-among `settlement_blocking_actions`, so a terminal settle that would
-retire it defers until delivery resolves
-(`defer_terminal_while_outstanding`). The freed row keeps the same
-hold: `settle_blocking_publications` counts a `pending` obligation
-whose vehicle died or was never minted as settlement-blocking exactly
-while a vehicle could still deliver — attempts unspent, the Work's
-latest Execution live and `host_write`-granted, a publication actor
-bound, `CommentWrite` usable — so the settle cannot retire the last
-Execution that could carry the re-issue. An unmintable or exhausted
-row cannot defer (there is no in-flight effect to wait for, the same
-rule a denied-grant pending intent follows). When no live Execution,
-no publication actor, or no grant exists at commit, the row commits
-`pending` vehicle-less — `vehicle_unavailable` in the decision log —
-and the service pass offers it every pass, appending the
-`vehicle_unavailable` decision only once per unbroken run so the
-append-only log does not grow with the tick rate.
+The vehicle is minted through `record_intent` under `ActorRole::Review`,
+gated by the binding's review actor and the capability report's
+`ReviewFeedback` grant (the capability report probes `ReviewFeedback` under the review role's credential, not the publication role's), and head-guarded by the review's `head`
+(`PublishReviewFeedback` binds `commit_id` to it and aborts before
+writing when the head moved). A new #903 Work binding with no review
+actor, or a capability report without `ReviewFeedback`, mints no
+vehicle at all — there is no fallback to the publication role's comment
+channel. (A pre-#903 legacy obligation whose frozen binding has no
+review actor keeps its original publication-role `PostComment` channel
+below so the upgrade does not strand it.) At
+commit time the Work's live `host_write` Execution owns the mint when
+one exists; the fresh pending vehicle itself counts among
+`settlement_blocking_actions`, so a terminal settle that would retire
+it defers until delivery resolves (`defer_terminal_while_outstanding`).
+The freed row keeps the same hold: `settle_blocking_publications`
+counts a `pending` obligation whose vehicle died or was never minted as
+settlement-blocking exactly while a vehicle could still deliver —
+attempts unspent, the Work's latest Execution live and
+`host_write`-granted, a review actor bound, `ReviewFeedback` usable —
+so the settle cannot retire the last Execution that could carry the
+re-issue. An unmintable or exhausted row cannot defer (there is no
+in-flight effect to wait for, the same rule a denied-grant pending
+intent follows). When no live Execution, no review actor, or no grant
+exists at commit, the row commits `pending` vehicle-less —
+`vehicle_unavailable` in the decision log — and the service pass offers
+it every pass, appending the `vehicle_unavailable` decision only once
+per unbroken run so the append-only log does not grow with the tick
+rate.
+
+Pending obligations minted before #903 keep whatever vehicle their row already names: a legacy `PostComment` vehicle still pending or `unknown` settles through its own receipt (`applied` → `delivered`, absent reconcile → `failed`), and only a failed or dead legacy vehicle is reissued — through the review channel when the frozen binding names a review actor, and through its original publication-role `PostComment` channel when that binding has no review actor, so the upgrade never strands it. A legacy `unknown` vehicle reconciles before any reissue, so an upgrade cannot post both a legacy comment and a review for one obligation.
 
 ## 4. Receipts, retry, supersede, exhaustion
 
 - `applied` → `delivered` (`delivered_seq` recorded). A late `applied`
   receipt on an already-superseded row — the artifact posted before its
   head guard could refuse — still resolves `delivered`: the ledger's
-  truth is the posted comment, and the `superseded` decision stays in
+  truth is the posted review, and the `superseded` decision stays in
   the log as why the obligation had already closed. A receipt against a
   row already terminal under the same outcome is idempotent — a
   duplicate `applied` re-entering through the terminal-intent branch
@@ -373,9 +433,10 @@ change names its cause.
 - **No inline posting.** The verdict commit never calls the adapter;
   delivery is always the outbox vehicle, so a post that needs a retry
   needs no verdict re-commit.
-- **No new action kind.** `PostComment` is the only comment-write the
-  real adapter implements; a dedicated verdict action would be a second
-  delivery contract for the same effect.
+- **No new action kind.** `PublishReviewFeedback` is the existing
+  head-bound PR-review effect the real adapter implements; verdict
+  publication rides it rather than adding a second delivery contract.
+  `PostComment` remains the signal-lane comment vehicle.
 - **No cross-change dedup.** Obligations of different changes are
   independent rows; supersedure is scoped to the change the verdict
   names.

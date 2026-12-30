@@ -12,9 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::arm::{
-    ArmOutcome, ArmRequest, ArmSource, ArmState, ReviewArm, arm_review_tx, armed_review_outstanding,
-};
+use crate::arm::{ArmOutcome, ArmRequest, ArmSource, ArmState, ReviewArm, arm_review_tx};
 use crate::domain::{EventSequence, WorkId, WorkUsage};
 use crate::identity::{ChangeRequestRef, CommitRevision, RepositoryRef};
 use crate::observation::{NormalizedEffectFact, Observation, ObservationFact};
@@ -255,10 +253,7 @@ pub fn classify_coverage(
     // (terminal vehicle, sealed round, refused request) covers
     // nothing — the emit path's `head_covered` derives the same.
     for arm in &arms {
-        if arm.state == ArmState::Armed
-            && arm.resolved_head.as_ref() == Some(head)
-            && armed_review_outstanding(tx, arm, head)?
-        {
+        if crate::arm::armed_arm_covers_head(tx, arm, head)? {
             return Ok(CoverageClass::Covered);
         }
     }
@@ -584,10 +579,7 @@ pub fn scan_repository_coverage(
                 } else if let Some(arm) = {
                     let mut covering = None;
                     for arm in &arms {
-                        if arm.state == ArmState::Armed
-                            && arm.resolved_head.as_ref() == Some(&pull.head)
-                            && armed_review_outstanding(tx, arm, &pull.head)?
-                        {
+                        if crate::arm::armed_arm_covers_head(tx, arm, &pull.head)? {
                             covering = Some(arm);
                             break;
                         }
