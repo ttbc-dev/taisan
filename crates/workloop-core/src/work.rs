@@ -10572,6 +10572,12 @@ fn assess_check_failure(
         .ok_or_else(|| StoreError::Internal {
             detail: "execution without work".into(),
         })?;
+    // A durably cancelled Work owes no automatic equivalent-failure
+    // pause: an observation arriving while the cancel stop is in flight
+    // must not override it or bump the failure streak.
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     let Some(target) = current_target(tx, &work.id)? else {
         return Ok(());
     };

@@ -25303,6 +25303,97 @@ fn equivalent_failures_pause_on_the_failing_set() {
     );
 }
 
+/// Finding (work.rs:10641): observation-driven check-failure handling
+/// never overrides an in-flight operator cancel or pauses a durably
+/// cancelled Work.
+#[test]
+fn cancelled_work_check_failures_do_not_override_the_cancel_stop() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut c = config();
+    c.required_checks = vec!["ci".into()];
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &c, &submit("ef-cancel"), NOW).unwrap());
+    store
+        .transact(|tx| {
+            let mut work = tx.work(&w)?.unwrap();
+            let expected = work.version;
+            work.policy.equivalent_failure_limit = 1;
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+    force_state(&store, &e1, ExecutionState::Waiting);
+    seed_change(&store, &w, "sha-cancel", NOW);
+    let cancel = handle_command(
+        &store,
+        &c,
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-ef-cancel-observe".into(),
+            body: CommandBody::Cancel {
+                work_id: w.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(cancel, CommandDecision::Accepted { .. }),
+        "cancel records terminal intent: {cancel:?}"
+    );
+    let before = read_execution(&store, &e1);
+    assert_eq!(before.state, ExecutionState::Stopping);
+    assert_eq!(before.desired_action, Some(DesiredAction::Cancel));
+
+    workloop_core::work::handle_observation(
+        &store,
+        &c,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::Check {
+                change: change(),
+                head: rev("sha-cancel"),
+                check_id: "ci".into(),
+                producer: HostActorRef {
+                    host: host(),
+                    actor: HostActorId::trusted("ci-agent"),
+                },
+                conclusion: CheckConclusion::Failure,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e1);
+    assert_eq!(after.state, ExecutionState::Stopping);
+    assert_eq!(
+        after.desired_action,
+        Some(DesiredAction::Cancel),
+        "the failing check never overwrites the operator cancel desire"
+    );
+    let usage = store.transact(|tx| tx.work_usage(&w)).unwrap().unwrap();
+    assert_eq!(
+        usage.equivalent_failure_streak, 0,
+        "the cancelled Work does not accrue failure streak"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "equivalent_failure"),
+        "no automatic pause decision lands on the cancelled Work"
+    );
+}
+
 /// Regression: `display_number` is presentation metadata — a source read
 /// that omits or renumbers it still identifies the same issue and
 /// resolves the gate.

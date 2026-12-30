@@ -318,16 +318,6 @@ pub fn arm_review(
     store.transact(|tx| arm_review_tx(tx, config, req, now_unix_seconds))
 }
 
-/// Record the incoming arm request's head claim as a durable
-/// `ChangeHead` observation, deduplicated only against a same-(head,
-/// subject) record at least as fresh as the ingest-clamped emit time.
-/// Every fresher claim writes even when the newest observation already
-/// names the head: suppressing a fresh claim would leave the ledger
-/// behind the arm's head-claim anchor, and a delayed write for another
-/// head stamped inside that gap would become the newest observation
-/// while the arm keeps resolving its own head. Subject stays part of
-/// the key so an unattributed or differently-bound record of the same
-/// head is re-recorded for the resolved Work's subject-bound read.
 /// The delivery identity under which a cancelled-Work skip persists
 /// its head claim and replay/conflict guard. It is namespaced apart
 /// from the transport delivery so a real ingest observation carrying
@@ -351,6 +341,19 @@ fn observation_matches_request(obs: &Observation, req: &ArmRequest) -> bool {
         if change == &req.change && head == &req.event_head)
 }
 
+/// Record the incoming arm request's head claim as a durable
+/// `ChangeHead` observation, deduplicated only against a same-(head,
+/// subject) record at least as fresh as the ingest-clamped emit time.
+/// Every fresher claim writes even when the newest observation already
+/// names the head: suppressing a fresh claim would leave the ledger
+/// behind the arm's head-claim anchor, and a delayed write for another
+/// head stamped inside that gap would become the newest observation
+/// while the arm keeps resolving its own head. Subject stays part of
+/// the key so an unattributed or differently-bound record of the same
+/// head is re-recorded for the resolved Work's subject-bound read. A
+/// cancelled-Work skip (which mints no arm row) persists the
+/// namespaced delivery marker alongside its claim so replay/conflict
+/// stays durable.
 fn record_head_claim(
     tx: &mut dyn TxView,
     req: &ArmRequest,
