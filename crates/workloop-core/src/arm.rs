@@ -328,10 +328,21 @@ pub fn arm_review(
 /// while the arm keeps resolving its own head. Subject stays part of
 /// the key so an unattributed or differently-bound record of the same
 /// head is re-recorded for the resolved Work's subject-bound read.
+fn observation_matches_request(obs: &Observation, req: &ArmRequest, now_unix_seconds: i64) -> bool {
+    let expected_emit = req
+        .emitted_at_unix_seconds
+        .map(|t| t.min(now_unix_seconds))
+        .unwrap_or(now_unix_seconds);
+    matches!(&obs.fact, ObservationFact::ChangeHead { change, head }
+        if change == &req.change && head == &req.event_head)
+        && obs.observed_unix_seconds == expected_emit
+}
+
 fn record_head_claim(
     tx: &mut dyn TxView,
     req: &ArmRequest,
     now_unix_seconds: i64,
+    persist_delivery: bool,
 ) -> Result<(), StoreError> {
     let head_claim_unix_seconds = req
         .emitted_at_unix_seconds
@@ -350,13 +361,24 @@ fn record_head_claim(
         })
         .map(|o| o.observed_unix_seconds)
         .max();
+    let delivery = if persist_delivery {
+        req.delivery.clone()
+    } else {
+        None
+    };
+    if let Some(delivery) = &delivery
+        && tx.observation_for_delivery(delivery)?.is_some()
+    {
+        return Ok(());
+    }
     if !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
         tx.apply(&Effect::InsertObservation {
             observation: Observation {
-                // No delivery linkage: replay dedup already runs at
-                // the arm level, and `observations` keys a delivery to
-                // at most one row — the arm record carries it instead.
-                delivery: None,
+                // Normal arm paths persist the delivery on the arm row;
+                // only a cancelled-Work skip (which mints no arm row)
+                // carries it on the observation so replay/conflict
+                // dedup stays durable.
+                delivery,
                 subject_work_id: claim_work,
                 subject_execution_id: None,
                 fact: ObservationFact::ChangeHead {
@@ -428,6 +450,19 @@ pub(crate) fn arm_review_tx(
             arm_id: existing.arm_id,
         });
     }
+    // A cancelled-Work skip mints no arm row, so its persisted head
+    // observation carries the delivery identity instead. Re-check it
+    // here so a redelivery reusing the id with different content cannot
+    // inject a newer head observation that recovery would validate.
+    if let Some(delivery) = &req.delivery
+        && let Some(existing) = tx.observation_for_delivery(delivery)?
+        && matches!(existing.fact, ObservationFact::ChangeHead { .. })
+        && !observation_matches_request(&existing, req, now_unix_seconds)
+    {
+        return Ok(ArmOutcome::Rejected {
+            reason: "delivery identity reused with different content".into(),
+        });
+    }
     // Durable Work terminal intent (#910): a change whose live bound
     // Work was operator-cancelled records no open/re-armed request —
     // the cancel closed its open arms, and a fresh event for the pair
@@ -441,7 +476,7 @@ pub(crate) fn arm_review_tx(
         // poller skips terminal Works — without this write the observed
         // post-cancel head would be lost and recovery would refuse
         // `stale_head` against the pre-cancel observation (#910).
-        record_head_claim(tx, req, now_unix_seconds)?;
+        record_head_claim(tx, req, now_unix_seconds, true)?;
         if let Some(mut open) =
             tx.open_arm(&req.change.repository, req.change.change_request.as_str())?
         {
@@ -479,7 +514,7 @@ pub(crate) fn arm_review_tx(
     // covered revision). The record stamps the same ingest-clamped
     // emit time the arm's `last_head_update` anchor uses, so a delayed
     // delivery cannot outrank fresher evidence.
-    record_head_claim(tx, req, now_unix_seconds)?;
+    record_head_claim(tx, req, now_unix_seconds, false)?;
     // Open-arm supersession: a re-emit for the same pair never mints a
     // second open arm — the open arm re-targets the newer head and its
     // quiet window re-anchors.

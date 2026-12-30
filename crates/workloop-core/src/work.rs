@@ -18430,6 +18430,18 @@ fn fire_requeue_intent(
     execution: &Execution,
     now: i64,
 ) -> Result<FireOutcome, StoreError> {
+    // Durable Work cancellation supersedes the automatic requeue before
+    // any Execution-state hold: a legacy paused/stopping/uncertain
+    // Execution under a cancelled Work must retire the intent now, not
+    // keep it pending and consume the per-tick recovery budget forever.
+    if tx
+        .work(&intent.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        clear_deferral(tx, &execution.id)?;
+        retire_intent(tx, intent, "work_cancelled")?;
+        return Ok(FireOutcome::Retired);
+    }
     if execution.state != ExecutionState::Paused {
         // A pause still resolving — `stopping`/`uncertain` heading for
         // `paused` — keeps its intent: it is the schedule for the pause
@@ -18447,16 +18459,6 @@ fn fire_requeue_intent(
                 Ok(FireOutcome::Retired)
             }
         };
-    }
-    if tx
-        .work(&intent.work_id)?
-        .is_some_and(|work| work.terminal_intent.is_some())
-    {
-        // Durable Work cancellation supersedes the automatic requeue — a
-        // legacy paused Execution under a cancelled Work is not re-entered.
-        clear_deferral(tx, &execution.id)?;
-        retire_intent(tx, intent, "work_cancelled")?;
-        return Ok(FireOutcome::Retired);
     }
     // Equivalent-failure suppression: the Work's failure budget is
     // spent, so the automatic requeue is refused and recorded as
@@ -18758,6 +18760,18 @@ fn fire_retry_intent(
     execution: &Execution,
     now: i64,
 ) -> Result<FireOutcome, StoreError> {
+    // Durable Work cancellation supersedes the automatic retry before
+    // any Execution-state hold: a legacy paused/stopping/uncertain
+    // Execution under a cancelled Work retires the intent now instead
+    // of holding it pending forever.
+    if tx
+        .work(&intent.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        clear_deferral(tx, &execution.id)?;
+        retire_intent(tx, intent, "work_cancelled")?;
+        return Ok(FireOutcome::Retired);
+    }
     if execution.state == ExecutionState::Paused {
         if execution
             .repair_prerequisites
@@ -18781,13 +18795,6 @@ fn fire_retry_intent(
         retire_intent(tx, intent, "work_missing")?;
         return Ok(FireOutcome::Retired);
     };
-    if work.terminal_intent.is_some() {
-        // Durable Work cancellation supersedes the automatic retry — no
-        // publication re-drive on a cancelled Work.
-        clear_deferral(tx, &execution.id)?;
-        retire_intent(tx, intent, "work_cancelled")?;
-        return Ok(FireOutcome::Retired);
-    }
     // The transport account is re-checked against the durable counter:
     // a budget spent after scheduling means the receipt path already
     // paused for a human — the intent is refused, never consumed.

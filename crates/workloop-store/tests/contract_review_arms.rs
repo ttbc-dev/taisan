@@ -4351,6 +4351,113 @@ fn cancelled_work_blocks_legacy_admission_and_recovery_requeue() {
     assert_eq!(intent.retirement_reason.as_deref(), Some("work_cancelled"));
 }
 
+/// Finding (work.rs:18754): the durable Work terminal-intent check runs
+/// before every Execution-state hold in both recovery fire paths, so a
+/// due retry on a legacy paused Execution or a due requeue on a
+/// stopping/uncertain Execution under a cancelled Work retires
+/// `work_cancelled` instead of staying pending forever.
+#[test]
+fn cancelled_work_retires_due_recovery_intents_on_paused_and_stopping_executions() {
+    for (label, state, kind) in [
+        ("paused-retry", ExecutionState::Paused, "retry"),
+        ("stopping-requeue", ExecutionState::Stopping, "requeue"),
+        ("uncertain-requeue", ExecutionState::Uncertain, "requeue"),
+        ("paused-requeue", ExecutionState::Paused, "requeue"),
+    ] {
+        let store = SqliteStore::in_memory(1).unwrap();
+        let (work, e1) = submit_work(&store, &format!("k-rec-{label}"));
+        let cancel = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: format!("ck-rec-{label}"),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+        let legacy_id = ExecutionId(format!("e-rec-{label}"));
+        let intent_id = store
+            .transact(|tx| {
+                let base = tx.execution(&e1)?.unwrap();
+                let seq = tx.alloc_seq()?;
+                let mut legacy = base.clone();
+                legacy.id = legacy_id.clone();
+                legacy.ordinal = 1;
+                legacy.state = state.clone();
+                legacy.desired_action = None;
+                legacy.terminal_code = None;
+                legacy.outcome = None;
+                legacy.enqueued_seq = seq;
+                tx.apply(&Effect::InsertExecution { execution: legacy })?;
+                let intent_id = tx.alloc_id("ri")?;
+                let scheduled_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::InsertRecoveryIntent {
+                    intent: RecoveryIntent {
+                        intent_id: intent_id.clone(),
+                        work_id: work.clone(),
+                        execution_id: Some(legacy_id.clone()),
+                        kind: kind.into(),
+                        due_at_unix_seconds: NOW - 1,
+                        generation: 2,
+                        evidence_basis: "test".into(),
+                        state: RecoveryIntentState::Pending,
+                        retirement_reason: None,
+                        retirement_generation: None,
+                        scheduled_seq,
+                    },
+                })?;
+                Ok(intent_id)
+            })
+            .unwrap();
+
+        let scan = workloop_core::work::consume_due_recovery_intents(
+            &store,
+            &config(),
+            &mut || NOW,
+            None,
+            None,
+            16,
+        )
+        .unwrap();
+        assert_eq!(
+            scan.retired, 1,
+            "{label}: the due {kind} intent retires: {scan:?}"
+        );
+        assert_eq!(scan.held.len(), 0, "{label}: nothing stays held: {scan:?}");
+        let intent = store
+            .transact(|tx| {
+                Ok(tx
+                    .recovery_intents()?
+                    .into_iter()
+                    .find(|i| i.intent_id == intent_id))
+            })
+            .unwrap()
+            .expect("intent exists");
+        assert_eq!(intent.state, RecoveryIntentState::Retired, "{label}");
+        assert_eq!(
+            intent.retirement_reason.as_deref(),
+            Some("work_cancelled"),
+            "{label}"
+        );
+        assert_eq!(
+            read_execution_state(&store, &legacy_id),
+            state,
+            "{label}: the legacy Execution stays parked"
+        );
+    }
+}
+
 /// Move an Execution to terminal `Failed` without an operator cancel:
 /// these #831 wait-linkage tests need a terminal Work that still has a
 /// live machinery continuation, which a cancelled Work deliberately no
@@ -6030,6 +6137,106 @@ fn cancelled_work_arm_skip_records_head_claim_for_later_adopt_recovery() {
             }
         ),
         "recovery adopts the currently observed head: {adopted:?}"
+    );
+}
+
+/// Finding (arm.rs:407): a cancelled Work's delivery-bound skip persists
+/// the delivery identity with the head observation, so a redelivery
+/// reusing that identity with different content is rejected and cannot
+/// inject a newer `ChangeHead` observation for recovery.
+#[test]
+fn cancelled_work_delivery_skip_rejects_reused_delivery_id() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, _e1) = submit_work(&store, "k-cancel-delivery");
+    let cr = change("cr-cancel-delivery", 66);
+    bind_change(&store, &work, &cr);
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-cancel-delivery".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+
+    let delivery = DeliveryId {
+        scope: DeliveryScope::Host { host: host() },
+        source: "github.webhook".into(),
+        event_id: "evt-cancel-1".into(),
+    };
+    let head1 = rev(&"4".repeat(40));
+    let head2 = rev(&"5".repeat(40));
+    let mut req = request(&cr, &head1);
+    req.source = ArmSource::Webhook;
+    req.delivery = Some(delivery.clone());
+    req.emitted_at_unix_seconds = Some(NOW);
+    let first = arm_now(&store, &req);
+    assert!(
+        matches!(&first, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+        "the first cancelled skip commits: {first:?}"
+    );
+    let recorded = store
+        .transact(|tx| tx.observation_for_delivery(&delivery))
+        .unwrap()
+        .expect("the cancelled skip persists its delivery identity");
+    assert!(
+        matches!(
+            &recorded.fact,
+            ObservationFact::ChangeHead { head, .. } if *head == head1
+        ),
+        "the recorded claim names the delivered head: {recorded:?}"
+    );
+
+    // Identical replay is not a conflict and writes no duplicate row.
+    let replay = arm_now(&store, &req);
+    assert!(
+        matches!(&replay, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+        "an identical redelivery stays the cancelled skip: {replay:?}"
+    );
+
+    // Different content under the same delivery identity is refused and
+    // never records the conflicting head observation.
+    let mut conflicting = req.clone();
+    conflicting.event_head = head2.clone();
+    let rejected = arm_now(&store, &conflicting);
+    let ArmOutcome::Rejected { reason } = rejected else {
+        panic!("conflicting delivery content must be rejected: {rejected:?}")
+    };
+    assert!(
+        reason.contains("delivery"),
+        "the refusal names the delivery conflict: {reason}"
+    );
+    let latest_head = store
+        .transact(|tx| {
+            Ok(tx
+                .observations_for_change(&cr)?
+                .into_iter()
+                .filter_map(|o| match o.fact {
+                    ObservationFact::ChangeHead { head, .. } => {
+                        Some((o.observed_unix_seconds, head))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(t, _)| *t)
+                .map(|(_, head)| head))
+        })
+        .unwrap();
+    assert_eq!(
+        latest_head,
+        Some(head1),
+        "the rejected redelivery cannot inject a newer head observation"
     );
 }
 

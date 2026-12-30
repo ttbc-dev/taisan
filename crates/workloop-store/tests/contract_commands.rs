@@ -6221,9 +6221,10 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
         "the unattempted write is tombstoned with the cancel decision"
     );
     // The window the override creates: between the recorded cancel and
-    // writer-stop proof the Execution is still `stopping`. A due
-    // recovery pass must hold the pause's requeue schedule — firing it
-    // mid-stop would be the same leak class this fix closes.
+    // writer-stop proof the Execution is still `stopping`, but the Work
+    // is durably cancelled (#910). A due recovery pass retires the
+    // pause's requeue schedule as `work_cancelled` instead of firing it
+    // mid-stop or holding it pending forever.
     fire_due_recovery(&store, NOW);
     let held = store
         .transact(|tx| {
@@ -6231,19 +6232,22 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
                 .recovery_intents()?
                 .into_iter()
                 .find(|i| i.intent_id == "ri-rs")
-                .map(|i| i.state))
+                .map(|i| (i.state, i.retirement_reason)))
         })
         .unwrap()
         .expect("recovery intent exists");
     assert_eq!(
         held,
-        RecoveryIntentState::Pending,
-        "the stopping window holds the requeue intent"
+        (
+            RecoveryIntentState::Retired,
+            Some("work_cancelled".to_string())
+        ),
+        "a cancelled Work retires the due requeue intent"
     );
     assert_eq!(
         read_execution(&store, &e1).state,
         ExecutionState::Stopping,
-        "a held recovery pass does not disturb the in-flight stop"
+        "retiring the due intent does not disturb the in-flight stop"
     );
     // Writer-stop proof lands the recorded desire — `cancelled`, never
     // `paused` holding live writes.
