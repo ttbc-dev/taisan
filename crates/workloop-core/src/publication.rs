@@ -251,7 +251,7 @@ const FIRST_ENTRY_MARKER_FIELD_CAPS: [usize; 7] = [MAX_MARKER_FIELD_BYTES, 100, 
 /// visible text while breaking the pattern, so field text can neither
 /// link to arbitrary URLs/issues nor mention-notify users through the
 /// posted comment.
-fn sanitize_finding_field(value: &str) -> String {
+pub(crate) fn sanitize_finding_field(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     let mut cleaned = String::with_capacity(value.len());
     for (i, &ch) in chars.iter().enumerate() {
@@ -304,7 +304,7 @@ fn sanitize_finding_field(value: &str) -> String {
 
 /// Truncate one field to the per-field char bound, keeping the
 /// ellipsis inside the bound and never splitting a UTF-8 scalar.
-fn truncate_finding_field(value: &str) -> String {
+pub(crate) fn truncate_finding_field(value: &str) -> String {
     let sanitized = sanitize_finding_field(value.trim());
     if sanitized.chars().count() <= MAX_FINDING_FIELD_CHARS {
         return sanitized;
@@ -315,6 +315,18 @@ fn truncate_finding_field(value: &str) -> String {
         .collect();
     out.push('…');
     out
+}
+
+/// Severity/category icon for status-comment severity fields (legacy
+/// severity vocabulary such as `high`/`low`).
+pub(crate) fn severity_icon(severity: &str) -> &'static str {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "critical" | "high" | "blocker" | "error" | "bug" | "security" => "🔴",
+        "medium" | "moderate" | "warning" | "warn" | "data" | "concurrency" => "🟡",
+        "low" | "minor" | "info" | "nit" | "style" | "docs" => "🔵",
+        "other" => "🔍",
+        _ => "🔍",
+    }
 }
 
 /// Category icon matching the shadow-review category marker set
@@ -345,7 +357,7 @@ fn advisory_field(value: Option<&str>, placeholder: &str) -> String {
 /// literal `--` sequence, which CommonMark rejects inside an HTML
 /// comment and could otherwise make the supposedly hidden marker
 /// render visibly.
-fn escape_marker_json_text(json: &str) -> String {
+pub(crate) fn escape_marker_json_text(json: &str) -> String {
     json.replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('@', "\\u0040")
@@ -371,7 +383,7 @@ fn marker_escaped_field_len(value: &str) -> usize {
 /// hyphens). Measuring the emitted encoding keeps the per-field bound
 /// and lets the first finding entry shrink its marker fields if needed
 /// to stay under the 4000-byte findings-block cap.
-fn truncate_marker_field_to(value: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_marker_field_to(value: &str, max_bytes: usize) -> String {
     if marker_escaped_field_len(value) <= max_bytes {
         return value.to_string();
     }
@@ -964,6 +976,71 @@ fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execut
         .max_by_key(|e| e.ordinal))
 }
 
+/// Re-settle the shadow-status comment for an already-committed
+/// verdict publication when a later same-head review attempt moved the
+/// comment to a per-attempt in-progress status (`status:armed:*` /
+/// `status:running:*`). Mints no publication row decision or vehicle;
+/// only a fresh settled status episode (`status:settled:<pub>:<n>`)
+/// restores the verdict readout.
+pub(crate) fn resettle_status_if_in_progress(
+    tx: &mut dyn TxView,
+    work: &Work,
+    target: &DiffTarget,
+    verdict: PublicationVerdict,
+    findings_count: u32,
+    now_unix_seconds: i64,
+) -> Result<(), StoreError> {
+    let change_request = target.change.change_request.as_str().to_string();
+    let publication_id = publication_id(
+        &target.change.repository,
+        &change_request,
+        &target.head,
+        verdict,
+        findings_count,
+    );
+    let existing = tx
+        .publications_for_change(&target.change.repository, &change_request)?
+        .into_iter()
+        .find(|publication| publication.publication_id == publication_id);
+    let Some(existing) = existing else {
+        return Ok(());
+    };
+    if existing.state == PublicationState::Superseded {
+        return Ok(());
+    }
+    let in_progress = tx
+        .signals_for_change(&target.change.repository, &change_request)?
+        .iter()
+        .rev()
+        .find(|signal| {
+            signal.artifact.starts_with("status:")
+                && signal.state != crate::signal::SignalStatus::Superseded
+                && signal.head == target.head
+        })
+        .is_some_and(crate::signal::status_signal_shows_in_progress);
+    if !in_progress {
+        return Ok(());
+    }
+    let settle_run_id =
+        crate::signal::signal_run_id(tx, work, &target.change, &target.head, &existing.run_id)?;
+    crate::signal::commit_lifecycle(
+        tx,
+        work,
+        &target.change,
+        &target.head,
+        crate::signal::SignalState::Settled,
+        &settle_run_id,
+        existing
+            .round_id
+            .as_deref()
+            .map(|id| format!("round: {id}")),
+        None,
+        now_unix_seconds,
+        Some(&publication_id),
+    )?;
+    Ok(())
+}
+
 /// Commit the durable publication obligation for a terminal review
 /// verdict, in the same transaction that recorded the verdict. This
 /// is the seam every verdict-commit path shares so identical verdicts
@@ -994,6 +1071,7 @@ pub(crate) fn commit_publication(
     run_id: &str,
     round_id: Option<&str>,
     execution: Option<&Execution>,
+    now_unix_seconds: i64,
 ) -> Result<ReviewPublication, StoreError> {
     let change_request = target.change.change_request.as_str().to_string();
     let publication_id = publication_id(
@@ -1005,9 +1083,19 @@ pub(crate) fn commit_publication(
     );
     let siblings = tx.publications_for_change(&target.change.repository, &change_request)?;
     if let Some(existing) = siblings.iter().find(|p| p.publication_id == publication_id) {
-        // The identical verdict is already committed — the artifact's
-        // own idempotency: whatever its delivery state, this commit
+        // The identical verdict publication is already committed; if a
+        // later same-head review attempt moved the status comment to a
+        // per-attempt in-progress artifact, re-settle the status comment
+        // for this verdict. The publication obligation itself still
         // mints nothing and supersedes nothing.
+        resettle_status_if_in_progress(
+            tx,
+            work,
+            target,
+            verdict,
+            findings_count,
+            now_unix_seconds,
+        )?;
         return Ok(existing.clone());
     }
     let execution = match execution {
@@ -1084,7 +1172,7 @@ pub(crate) fn commit_publication(
     record_decision(tx, &publication_id, "committed", None)?;
     // #334 (docs/review-signals.md §2): the terminal verdict settling
     // is itself a head-bound signal — the `settled` +
-    // `status:settled` obligations commit in the same transaction as
+    // `status:settled:<publication_id>` obligations commit in the same transaction as
     // the verdict's publication obligation. The signal's own
     // staleness check mirrors this verdict's: a stale-head commit
     // closes superseded rather than minting a doomed vehicle. Its run
@@ -1102,6 +1190,8 @@ pub(crate) fn commit_publication(
         &settle_run_id,
         round_id.map(|id| format!("round: {id}")),
         execution.as_ref(),
+        now_unix_seconds,
+        Some(&publication_id),
     )?;
     if stale_head {
         // The recorded head already moved past this verdict — the

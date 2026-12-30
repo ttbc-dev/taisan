@@ -903,6 +903,9 @@ pub enum DispatchRefusal {
     EvidenceStale { detail: String },
     /// The review/fix target head is not the current accepted head.
     HeadStale { detail: String },
+    /// The target-branch head has not been observed yet, so a Review
+    /// dispatch cannot bind an exact target revision.
+    TargetUnobserved { detail: String },
     /// A selected finding occurrence does not belong to the sealed
     /// judgment snapshot.
     FindingMissing { detail: String },
@@ -957,6 +960,7 @@ impl DispatchRefusal {
             Self::EvidenceMissing { .. } => "request.evidence_missing",
             Self::EvidenceStale { .. } => "request.evidence_stale",
             Self::HeadStale { .. } => "request.head_stale",
+            Self::TargetUnobserved { .. } => "request.target_unobserved",
             Self::FindingMissing { .. } => "request.finding_missing",
             Self::JudgmentStale { .. } => "request.judgment_stale",
             Self::InvariantSetMissing { .. } => "request.invariant_set_missing",
@@ -984,6 +988,7 @@ impl DispatchRefusal {
             | Self::EvidenceMissing { detail }
             | Self::EvidenceStale { detail }
             | Self::HeadStale { detail }
+            | Self::TargetUnobserved { detail }
             | Self::FindingMissing { detail }
             | Self::JudgmentStale { detail }
             | Self::InvariantSetMissing { detail }

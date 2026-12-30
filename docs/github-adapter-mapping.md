@@ -61,6 +61,18 @@ the complete-empty stream fact for the current head; an own review on
 the poll head itself records nothing. See
 [review-publication](review-publication.md) §3.
 
+The upserted review status comment (`HostAction::UpsertComment`,
+#334/#902) uses the transport marker `shadow-status` and its body starts
+with the locating `<!-- shadow-status -->` line plus the hidden
+`<!-- shadow-status {...} -->` heads marker. The transport appends its
+own trailing `<!-- shadow-status -->` envelope; `logical_comment_body`
+strips that tail, so the body's leading locating marker keeps
+`find_comment`/`update_comment` patching the one status comment per PR in
+place. `find_comment` matches only that exact trailing envelope, so a
+marker string embedded inside another comment's body (such as a
+resolution reason quoting `<!-- shadow-status -->`) is never adopted;
+see [review-signals](review-signals.md) §3.1.
+
 ## Change-request payload derivation (#702)
 
 The stage-2 `open_change_request` mint derives `title` and `body`

@@ -279,7 +279,13 @@ identity. Each obligation's durable idempotency marker is unique
 query surface. The PR-review vehicle posts the artifact body verbatim —
 no transport marker envelope is appended and the renderer never embeds
 `wl-review-verdict-...` in the body (finding field text cannot emit the
-`<!--`/`-->` delimiters that would forge it). The GitHub reconcile path
+`<!--`/`-->` delimiters that would forge it). A legacy `PostComment`
+vehicle still carries the trailing
+`\n\n<!-- wl-review-verdict-<publication_id> -->` envelope, and
+`find_comment` matches only that exact trailing envelope — never an
+embedded marker substring elsewhere in another comment's body;
+`logical_comment_body` strips exactly that tail to compare the stored
+body. The GitHub reconcile path
 matches the recorded body on the bound head and then binds the
 host-reported review author: a review is adopted as this row's own only
 when body, `commit_id`, and author all match the obligation's recorded

@@ -511,7 +511,7 @@ fn wire_target_adopted(
         });
     }
     let Some(target_revision) = &target.target_revision else {
-        return Err(DispatchRefusal::HeadStale {
+        return Err(DispatchRefusal::TargetUnobserved {
             detail: "the target-branch revision is not yet observed".into(),
         });
     };
@@ -579,7 +579,7 @@ fn wire_target(
     // observation rather than minting a body that can never bind
     // (wire docs: an absent revision proves no match).
     let Some(target_revision) = &target.target_revision else {
-        return Err(DispatchRefusal::HeadStale {
+        return Err(DispatchRefusal::TargetUnobserved {
             detail: "the target-branch revision is not yet observed".into(),
         });
     };
