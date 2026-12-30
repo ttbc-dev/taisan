@@ -594,6 +594,76 @@ fn discussion_role_thread_capabilities_are_probed_with_the_discussion_role_crede
     }
 }
 
+/// #903 shadow-review finding: the legacy single-token publication
+/// fallback applies only when no dedicated reviewer binding exists at
+/// all. With only a `discussion` binding present (no `review` role),
+/// `ReviewFeedback` follows its own role and stays `unknown` instead
+/// of borrowing the publication credential's grant or denial, while
+/// thread writes follow the discussion credential and publication
+/// writes follow the publication credential.
+#[test]
+fn review_feedback_without_review_binding_does_not_borrow_the_publication_probe() {
+    let write = r#"{"contents":"write","pull_requests":"write","issues":"write","checks":"write"}"#;
+    let read_only = r#"{"contents":"read","pull_requests":"read","issues":"read","checks":"read"}"#;
+    for (index, (label, publication, expected_push)) in [
+        ("publication-write", write, CapabilityState::Authorized),
+        ("publication-read-only", read_only, CapabilityState::Denied),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = SqliteStore::in_memory(index as u32 + 1).unwrap();
+        let mut cfg = config();
+        cfg.host.actors[0].actor = publisher_bot();
+        cfg.host.actors[0].credential_ref = CredentialRef::trusted("env:PUB_TOKEN");
+        cfg.host.actors.push(RoleBinding {
+            role: ActorRole::Discussion,
+            actor: discussion_bot(),
+            credential_ref: CredentialRef::trusted("env:DISCUSSION_TOKEN"),
+        });
+        let mut book = workloop_github::fixture::CredentialBook::new();
+        let pub_token = format!("ghs_pub_no_review_{index}");
+        let discussion_token = format!("ghs_discussion_no_review_{index}");
+        book.seat_env(
+            "PUB_TOKEN",
+            &installation_envelope(&pub_token, "pub-agent[bot]", publication),
+        );
+        book.seat_env(
+            "DISCUSSION_TOKEN",
+            &installation_envelope(&discussion_token, "disc-agent[bot]", write),
+        );
+        let mut gh = InMemoryGitHub::new();
+        gh.set_host_instance("test-host");
+        gh.seed_branch(&repo(), "main", "head-1");
+        gh.seat_credential(&pub_token, publisher_bot());
+        gh.seat_credential(&discussion_token, discussion_bot());
+        let mut adapter = Adapter::new(gh).with_credentials(Box::new(book));
+        adapter
+            .refresh_sources(&store, &cfg, &mut || NOW + index as i64, None, None)
+            .unwrap();
+        let reports = capability_reports(&store);
+        assert_eq!(reports.len(), 1, "{label}: one unscoped report");
+        let entries = &reports[0];
+        assert_eq!(
+            entry(entries, HostCapability::PushRef).authorization,
+            expected_push,
+            "{label}: publication-class capability follows the publication probe"
+        );
+        assert_eq!(
+            entry(entries, HostCapability::ReviewFeedback).authorization,
+            CapabilityState::Unknown,
+            "{label}: ReviewFeedback has no review binding and must not borrow the publication probe"
+        );
+        for capability in [HostCapability::ThreadReply, HostCapability::ThreadResolve] {
+            assert_eq!(
+                entry(entries, capability).authorization,
+                CapabilityState::Authorized,
+                "{label}: {capability:?} follows the bound discussion credential"
+            );
+        }
+    }
+}
+
 /// #903 shadow-review finding: a scoped pass refreshes the thread
 /// capabilities under the discussion role too, even though accepted
 /// Work bindings never list `ThreadReply`/`ThreadResolve` in their

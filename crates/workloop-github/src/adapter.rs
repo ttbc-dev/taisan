@@ -1876,6 +1876,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let publication_slot = (publication.is_some(), publication_permissions.as_ref());
         let review_slot = (review.is_some(), review_permissions.as_ref());
         let discussion_slot = (discussion.is_some(), discussion_permissions.as_ref());
+        let dedicated_reviewer_bound = review_slot.0 || discussion_slot.0;
         let capability_probes =
             |capability: &HostCapability| -> Vec<Option<&RepositoryPermissions>> {
                 if capability_is_review_lane(capability) {
@@ -1886,10 +1887,13 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     if review_slot.0 {
                         probes.push(review_slot.1);
                     }
-                    if probes.is_empty() {
+                    if probes.is_empty() && !dedicated_reviewer_bound {
                         // Legacy single-token configuration: no dedicated
-                        // reviewer binding names the role, so the
-                        // publication probe stands in as before.
+                        // reviewer binding exists at all, so the
+                        // publication probe stands in as before. Any bound
+                        // reviewer role disables the fallback: a missing
+                        // role for this capability stays unknown rather
+                        // than borrowing the publication credential.
                         probes.push(publication_slot.1);
                     }
                     probes
@@ -1897,8 +1901,10 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     vec![publication_slot.1]
                 }
             };
-        let capability_proven =
-            |capability: &HostCapability| capability_probes(capability).iter().all(|p| p.is_some());
+        let capability_proven = |capability: &HostCapability| {
+            let probes = capability_probes(capability);
+            !probes.is_empty() && probes.iter().all(|p| p.is_some())
+        };
         let publication_probed = publication_permissions.is_some();
         let review_probed = review_permissions.is_some();
         let discussion_probed = discussion_permissions.is_some();
