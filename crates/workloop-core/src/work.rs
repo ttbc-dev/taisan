@@ -8664,7 +8664,9 @@ fn assess(
             .unwrap_or_else(|| WorkUsage::new(work_id));
         usage.last_progress_unix_seconds = Some(now_unix_seconds);
         usage.last_progress_basis = Some(basis);
-        if resets_equivalent_failure(basis) {
+        if resets_equivalent_failure(basis)
+            && check_success_resets_equivalent_failure(tx, work_id, &usage, obs)?
+        {
             usage.equivalent_failure_streak = 0;
             usage.equivalent_signature = None;
         }
@@ -10440,6 +10442,92 @@ fn is_deterministic_refusal(reason: &str) -> bool {
         || reason.starts_with("repository id ")
         || reason.starts_with("issue id ")
         || reason.starts_with("change request ")
+}
+
+/// Whether a passing check observation may clear the shared
+/// equivalent-failure streak: it must be a required check on the
+/// current target head, its latest prior observation for that check on
+/// that head must be `Failure` (a check actually turning passing), and
+/// the stored signature must not belong to the bound-verification path
+/// (a required-check success never clears a bound-verification streak).
+fn check_success_resets_equivalent_failure(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+    usage: &WorkUsage,
+    obs: &Observation,
+) -> Result<bool, StoreError> {
+    let ObservationFact::Check {
+        change,
+        head,
+        check_id,
+        producer,
+        conclusion: CheckConclusion::Success,
+    } = &obs.fact
+    else {
+        return Ok(false);
+    };
+    if usage
+        .equivalent_signature
+        .as_deref()
+        .is_some_and(is_bound_verification_signature_key)
+    {
+        return Ok(false);
+    }
+    let Some(work) = tx.work(work_id)? else {
+        return Ok(false);
+    };
+    let Some(target) = current_target(tx, work_id)? else {
+        return Ok(false);
+    };
+    if change != &target.change || head != &target.head {
+        return Ok(false);
+    }
+    let Some(spec) = tx.spec(work_id, Some(work.approved_spec))? else {
+        return Ok(false);
+    };
+    if !spec.payload.required_checks.iter().any(|id| id == check_id) {
+        return Ok(false);
+    }
+    let observations = tx.observations_for_work(work_id)?;
+    let current = observations
+        .iter()
+        .rposition(|o| {
+            matches!(
+                &o.fact,
+                ObservationFact::Check {
+                    change: c,
+                    head: h,
+                    check_id: id,
+                    producer: p,
+                    conclusion,
+                } if c == change
+                    && h == head
+                    && id == check_id
+                    && p == producer
+                    && conclusion == &CheckConclusion::Success
+            ) && o.subject_work_id == obs.subject_work_id
+                && o.subject_execution_id == obs.subject_execution_id
+                && o.observed_unix_seconds == obs.observed_unix_seconds
+        })
+        .unwrap_or(observations.len());
+    let mut prior: Option<(i64, usize, &CheckConclusion)> = None;
+    for (index, o) in observations[..current].iter().enumerate() {
+        if let ObservationFact::Check {
+            change: c,
+            head: h,
+            check_id: id,
+            conclusion,
+            ..
+        } = &o.fact
+            && c == change
+            && h == head
+            && id == check_id
+            && prior.is_none_or(|(t, i, _)| (t, i) < (o.observed_unix_seconds, index))
+        {
+            prior = Some((o.observed_unix_seconds, index, conclusion));
+        }
+    }
+    Ok(prior.is_some_and(|(_, _, conclusion)| conclusion == &CheckConclusion::Failure))
 }
 
 /// The durable basis an observed fact commits as material progress —

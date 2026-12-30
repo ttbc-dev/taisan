@@ -406,11 +406,17 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
             saw_failure_line = true;
             record_normalized_identity(&mut identities, normalized_tap_identity(line)?)?;
         } else if is_rust_test_failure_line(raw, line) {
-            saw_failure_line = true;
-            record_normalized_identity(
-                &mut identities,
-                normalized_rust_test_identity(line, rust_test_target.as_deref())?,
-            )?;
+            let identity = normalized_rust_test_identity(line, rust_test_target.as_deref())?;
+            if rust_test_target.is_none() && rust_test_already_qualified(&identities, line) {
+                // A retained excerpt block carries the target-qualified
+                // `test <target> :: <name> ... FAILED` identity ahead of
+                // the trailing window, whose raw line no longer sees the
+                // trimmed `Running` header. Skip that duplicate view
+                // instead of adding an extra unqualified identity.
+            } else {
+                saw_failure_line = true;
+                record_normalized_identity(&mut identities, identity)?;
+            }
         } else if is_rustc_error_header(raw, line) {
             pending_rustc = Some(line.to_string());
         } else if is_eslint_warning_line(line) && !is_indented_rustc_bracket(raw, line) {
@@ -649,7 +655,8 @@ fn eslint_filename_line(line: &str) -> Option<String> {
         || (trimmed.contains('/') && rsplit.is_some_and(|name| name.contains('.')))
         || (!trimmed.chars().any(char::is_whitespace)
             && trimmed.contains('.')
-            && !trimmed.contains('/'))
+            && !trimmed.contains('/')
+            && trimmed.chars().any(|c| c.is_ascii_alphanumeric()))
         || trimmed
             .split_whitespace()
             .last()
@@ -672,6 +679,40 @@ fn eslint_filename_line(line: &str) -> Option<String> {
 fn normalized_rust_test_identity(line: &str, target: Option<&str>) -> Option<String> {
     let name = normalized_rust_test_name(line, target)?;
     Some(format!("{FAILURE_KIND_RUST_TEST}:{name}"))
+}
+
+/// Whether an unqualified raw `test <name> ... FAILED` line in a
+/// retained excerpt's trailing window duplicates an already-seen
+/// target-qualified retained identity for the same test name.
+fn rust_test_already_qualified(identities: &BTreeSet<String>, line: &str) -> bool {
+    let Some(name) = rust_test_name(line) else {
+        return false;
+    };
+    let normalized = normalize_volatile(name.trim());
+    if normalized.is_empty() {
+        return false;
+    }
+    let unqualified = bound_rust_test_name(&normalized);
+    identities.iter().any(|identity| {
+        let Some(rest) = identity.strip_prefix("rust_test:") else {
+            return false;
+        };
+        let Some((_, qualified_name)) = rest.split_once(" :: ") else {
+            return false;
+        };
+        if qualified_name == unqualified {
+            return true;
+        }
+        let stored_prefix = qualified_name.split('…').next().unwrap_or(qualified_name);
+        if stored_prefix.is_empty() {
+            return false;
+        }
+        let raw_prefix: String = normalized
+            .chars()
+            .take(stored_prefix.chars().count())
+            .collect();
+        stored_prefix == raw_prefix
+    })
 }
 
 fn normalized_rust_test_name(line: &str, target: Option<&str>) -> Option<String> {
@@ -2866,6 +2907,59 @@ error: test failed, to rerun pass `--lib`\n";
         assert_eq!(ts_stored_a, ts_raw_a, "{ts_retained_a:?}");
         assert_eq!(ts_stored_b, ts_raw_b, "{ts_retained_b:?}");
         assert_ne!(ts_stored_a, ts_stored_b);
+    }
+
+    #[test]
+    fn retained_excerpt_keeps_target_qualified_rust_test_identity_stable() {
+        let output = format!(
+            "     Running tests/a.rs (target/debug/deps/a-abc123)\n{}test it_works ... FAILED\n# fail 1\n",
+            "noise line\n".repeat(3000)
+        );
+        let raw = normalized_failure_identities(&output).expect("known rust failure");
+        assert_eq!(raw, vec!["rust_test:tests/a.rs :: it_works".to_string()]);
+        let cost = |s: &str| s.len() as u64;
+        let kept = retained_excerpt(&output, &failure_identities(&output), 2048, 2048, cost);
+        assert!(
+            kept.contains("test it_works ... FAILED"),
+            "the trailing window carries the raw test line: {}",
+            &kept[kept.len().saturating_sub(300)..]
+        );
+        assert_eq!(
+            normalized_failure_identities(&kept).expect("known retained rust failure"),
+            raw,
+            "the target-qualified block line must not gain an extra unqualified identity"
+        );
+    }
+
+    #[test]
+    fn retained_excerpt_separator_is_not_an_eslint_filename_context() {
+        let output = format!(
+            "{}  14:5  error  'x' is unused  no-unused-vars\n",
+            "noise line\n".repeat(2000)
+        );
+        let raw = normalized_failure_identities(&output).expect("known ESLint failure");
+        assert_eq!(
+            raw,
+            vec![diagnostic_identity(
+                None,
+                "error 'x' is unused no-unused-vars"
+            )]
+        );
+        let cost = |s: &str| s.len() as u64;
+        let kept = retained_excerpt(&output, &failure_identities(&output), 1024, 1024, cost);
+        assert!(
+            kept.contains(RETAINED_EXCERPT_SEPARATOR),
+            "the excerpt uses the separator: {kept:?}"
+        );
+        assert_eq!(
+            normalized_failure_identities(&kept).expect("known retained ESLint failure"),
+            raw,
+            "the separator must not become a path for following suffix rows"
+        );
+        assert_eq!(
+            normalized_failure_identities("...\n  1:1  error  x  rule\n").unwrap(),
+            vec![diagnostic_identity(None, "error x rule")]
+        );
     }
 
     #[test]

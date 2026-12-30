@@ -683,3 +683,125 @@ fn bound_verification_streak_survives_store_restart_without_recount() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn passing_check_does_not_clear_bound_failure_streak_until_required_check_turns_passing() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into()];
+    let rig = assess_rig_full("ic-914-check-reset", ic_argv("[]"), true, &cfg, items);
+    seed_bound_failure(
+        &rig,
+        "vr-914-check-reset",
+        &rig.artifact_id,
+        &rig.produced,
+        TAP_ONE_FAILURE,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let before = usage(&rig);
+    assert_eq!(before.equivalent_failure_streak, 1);
+    let signature = before
+        .equivalent_signature
+        .clone()
+        .expect("bound-verification signature recorded");
+    assert!(
+        workloop_core::failure_signature::is_bound_verification_signature_key(&signature),
+        "{signature}"
+    );
+
+    let post_check = |check_id: &str, head: CommitRevision, conclusion: CheckConclusion| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head,
+                    check_id: check_id.into(),
+                    producer: cfg.host.actors[0].actor.clone(),
+                    conclusion,
+                },
+                observed_unix_seconds: NOW + 5,
+            },
+            NOW + 5,
+        )
+        .unwrap();
+    };
+
+    // An unrelated passing check on the current head never resets the
+    // bound-verification streak.
+    post_check("unrelated", rig.head.clone(), CheckConclusion::Success);
+    let after_unrelated = usage(&rig);
+    assert_eq!(after_unrelated.equivalent_failure_streak, 1);
+    assert_eq!(
+        after_unrelated.equivalent_signature.as_deref(),
+        Some(signature.as_str())
+    );
+
+    // A required check success for a stale head never resets it either.
+    let stale_head = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
+    post_check("ci", stale_head, CheckConclusion::Success);
+    let after_stale = usage(&rig);
+    assert_eq!(after_stale.equivalent_failure_streak, 1);
+    assert_eq!(
+        after_stale.equivalent_signature.as_deref(),
+        Some(signature.as_str())
+    );
+
+    // Even a required check success on the current head does not clear
+    // a bound-verification signature.
+    post_check("ci", rig.head.clone(), CheckConclusion::Success);
+    let after_required = usage(&rig);
+    assert_eq!(after_required.equivalent_failure_streak, 1);
+    assert_eq!(
+        after_required.equivalent_signature.as_deref(),
+        Some(signature.as_str())
+    );
+
+    // A required check actually turning from failing resets the
+    // required-check streak.
+    post_check("ci", rig.head.clone(), CheckConclusion::Failure);
+    let after_failure = usage(&rig);
+    assert_eq!(after_failure.equivalent_failure_streak, 1);
+    assert_eq!(
+        after_failure.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+    post_check("ci", rig.head.clone(), CheckConclusion::Success);
+    let after_turn = usage(&rig);
+    assert_eq!(after_turn.equivalent_failure_streak, 0);
+    assert!(after_turn.equivalent_signature.is_none());
+
+    // A repeated passing observation that is not turning from failing
+    // does not clear a standing required-check streak.
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 1;
+            u.equivalent_signature = Some("checks:ci:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    post_check("ci", rig.head.clone(), CheckConclusion::Success);
+    let after_repeat = usage(&rig);
+    assert_eq!(after_repeat.equivalent_failure_streak, 1);
+    assert_eq!(
+        after_repeat.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+}
