@@ -1174,3 +1174,141 @@ fn older_bound_pass_does_not_clear_newer_required_check_failure() {
         Some("checks:ci:failure")
     );
 }
+
+#[test]
+fn legacy_plus_check_key_resets_on_matching_success() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["a+b".into()];
+    let rig = assess_rig_full("ic-914-legacy-plus", ic_argv("[]"), true, &cfg, items);
+    let post = |head: CommitRevision, conclusion: CheckConclusion, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head,
+                    check_id: "a+b".into(),
+                    producer: cfg.host.actors[0].actor.clone(),
+                    conclusion,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+    let prior_head = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
+    post(prior_head, CheckConclusion::Failure, NOW + 10);
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 1;
+            u.equivalent_signature = Some("checks:a+b:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    post(rig.head.clone(), CheckConclusion::Success, NOW + 20);
+    let after = usage(&rig);
+    assert_eq!(after.equivalent_failure_streak, 0);
+    assert!(after.equivalent_signature.is_none());
+}
+
+#[test]
+fn overflow_required_check_reset_uses_exact_membership() {
+    let names: Vec<String> = (0..18).map(|i| format!("check-{i:02}")).collect();
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = names.clone();
+    let rig = assess_rig_full(
+        "ic-914-overflow-membership",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+    );
+    let post = |check_id: &str, head: CommitRevision, conclusion: CheckConclusion, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head,
+                    check_id: check_id.into(),
+                    producer: cfg.host.actors[0].actor.clone(),
+                    conclusion,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+    for (index, name) in names[..17].iter().enumerate() {
+        post(
+            name,
+            rig.head.clone(),
+            CheckConclusion::Failure,
+            NOW + 10 + index as i64,
+        );
+    }
+    let overflow = usage(&rig);
+    assert_eq!(overflow.equivalent_failure_streak, 1);
+    let overflow_signature = overflow
+        .equivalent_signature
+        .clone()
+        .expect("overflow signature recorded");
+    assert!(
+        overflow_signature.contains("!overflow:identities:"),
+        "{overflow_signature}"
+    );
+
+    let prior_head = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
+    post("check-17", prior_head, CheckConclusion::Failure, NOW + 5);
+    post(
+        "check-17",
+        rig.head.clone(),
+        CheckConclusion::Success,
+        NOW + 100,
+    );
+    let after_outside = usage(&rig);
+    assert_eq!(
+        after_outside.equivalent_failure_streak, 1,
+        "a check outside the overflowed failing set does not reset the streak"
+    );
+    assert_eq!(
+        after_outside.equivalent_signature.as_deref(),
+        Some(overflow_signature.as_str())
+    );
+
+    post(
+        "check-00",
+        rig.head.clone(),
+        CheckConclusion::Success,
+        NOW + 110,
+    );
+    let after_member = usage(&rig);
+    assert_eq!(
+        after_member.equivalent_failure_streak, 0,
+        "a check inside the overflowed failing set resets the streak"
+    );
+    assert!(after_member.equivalent_signature.is_none());
+}

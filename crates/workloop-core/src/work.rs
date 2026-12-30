@@ -16,7 +16,7 @@ use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
 use crate::failure_signature::{
     FailureObservation, FailureSignature, is_bound_verification_signature_key,
-    record_failure_observation, required_checks_signature_contains, resets_equivalent_failure,
+    record_failure_observation, resets_equivalent_failure,
 };
 use crate::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef,
@@ -10454,6 +10454,87 @@ fn is_deterministic_refusal(reason: &str) -> bool {
         || reason.starts_with("change request ")
 }
 
+/// Whether `check_id` belongs to the required-checks failing set that
+/// produced `key`. Exact membership is reconstructed from recorded
+/// observations per head (which also resolves legacy `checks:a+b` keys
+/// and bounded overflow markers); the bounded key parser is the fallback
+/// when no recorded failing set matches.
+fn required_check_in_stored_signature(
+    key: &str,
+    check_id: &str,
+    required_checks: &[String],
+    observations: &[Observation],
+    current: usize,
+    change: &ChangeRequestRef,
+) -> bool {
+    let mut heads: Vec<&CommitRevision> = Vec::new();
+    for o in &observations[..current] {
+        if let ObservationFact::Check {
+            change: c, head, ..
+        } = &o.fact
+            && c == change
+            && !heads.contains(&head)
+        {
+            heads.push(head);
+        }
+    }
+    for head in heads {
+        let mut latest: BTreeMap<&str, (i64, usize, CheckConclusion)> = BTreeMap::new();
+        for (index, o) in observations[..current].iter().enumerate() {
+            if let ObservationFact::Check {
+                change: c,
+                head: h,
+                check_id: id,
+                conclusion,
+                ..
+            } = &o.fact
+                && c == change
+                && h == head
+            {
+                let replace = latest
+                    .get(id.as_str())
+                    .is_none_or(|(t, i, _)| (*t, *i) < (o.observed_unix_seconds, index));
+                if replace {
+                    latest.insert(
+                        id.as_str(),
+                        (o.observed_unix_seconds, index, conclusion.clone()),
+                    );
+                }
+            }
+        }
+        let mut failing: Vec<String> = required_checks
+            .iter()
+            .filter(|id| {
+                latest
+                    .get(id.as_str())
+                    .is_some_and(|(_, _, c)| c == &CheckConclusion::Failure)
+            })
+            .cloned()
+            .collect();
+        if failing.is_empty() {
+            continue;
+        }
+        failing.sort_unstable();
+        failing.dedup();
+        let signature = FailureSignature::required_checks(failing.clone())
+            .expect("a non-empty failing set is a valid signature");
+        let legacy_key = (failing.len() <= crate::verification_output::MAX_FAILURE_IDENTITIES)
+            .then(|| {
+                let mut bounded: Vec<String> = failing
+                    .iter()
+                    .map(|id| crate::verification_output::bound_normalized_identity(id))
+                    .collect();
+                bounded.sort_unstable();
+                bounded.dedup();
+                format!("checks:{}:failure", bounded.join("+"))
+            });
+        if signature.canonical_key() == key || legacy_key.as_deref() == Some(key) {
+            return failing.iter().any(|id| id == check_id);
+        }
+    }
+    crate::failure_signature::required_checks_signature_contains(key, check_id)
+}
+
 /// Whether a passing check observation may clear the shared
 /// equivalent-failure streak: it must be a required check on the
 /// current target head, its latest prior observation for that check on
@@ -10501,9 +10582,6 @@ fn check_success_resets_equivalent_failure(
     let Some(signature_key) = usage.equivalent_signature.as_deref() else {
         return Ok(false);
     };
-    if !required_checks_signature_contains(signature_key, check_id) {
-        return Ok(false);
-    }
     let observations = tx.observations_for_work(work_id)?;
     let Some(current) = observations.iter().rposition(|o| {
         matches!(
@@ -10556,7 +10634,17 @@ fn check_success_resets_equivalent_failure(
     // Only a decisive prior Failure counts; a Pending re-run between the
     // failure and this success does not erase that the check was failing,
     // and a failure on an earlier target head still turned passing here.
-    Ok(prior_decisive.is_some_and(|(_, _, conclusion)| conclusion == &CheckConclusion::Failure))
+    if !prior_decisive.is_some_and(|(_, _, conclusion)| conclusion == &CheckConclusion::Failure) {
+        return Ok(false);
+    }
+    Ok(required_check_in_stored_signature(
+        signature_key,
+        check_id,
+        &spec.payload.required_checks,
+        &observations,
+        current,
+        change,
+    ))
 }
 
 /// The durable basis an observed fact commits as material progress —
@@ -13624,12 +13712,12 @@ fn mechanical_lane_settle(
             // repeated passes, restarts, and replay (#914). The failure
             // signature itself stays separate from the recovery
             // decision signature.
+            const COUNTED_MARKER: &str = "[equivalent-failure-observation-counted-v1]";
             let already_counted = decisions.iter().any(|decision| {
                 decision.signature.as_deref() == Some(evidence_signature.as_str())
-                    && matches!(
-                        decision.classification.as_str(),
-                        "invariant_violation" | "equivalent_failure"
-                    )
+                    && (decision.classification == "equivalent_failure"
+                        || (decision.classification == "invariant_violation"
+                            && decision.detail.contains(COUNTED_MARKER)))
             });
             let failure_signature = bound_verification_failure_signature(
                 &negative_items,
@@ -13724,6 +13812,11 @@ fn mechanical_lane_settle(
                 // both publish and completion gates closed on this
                 // evidence, and a newer produced artifact drives the next
                 // evidence state.
+                let counted_suffix = if already_counted {
+                    ""
+                } else {
+                    " [equivalent-failure-observation-counted-v1]"
+                };
                 pause_for_repair_continuation(
                     tx,
                     &execution,
@@ -13731,14 +13824,14 @@ fn mechanical_lane_settle(
                     &format!(
                         "{detail} — automatic fix requeue authorized: artifact \
                          {}, failed verification results [{evidence}]; bound \
-                         recovery.max_fix_invocations",
+                         recovery.max_fix_invocations{counted_suffix}",
                         artifact.artifact_id,
                     ),
                     vec![RepairPrerequisite::AutomaticRequeue],
                     Some(RepairContinuation {
                         role: Some(InvocationRole::Fix),
                         decision_signature: Some(evidence_signature),
-                        record_decision: !already_recorded,
+                        record_decision: !already_recorded || !already_counted,
                         preserve_waiting: false,
                     }),
                     now_unix_seconds,

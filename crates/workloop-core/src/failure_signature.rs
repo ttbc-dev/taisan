@@ -129,10 +129,11 @@ pub fn required_checks_signature_contains(key: &str, check_id: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(":failure"))
     {
         if checks.starts_with("!overflow:identities:") {
-            // The bounded overflow marker only carries the set digest;
-            // the caller requires this check to have turned passing from
-            // a prior Failure, so the overflowed failing set cannot be
-            // dismembered further here.
+            // The overflow marker carries only a set digest; callers
+            // resolve exact membership from recorded observations.
+            return false;
+        }
+        if matches(checks) {
             return true;
         }
         return checks.split('+').any(matches);
@@ -327,15 +328,18 @@ mod tests {
         assert!(required_checks_signature_contains(&long_key, &long));
         assert!(!required_checks_signature_contains(&long_key, "other"));
 
+        let plus_key = "checks:a+b:failure";
+        assert!(required_checks_signature_contains(plus_key, "a+b"));
+
         let many: Vec<String> = (0..20).map(|i| format!("check-{i:02}")).collect();
         let overflow_key = FailureSignature::required_checks(many)
             .unwrap()
             .canonical_key();
         assert!(overflow_key.contains("!overflow:identities:"));
-        assert!(required_checks_signature_contains(
-            &overflow_key,
-            "check-00"
-        ));
+        assert!(
+            !required_checks_signature_contains(&overflow_key, "check-00"),
+            "an opaque overflow key never claims blanket membership"
+        );
     }
 
     #[test]

@@ -1247,6 +1247,7 @@ fn replace_timestamps(input: &str) -> String {
     while i < input.len() {
         let boundary_before = prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
         if boundary_before
+            && timestamp_context(input, i)
             && let Some(end) = timestamp_end(bytes, i)
             && boundary_after(bytes, end)
         {
@@ -1256,6 +1257,7 @@ fn replace_timestamps(input: &str) -> String {
             continue;
         }
         if boundary_before
+            && timestamp_context(input, i)
             && let Some(end) = time_end(bytes, i)
             && boundary_after(bytes, end)
         {
@@ -1270,6 +1272,49 @@ fn replace_timestamps(input: &str) -> String {
         prev = Some(ch);
     }
     out
+}
+
+fn previous_word(input: &str, start: usize) -> Option<&str> {
+    let trimmed = input[..start].trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let word_start = trimmed
+        .rfind(char::is_whitespace)
+        .map_or(0, |index| index + 1);
+    Some(&trimmed[word_start..])
+}
+
+fn timestamp_context(input: &str, start: usize) -> bool {
+    let Some(word) = previous_word(input, start) else {
+        return true;
+    };
+    [
+        "at",
+        "on",
+        "timestamp",
+        "time",
+        "since",
+        "until",
+        "by",
+        "after",
+        "before",
+        "started",
+        "finished",
+    ]
+    .iter()
+    .any(|keyword| word.eq_ignore_ascii_case(keyword))
+}
+
+fn duration_context(input: &str, start: usize) -> bool {
+    let Some(word) = previous_word(input, start) else {
+        return false;
+    };
+    [
+        "after", "in", "took", "takes", "elapsed", "duration", "finished", "within",
+    ]
+    .iter()
+    .any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
 fn boundary_after(bytes: &[u8], end: usize) -> bool {
@@ -1342,6 +1387,7 @@ fn replace_durations(input: &str) -> String {
     while i < input.len() {
         let boundary_before = prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
         if boundary_before
+            && duration_context(input, i)
             && input.as_bytes()[i].is_ascii_digit()
             && let Some(end) = duration_end(input, i)
         {
@@ -3178,6 +3224,40 @@ error: test failed, to rerun pass `--lib`\n";
                 .expect("known retained long rustc"),
             rustc_raw
         );
+    }
+
+    #[test]
+    fn semantic_durations_in_test_names_stay_distinct() {
+        let five = normalized_failure_identities("not ok 1 - handles 5s timeout\n# fail 1\n")
+            .expect("known 5s failure");
+        let ten = normalized_failure_identities("not ok 1 - handles 10s timeout\n# fail 1\n")
+            .expect("known 10s failure");
+        assert_ne!(
+            five, ten,
+            "duration-shaped words in a test description are not volatile execution details"
+        );
+        let slow = normalized_failure_identities(
+            "test handles 2026-12-29T10:11:12Z regression ... FAILED\n",
+        )
+        .expect("known timestamped test");
+        let other = normalized_failure_identities(
+            "test handles 2026-12-30T11:12:13Z regression ... FAILED\n",
+        )
+        .expect("known other timestamped test");
+        assert_ne!(
+            slow, other,
+            "date-shaped words in a test name stay verbatim"
+        );
+        // Execution-context timestamps/durations still normalize.
+        let timed_a = normalized_failure_identities(
+            "not ok 1 - starts at 2026-12-29T10:11:12Z after 123ms\n# fail 1\n",
+        )
+        .unwrap();
+        let timed_b = normalized_failure_identities(
+            "not ok 2 - starts at 2026-12-30T11:12:13Z after 456s\n# fail 1\n",
+        )
+        .unwrap();
+        assert_eq!(timed_a, timed_b);
     }
 
     #[test]
