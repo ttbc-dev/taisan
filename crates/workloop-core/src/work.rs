@@ -5045,8 +5045,13 @@ fn decide_cancel(
         ));
     };
     // A stop already in flight under cancel/fail keeps its recorded
-    // cause: the contract's idempotent no-op, no Work version bump and
-    // no terminal intent (a fail stop is not an operator cancellation).
+    // cause: the contract's idempotent no-op. A stop the sweep started
+    // with `desired_action=fail` is not itself an operator cancellation,
+    // so the operator's cancel records durable Work-level terminal intent
+    // (and closes open arms) on the first cancel — even though the
+    // Execution continues stopping to its recorded `failed` cause (#910).
+    // A repeat cancel against an already intended Work stays a no-op with
+    // no new version.
     if matches!(
         (&execution.state, &execution.desired_action),
         (
@@ -5056,6 +5061,32 @@ fn decide_cancel(
     ) {
         let command_id = CommandId(tx.alloc_id("cmd")?);
         let seq = tx.alloc_seq()?;
+        if work.terminal_intent.is_none() {
+            let mut next_work = work.clone();
+            next_work.version += 1;
+            next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            let bump = Effect::UpdateWork {
+                work: next_work.clone(),
+                expected: work.version,
+            };
+            let release_claims = Effect::ReleaseIssueClaims {
+                work_id: work_id.clone(),
+            };
+            crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
+            let retire = retire_pending_intent_effects(tx, work_id)?;
+            let mut effects = vec![bump, release_claims];
+            effects.extend(retire);
+            return Ok((
+                CommandDecision::Accepted {
+                    command_id,
+                    work_id: Some(work_id.clone()),
+                    work_version: Some(next_work.version),
+                    effect: CommandEffect::StateChanged,
+                    committed_at: seq,
+                },
+                effects,
+            ));
+        }
         return Ok((
             CommandDecision::Accepted {
                 command_id,

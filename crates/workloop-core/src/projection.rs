@@ -440,6 +440,27 @@ pub fn phase_of(execution: &Execution, invocations: &[Invocation]) -> WorkPhase 
     }
 }
 
+/// The committed sequence of the operator cancellation that first recorded
+/// this Work's durable terminal intent. Commands are append-only, so the
+/// earliest accepted `cancel` for the Work is the transition that introduced
+/// the intent; a later cancel under another key is the documented accepted
+/// no-op and must not move the boundary.
+fn terminal_intent_seq(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<Option<EventSequence>, StoreError> {
+    Ok(tx
+        .commands()?
+        .into_iter()
+        .filter(|record| {
+            record.accepted
+                && record.kind.as_deref() == Some("cancel")
+                && record.work_id.as_ref() == Some(work_id)
+        })
+        .filter_map(|record| record.committed_at)
+        .min())
+}
+
 /// The Work's attention-carrying Execution: the nonterminal one, else the
 /// most recent (its terminal failure may still need a retry decision).
 pub(crate) fn current_execution(
@@ -473,10 +494,14 @@ pub(crate) fn current_execution(
         // current state, so it reports `Stopped` and derives no actionable
         // retry/failure Attention the cancelled Work would reject.
         if let Some(mut latest) = executions.into_iter().last() {
-            let recorded_seq = latest
-                .outcome
-                .as_ref()
-                .map(|outcome| outcome.recorded_seq)
+            // The cancellation boundary is the operator's accepted cancel
+            // command's committed sequence, not the prior outcome's
+            // recorded_seq: an arm drop recorded after the previous
+            // `failed`/`succeeded` settle but before the operator cancel is
+            // still retired as `work_terminal`, while a fresh drop after
+            // the cancellation remains actionable (#910).
+            let recorded_seq = terminal_intent_seq(tx, work_id)?
+                .or_else(|| latest.outcome.as_ref().map(|outcome| outcome.recorded_seq))
                 .unwrap_or_default();
             latest.state = ExecutionState::Cancelled;
             latest.desired_action = None;

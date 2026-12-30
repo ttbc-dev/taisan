@@ -1125,9 +1125,10 @@ fn cancel_noop_reports_the_current_version() {
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("n1"), NOW).unwrap());
     force_state(&store, &e1, ExecutionState::Stopping);
-    // A failure stop already in flight retains its recorded cause: the
-    // contract's idempotent no-op covers only this and the repeat
-    // `desired=cancel` case — a repair-pause desire is overridden
+    // A failure stop already in flight retains its recorded cause; the
+    // first operator cancel still records durable Work-level terminal
+    // intent (#910), and a repeat cancel is the idempotent no-op that
+    // reports the stored version — a repair-pause desire is overridden
     // instead (see cancel_during_repair_stop_* below).
     let mut stopping = read_execution(&store, &e1);
     stopping.desired_action = Some(DesiredAction::Fail);
@@ -1138,14 +1139,41 @@ fn cancel_noop_reports_the_current_version() {
             expected_state: ExecutionState::Stopping,
         }],
     );
-    let d = handle_command(
+    let first = handle_command(
         &store,
         &config(),
         &req(
             "n2",
             CommandBody::Cancel {
-                work_id,
+                work_id: work_id.clone(),
                 expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match first {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(
+                work_version,
+                Some(2),
+                "the first cancel records terminal intent and advances the version"
+            );
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let stored = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(stored.version, 2);
+    assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
+    let d = handle_command(
+        &store,
+        &config(),
+        &req(
+            "n3",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 2,
                 execution_id: None,
             },
         ),
@@ -1156,7 +1184,7 @@ fn cancel_noop_reports_the_current_version() {
         CommandDecision::Accepted { work_version, .. } => {
             assert_eq!(
                 work_version,
-                Some(1),
+                Some(2),
                 "an accepted no-op carries no new version"
             );
         }
@@ -6195,14 +6223,13 @@ fn cancel_during_repair_stop_records_cancel_and_retires_pending_intents() {
         .expect("recovery intent exists");
     assert_eq!(intent.state, RecoveryIntentState::Retired);
 }
-/// Contract: a cancel accepted while the Execution is `stopping` under
-/// a recorded `fail` desire is an idempotent no-op — the failure cause
-/// is retained and the stop continues (lifecycle.md). `pending` writes
-/// stay live until the terminal record: the drain's gate refuses them
-/// under the non-live parent, so the writer-gone settle retires them
-/// in the same commit rather than draining them (#453).
+/// Contract (#910): a cancel accepted while the Execution is `stopping`
+/// under a recorded `fail` desire records durable Work-level terminal
+/// intent and retires `pending` writes with the decision, while the
+/// recorded failure cause is retained and the stop continues
+/// (lifecycle.md). A repeat cancel is then an idempotent no-op.
 #[test]
-fn cancel_during_fail_stop_is_idempotent_noop() {
+fn cancel_during_fail_stop_records_intent_and_retires_pending() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("fs1"), NOW).unwrap());
@@ -6257,11 +6284,11 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         CommandDecision::Accepted { work_version, .. } => {
             assert_eq!(
                 *work_version,
-                Some(1),
-                "an idempotent no-op reports the stored version"
+                Some(2),
+                "the first operator cancel records intent and the new version"
             );
         }
-        other => panic!("expected accepted no-op, got {other:?}"),
+        other => panic!("expected accepted, got {other:?}"),
     }
     let e = read_execution(&store, &e1);
     assert_eq!(
@@ -6269,15 +6296,9 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         Some(DesiredAction::Fail),
         "the recorded failure cause is retained"
     );
-    assert_eq!(
-        store
-            .transact(|tx| tx.work(&work_id))
-            .unwrap()
-            .unwrap()
-            .version,
-        1,
-        "a no-op produced no version bump"
-    );
+    let stored = store.transact(|tx| tx.work(&work_id)).unwrap().unwrap();
+    assert_eq!(stored.version, 2);
+    assert_eq!(stored.terminal_intent, Some(WorkTerminalIntent::Cancelled));
     let status = store
         .transact(|tx| {
             Ok(tx
@@ -6290,9 +6311,35 @@ fn cancel_during_fail_stop_is_idempotent_noop() {
         .expect("intent exists");
     assert_eq!(
         status,
-        HostActionStatus::Pending,
-        "outstanding effects drain before the terminal record under desired=fail"
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        },
+        "the cancel decision retires unattempted writes with the terminal intent"
     );
+    let repeat = handle_command(
+        &store,
+        &config(),
+        &req(
+            "fs3",
+            CommandBody::Cancel {
+                work_id,
+                expected_work_version: 2,
+                execution_id: None,
+            },
+        ),
+        NOW + 100,
+    )
+    .unwrap();
+    match repeat {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(
+                work_version,
+                Some(2),
+                "a repeat cancel is the idempotent no-op at the stored version"
+            );
+        }
+        other => panic!("expected accepted no-op, got {other:?}"),
+    }
 }
 /// Regression (#453 verdict): a `pending` intent under a `stopping`
 /// Execution with a recorded `fail` desire can never be attempted —
@@ -6995,16 +7042,32 @@ fn cancel_during_cancel_stop_is_idempotent_noop() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, e1) =
         accepted_with_execution(&handle_command(&store, &config(), &submit("cs1"), NOW).unwrap());
-    let mut parked = read_execution(&store, &e1);
-    parked.state = ExecutionState::Stopping;
-    parked.desired_action = Some(DesiredAction::Cancel);
-    apply_effects(
+    force_state(&store, &e1, ExecutionState::Running);
+    // The real flow: the first cancel records Work terminal intent and
+    // moves the running Execution to `stopping` with desired `cancel`.
+    let first = handle_command(
         &store,
-        &[Effect::UpdateExecution {
-            execution: parked,
-            expected_state: ExecutionState::Queued,
-        }],
-    );
+        &config(),
+        &req(
+            "cs-first",
+            CommandBody::Cancel {
+                work_id: work_id.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    match first {
+        CommandDecision::Accepted { work_version, .. } => {
+            assert_eq!(work_version, Some(2));
+        }
+        other => panic!("expected accepted, got {other:?}"),
+    }
+    let parked = read_execution(&store, &e1);
+    assert_eq!(parked.state, ExecutionState::Stopping);
+    assert_eq!(parked.desired_action, Some(DesiredAction::Cancel));
     let d = handle_command(
         &store,
         &config(),
@@ -7012,7 +7075,7 @@ fn cancel_during_cancel_stop_is_idempotent_noop() {
             "cs2",
             CommandBody::Cancel {
                 work_id: work_id.clone(),
-                expected_work_version: 1,
+                expected_work_version: 2,
                 execution_id: None,
             },
         ),
@@ -7023,7 +7086,7 @@ fn cancel_during_cancel_stop_is_idempotent_noop() {
         CommandDecision::Accepted { work_version, .. } => {
             assert_eq!(
                 *work_version,
-                Some(1),
+                Some(2),
                 "a repeat cancel is an idempotent no-op"
             );
         }
