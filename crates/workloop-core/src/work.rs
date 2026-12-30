@@ -11262,6 +11262,44 @@ fn lane_assessed_artifact(
     Ok(None)
 }
 
+/// The accepted target assessment reads settle on: the current diff
+/// target only while the newest produced artifact is that revision (or
+/// a legacy fixture whose artifact token is not a v2 produced commit).
+/// A newer produced revision supersedes the target's assessment — an
+/// old negative or incomplete verdict bound to the displaced head must
+/// never pause or terminal the lane while the newer revision's evidence
+/// is still being judged (#915).
+fn lane_assessment_target(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Option<DiffTarget>, StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(None);
+    };
+    match lane_assessed_artifact(tx, work)? {
+        None => Ok(Some(target)),
+        Some(LaneArtifactReadiness::PendingNewest) => Ok(None),
+        Some(LaneArtifactReadiness::Ready(artifact)) => {
+            if artifact.produced == target.head.object {
+                return Ok(Some(target));
+            }
+            // Legacy v1/fixture rows carry a payload/digest token as their
+            // produced revision while the accepted head is a separate
+            // observed token; only a durable v2 produced handoff proves the
+            // target was superseded.
+            let supersedes = match tx.artifact_handoff(&artifact.artifact_id)? {
+                Some(row) => tx.worker_request_body(&row.request_id)?.is_some(),
+                None => false,
+            };
+            if supersedes {
+                Ok(None)
+            } else {
+                Ok(Some(target))
+            }
+        }
+    }
+}
+
 /// The verification-lifecycle class one unresolved bound requirement
 /// sits in (#602 Stage B, D-1 — `mechanical-proof-decision.md` §3a).
 /// Read from the durable run records, the pinned placement, and the
@@ -12000,24 +12038,47 @@ fn mechanical_lane_settle(
                     "verification_argv": spec.payload.verification_argv,
                 });
             }
-            pause_for_repair_continuation(
-                tx,
-                &execution,
-                classification,
-                &format!(
-                    "{detail} — automatic fix requeue authorized: artifact \
-                     {}, failed verification results [{evidence}]; bound \
-                     recovery.max_fix_invocations",
-                    artifact.artifact_id,
-                ),
-                vec![RepairPrerequisite::AutomaticRequeue],
-                Some(RepairContinuation {
-                    role: Some(InvocationRole::Fix),
-                    decision_signature: None,
-                    preserve_waiting: false,
-                }),
-                now_unix_seconds,
-            )?;
+            let mut negative_items: Vec<&str> = resolution
+                .items
+                .iter()
+                .filter(|item| item.verdict == crate::observation::AssessmentVerdict::Negative)
+                .map(|item| item.id.as_str())
+                .collect();
+            negative_items.sort_unstable();
+            let evidence_signature = serde_json::json!({
+                "kind": "mechanical-invariant-violation",
+                "artifact": artifact.artifact_id.as_str(),
+                "verification_results": negative_result_ids
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                "negative_items": negative_items,
+            })
+            .to_string();
+            let already_recorded = tx.recovery_decisions(&work.id)?.iter().any(|decision| {
+                decision.classification == "invariant_violation"
+                    && decision.signature.as_deref() == Some(evidence_signature.as_str())
+            });
+            if !already_recorded {
+                pause_for_repair_continuation(
+                    tx,
+                    &execution,
+                    classification,
+                    &format!(
+                        "{detail} — automatic fix requeue authorized: artifact \
+                         {}, failed verification results [{evidence}]; bound \
+                         recovery.max_fix_invocations",
+                        artifact.artifact_id,
+                    ),
+                    vec![RepairPrerequisite::AutomaticRequeue],
+                    Some(RepairContinuation {
+                        role: Some(InvocationRole::Fix),
+                        decision_signature: Some(evidence_signature),
+                        preserve_waiting: false,
+                    }),
+                    now_unix_seconds,
+                )?;
+            }
         } else {
             pause_for_repair(
                 tx,
@@ -12680,7 +12741,7 @@ fn invariant_lane_gate(
     // incomplete shape (#793): the refs-empty claim an `Inconclusive`
     // item binds back to a `violates` claim is unsettled evidence —
     // the recheck owns it, never the satisfied gate's `waiting` park.
-    let incomplete = assessment_incomplete(tx, &work.id, bound_to)?
+    let incomplete = assessment_incomplete(tx, work, bound_to)?
         || assessment_unsubstantiated_claims(tx, work, bound_to)?;
     if checked && !unjudged && !incomplete && !hold {
         if !v2 {
@@ -15022,14 +15083,14 @@ fn unjudged_conclusive_evidence(
 /// into the fix lane is a separate follow-up.
 fn assessment_incomplete(
     tx: &dyn ReadView,
-    work_id: &WorkId,
+    work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<bool, StoreError> {
-    let Some(target) = current_target(tx, work_id)? else {
+    let Some(target) = lane_assessment_target(tx, work)? else {
         return Ok(false);
     };
     Ok(
-        lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).is_some_and(
+        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).is_some_and(
             |fact| match fact {
                 ObservationFact::Assessment {
                     complete, items, ..
@@ -15074,6 +15135,21 @@ fn assessment_items_satisfied(
     .then_some(overridden)
 }
 
+/// Whether an `Assessment` fact is Core-minted mechanical evidence:
+/// `invocation_id: None` with `verification:*` item refs. Those
+/// verdicts are owned by `mechanical_lane_settle` and the #713
+/// automatic-repair continuation, never by the semantic checker's
+/// operator hold (#915).
+fn mechanical_assessment(
+    invocation_id: &Option<InvocationId>,
+    items: &[crate::observation::AssessmentItem],
+) -> bool {
+    invocation_id.is_none()
+        && items
+            .iter()
+            .any(|i| i.refs.iter().any(|r| r.id.starts_with("verification:")))
+}
+
 /// Evidence the lane's newest assessment records a conclusive
 /// violation: the newest `Assessment` fact on the current target
 /// carries a `Negative` item — the check affirmatively judged an
@@ -15087,7 +15163,7 @@ fn assessment_records_violation(
     work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<bool, StoreError> {
-    let Some(target) = current_target(tx, &work.id)? else {
+    let Some(target) = lane_assessment_target(tx, work)? else {
         return Ok(false);
     };
     // A `Negative` item discharged by a recorded operator override —
@@ -15097,10 +15173,17 @@ fn assessment_records_violation(
     Ok(
         lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).is_some_and(
             |fact| match fact {
-                ObservationFact::Assessment { items, .. } => items.iter().any(|i| {
-                    i.verdict == crate::observation::AssessmentVerdict::Negative
-                        && !discharged.contains(&i.id)
-                }),
+                ObservationFact::Assessment {
+                    invocation_id,
+                    items,
+                    ..
+                } => {
+                    !mechanical_assessment(invocation_id, items)
+                        && items.iter().any(|i| {
+                            i.verdict == crate::observation::AssessmentVerdict::Negative
+                                && !discharged.contains(&i.id)
+                        })
+                }
                 _ => false,
             },
         ),
@@ -15129,7 +15212,7 @@ fn assessment_unproven_items(
     work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<Option<Vec<String>>, StoreError> {
-    let Some(target) = current_target(tx, &work.id)? else {
+    let Some(target) = lane_assessment_target(tx, work)? else {
         return Ok(None);
     };
     let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
@@ -15204,7 +15287,7 @@ fn assessment_unsubstantiated_claims(
     work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<bool, StoreError> {
-    let Some(target) = current_target(tx, &work.id)? else {
+    let Some(target) = lane_assessment_target(tx, work)? else {
         return Ok(false);
     };
     let discharged = invariant_overrides_for(tx, work, &target.head.object)?;

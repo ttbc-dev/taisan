@@ -28,7 +28,7 @@ use workloop_core::executor::{
 use workloop_core::identity::*;
 use workloop_core::mergeability::{ConflictEpisode, conflict_payload};
 use workloop_core::observation::{
-    ArtifactFact, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState,
+    ArtifactFact, AssessmentItem, AssessmentVerdict, BranchState, CapabilityEntry, CapabilityState,
     CheckConclusion, Completeness, HostActionStatus, IssueState, NormalizedEffectFact, Observation,
     ObservationFact, ProcessStateFact, RefRelation, WorkerReportEvidence,
 };
@@ -657,6 +657,29 @@ fn done_writer_named_with_handoff(
     base: &str,
     produced: &str,
 ) -> String {
+    done_writer_named_role_with_handoff(
+        store,
+        work_id,
+        execution_id,
+        invocation_id,
+        request_id,
+        base,
+        produced,
+        InvocationRole::Coding,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn done_writer_named_role_with_handoff(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    invocation_id: &str,
+    request_id: &str,
+    base: &str,
+    produced: &str,
+    role: InvocationRole,
+) -> String {
     let invocation_id = invocation_id.to_string();
     let artifact_id = format!("{invocation_id}/artifact.json");
     store
@@ -666,7 +689,7 @@ fn done_writer_named_with_handoff(
                     id: InvocationId(invocation_id.clone()),
                     request_id: request_id.into(),
                     execution_id: execution_id.clone(),
-                    role: InvocationRole::Coding,
+                    role,
                     state: InvocationState::Done,
                     process_identity: None,
                     required_artifacts: vec![RequiredArtifact {
@@ -10456,6 +10479,319 @@ fn a_bound_verification_failure_auto_requeues_a_bounded_fix_round() {
             .iter()
             .any(|d| d.classification == "fix_budget_exhausted"),
         "the recorded decision names the spent bound: {decisions:?}"
+    );
+}
+
+/// Park an Execution back in the settle lane with no active repair
+/// hold — the shape a preempted requeue leaves while a newer produced
+/// artifact waits on verification (#915).
+fn reopen_waiting_without_hold(store: &SqliteStore, execution_id: &ExecutionId) {
+    store
+        .transact(|tx| {
+            let mut next = tx.execution(execution_id)?.expect("execution exists");
+            let expected = next.state.clone();
+            next.state = ExecutionState::Waiting;
+            next.waiting_reason = Some(WaitingReason::Reconciliation);
+            next.pause_reason = None;
+            next.repair_prerequisites.clear();
+            next.next_role = None;
+            next.desired_action = None;
+            next.paused_since_unix_seconds = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: next,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+}
+
+/// Insert a newer v2 produced Fix handoff, leaving its verification
+/// pending — the shape the w-209/w-210 sequence reached before the
+/// stale assessment preempted the lane (#915).
+fn pending_v2_fix_produced(rig: &AssessRig, invocation_id: &str, produced: &str) -> String {
+    let request_id = format!("req-{invocation_id}");
+    insert_request(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        InvocationRole::Fix,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let artifact_id = done_writer_named_role_with_handoff(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        invocation_id,
+        &request_id,
+        &rig.base,
+        produced,
+        InvocationRole::Fix,
+    );
+    save_v2_request_body(
+        &rig.store,
+        &rig.work_id,
+        &rig.execution_id,
+        &request_id,
+        invocation_id,
+        &rig.base,
+    );
+    artifact_id
+}
+
+fn invariant_violation_decisions(rig: &AssessRig) -> Vec<RecoveryDecision> {
+    rig.store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.classification == "invariant_violation")
+        .collect()
+}
+
+fn invariant_violation_requeue_intents(rig: &AssessRig) -> Vec<RecoveryIntent> {
+    rig.store
+        .transact(|tx| tx.recovery_intents())
+        .unwrap()
+        .into_iter()
+        .filter(|i| {
+            i.work_id == rig.work_id
+                && i.kind == "requeue"
+                && i.evidence_basis == "invariant_violation"
+        })
+        .collect()
+}
+
+fn mechanical_negative_rig(tag: &str, with_code_review: bool) -> (WorkloopConfig, AssessRig) {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    if !with_code_review {
+        cfg.lanes = LanePolicy {
+            invariant_check: true,
+            code_review: false,
+        };
+    }
+    let rig = assess_rig_full(tag, ic_argv("[]"), true, &cfg, items);
+    recorded_verification(&rig.store, &rig.artifact_id, &rig.produced);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    (cfg, rig)
+}
+
+/// #915 / w-209-w-210: after the mechanical negative assessment
+/// authorized its #713 automatic requeue, a preempted requeue and a
+/// newer produced Fix artifact awaiting verification must hold the
+/// lane on that verification — never re-pause the operator on the old
+/// head's mechanical assessment with "invariant assessment recorded a
+/// violation", and never append a duplicate invariant_violation
+/// decision.
+#[test]
+fn a_mechanical_negative_waits_for_newer_produced_verification_instead_of_pausing_the_operator() {
+    let (cfg, rig) = mechanical_negative_rig("ic-915-stale-mech", false);
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "the mechanical negative authorized the #713 requeue: {e:?}"
+    );
+    let first = invariant_violation_decisions(&rig);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(
+        first[0].prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // The authorized requeue fires, then the admission path preempts it
+    // into another hold: the lane re-opens waiting with a newer produced
+    // v2 Fix handoff whose verification has not landed.
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let fix_produced = "head-fix-915".to_string();
+    pending_v2_fix_produced(&rig, "inv-fix-915", &fix_produced);
+
+    for _ in 0..3 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the pending verification holds the lane; a stale mechanical \
+         assessment must not park it for an operator decision: {e:?}"
+    );
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(
+        decisions.len(),
+        1,
+        "the repeated passes record no duplicate invariant_violation \
+         decision: {decisions:?}"
+    );
+    assert_eq!(
+        decisions[0].prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "the one recorded decision keeps the automatic-repair \
+         prerequisite: {decisions:?}"
+    );
+    assert!(
+        decisions
+            .iter()
+            .all(|d| d.detail != "invariant assessment recorded a violation"),
+        "the mechanical assessment never raises the semantic operator hold: {decisions:?}"
+    );
+    assert_ne!(
+        e.pause_reason.as_deref(),
+        Some("invariant assessment recorded a violation"),
+        "{e:?}"
+    );
+}
+
+/// #915 acceptance 2: a negative assessment bound to a superseded
+/// produced revision never pauses the lane. The lane binds reads to the
+/// newest produced artifact, so the old head's negative assessment is
+/// history while the newer produced revision awaits judgment.
+#[test]
+fn a_negative_assessment_on_a_superseded_produced_revision_never_pauses_the_lane() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-stale-sem", ic_argv("[]"), true, &cfg, items);
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    pending_v2_fix_produced(&rig, "inv-fix-915-sem", "head-fix-915-sem");
+    // The superseded head's semantic negative assessment stays durable
+    // history, bound to the old target the newer produced revision moved past.
+    let old_target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: rig.head.clone(),
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target: old_target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_ne!(
+        e.pause_reason.as_deref(),
+        Some("invariant assessment recorded a violation"),
+        "the superseded assessment must not pause the lane: {e:?}"
+    );
+    let decisions = invariant_violation_decisions(&rig);
+    assert!(
+        decisions
+            .iter()
+            .all(|d| d.detail != "invariant assessment recorded a violation"),
+        "no stale operator pause decision is recorded: {decisions:?}"
+    );
+}
+
+/// #915 acceptance 3: identical mechanical invariant_violation evidence
+/// (same artifact, verification results, and negative items) records
+/// one recovery decision and one requeue intent across repeated
+/// reconciliation passes.
+#[test]
+fn identical_mechanical_violation_evidence_records_one_decision_and_intent() {
+    let (cfg, rig) = mechanical_negative_rig("ic-915-dedupe", false);
+    assert_eq!(invariant_violation_decisions(&rig).len(), 1);
+    assert_eq!(invariant_violation_requeue_intents(&rig).len(), 1);
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+
+    for _ in 0..3 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(
+        decisions.len(),
+        1,
+        "unchanged evidence records one decision, not duplicates: {decisions:?}"
+    );
+    let intents = invariant_violation_requeue_intents(&rig);
+    assert_eq!(
+        intents.len(),
+        1,
+        "unchanged evidence schedules one requeue intent, not duplicates: {intents:?}"
+    );
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).state,
+        ExecutionState::Waiting,
+        "the repeated pass neither re-pauses nor advances past the standing violation"
+    );
+}
+
+/// #915 acceptance 4: a semantic checker violation — a bound v2 check
+/// report whose negative assessment carries no mechanical verification
+/// refs — still pauses for an operator decision; the mechanical
+/// exemption never weakens the semantic hold.
+#[test]
+fn a_semantic_checker_violation_still_pauses_for_operator_decision() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_cfg(
+        "ic-915-semantic-negative",
+        ic_argv(
+            r#"[{"id":"no-todo","verdict":"violates","refs":[{"id":"artifact:inv-prev/artifact.json","digest":"abababababababababababababababababababababababababababababababab"}]},{"id":"tests-pass","verdict":"conforms"}]"#,
+        ),
+        true,
+        &cfg,
+    );
+    run_assessment_role(&rig, 1, InvocationRole::InvariantCheck);
+    for _ in 0..3 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "semantic negatives keep the operator gate: {decisions:?}"
+    );
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "the semantic violation keeps its operator hold wording: {decisions:?}"
     );
 }
 
