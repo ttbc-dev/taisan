@@ -552,9 +552,19 @@ pub fn scan_repository_coverage(
                     .find(|a| a.state.is_open() && a.event_head == pull.head)
                 {
                     (format!("open_arm:{}", arm.arm_id), Some(arm.arm_id.clone()))
-                } else if let Some(arm) = arms.iter().find(|a| {
-                    a.state == ArmState::Armed && a.resolved_head.as_ref() == Some(&pull.head)
-                }) {
+                } else if let Some(arm) = {
+                    let mut covering = None;
+                    for arm in &arms {
+                        if arm.state == ArmState::Armed
+                            && arm.resolved_head.as_ref() == Some(&pull.head)
+                            && armed_review_outstanding(tx, arm, &pull.head)?
+                        {
+                            covering = Some(arm);
+                            break;
+                        }
+                    }
+                    covering
+                } {
                     (format!("armed:{}", arm.arm_id), Some(arm.arm_id.clone()))
                 } else {
                     // Coverage came from a sealed round, not the

@@ -4625,6 +4625,192 @@ fn a_sealed_round_covering_a_terminal_armed_head_reports_sealed_round() {
     );
 }
 
+/// Finding (coverage.rs:556): a cancelled Work's `Armed` arm row does
+/// not cover its head (`armed_review_outstanding` is false), so a head
+/// covered by that Work's sealed complete round reports `sealed_round`,
+/// never a phantom `armed:` dispatch.
+#[test]
+fn a_sealed_round_on_a_cancelled_work_reports_sealed_round_not_armed() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let repository = repo();
+    let (work, _e) = submit_work(&store, "k-cancel-sealed");
+    let owned = change("cr-cancel-sealed", 3);
+    let head = rev("h-cancel-owned");
+    bind_change(&store, &work, &owned);
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-cancel-sealed".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+
+    let mut armed = arm_row("arm-cancelled", &owned, &head, ArmState::Armed);
+    armed.bound_work_id = Some(work.clone());
+    insert_arm(&store, armed);
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertReviewRound {
+                round: ReviewRound {
+                    id: "round-cancel-sealed".into(),
+                    work_id: work.clone(),
+                    target: DiffTarget {
+                        change: owned.clone(),
+                        head: head.clone(),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: "reviewer".into(),
+                    source_revision: None,
+                    completeness: "complete".into(),
+                    set_digest: "digest-cancel-sealed".into(),
+                    generation: 1,
+                    seq,
+                },
+                occurrences: vec![],
+            })
+        })
+        .unwrap();
+
+    let report = scan(
+        &store,
+        &repository,
+        &[pull("cr-cancel-sealed", 3, "h-cancel-owned")],
+        16,
+        None,
+    );
+    assert_eq!(report.armed, 0);
+    let row = coverage_of(&store, &repository)
+        .into_iter()
+        .find(|r| r.change == owned)
+        .expect("the coverage row recorded");
+    assert_eq!(row.class, CoverageClass::Covered);
+    assert_eq!(
+        row.decision, "sealed_round",
+        "the cancelled Work's armed row is evidence, not a dispatch claim"
+    );
+    assert_eq!(
+        row.arm_id.as_deref(),
+        Some("arm-cancelled"),
+        "the newest terminal row remains the evidence id"
+    );
+}
+
+/// Finding (arm.rs:1141): the gate's cancelled-work early skip replaces
+/// a stale `bound_work_id` with the cancelled live Work; it still settles
+/// the previous bound Work's execution-less wait in the same commit.
+#[test]
+fn cancelled_work_gate_skip_settles_the_previous_stale_bound_work_wait() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let owned = change("cr-stale-bound", 9);
+    let head = rev("h-stale-bound");
+    let (previous, e_prev) = submit_work(&store, "k-stale-bound-prev");
+    bind_change(&store, &previous, &owned);
+    let mut open = arm_row("arm-stale-bound", &owned, &head, ArmState::Pending);
+    open.bound_work_id = Some(previous.clone());
+    insert_arm(&store, open);
+    // The previous Work's last Execution is terminal: while the open
+    // arm names it, its execution-less wait stays held closed.
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e_prev)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Failed;
+            execution.terminal_code = Some("failed".into());
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&previous))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        None,
+        "the open arm holds the previous Work's wait closed"
+    );
+
+    // The live binding now names a cancelled Work; the stale-bound arm
+    // evaluates to the cancelled skip and must re-check the previous
+    // Work's wait before overwriting its bound_work_id.
+    let (cancelled_work, _e_cancelled) = submit_work(&store, "k-stale-bound-cancelled");
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-stale-bound-cancel".into(),
+            body: CommandBody::Cancel {
+                work_id: cancelled_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+    store
+        .transact(|tx| {
+            let existing = tx
+                .change_binding(&owned.repository, owned.change_request.as_str())?
+                .expect("the initial binding exists");
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::UpsertChangeBinding {
+                binding: workloop_core::arm::ChangeBinding {
+                    repository: owned.repository.clone(),
+                    change_request: owned.change_request.as_str().to_string(),
+                    work_id: cancelled_work.clone(),
+                    target_branch: Some("main".into()),
+                    base: None,
+                    target_revision: None,
+                    provenance: BindingProvenance::Lane,
+                    recorded_seq: seq,
+                },
+                expected_seq: existing.recorded_seq,
+            })
+        })
+        .unwrap();
+
+    let at = NOW + DEBOUNCE as i64;
+    service(&store, &config(), at);
+    let arm = arms_of(&store, &owned)
+        .into_iter()
+        .find(|a| a.arm_id == "arm-stale-bound")
+        .expect("the arm row exists");
+    assert_eq!(arm.state, ArmState::Skipped, "{arm:?}");
+    assert_eq!(arm.closed_reason.as_deref(), Some("work_cancelled"));
+    assert_eq!(arm.bound_work_id.as_ref(), Some(&cancelled_work));
+    assert_eq!(
+        store
+            .transact(|tx| tx.work_usage(&previous))
+            .unwrap()
+            .and_then(|u| u.human_wait_open_since_unix_seconds),
+        Some(at),
+        "the previous stale-bound Work's execution-less wait re-opens in the closing commit"
+    );
+}
+
 /// A repository whose enumeration returns no pulls still advances its
 /// least-recently-serviced stamp — the cursor is a durable
 /// per-repository record, not the newest coverage row, so a quiet

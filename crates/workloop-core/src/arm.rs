@@ -1138,6 +1138,15 @@ fn gate(
     // cancelled Work may arm, defer, or keep coverage, and the gate
     // closes it with the recorded reason.
     if let Some(work_id) = cancelled_work_for_change(tx, &arm.change)? {
+        // Replacing a stale bound_work_id erases the only direction
+        // that could later find the previous Work, so re-check its
+        // execution-less wait here before the close's settle set only
+        // names the new cancelled Work (#831).
+        if let Some(previous_bound) = &arm.bound_work_id
+            && *previous_bound != work_id
+        {
+            crate::work::settle_wait(tx, previous_bound, None, None, now_unix_seconds)?;
+        }
         arm.bound_work_id = Some(work_id);
         return Ok(Eval::Skipped {
             reason: "work_cancelled".into(),
