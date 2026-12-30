@@ -19,6 +19,7 @@
 use serde::Serialize;
 
 use crate::domain::WorkUsage;
+use crate::verification_output::{MAX_FAILURE_IDENTITIES, bound_normalized_identity};
 
 /// Requirement identity used by the required-checks failure path.
 pub const REQUIRED_CHECKS_REQUIREMENT: &str = "checks";
@@ -45,8 +46,8 @@ impl FailureSignature {
         kind: impl Into<String>,
         identities: impl IntoIterator<Item = String>,
     ) -> Option<Self> {
-        let requirements = sorted_unique(requirements);
-        let identities = sorted_unique(identities);
+        let requirements = bounded_sorted_unique(requirements, "requirements");
+        let identities = bounded_sorted_unique(identities, "identities");
         if requirements.is_empty() || identities.is_empty() {
             return None;
         }
@@ -104,6 +105,13 @@ impl FailureSignature {
         }
         serde_json::to_string(self).unwrap_or_default()
     }
+}
+
+/// Whether a stored canonical key belongs to the bound-verification
+/// failure signature path (as opposed to the legacy required-checks
+/// spelling). A passing bound verification always ends that streak.
+pub fn is_bound_verification_signature_key(key: &str) -> bool {
+    key.starts_with('{') && key.contains("\"kind\":\"bound_verification_failure\"")
 }
 
 /// What one observed failure contributes to the equivalent-failure
@@ -169,6 +177,27 @@ fn sorted_unique(values: impl IntoIterator<Item = String>) -> Vec<String> {
     values.sort_unstable();
     values.dedup();
     values
+}
+
+/// Normalize a signature member set and keep it bounded before it can
+/// reach durable `WorkUsage.equivalent_signature`: every member is
+/// bounded with a digest tail, and an oversized set collapses to a
+/// deterministic digest marker that still distinguishes exact sets.
+fn bounded_sorted_unique(values: impl IntoIterator<Item = String>, label: &str) -> Vec<String> {
+    let values = sorted_unique(
+        values
+            .into_iter()
+            .map(|value| bound_normalized_identity(&value)),
+    );
+    if values.len() <= MAX_FAILURE_IDENTITIES {
+        return values;
+    }
+    let material = serde_json::to_string(&values).unwrap_or_default();
+    let digest = crate::domain::sha256_hex(
+        "verification-failure-signature-overflow-v1",
+        format!("{label}:{material}").as_bytes(),
+    );
+    vec![format!("!overflow:{label}:{}:{digest}", values.len())]
 }
 
 #[cfg(test)]
@@ -348,5 +377,68 @@ mod tests {
         assert!(resets_equivalent_failure(
             crate::domain::MaterialProgressBasis::CheckNowPassing
         ));
+    }
+
+    #[test]
+    fn signature_bounds_identity_length_and_count() {
+        let long = "x".repeat(5000);
+        let sig = FailureSignature::new(
+            ["checks-pass".to_string()],
+            BOUND_VERIFICATION_FAILURE_KIND,
+            [long.clone()],
+        )
+        .expect("non-empty long signature");
+        assert_eq!(sig.identities.len(), 1);
+        assert!(
+            sig.identities[0].chars().count()
+                <= crate::verification_output::MAX_FAILURE_IDENTITY_CHARS,
+            "long identity string is bounded: {} chars",
+            sig.identities[0].chars().count()
+        );
+        let key = sig.canonical_key();
+        assert!(
+            key.len() < 1024,
+            "canonical key stays bounded: {} bytes",
+            key.len()
+        );
+        assert!(!key.contains(&long));
+
+        let many: Vec<String> = (0..100).map(|i| format!("failure-{i:03}")).collect();
+        let mut many_reordered = many.clone();
+        many_reordered.reverse();
+        let sig_many = FailureSignature::new(
+            ["checks-pass".to_string()],
+            BOUND_VERIFICATION_FAILURE_KIND,
+            many.clone(),
+        )
+        .unwrap();
+        let sig_many_reordered = FailureSignature::new(
+            ["checks-pass".to_string()],
+            BOUND_VERIFICATION_FAILURE_KIND,
+            many_reordered,
+        )
+        .unwrap();
+        assert_eq!(
+            sig_many.canonical_key(),
+            sig_many_reordered.canonical_key(),
+            "overflow digest is order-independent"
+        );
+        assert!(
+            sig_many.canonical_key().len() < 1024,
+            "oversized identity set serializes to a bounded digest marker"
+        );
+        let mut other = many;
+        other[99] = "failure-different".to_string();
+        let sig_other = FailureSignature::new(
+            ["checks-pass".to_string()],
+            BOUND_VERIFICATION_FAILURE_KIND,
+            other,
+        )
+        .unwrap();
+        assert_ne!(sig_many.canonical_key(), sig_other.canonical_key());
+        assert_ne!(
+            sig_many.canonical_key(),
+            signature(&["checks-pass"], &["failure-000"]).canonical_key()
+        );
     }
 }

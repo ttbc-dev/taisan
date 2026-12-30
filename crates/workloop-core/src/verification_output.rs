@@ -73,6 +73,9 @@ pub struct FailureIdentityCollector {
     /// Inside a libtest `---- <test> stdout ----` capture block: test
     /// stdout is arbitrary and must not be mined for failure identities.
     in_libtest_stdout_section: bool,
+    /// The ESLint stylish formatter prints a filename line above its
+    /// indented error rows; remember it so the identity keeps the path.
+    eslint_file: Option<String>,
 }
 
 impl FailureIdentityCollector {
@@ -82,6 +85,7 @@ impl FailureIdentityCollector {
     pub fn push_line(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
+            self.eslint_file = None;
             self.flush_pending_rustc(None);
             return;
         }
@@ -113,6 +117,13 @@ impl FailureIdentityCollector {
             self.rust_test_target = Some(target);
             return;
         }
+        if let Some(path) = eslint_filename_line(trimmed) {
+            self.eslint_file = Some(path);
+            return;
+        }
+        if !is_eslint_message_line(trimmed) {
+            self.eslint_file = None;
+        }
         if is_tap_not_ok(trimmed) {
             push_unique(
                 &mut self.tap_not_ok,
@@ -133,6 +144,15 @@ impl FailureIdentityCollector {
             );
         } else if is_rustc_error_header(raw, trimmed) {
             self.pending_rustc_header = Some(trimmed.to_string());
+        } else if is_eslint_error_line(trimmed) && !is_indented_rustc_bracket(raw, trimmed) {
+            let entry = match self.eslint_file.as_deref() {
+                Some(path) => format!("{path}\n{}", bound_eslint_error_line(trimmed)),
+                None => bound_eslint_error_line(trimmed),
+            };
+            push_unique(&mut self.diagnostics, entry, MAX_DIAGNOSTIC_IDENTITIES);
+        } else if is_eslint_warning_line(trimmed) && !is_indented_rustc_bracket(raw, trimmed) {
+            // Warnings belong to the same file context but are not
+            // failure identities.
         } else if is_diagnostic(trimmed) && !is_indented_rustc_bracket(raw, trimmed) {
             push_unique(
                 &mut self.diagnostics,
@@ -250,6 +270,7 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
     let mut pending_rustc: Option<String> = None;
     let mut rust_test_target: Option<String> = None;
     let mut in_libtest_stdout_section = false;
+    let mut eslint_file: Option<String> = None;
     for raw in output.lines() {
         let line = raw.trim();
         if line.is_empty() || is_fail_summary(line) {
@@ -257,23 +278,30 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
             // immediately following `-->` line; blank or summary
             // lines flush it without a location exactly as the
             // retention collector does.
+            eslint_file = None;
             if let Some(header) = pending_rustc.take() {
                 saw_failure_line = true;
-                identities.insert(normalized_rustc_diagnostic_identity(&header, None)?);
+                record_normalized_identity(
+                    &mut identities,
+                    normalized_rustc_diagnostic_identity(&header, None)?,
+                )?;
             }
             continue;
         }
         if let Some(header) = pending_rustc.take() {
             if let Some(path) = rustc_location_path(line) {
                 saw_failure_line = true;
-                identities.insert(normalized_rustc_diagnostic_identity(
-                    &header,
-                    Some(path.as_str()),
-                )?);
+                record_normalized_identity(
+                    &mut identities,
+                    normalized_rustc_diagnostic_identity(&header, Some(path.as_str()))?,
+                )?;
                 continue;
             }
             saw_failure_line = true;
-            identities.insert(normalized_rustc_diagnostic_identity(&header, None)?);
+            record_normalized_identity(
+                &mut identities,
+                normalized_rustc_diagnostic_identity(&header, None)?,
+            )?;
         }
         if in_libtest_stdout_section {
             if is_libtest_stdout_header(line) {
@@ -292,31 +320,168 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
             rust_test_target = Some(target);
             continue;
         }
+        if let Some(path) = eslint_filename_line(line) {
+            eslint_file = Some(path);
+            continue;
+        }
+        if !is_eslint_message_line(line) {
+            eslint_file = None;
+        }
         if is_tap_not_ok(line) {
             saw_failure_line = true;
-            identities.insert(normalized_tap_identity(line)?);
+            record_normalized_identity(&mut identities, normalized_tap_identity(line)?)?;
         } else if is_rust_test_failure_line(raw, line) {
             saw_failure_line = true;
-            identities.insert(normalized_rust_test_identity(
-                line,
-                rust_test_target.as_deref(),
-            )?);
+            record_normalized_identity(
+                &mut identities,
+                normalized_rust_test_identity(line, rust_test_target.as_deref())?,
+            )?;
         } else if is_rustc_error_header(raw, line) {
             pending_rustc = Some(line.to_string());
+        } else if is_eslint_warning_line(line) && !is_indented_rustc_bracket(raw, line) {
+            // Warnings keep the file context but are not failure identities.
         } else if is_diagnostic(line) && !is_indented_rustc_bracket(raw, line) {
             saw_failure_line = true;
-            identities.insert(normalized_diagnostic_identity(line)?);
+            let eslint_path = if is_eslint_error_line(line) {
+                eslint_file.as_deref()
+            } else {
+                None
+            };
+            let bounded_line = if is_eslint_error_line(line) {
+                bound_eslint_error_line(line)
+            } else {
+                line.to_string()
+            };
+            record_normalized_identity(
+                &mut identities,
+                normalized_diagnostic_identity(&bounded_line, eslint_path)?,
+            )?;
         }
     }
     if let Some(header) = pending_rustc.take() {
         saw_failure_line = true;
-        identities.insert(normalized_rustc_diagnostic_identity(&header, None)?);
+        record_normalized_identity(
+            &mut identities,
+            normalized_rustc_diagnostic_identity(&header, None)?,
+        )?;
     }
     if saw_failure_line && !identities.is_empty() {
         Some(identities.into_iter().collect())
     } else {
         None
     }
+}
+
+fn record_normalized_identity(identities: &mut BTreeSet<String>, identity: String) -> Option<()> {
+    let bounded = bound_normalized_identity(&identity);
+    if identities.contains(&bounded) {
+        return Some(());
+    }
+    if identities.len() >= MAX_FAILURE_IDENTITIES {
+        return None;
+    }
+    identities.insert(bounded);
+    Some(())
+}
+
+/// Bound one normalized identity string while keeping a digest tail so
+/// distinct long failures cannot collapse under the character bound.
+pub(crate) fn bound_normalized_identity(identity: &str) -> String {
+    if identity.chars().count() <= MAX_FAILURE_IDENTITY_CHARS {
+        return identity.to_string();
+    }
+    let digest = crate::domain::sha256_hex(
+        "verification-failure-normalized-identity-v1",
+        identity.as_bytes(),
+    );
+    let hash = &digest[..RUST_TEST_NAME_HASH_CHARS];
+    let prefix_chars = MAX_FAILURE_IDENTITY_CHARS - 1 - RUST_TEST_NAME_HASH_CHARS;
+    let prefix: String = identity.chars().take(prefix_chars).collect();
+    format!("{prefix}…{hash}")
+}
+
+fn is_eslint_error_line(line: &str) -> bool {
+    line.contains("  error  ") || line.contains(" [Error/")
+}
+
+fn is_eslint_warning_line(line: &str) -> bool {
+    line.contains("  warning  ") || line.contains(" [Warning/")
+}
+
+fn is_eslint_message_line(line: &str) -> bool {
+    is_eslint_error_line(line) || is_eslint_warning_line(line)
+}
+
+/// Bound one ESLint diagnostic source line with a digest tail before
+/// normalization/retention share it, so long messages round-trip and
+/// remain distinct. Keeps the diagnostic marker and ends with `…` to
+/// stay compatible with the bounded-retention identity display contract.
+fn bound_eslint_error_line(line: &str) -> String {
+    if line.chars().count() <= MAX_FAILURE_IDENTITY_CHARS {
+        return line.to_string();
+    }
+    let digest =
+        crate::domain::sha256_hex("verification-failure-eslint-error-line-v1", line.as_bytes());
+    let hash = &digest[..RUST_TEST_NAME_HASH_CHARS];
+    let marker = line.find("  error  ").or_else(|| line.find(" [Error/"));
+    if marker.is_none_or(|m| line[..m].chars().count() <= 80) {
+        let prefix_chars = MAX_FAILURE_IDENTITY_CHARS - 1 - RUST_TEST_NAME_HASH_CHARS - 1;
+        let prefix: String = line.chars().take(prefix_chars).collect();
+        return format!("{prefix}…{hash}…");
+    }
+    let marker = marker.expect("marker exists");
+    let head: String = line.chars().take(80).collect();
+    let budget = MAX_FAILURE_IDENTITY_CHARS
+        .saturating_sub(head.chars().count() + 1 + 1 + RUST_TEST_NAME_HASH_CHARS + 1);
+    let window: String = line[marker..].chars().take(budget).collect();
+    format!("{head}…{window}…{hash}…")
+}
+
+/// A standalone ESLint stylish filename line (path-like, may contain
+/// spaces). It supplies the source path for the indented `error` rows below.
+fn eslint_filename_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || is_diagnostic(trimmed)
+        || is_tap_not_ok(trimmed)
+        || trimmed.starts_with("Running ")
+        || trimmed.starts_with("Doc-tests ")
+        || trimmed.starts_with("test ")
+        || is_rustc_error_header("", trimmed)
+    {
+        return None;
+    }
+    let starts_absolute_or_dot =
+        trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../");
+    let rsplit = trimmed.rsplit('/').next();
+    let bounded_tail = rsplit.is_some_and(|name| {
+        name.rsplit_once('…').is_some_and(|(_, hash)| {
+            hash.len() == RUST_TEST_NAME_HASH_CHARS && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    });
+    let looks_like_path = starts_absolute_or_dot
+        || bounded_tail
+        || (trimmed.contains('/') && rsplit.is_some_and(|name| name.contains('.')))
+        || (!trimmed.chars().any(char::is_whitespace)
+            && trimmed.contains('.')
+            && !trimmed.contains('/'))
+        || trimmed
+            .split_whitespace()
+            .last()
+            .and_then(|token| token.rsplit_once('.'))
+            .is_some_and(|(_, ext)| {
+                !ext.is_empty()
+                    && ext.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            });
+    if !looks_like_path {
+        return None;
+    }
+    let path = normalize_diagnostic_path(trimmed);
+    if path.is_empty() {
+        return None;
+    }
+    Some(bound_normalized_identity(&path))
 }
 
 fn normalized_rust_test_identity(line: &str, target: Option<&str>) -> Option<String> {
@@ -476,6 +641,19 @@ fn rustc_location_path(line: &str) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+/// Injective diagnostic identity encoding: a path variant is length-
+/// prefixed (`p:<chars>:<path>:<message>`), the path-less variant uses
+/// a distinct `m:` marker so path/message colon boundaries cannot collide.
+fn diagnostic_identity(path: Option<&str>, message: &str) -> String {
+    match path.filter(|path| !path.is_empty()) {
+        Some(path) => format!(
+            "{FAILURE_KIND_DIAGNOSTIC}:p:{}:{path}:{message}",
+            path.chars().count()
+        ),
+        None => format!("{FAILURE_KIND_DIAGNOSTIC}:m:{message}"),
+    }
+}
+
 fn normalized_rustc_diagnostic_identity(header: &str, path: Option<&str>) -> Option<String> {
     // Apply the same character bound the retention collector applies,
     // so a long rustc header surviving a bounded excerpt re-normalizes
@@ -485,12 +663,7 @@ fn normalized_rustc_diagnostic_identity(header: &str, path: Option<&str>) -> Opt
     if message.is_empty() {
         return None;
     }
-    match path {
-        Some(path) if !path.is_empty() => {
-            Some(format!("{FAILURE_KIND_DIAGNOSTIC}:{path}:{message}"))
-        }
-        _ => Some(format!("{FAILURE_KIND_DIAGNOSTIC}:{message}")),
-    }
+    Some(diagnostic_identity(path, &message))
 }
 
 fn normalized_tap_identity(line: &str) -> Option<String> {
@@ -529,26 +702,22 @@ fn strip_tap_directive(description: &str) -> &str {
     description
 }
 
-fn normalized_diagnostic_identity(line: &str) -> Option<String> {
+fn normalized_diagnostic_identity(line: &str, eslint_path: Option<&str>) -> Option<String> {
     if let Some(pos) = error_ts_marker_start(line) {
         let path = normalize_diagnostic_path(line[..pos].trim());
         let message = normalize_volatile(line[pos..].trim());
         if message.is_empty() {
             return None;
         }
-        let identity = if path.is_empty() {
-            format!("{FAILURE_KIND_DIAGNOSTIC}:{message}")
-        } else {
-            format!("{FAILURE_KIND_DIAGNOSTIC}:{path}:{message}")
-        };
-        return Some(identity);
+        let path = (!path.is_empty()).then_some(path.as_str());
+        return Some(diagnostic_identity(path, &message));
     }
     let rest = strip_leading_line_col(line);
-    let identity = normalize_volatile(rest);
-    if identity.is_empty() {
+    let message = normalize_volatile(rest);
+    if message.is_empty() {
         return None;
     }
-    Some(format!("{FAILURE_KIND_DIAGNOSTIC}:{identity}"))
+    Some(diagnostic_identity(eslint_path, &message))
 }
 
 fn normalize_diagnostic_path(raw: &str) -> String {
@@ -1655,10 +1824,10 @@ error: test failed, to rerun pass `--lib`\n"
         );
         assert_eq!(
             error_alpha,
-            vec![
-                "diagnostic:src/alpha.rs:error[E0425]: cannot find value `x` in this scope"
-                    .to_string()
-            ]
+            vec![diagnostic_identity(
+                Some("src/alpha.rs"),
+                "error[E0425]: cannot find value `x` in this scope"
+            )]
         );
 
         let bare_a = normalized_failure_identities(
@@ -1672,10 +1841,10 @@ error: test failed, to rerun pass `--lib`\n"
         assert_ne!(bare_a, bare_b);
         assert_eq!(
             bare_a,
-            vec![
-                "diagnostic:src/one.rs:error: expected expression, found `let` statement"
-                    .to_string()
-            ]
+            vec![diagnostic_identity(
+                Some("src/one.rs"),
+                "error: expected expression, found `let` statement"
+            )]
         );
 
         // Doctest line references distinguish multiple blocks of the
@@ -1731,8 +1900,10 @@ error: test failed, to rerun pass `--lib`\n"
         assert_eq!(
             normalized,
             vec![
-                "diagnostic:src/alpha.rs:error[E0425]: cannot find value `x` in this scope"
-                    .to_string(),
+                diagnostic_identity(
+                    Some("src/alpha.rs"),
+                    "error[E0425]: cannot find value `x` in this scope"
+                ),
                 "rust_test:tests::alpha".to_string(),
             ]
         );
@@ -1957,6 +2128,275 @@ error: test failed, to rerun pass `--lib`\n";
         let reextracted =
             normalized_failure_identities(&retained.join("\n")).expect("known retained");
         assert_eq!(reextracted, raw);
+    }
+
+    #[test]
+    fn long_eslint_message_round_trips_through_retention() {
+        let long_message = "x".repeat(600);
+        let line = format!("  14:5  error  {long_message}  no-unused-vars\n");
+        let output = format!("/repo/src/a.js\n{line}");
+        let raw = normalized_failure_identities(&output).expect("known long ESLint message");
+        assert_eq!(raw.len(), 1);
+        assert!(raw[0].chars().count() <= MAX_FAILURE_IDENTITY_CHARS);
+        let retained = failure_identities(&output);
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(
+            reextracted, raw,
+            "long ESLint message round-trips: {retained:?}"
+        );
+
+        let other_line = format!("  14:5  error  {}y  no-unused-vars\n", "x".repeat(600));
+        let other = normalized_failure_identities(&format!("/repo/src/a.js\n{other_line}"))
+            .expect("known other long ESLint message");
+        assert_ne!(
+            raw, other,
+            "long ESLint messages differing at the tail stay distinct"
+        );
+    }
+
+    #[test]
+    fn long_relative_eslint_path_round_trips_through_retention() {
+        let long_path = format!("src/{}/file.js", "deep/".repeat(80));
+        let output = format!(
+            "{long_path}\n  14:5  error  'x' is assigned a value but never used  no-unused-vars\n"
+        );
+        let raw = normalized_failure_identities(&output).expect("known long relative path");
+        assert_eq!(raw.len(), 1);
+        let retained = failure_identities(&output);
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(
+            reextracted, raw,
+            "long relative ESLint path round-trips: {retained:?}"
+        );
+    }
+
+    #[test]
+    fn long_no_slash_eslint_filename_round_trips_through_retention() {
+        let long_path = format!("{}.js", "a".repeat(600));
+        let output = format!(
+            "{long_path}\n  14:5  error  'x' is assigned a value but never used  no-unused-vars\n"
+        );
+        let raw = normalized_failure_identities(&output).expect("known long filename");
+        assert_eq!(raw.len(), 1);
+        assert!(
+            raw[0].contains("diagnostic:"),
+            "path component remains in the identity: {raw:?}"
+        );
+        let retained = failure_identities(&output);
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(
+            reextracted, raw,
+            "long no-slash filename round-trips: {retained:?}"
+        );
+    }
+
+    #[test]
+    fn eslint_filename_with_spaces_keeps_file_context() {
+        let a = normalized_failure_identities(
+            "/repo/src/my file.js\n  14:5  error  'x' is unused  no-unused-vars\n",
+        )
+        .unwrap();
+        let b = normalized_failure_identities(
+            "/repo/src/other file.js\n  14:5  error  'x' is unused  no-unused-vars\n",
+        )
+        .unwrap();
+        assert_ne!(a, b, "paths with spaces keep file context");
+        assert!(a[0].contains("my file.js"), "{a:?}");
+        let retained = failure_identities(
+            "/repo/src/my file.js\n  14:5  error  'x' is unused  no-unused-vars\n",
+        );
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(reextracted, a);
+
+        // File paths whose leading component starts with `error` are
+        // still filenames, not rustc error headers.
+        let errors_a = normalized_failure_identities(
+            "errors/a.js\n  14:5  error  'x' is unused  no-unused-vars\n",
+        )
+        .unwrap();
+        let errors_b = normalized_failure_identities(
+            "errors/b.js\n  14:5  error  'x' is unused  no-unused-vars\n",
+        )
+        .unwrap();
+        assert_ne!(errors_a, errors_b);
+        assert_ne!(errors_a, a);
+        let root_error = normalized_failure_identities(
+            "error.ts\n  14:5  error  'x' is unused  no-unused-vars\n",
+        )
+        .unwrap();
+        assert!(root_error[0].contains("error.ts"), "{root_error:?}");
+    }
+
+    #[test]
+    fn relative_no_slash_eslint_filename_with_spaces_keeps_context() {
+        let a = normalized_failure_identities(
+            "a file.js\n  14:5  error  'x' is unused  no-unused-vars\n",
+        )
+        .unwrap();
+        let b = normalized_failure_identities(
+            "b file.js\n  14:5  error  'x' is unused  no-unused-vars\n",
+        )
+        .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            vec![diagnostic_identity(
+                Some("a file.js"),
+                "error 'x' is unused no-unused-vars"
+            )]
+        );
+        let retained =
+            failure_identities("a file.js\n  14:5  error  'x' is unused  no-unused-vars\n");
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(reextracted, a);
+    }
+
+    #[test]
+    fn eslint_diagnostic_identity_is_injective_over_path_and_message() {
+        let p1 = diagnostic_identity(Some("/a"), "b:c");
+        let p2 = diagnostic_identity(Some("/a:b"), "c");
+        assert_ne!(p1, p2, "colon in path/message must not shift the boundary");
+        let with_path = diagnostic_identity(Some("p"), "m");
+        let without_path = diagnostic_identity(None, "p:m");
+        assert_ne!(
+            with_path, without_path,
+            "path variant and path-less variant cannot collide"
+        );
+        // Through the public ESLint extractor, paths containing colons
+        // remain distinct as well.
+        let a = normalized_failure_identities("/repo/a:b.js\n  14:5  error  x  rule\n").unwrap();
+        let b = normalized_failure_identities("/repo/a\n  14:5  error  b.js:  error  x  rule\n")
+            .unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn eslint_warning_row_before_error_keeps_file_context() {
+        let output_for = |path: &str| {
+            format!(
+                "{path}\n  1:1  warning  'w' is unused  no-unused-vars\n  2:2  error  'x' is unused  no-unused-vars\n"
+            )
+        };
+        let a = normalized_failure_identities(&output_for("/repo/a.js")).unwrap();
+        let b = normalized_failure_identities(&output_for("/repo/b.js")).unwrap();
+        assert_eq!(
+            a,
+            vec![diagnostic_identity(
+                Some("/repo/a.js"),
+                "error 'x' is unused no-unused-vars"
+            )]
+        );
+        assert_ne!(a, b, "a warning row must not clear the file context");
+        let retained = failure_identities(&output_for("/repo/a.js"));
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(reextracted, a);
+    }
+
+    #[test]
+    fn normalized_failure_identities_bound_size_and_count() {
+        let long_prefix = "x".repeat(600);
+        let long_a = format!("not ok 1 - {long_prefix}aaaa\n# fail 1\n");
+        let long_b = format!("not ok 1 - {long_prefix}bbbb\n# fail 1\n");
+        let ids_a = normalized_failure_identities(&long_a).expect("long identity is known");
+        let ids_b = normalized_failure_identities(&long_b).expect("long identity is known");
+        assert_eq!(ids_a.len(), 1);
+        assert!(
+            ids_a[0].chars().count() <= MAX_FAILURE_IDENTITY_CHARS,
+            "normalized identity is bounded: {} chars",
+            ids_a[0].chars().count()
+        );
+        assert_ne!(
+            ids_a, ids_b,
+            "long identities differing only after the character bound keep a digest tail"
+        );
+
+        let max_ok: String = (0..MAX_FAILURE_IDENTITIES)
+            .map(|i| format!("not ok {i} - failure-{i:02}\n"))
+            .chain(std::iter::once("# fail 16\n".to_string()))
+            .collect();
+        let bounded = normalized_failure_identities(&max_ok).expect("up to cap is known");
+        assert!(bounded.len() <= MAX_FAILURE_IDENTITIES);
+        assert!(
+            bounded
+                .iter()
+                .all(|id| id.chars().count() <= MAX_FAILURE_IDENTITY_CHARS)
+        );
+        // Duplicates over the cap do not overflow the set.
+        let with_duplicates = format!("{max_ok}not ok 999 - failure-00\n");
+        assert_eq!(
+            normalized_failure_identities(&with_duplicates).unwrap(),
+            bounded
+        );
+
+        let over_cap: String = (0..=MAX_FAILURE_IDENTITIES)
+            .map(|i| format!("not ok {i} - failure-{i:02}\n"))
+            .collect();
+        assert!(
+            normalized_failure_identities(&over_cap).is_none(),
+            "an unbounded number of distinct identities is treated as unknown, not serialized"
+        );
+    }
+
+    #[test]
+    fn normalized_failure_identities_keep_eslint_file_context() {
+        let eslint = |path: &str, line: u32| {
+            format!(
+                "{path}\n  {line}:5  error  'x' is assigned a value but never used  no-unused-vars\n"
+            )
+        };
+        let a = normalized_failure_identities(&eslint("/repo/src/a.js", 14)).unwrap();
+        let a_shifted = normalized_failure_identities(&eslint("/repo/src/a.js", 99)).unwrap();
+        let b = normalized_failure_identities(&eslint("/repo/src/b.js", 14)).unwrap();
+        assert_eq!(a, a_shifted, "line positions stay volatile");
+        assert_ne!(
+            a, b,
+            "same ESLint message in different files is a distinct identity"
+        );
+        assert_eq!(
+            a,
+            vec![diagnostic_identity(
+                Some("/repo/src/a.js"),
+                "error 'x' is assigned a value but never used no-unused-vars"
+            )]
+        );
+
+        let combined = format!(
+            "{}{}",
+            eslint("/repo/src/a.js", 14),
+            eslint("/repo/src/b.js", 14)
+        );
+        let raw = normalized_failure_identities(&combined).unwrap();
+        assert_eq!(raw.len(), 2, "{raw:?}");
+        let retained = failure_identities(&combined);
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(reextracted, raw);
+
+        let long_path = format!("/repo/{}/file.js", "deep/".repeat(80));
+        let long_output = eslint(&long_path, 14);
+        let long_raw = normalized_failure_identities(&long_output).expect("known long path");
+        assert!(
+            long_raw
+                .iter()
+                .all(|id| id.chars().count() <= MAX_FAILURE_IDENTITY_CHARS),
+            "long ESLint file identity is bounded: {long_raw:?}"
+        );
+        let long_retained = failure_identities(&long_output);
+        assert!(
+            long_retained.iter().all(|entry| entry
+                .lines()
+                .all(|line| line.chars().count() <= MAX_FAILURE_IDENTITY_CHARS)),
+            "long ESLint retained lines are bounded: {long_retained:?}"
+        );
+        let long_reextracted = normalized_failure_identities(&long_retained.join("\n"))
+            .expect("known retained long ESLint");
+        assert_eq!(long_reextracted, long_raw);
     }
 
     #[test]

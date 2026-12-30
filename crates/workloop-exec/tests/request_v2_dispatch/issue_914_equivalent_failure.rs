@@ -16,13 +16,15 @@ const TAP_OTHER_FAILURE: &str = "not ok 2207 - the readiness deadline starts aft
 
 const TAP_SUMMARY_ONLY: &str = "# tests 3523\n# pass 3521\n# fail 2\n";
 
-/// Seed one bound `Fail` result for `verification_argv[1]` with an
-/// explicit captured output.
-fn seed_bound_failure_on(
+/// Seed one bound result for `verification_argv[1]` with an explicit
+/// outcome and captured output.
+#[allow(clippy::too_many_arguments)]
+fn seed_bound_result_on(
     store: &SqliteStore,
     id: &str,
     artifact_id: &str,
     produced: &str,
+    outcome: VerificationOutcome,
     output: &str,
 ) {
     store
@@ -36,13 +38,32 @@ fn seed_bound_failure_on(
                     argv: vec!["cargo".into(), "clippy".into()],
                     produced: produced.into(),
                     environment_digest: "env-1".into(),
-                    result: VerificationOutcome::Fail,
+                    result: outcome,
                     output: output.into(),
                     recorded_seq: seq,
                 },
             })
         })
         .unwrap();
+}
+
+/// Seed one bound `Fail` result for `verification_argv[1]` with an
+/// explicit captured output.
+fn seed_bound_failure_on(
+    store: &SqliteStore,
+    id: &str,
+    artifact_id: &str,
+    produced: &str,
+    output: &str,
+) {
+    seed_bound_result_on(
+        store,
+        id,
+        artifact_id,
+        produced,
+        VerificationOutcome::Fail,
+        output,
+    );
 }
 
 fn seed_bound_failure(rig: &AssessRig, id: &str, artifact_id: &str, produced: &str, output: &str) {
@@ -292,6 +313,104 @@ fn different_bound_failure_resets_the_equivalent_streak() {
         "below the limit the robot continues the bounded repair: {e:?}"
     );
     assert!(equivalent_failure_decisions(&rig).is_empty());
+}
+
+#[test]
+fn passing_bound_verification_resets_equivalent_failure_streak() {
+    let (cfg, rig) = mechanical_failure_rig("ic-914-pass-reset", TAP_ONE_FAILURE, 2);
+    let first_signature = usage(&rig).equivalent_signature.expect("signature");
+    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
+    consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+
+    // The next produced Fix revision passes its bound verification.
+    let artifact_id = pending_v2_fix_produced(&rig, "inv-fix-914-pass", "head-fix-914-pass");
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: InvocationId("inv-fix-914-pass".into()),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Present {
+                    digest: "ef".repeat(32),
+                },
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    seed_bound_result_on(
+        &rig.store,
+        "vr-pass-914",
+        &artifact_id,
+        "head-fix-914-pass",
+        VerificationOutcome::Pass,
+        "test result: ok. 1 passed; 0 failed\n",
+    );
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    settle_once(&rig, &cfg);
+
+    let after_pass = usage(&rig);
+    assert_eq!(
+        after_pass.equivalent_failure_streak, 0,
+        "a passing bound verification resets the streak"
+    );
+    assert!(
+        after_pass.equivalent_signature.is_none(),
+        "a passing bound verification clears the last failure signature"
+    );
+
+    // Re-driving the already-recorded all-positive assessment must not
+    // clear a later unrelated required-check failure streak.
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 1;
+            u.equivalent_signature = Some("checks:ci:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    settle_once(&rig, &cfg);
+    let replayed = usage(&rig);
+    assert_eq!(
+        replayed.equivalent_failure_streak, 1,
+        "replaying the same all-positive assessment does not clear a later streak"
+    );
+    assert_eq!(
+        replayed.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+
+    // A later identical failure starts a fresh streak at 1, never 2,
+    // so a non-consecutive failure does not trip the limit.
+    add_fix_revision(
+        &rig,
+        &cfg,
+        "inv-fix-914-pass-then-fail",
+        "head-fix-914-pass-then-fail",
+        Some(TAP_ONE_FAILURE),
+    );
+    settle_once(&rig, &cfg);
+    let after_fail = usage(&rig);
+    assert_eq!(
+        after_fail.equivalent_failure_streak, 1,
+        "failures separated by a pass are not consecutive"
+    );
+    assert_eq!(
+        after_fail.equivalent_signature,
+        Some(first_signature),
+        "the same failure identity restarts at 1 after the pass"
+    );
+    assert!(equivalent_failure_decisions(&rig).is_empty());
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
 }
 
 #[test]

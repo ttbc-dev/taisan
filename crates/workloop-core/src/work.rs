@@ -15,7 +15,8 @@ use crate::command::{
 use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
 use crate::failure_signature::{
-    FailureObservation, FailureSignature, record_failure_observation, resets_equivalent_failure,
+    FailureObservation, FailureSignature, is_bound_verification_signature_key,
+    record_failure_observation, resets_equivalent_failure,
 };
 use crate::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef,
@@ -12718,12 +12719,12 @@ fn mint_mechanical_assessment(
     resolution: &MechanicalResolution,
     artifact_produced: &str,
     now_unix_seconds: i64,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let Some(target) = current_target(tx, &work.id)? else {
-        return Ok(());
+        return Ok(false);
     };
     if target.head.object != artifact_produced {
-        return Ok(());
+        return Ok(false);
     }
     let complete = resolution.all_positive;
     let fact = ObservationFact::Assessment {
@@ -12749,7 +12750,7 @@ fn mint_mechanical_assessment(
         )
     });
     if exists {
-        return Ok(());
+        return Ok(false);
     }
     let event_id = sha256_hex(
         "mechanical-assessment-v1",
@@ -12773,7 +12774,7 @@ fn mint_mechanical_assessment(
             observed_unix_seconds: now_unix_seconds,
         },
     })?;
-    Ok(())
+    Ok(true)
 }
 
 /// The invariant lane's mechanical settlement outcome (#602 Stage B):
@@ -12877,7 +12878,7 @@ fn mechanical_lane_settle(
         None => return Ok(MechanicalSettle::Checker),
     };
     if resolution.all_positive {
-        mint_mechanical_assessment(
+        let new_positive_assessment = mint_mechanical_assessment(
             tx,
             work,
             execution,
@@ -12885,10 +12886,32 @@ fn mechanical_lane_settle(
             &artifact.produced,
             now_unix_seconds,
         )?;
+        // A newly recorded passing bound validation ends the
+        // consecutive equivalent-failure streak just like a passing
+        // required check: failures separated by a pass are not
+        // consecutive. A re-driven all-positive assessment also ends
+        // a still-standing bound-verification failure streak, but never
+        // clears a later unrelated required-check failure streak.
+        let mut usage = tx
+            .work_usage(&work.id)?
+            .unwrap_or_else(|| WorkUsage::new(&work.id));
+        let resets_streak = new_positive_assessment
+            || (usage.equivalent_failure_streak != 0
+                && usage
+                    .equivalent_signature
+                    .as_deref()
+                    .is_some_and(is_bound_verification_signature_key));
+        if resets_streak
+            && (usage.equivalent_failure_streak != 0 || usage.equivalent_signature.is_some())
+        {
+            usage.equivalent_failure_streak = 0;
+            usage.equivalent_signature = None;
+            tx.apply(&Effect::UpdateWorkUsage { usage })?;
+        }
         return Ok(MechanicalSettle::Proven);
     }
     if resolution.any_negative {
-        mint_mechanical_assessment(
+        let _ = mint_mechanical_assessment(
             tx,
             work,
             execution,
