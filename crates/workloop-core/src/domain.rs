@@ -276,6 +276,9 @@ pub enum WaitingReason {
     HumanJudgment,
     HostWrite,
     Reconciliation,
+    /// A Review dispatch awaits the next target-branch revision
+    /// observation; bounded by `target_observation_wait_seconds`.
+    TargetObservation,
 }
 
 /// The action an `uncertain`/`stopping` Execution wants once the writer is
@@ -426,6 +429,13 @@ pub struct WorkPolicy {
     /// bound existed decode to the documented default.
     #[serde(default = "default_max_review_publication_attempts")]
     pub max_review_publication_attempts: u32,
+    /// Bounded wait for a target-branch revision observation after a
+    /// Review dispatch refused `request.target_unobserved`. A fresh
+    /// `branch_state` observation proceeds immediately; expiry pauses
+    /// the Execution for an operator decision (`target_observation_timeout`).
+    /// Rows written before the bound existed decode to the default.
+    #[serde(default = "default_target_observation_wait_seconds")]
+    pub target_observation_wait_seconds: u64,
 }
 
 fn default_transport_backoff_seconds() -> Vec<u64> {
@@ -444,6 +454,10 @@ fn default_max_review_publication_attempts() -> u32 {
     8
 }
 
+fn default_target_observation_wait_seconds() -> u64 {
+    600
+}
+
 impl Default for WorkPolicy {
     fn default() -> Self {
         Self {
@@ -457,6 +471,7 @@ impl Default for WorkPolicy {
             max_review_arms_per_change: default_max_review_arms_per_change(),
             unavailable_retries: default_unavailable_retries(),
             max_review_publication_attempts: default_max_review_publication_attempts(),
+            target_observation_wait_seconds: default_target_observation_wait_seconds(),
         }
     }
 }
@@ -1529,7 +1544,7 @@ impl BudgetLimit {
 
 /// A recorded u64 seconds bound clamped into the i64 wall-clock domain
 /// the deadline arithmetic works in (#709).
-fn bounded_seconds(seconds: u64) -> i64 {
+pub(crate) fn bounded_seconds(seconds: u64) -> i64 {
     seconds.min(i64::MAX as u64) as i64
 }
 

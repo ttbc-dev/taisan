@@ -1229,6 +1229,43 @@ fn waiting_review_lane_wedge_surfaces_in_judgment_waits() {
     );
 }
 
+/// A bounded target-observation wait is not a review-lane wedge: the
+/// census suppresses it for that waiting reason while a waiting
+/// Execution with any other reason still surfaces as the wedge.
+#[test]
+fn census_excludes_target_observation_wait_from_review_lane_wedge() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (_work_id, eid) = seed_review_lane_wedge(&store, "wtow");
+    record_done_invocation(&store, &eid);
+    let control = census(&store);
+    assert!(
+        control.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+        )),
+        "the control waiting reason still surfaces as a wedge: {control:?}"
+    );
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&eid)?.unwrap();
+            assert_eq!(e.state, ExecutionState::Waiting);
+            e.waiting_reason = Some(WaitingReason::TargetObservation);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: ExecutionState::Waiting,
+            })
+        })
+        .unwrap();
+    let c = census(&store);
+    assert!(
+        !c.judgment_waits.items.iter().any(|i| matches!(
+            i,
+            JudgmentWaitItem::ReviewLaneWedge { execution_id, .. } if *execution_id == eid
+        )),
+        "the target-observation wait is bounded and tracked separately, not a wedge: {c:?}"
+    );
+}
+
 /// #860 review: an old armed review arm whose request resolved and
 /// whose Execution carries no `next_role = Review` continuation is not
 /// a live arm — it must not suppress the target-move wedge.

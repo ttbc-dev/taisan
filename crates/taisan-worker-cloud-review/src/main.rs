@@ -1672,7 +1672,7 @@ mod tests {
         let delegate = make(
             "three-phase.sh",
             &format!(
-                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then sleep 30; fi\nif [ $n -eq 2 ]; then sleep 0.15; exit 3; fi\nsleep 0.18\nprintf '%s\\n' '{}'\n",
+                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -eq 1 ]; then sleep 30; fi\nif [ $n -eq 2 ]; then sleep 0.15; exit 3; fi\nsleep 0.18\nprintf '%s\\n' '{}'\n",
                 r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
             ),
         );
@@ -1729,7 +1729,7 @@ mod tests {
         let delegate = make(
             "slow-fail-three.sh",
             &format!(
-                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -le 2 ]; then sleep 0.15; exit 3; fi\nsleep 0.18\nprintf '%s\\n' '{}'\n",
+                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -le 2 ]; then sleep 0.15; exit 3; fi\nsleep 0.18\nprintf '%s\\n' '{}'\n",
                 r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
             ),
         );
@@ -1783,7 +1783,7 @@ mod tests {
         let delegate = make(
             "mixed-schedule.sh",
             &format!(
-                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then exit 3; fi\nif [ $n -eq 2 ]; then sleep 30; fi\nsleep 0.1\nprintf '%s\\n' '{}'\n",
+                "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -eq 1 ]; then exit 3; fi\nif [ $n -eq 2 ]; then sleep 30; fi\nsleep 0.1\nprintf '%s\\n' '{}'\n",
                 r#"{"roles":["review","coding","fix"],"capabilities":["report_json","workspace_write"],"protocol_versions":["taisan.worker.request/2"]}"#
             ),
         );
@@ -1846,7 +1846,7 @@ mod tests {
         let counter = tmp.join("count");
         let delegate = make(
             "reported-timeout-then-wedge.sh",
-            "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then printf '%s\\n' 'probe_timeout: delegate sub-probe deadline elapsed' >&2; exit 1; fi\nsleep 30\n",
+            "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -eq 1 ]; then printf '%s\\n' 'probe_timeout: delegate sub-probe deadline elapsed' >&2; exit 1; fi\nsleep 30\n",
         );
         let mut cfg = test_cfg(&tmp);
         cfg.cwctl = cwctl.to_string_lossy().into();
@@ -1857,8 +1857,8 @@ mod tests {
         ];
         let err = build_declaration_with_policy(
             &cfg,
-            Instant::now() + Duration::from_secs(2),
-            test_probe_policy(200, 1000, 50, 100, 30),
+            Instant::now() + Duration::from_secs(5),
+            test_probe_policy(800, 4000, 50, 100, 30),
         )
         .expect_err("two timed-out attempts exhaust the timeout cap");
         let attempts: u32 = fs::read_to_string(&counter)
@@ -1891,7 +1891,7 @@ mod tests {
         let counter = tmp.join("count");
         let delegate = make_second(
             "fast-then-timeouts.sh",
-            "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); echo $n > \"$count\"\nif [ $n -eq 1 ]; then exit 3; fi\nif [ $n -eq 2 ]; then printf '%s\\n' 'probe_timeout: delegate sub-probe deadline elapsed' >&2; exit 1; fi\nsleep 30\n",
+            "#!/bin/sh\ncount=\"$1\"\nn=0; [ -f \"$count\" ] && n=$(cat \"$count\")\nn=$((n+1)); printf '%s\\n' \"$n\" > \"$count.tmp\" && mv \"$count.tmp\" \"$count\"\nif [ $n -eq 1 ]; then exit 3; fi\nif [ $n -eq 2 ]; then printf '%s\\n' 'probe_timeout: delegate sub-probe deadline elapsed' >&2; exit 1; fi\nsleep 30\n",
         );
         let mut cfg = test_cfg(&tmp);
         cfg.cwctl = cwctl.to_string_lossy().into();
@@ -1900,10 +1900,10 @@ mod tests {
             delegate.to_string_lossy().into(),
             counter.to_string_lossy().into(),
         ];
-        let mut policy = test_probe_policy(200, 1200, 50, 100, 30);
+        let mut policy = test_probe_policy(800, 4000, 50, 100, 30);
         policy.attempts = 4;
         let err =
-            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(2), policy)
+            build_declaration_with_policy(&cfg, Instant::now() + Duration::from_secs(5), policy)
                 .expect_err("two timeouts exhaust the timeout cap before the total cap");
         let attempts: u32 = fs::read_to_string(&counter)
             .unwrap()
