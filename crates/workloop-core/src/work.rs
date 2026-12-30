@@ -13778,6 +13778,11 @@ fn mechanical_lane_settle(
                 // (`docs/evidence-gates.md`): hold for classification or
                 // human action instead of arming the next Fix. The
                 // recovery decision signature is still deduped on replay.
+                let counted_suffix = if already_counted {
+                    ""
+                } else {
+                    " [equivalent-failure-observation-counted-v1]"
+                };
                 pause_for_repair_continuation(
                     tx,
                     &execution,
@@ -13785,13 +13790,13 @@ fn mechanical_lane_settle(
                     &format!(
                         "{detail} — failure identity is unknown (unclassifiable \
                          verification diagnostics); automatic fix requeue withheld \
-                         pending classification or operator action"
+                         pending classification or operator action{counted_suffix}"
                     ),
                     vec![RepairPrerequisite::OperatorDecision],
                     Some(RepairContinuation {
                         role: None,
                         decision_signature: Some(evidence_signature),
-                        record_decision: !already_recorded,
+                        record_decision: !already_recorded || !already_counted,
                         preserve_waiting: false,
                     }),
                     now_unix_seconds,

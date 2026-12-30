@@ -1312,3 +1312,40 @@ fn overflow_required_check_reset_uses_exact_membership() {
     );
     assert!(after_member.equivalent_signature.is_none());
 }
+
+#[test]
+fn replaying_unknown_bound_evidence_preserves_a_newer_streak() {
+    let (cfg, rig) = mechanical_failure_rig("ic-914-unknown-replay-newer", TAP_ONE_FAILURE, 2);
+    consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    add_fix_revision(
+        &rig,
+        &cfg,
+        "inv-fix-914-unknown-replay",
+        "head-fix-914-unknown-replay",
+        Some(TAP_SUMMARY_ONLY),
+    );
+    settle_once(&rig, &cfg);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 0);
+
+    // A newer validation path records its own streak after the unknown
+    // evidence was already observed.
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 1;
+            u.equivalent_signature = Some("checks:ci:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    settle_once(&rig, &cfg);
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_failure_streak, 1,
+        "replaying unknown evidence must not clear a newer streak"
+    );
+    assert_eq!(
+        after.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+}
