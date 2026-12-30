@@ -13940,25 +13940,28 @@ fn maybe_publish(
     if execution.state != ExecutionState::Waiting {
         return Ok(());
     }
+    let work = tx
+        .work(&execution.work_id)?
+        .ok_or_else(|| StoreError::Internal {
+            detail: "execution without work".into(),
+        })?;
+    // Durable operator cancellation suppresses every automatic publish
+    // path, including a legacy nonterminal Execution a v45 upgrade
+    // left sitting under the cancelled Work (#910).
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     // Adopted (review-only) Work never mints host-write intents:
     // provenance binds at creation and can't be promoted
     // (review-arming.md §9 — write-capable stage effects refuse under
     // adopted provenance).
-    if tx
-        .work(&execution.work_id)?
-        .is_some_and(|w| w.provenance == WorkProvenance::Adopted)
-    {
+    if work.provenance == WorkProvenance::Adopted {
         return Ok(());
     }
     let invocations = tx.invocations_for_execution(&execution.id)?;
     if invocations.iter().any(|i| i.state.is_unresolved_writer()) {
         return Ok(());
     }
-    let work = tx
-        .work(&execution.work_id)?
-        .ok_or_else(|| StoreError::Internal {
-            detail: "execution without work".into(),
-        })?;
     let spec = tx
         .spec(&work.id, Some(work.approved_spec))?
         .ok_or_else(|| StoreError::Internal {
@@ -14313,6 +14316,9 @@ pub(crate) fn record_intent(
     action: HostAction,
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
+    if work.terminal_intent.is_some() {
+        return Ok(None);
+    }
     let capability = action_capability(&action);
     if !capability_held(tx, &work.binding.repository.host, &capability)? {
         // The capability is unconfirmed or denied: the effect is not
@@ -16384,6 +16390,15 @@ fn assess_completion(
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
     if execution.state != ExecutionState::Waiting {
+        return Ok(());
+    }
+    // A durably cancelled Work never settles `succeeded` (or pauses for
+    // a fresh completion decision) off a legacy nonterminal Execution
+    // left under it after an upgrade (#910).
+    if tx
+        .work(&execution.work_id)?
+        .is_some_and(|w| w.terminal_intent.is_some())
+    {
         return Ok(());
     }
     // An unresolved writer may still act — its later evidence, not this

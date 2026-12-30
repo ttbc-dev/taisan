@@ -2758,6 +2758,7 @@ fn a_v44_store_backfills_terminal_intent_for_a_cancelled_work() {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
             "ALTER TABLE works DROP COLUMN terminal_intent; \
+             ALTER TABLE works DROP COLUMN terminal_intent_seq; \
              PRAGMA user_version=44;",
         )
         .unwrap();
@@ -2772,6 +2773,10 @@ fn a_v44_store_backfills_terminal_intent_for_a_cancelled_work() {
         migrated.terminal_intent,
         Some(WorkTerminalIntent::Cancelled),
         "the v45 backfill recovers durable cancellation evidence"
+    );
+    assert!(
+        migrated.terminal_intent_seq.is_some(),
+        "the v46 backfill pins the migrated cancellation boundary"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2830,6 +2835,7 @@ fn a_v44_store_backfills_terminal_intent_for_an_in_flight_cancel() {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
             "ALTER TABLE works DROP COLUMN terminal_intent; \
+             ALTER TABLE works DROP COLUMN terminal_intent_seq; \
              PRAGMA user_version=44;",
         )
         .unwrap();
@@ -2844,6 +2850,77 @@ fn a_v44_store_backfills_terminal_intent_for_an_in_flight_cancel() {
         migrated.terminal_intent,
         Some(WorkTerminalIntent::Cancelled),
         "the v45 backfill recognizes an in-flight cancel stop"
+    );
+    assert!(
+        migrated.terminal_intent_seq.is_some(),
+        "the v46 backfill pins the in-flight cancel boundary"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #910 migration: a v45 store has `terminal_intent` but no
+/// `terminal_intent_seq`; opening it adds the column and backfills a
+/// durable boundary so historical arm drops retire without pinning the
+/// Work's earlier accepted commands.
+#[test]
+fn a_v45_store_backfills_terminal_intent_seq() {
+    let dir = std::env::temp_dir().join(format!(
+        "workloop-terminal-intent-seq-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("workloop.db");
+    let work;
+    {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (w, _e) = submit(&store, "mig-seq");
+        work = w;
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "mig-seq-cancel".into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW + 10,
+        )
+        .unwrap();
+        assert!(matches!(decision, CommandDecision::Accepted { .. }));
+        let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+        assert!(stored.terminal_intent_seq.is_some());
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE works DROP COLUMN terminal_intent_seq; \
+             PRAGMA user_version=45;",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let migrated = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("the cancelled Work survives migration");
+    assert_eq!(migrated.version, 2);
+    assert_eq!(
+        migrated.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled),
+        "the v45 terminal intent survives the v46 upgrade"
+    );
+    assert!(
+        migrated.terminal_intent_seq.is_some_and(|seq| seq > 0),
+        "the v46 backfill pins a durable cancellation boundary"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

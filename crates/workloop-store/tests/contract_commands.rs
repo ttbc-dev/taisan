@@ -5284,6 +5284,80 @@ fn sweep_pauses_a_waiting_execution_with_undispositioned_findings() {
     );
 }
 
+/// Finding (work.rs:13934 / 17953): a legacy nonterminal Waiting
+/// Execution under a durably cancelled Work never reaches the sweep's
+/// `maybe_publish` / `assess_completion` paths — it neither pauses on
+/// undispositioned findings nor settles `succeeded`, and mints no host
+/// intents.
+#[test]
+fn sweep_skips_publish_and_completion_for_a_cancelled_works_legacy_waiting_execution() {
+    // (a) The findings gate in maybe_publish must not pause the legacy
+    // Waiting Execution under a cancelled Work.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw1"), NOW).unwrap());
+    seed_change(&store, &work_id, "h1", NOW);
+    seal_review(&store, &work_id, "h1", &["f1"]);
+    force_state(&store, &e1, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &work_id);
+    sweep(&store, &config(), NOW).unwrap();
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "a cancelled Work's legacy Waiting Execution is not paused: {e:?}"
+    );
+    assert_eq!(
+        e.pause_reason, None,
+        "the sweep mints no repair pause on a cancelled Work"
+    );
+
+    // (b) Evidence complete off-path must not settle it `succeeded`.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e1) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw2"), NOW).unwrap());
+    seed_completion_evidence_minus_assessment(&store, &w, &e1, "cw2");
+    record_unassessed_observation(&store, &w, positive_assessment("sha-1"));
+    assert_eq!(
+        read_execution(&store, &e1).state,
+        ExecutionState::Waiting,
+        "the completion evidence is ready before the Work is marked cancelled"
+    );
+    mark_work_cancelled(&store, &w);
+    let report = sweep(&store, &config(), NOW).unwrap();
+    assert_eq!(
+        report.completed, 0,
+        "the cancelled Work's legacy Execution never completes: {report:?}"
+    );
+    let e = read_execution(&store, &e1);
+    assert_eq!(
+        e.state,
+        ExecutionState::Waiting,
+        "the cancelled Work's legacy Waiting Execution stays waiting: {e:?}"
+    );
+    assert!(
+        e.outcome.is_none(),
+        "no completion outcome is recorded on the cancelled Work"
+    );
+}
+
+/// Simulate the v45 upgrade backfill on an existing Work: durable
+/// operator terminal intent without running `cancel` on the legacy
+/// nonterminal Execution.
+fn mark_work_cancelled(store: &SqliteStore, work_id: &WorkId) {
+    store
+        .transact(|tx| {
+            let mut work = tx.work(work_id)?.expect("work exists");
+            let expected = work.version;
+            let seq = tx.alloc_seq()?;
+            work.version += 1;
+            work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            work.terminal_intent_seq = Some(seq);
+            tx.apply(&Effect::UpdateWork { work, expected })
+        })
+        .unwrap();
+}
+
 /// #574/G25 on the shape CV-1 hit it: the adopted Work's diff target
 /// resolves through its recorded binding — `applied_opened_change`
 /// returns the binding pair without an open receipt, and the head
