@@ -6445,6 +6445,118 @@ fn cancelled_work_delivery_skip_rejects_reused_delivery_id() {
     );
 }
 
+/// Finding (arm.rs:470): a delivery id first recorded by a cancelled-Work
+/// skip deduplicates a faithful redelivery after explicit recovery
+/// re-binds the change to a live Work — no arm or head observation is
+/// minted and the outcome is `Duplicate`.
+#[test]
+fn cancelled_work_skip_delivery_dedups_after_recovery() {
+    let store = SqliteStore::in_memory(2).unwrap();
+    let (work, _e1) = submit_work(&store, "k-cancel-dedup-after");
+    let cr = change("cr-cancel-dedup-after", 68);
+    let head = rev(&"6".repeat(40));
+    let base = rev(&"7".repeat(40));
+    bind_change(&store, &work, &cr);
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-cancel-dedup-after".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+
+    let delivery = DeliveryId {
+        scope: DeliveryScope::Host { host: host() },
+        source: "github.webhook".into(),
+        event_id: "evt-cancel-recovered".into(),
+    };
+    let mut req = request(&cr, &head);
+    req.source = ArmSource::Webhook;
+    req.delivery = Some(delivery.clone());
+    req.emitted_at_unix_seconds = None;
+    let skipped = arm_now(&store, &req);
+    assert!(
+        matches!(&skipped, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+        "the cancelled skip records the delivery: {skipped:?}"
+    );
+    let observations_before = store
+        .transact(|tx| Ok(tx.observations_for_change(&cr)?.len()))
+        .unwrap();
+
+    let adopted = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-adopt-dedup-after".into(),
+            body: CommandBody::Adopt {
+                intent: "recover the cancelled change".into(),
+                sources: vec![],
+                constraints: vec![],
+                verification_argv: vec![],
+                verification_writable_paths: vec![],
+                invariant_set: None,
+                binding: Box::new(AdoptBinding {
+                    change: cr.clone(),
+                    source_branch: "contrib/recovered-dedup".into(),
+                    target_branch: "main".into(),
+                    head: head.clone(),
+                    base: base.clone(),
+                }),
+            },
+        },
+        NOW + 100,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            adopted,
+            CommandDecision::Accepted {
+                effect: CommandEffect::WorkCreated { .. },
+                ..
+            }
+        ),
+        "adoption recovery commits: {adopted:?}"
+    );
+    let arms_before = arms_of(&store, &cr).len();
+
+    // Faithful redelivery at a later clock consumes the delivery id.
+    let replay = workloop_core::arm::arm_review(&store, &config(), &req, NOW + 5_000).unwrap();
+    assert!(
+        matches!(replay, ArmOutcome::Duplicate { .. }),
+        "the recovered Work's faithful redelivery is a duplicate: {replay:?}"
+    );
+    assert_eq!(
+        arms_of(&store, &cr).len(),
+        arms_before,
+        "the duplicate redelivery mints no arm row"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| Ok(tx.observations_for_change(&cr)?.len()))
+            .unwrap(),
+        observations_before,
+        "the duplicate redelivery records no new head observation"
+    );
+}
+
 /// Finding (work.rs:4978): cancel on a Work with no active Execution still
 /// validates a supplied target Execution — a mismatched id is refused
 /// before any intent, version bump, or arm close commits.

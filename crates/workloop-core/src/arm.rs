@@ -471,11 +471,27 @@ pub(crate) fn arm_review_tx(
     if let Some(delivery) = &req.delivery
         && let Some(existing) = tx.observation_for_delivery(delivery)?
         && matches!(existing.fact, ObservationFact::ChangeHead { .. })
-        && !observation_matches_request(&existing, req)
     {
-        return Ok(ArmOutcome::Rejected {
-            reason: "delivery identity reused with different content".into(),
-        });
+        if !observation_matches_request(&existing, req) {
+            return Ok(ArmOutcome::Rejected {
+                reason: "delivery identity reused with different content".into(),
+            });
+        }
+        // A faithful redelivery of a cancelled-Work skip consumes the
+        // delivery id even after explicit recovery re-binds the change
+        // to a live Work: return Duplicate without minting a fresh arm
+        // or rewriting the observed head.
+        if cancelled_work_for_change(tx, &req.change)?.is_none() {
+            let arm_id = match tx
+                .arms_for_change(&req.change.repository, req.change.change_request.as_str())?
+                .into_iter()
+                .last()
+            {
+                Some(arm) => arm.arm_id,
+                None => tx.alloc_id("arm")?,
+            };
+            return Ok(ArmOutcome::Duplicate { arm_id });
+        }
     }
     // Durable Work terminal intent (#910): a change whose live bound
     // Work was operator-cancelled records no open/re-armed request —
