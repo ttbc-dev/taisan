@@ -3392,6 +3392,7 @@ fn a_diverged_record_floor_is_a_floor_mismatch() {
             "review_feedback",
             "thread_reply",
             "thread_resolve",
+            "comment_write",
         ]
         .into_iter()
         .map(String::from)
@@ -3444,6 +3445,7 @@ fn probe_asks_the_union_the_launch_gate_composes_for_every_bound_role() {
             "review_feedback",
             "thread_reply",
             "thread_resolve",
+            "comment_write",
         ]
         .into_iter()
         .map(String::from)
@@ -3472,6 +3474,7 @@ fn probe_asks_the_union_the_launch_gate_composes_for_every_bound_role() {
         "review_feedback",
         "thread_reply",
         "thread_resolve",
+        "comment_write",
     ]
     .into_iter()
     .collect();

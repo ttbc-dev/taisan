@@ -64,7 +64,7 @@ publication = ["repository_read", "branch_read", "push_ref",
                "change_request_read", "change_request_create",
                "change_request_update", "comment_write", "mark_ready"]
 review      = ["repository_read", "branch_read", "review_feedback",
-               "thread_reply", "thread_resolve"]
+               "thread_reply", "thread_resolve", "comment_write"]
 discussion  = ["comment_read", "comment_write"]
 
 [recovery]  # keys defined by recovery-policy.md; defaults apply when omitted
@@ -134,6 +134,15 @@ fn documented_sanitized_example_loads_with_documented_defaults() {
     assert_eq!(
         profile.roles["review"].actor.as_deref(),
         Some("coding-worker-shadow-review[bot]")
+    );
+    assert!(
+        profile
+            .capabilities
+            .required
+            .review
+            .iter()
+            .any(|capability| capability == "comment_write"),
+        "the documented review capability floor grants the advisory review comment write"
     );
 
     // Egress allowlist parses as declared.
