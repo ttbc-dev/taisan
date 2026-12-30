@@ -446,6 +446,23 @@ pub(crate) fn current_execution(
     tx: &dyn ReadView,
     work_id: &WorkId,
 ) -> Result<Option<Execution>, StoreError> {
+    // A durable Work terminal intent (#910) outranks any later-created
+    // Execution row: the Work reads as its cancelled terminal record
+    // rather than a legacy successor that reopened it.
+    if tx
+        .work(work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        let executions = tx.executions_for_work(work_id)?;
+        if let Some(cancelled) = executions
+            .iter()
+            .rev()
+            .find(|e| e.state == ExecutionState::Cancelled)
+        {
+            return Ok(Some(cancelled.clone()));
+        }
+        return Ok(executions.into_iter().last());
+    }
     if let Some(active) = tx.active_execution(work_id)? {
         return Ok(Some(active));
     }
@@ -1298,12 +1315,17 @@ pub fn work_list(
     let mut items = Vec::new();
     for work in tx.works()? {
         let current = current_execution(tx, &work.id)?;
+        let terminal_intent = work.terminal_intent.is_some();
         let (phase, exec_id, outcome, attention_count) = match &current {
             Some(e) => {
                 let invs = tx.invocations_for_execution(&e.id)?;
                 let att = derive_attention(tx, &work.id, e, now_unix_seconds)?.len();
                 (
-                    phase_of(e, &invs),
+                    if terminal_intent {
+                        WorkPhase::Stopped
+                    } else {
+                        phase_of(e, &invs)
+                    },
                     Some(e.id.clone()),
                     e.outcome.clone(),
                     att,

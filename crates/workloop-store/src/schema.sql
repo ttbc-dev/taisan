@@ -1,6 +1,6 @@
--- workloop v44 store: current-state tables enforcing structural
+-- workloop v45 store: current-state tables enforcing structural
 -- invariants, plus an append-only event_log carrying EventSequence.
--- `PRAGMA user_version = 44` marks the format; a stamped older file with
+-- `PRAGMA user_version = 45` marks the format; a stamped older file with
 -- the complete recognized schema upgrades additively at open, while an
 -- unversioned slice-0 database and a newer version are refused.
 -- v7 added work_usage.last_progress_basis; v8 added the intake run and
@@ -96,7 +96,9 @@
 -- summary-body metadata columns (verdict_sha256, snapshot_id,
 -- snapshot_sha256, category_counts, reconciled_counts) so the hermes
 -- shadow-review summary body is derived from durable obligation fields
--- (#900).
+-- (#900); v45 adds works.terminal_intent, the durable Work-level
+-- operator terminal intent so cancellation cannot be inferred away by a
+-- later-created Execution (#910).
 
 CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
@@ -135,7 +137,11 @@ CREATE TABLE IF NOT EXISTS works (
     created_seq INTEGER NOT NULL,
     -- The immutable adoption record (#382): JSON ChangeBinding set only
     -- by `adopt`, null on every submitted Work and on pre-v23 rows.
-    change_binding TEXT
+    change_binding TEXT,
+    -- Durable Work-level terminal intent (`cancelled`); null until an
+    -- operator cancel or a migrated cancelled Work. A later Execution
+    -- row can never clear it (#910).
+    terminal_intent TEXT
 );
 
 -- Immutable spec snapshots; existing rows are never mutated.

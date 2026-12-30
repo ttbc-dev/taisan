@@ -1390,30 +1390,8 @@ fn an_open_arm_keeps_the_wait_machinery_owned_until_it_drops() {
 
     // The last Execution settles — but the open arm can still mint, so
     // the execution-less wait stays closed.
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-wait-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    fail_execution(&store, &e1);
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Failed);
     let usage = store
         .transact(|tx| tx.work_usage(&work))
         .unwrap()
@@ -1458,30 +1436,9 @@ fn a_fresh_arm_closes_the_dead_works_execution_less_wait() {
     bind_change(&store, &work, &owned);
     // The last Execution settles with nothing able to act — the
     // execution-less wait opens at the settle.
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-link-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    fail_execution(&store, &e1);
+    set_wait_marker(&store, &work, NOW);
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Failed);
     let usage = store
         .transact(|tx| tx.work_usage(&work))
         .unwrap()
@@ -1561,30 +1518,9 @@ fn a_raw_spelling_adoption_record_still_links_the_arm() {
         .unwrap();
     // The last Execution settles with nothing able to act — the
     // execution-less wait opens.
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-raw-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    fail_execution(&store, &e1);
+    set_wait_marker(&store, &work, NOW);
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Failed);
     let usage = store
         .transact(|tx| tx.work_usage(&work))
         .unwrap()
@@ -1661,30 +1597,9 @@ fn a_raw_spelling_binding_still_links_the_arm_to_the_works_wait() {
         .unwrap();
     // The last Execution settles with nothing able to act — the
     // execution-less wait opens.
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-raw-bind-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    fail_execution(&store, &e1);
+    set_wait_marker(&store, &work, NOW);
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Failed);
     let usage = store
         .transact(|tx| tx.work_usage(&work))
         .unwrap()
@@ -1748,30 +1663,8 @@ fn a_raw_spelling_open_arm_holds_the_works_wait_closed() {
         arm_row("arm-raw-open", &raw_change, &head, ArmState::Pending),
     );
 
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-raw-arm-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    fail_execution(&store, &e1);
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Failed);
     let usage = store
         .transact(|tx| tx.work_usage(&work))
         .unwrap()
@@ -2117,33 +2010,8 @@ fn an_applied_open_receipt_rebind_settles_the_superseded_works_wait() {
             })
         })
         .unwrap();
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-rebind-old-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: old_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(
-        read_execution_state(&store, &e_old),
-        ExecutionState::Cancelled
-    );
+    fail_execution(&store, &e_old);
+    assert_eq!(read_execution_state(&store, &e_old), ExecutionState::Failed);
     assert_eq!(
         store
             .transact(|tx| tx.work_usage(&old_work))
@@ -2403,38 +2271,9 @@ fn a_rebind_settles_a_work_linked_only_by_its_adoption_record() {
     // settle opens the marker — then fold it shut to stage the closed
     // state the write seam must reopen: a marker left closed by a
     // store written before the settle coverage existed.
-    let version = store
-        .transact(|tx| tx.work(&recorded_work))
-        .unwrap()
-        .expect("the record-linked Work exists")
-        .version;
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-record-side-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: recorded_work.clone(),
-                expected_work_version: version,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(
-        read_execution_state(&store, &e_rec),
-        ExecutionState::Cancelled
-    );
+    fail_execution(&store, &e_rec);
+    set_wait_marker(&store, &recorded_work, NOW);
+    assert_eq!(read_execution_state(&store, &e_rec), ExecutionState::Failed);
     assert!(
         store
             .transact(|tx| tx.work_usage(&recorded_work))
@@ -2452,33 +2291,8 @@ fn a_rebind_settles_a_work_linked_only_by_its_adoption_record() {
         .unwrap();
     // The live linkage still holds the soon-superseded Work's wait
     // closed through its terminal settle.
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-record-old-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: old_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(
-        read_execution_state(&store, &e_old),
-        ExecutionState::Cancelled
-    );
+    fail_execution(&store, &e_old);
+    assert_eq!(read_execution_state(&store, &e_old), ExecutionState::Failed);
     assert_eq!(
         store
             .transact(|tx| tx.work_usage(&old_work))
@@ -2615,37 +2429,10 @@ fn a_rebind_settles_a_work_linked_only_by_a_stale_bound_arm() {
     insert_arm(&store, arm);
     // Terminal settle while the linkage is live: the marker stays
     // closed.
-    let version = store
-        .transact(|tx| tx.work(&bound_work))
-        .unwrap()
-        .expect("the bound Work exists")
-        .version;
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-bound-arm-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: bound_work.clone(),
-                expected_work_version: version,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
+    fail_execution(&store, &e_bound);
     assert_eq!(
         read_execution_state(&store, &e_bound),
-        ExecutionState::Cancelled
+        ExecutionState::Failed
     );
     assert_eq!(
         store
@@ -2658,7 +2445,7 @@ fn a_rebind_settles_a_work_linked_only_by_a_stale_bound_arm() {
     // A store written before the settle coverage existed re-points the
     // live row without rechecking the bound Work — its only remaining
     // linkage is the arm's now-stale bound_work_id.
-    let (other_work, _e_other) = submit_work(&store, "k-bound-other");
+    let (other_work, e_other) = submit_work(&store, "k-bound-other");
     store
         .transact(|tx| {
             let existing = tx
@@ -2684,34 +2471,7 @@ fn a_rebind_settles_a_work_linked_only_by_a_stale_bound_arm() {
     );
     // The row's new owner also goes terminal while the row still
     // names it — its marker likewise stays closed through the settle.
-    let other_version = store
-        .transact(|tx| tx.work(&other_work))
-        .unwrap()
-        .expect("the row-owner Work exists")
-        .version;
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-bound-other-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: other_work.clone(),
-                expected_work_version: other_version,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
+    fail_execution(&store, &e_other);
     assert_eq!(
         store
             .transact(|tx| tx.work_usage(&other_work))
@@ -2835,34 +2595,10 @@ fn a_gate_rebind_settles_the_stale_bound_works_wait() {
     insert_arm(&store, arm);
     // Terminal settle while the linkage is live: the marker stays
     // closed.
-    let version = store
-        .transact(|tx| tx.work(&bound_work))
-        .unwrap()
-        .expect("the bound Work exists")
-        .version;
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-gate-bound-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: bound_work.clone(),
-                expected_work_version: version,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    fail_execution(&store, &e_bound);
     assert_eq!(
         read_execution_state(&store, &e_bound),
-        ExecutionState::Cancelled
+        ExecutionState::Failed
     );
     // The residue: a store written before the settle coverage existed
     // re-points the row to a live Work without rechecking the bound
@@ -2942,34 +2678,10 @@ fn an_arm_close_settles_the_stale_bound_works_wait() {
     let mut arm = arm_row("arm-close", &owned, &rev("h-1"), ArmState::Pending);
     arm.bound_work_id = Some(bound_work.clone());
     insert_arm(&store, arm);
-    let version = store
-        .transact(|tx| tx.work(&bound_work))
-        .unwrap()
-        .expect("the bound Work exists")
-        .version;
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-close-bound-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: bound_work.clone(),
-                expected_work_version: version,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(matches!(decision, CommandDecision::Accepted { .. }));
+    fail_execution(&store, &e_bound);
     assert_eq!(
         read_execution_state(&store, &e_bound),
-        ExecutionState::Cancelled
+        ExecutionState::Failed
     );
     // The residue: the row moves to a live Work without rechecking
     // the bound Work.
@@ -3253,30 +2965,8 @@ fn an_unbound_arms_skip_reopens_the_linked_works_wait() {
 
     // The last Execution settles — but the open arm can still mint, so
     // the execution-less wait stays closed.
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-skip-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    fail_execution(&store, &e1);
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Failed);
     let usage = store
         .transact(|tx| tx.work_usage(&work))
         .unwrap()
@@ -3328,30 +3018,8 @@ fn an_older_bindings_open_arm_keeps_the_wait_closed() {
     );
     bind_change(&store, &work, &newest);
 
-    let decision = handle_command(
-        &store,
-        &config(),
-        &CommandRequest {
-            actor: Actor {
-                kind: ActorKind::Human,
-                external_id: "operator".into(),
-            },
-            origin: Origin("cli".into()),
-            idempotency_key: "k-multi-bind-cancel".into(),
-            body: CommandBody::Cancel {
-                work_id: work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        },
-        NOW,
-    )
-    .unwrap();
-    assert!(
-        matches!(decision, CommandDecision::Accepted { .. }),
-        "cancel commits: {decision:?}"
-    );
-    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    fail_execution(&store, &e1);
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Failed);
     let usage = store
         .transact(|tx| tx.work_usage(&work))
         .unwrap()
@@ -3360,6 +3028,458 @@ fn an_older_bindings_open_arm_keeps_the_wait_closed() {
         usage.human_wait_open_since_unix_seconds, None,
         "the older binding's open arm can still mint — the wait is the machinery's"
     );
+}
+
+/// #910: operator cancellation is a durable Work-level terminal intent.
+/// It closes open arms with a recorded reason, declines coverage on
+/// repeated scans, mints no successor or arm under external movement,
+/// preserves cancellation cleanup (reservations released, pending
+/// intents retired, unknown effects reconcilable), survives restart,
+/// and leaves another live-bound PR's review path untouched.
+#[test]
+fn a_cancelled_work_closes_arms_declines_coverage_and_survives_restart() {
+    let dir = std::env::temp_dir().join(format!("workloop-cancel-910-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("store.db");
+    let repository = repo();
+    let work;
+    let e1;
+    let cr = change("cr-cancel-910", 31);
+
+    {
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (w, e) = submit_work(&store, "k-cancel-910");
+        work = w;
+        e1 = e;
+        bind_change(&store, &work, &cr);
+        // Admit, then park paused holding both reservations so the
+        // cancellation cleanup is observable.
+        store
+            .transact(|tx| {
+                assert!(workloop_core::work::admit_queued(tx, &config(), &e1, NOW)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        store
+            .transact(|tx| {
+                let mut execution = tx.execution(&e1)?.unwrap();
+                let from = execution.state.clone();
+                execution.state = ExecutionState::Paused;
+                execution.pause_reason = Some("operator hold".into());
+                execution.paused_since_unix_seconds = Some(NOW);
+                tx.apply(&Effect::UpdateExecution {
+                    execution,
+                    expected_state: from,
+                })
+            })
+            .unwrap();
+        // One pending intent (must retire) and one unknown intent (must
+        // remain reconcilable).
+        for (action_id, status) in [
+            ("act-cancel-910-pending", HostActionStatus::Pending),
+            (
+                "act-cancel-910-unknown",
+                HostActionStatus::Unknown {
+                    reason: "transport lost".into(),
+                },
+            ),
+        ] {
+            store
+                .transact(|tx| {
+                    tx.apply(&Effect::InsertHostActionIntent {
+                        intent: HostActionIntent {
+                            action_id: action_id.into(),
+                            work_id: work.clone(),
+                            host: host(),
+                            repository: repository.clone(),
+                            role: ActorRole::Publication,
+                            actor: publisher(),
+                            action: HostAction::PushRef {
+                                branch: format!("work/{}", work.0),
+                                produced: rev("artifact-910"),
+                                expected_prior: None,
+                            },
+                            payload_digest: "test".into(),
+                            status,
+                            authenticated_actor: None,
+                            effects: vec![],
+                            created_seq: 0,
+                        },
+                    })
+                })
+                .unwrap();
+        }
+        // One armed arm (does not hold coverage or a successor) and one
+        // open pending arm (must close with the recorded reason).
+        let mut armed = armed_row("arm-armed-910", &cr, &rev("h-1"), &work, &e1);
+        armed.bound_execution_id = Some(e1.clone());
+        insert_arm(&store, armed);
+        insert_arm(
+            &store,
+            arm_row("arm-open-910", &cr, &rev("h-2"), ArmState::Pending),
+        );
+        assert_eq!(
+            store.transact(|tx| tx.reservations()).unwrap().len(),
+            2,
+            "admission held workspace + branch"
+        );
+
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: "cancel-910".into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 1,
+                    execution_id: None,
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CommandDecision::Accepted { .. }),
+            "cancel commits: {decision:?}"
+        );
+    }
+
+    // Reopen the same store: the Work-level terminal intent and the
+    // closed arm ledger survive restart.
+    let store = SqliteStore::open(&db, 2).unwrap();
+    let stored = store
+        .transact(|tx| tx.work(&work))
+        .unwrap()
+        .expect("work survives restart");
+    assert_eq!(stored.version, 2);
+    assert_eq!(
+        stored.terminal_intent,
+        Some(WorkTerminalIntent::Cancelled),
+        "the Work-level terminal intent is durable"
+    );
+    assert_eq!(read_execution_state(&store, &e1), ExecutionState::Cancelled);
+    let arms = arms_of(&store, &cr);
+    let open = arms
+        .iter()
+        .find(|a| a.arm_id == "arm-open-910")
+        .expect("the open arm row remains as history");
+    assert_eq!(open.state, ArmState::Skipped);
+    assert_eq!(open.closed_reason.as_deref(), Some("work_cancelled"));
+    assert!(
+        store
+            .transact(|tx| tx.arm_decisions("arm-open-910"))
+            .unwrap()
+            .iter()
+            .any(|d| d.decision == "skipped" && d.reason.as_deref() == Some("work_cancelled")),
+        "the close reason is recorded on the decision log"
+    );
+    assert!(
+        store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "cancellation released the retained reservations"
+    );
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    assert_eq!(
+        intents
+            .iter()
+            .find(|i| i.action_id == "act-cancel-910-pending")
+            .unwrap()
+            .status,
+        HostActionStatus::Retired {
+            reason: "execution_terminal".into()
+        }
+    );
+    assert!(matches!(
+        intents
+            .iter()
+            .find(|i| i.action_id == "act-cancel-910-unknown")
+            .unwrap()
+            .status,
+        HostActionStatus::Unknown { .. }
+    ));
+
+    let arm_ids: Vec<String> = arms.iter().map(|a| a.arm_id.clone()).collect();
+    let decision_count = |store: &SqliteStore| -> usize {
+        arm_ids
+            .iter()
+            .map(|id| store.transact(|tx| tx.arm_decisions(id)).unwrap().len())
+            .sum()
+    };
+    let before_decisions = decision_count(&store);
+    let before_executions = store
+        .transact(|tx| tx.executions_for_work(&work))
+        .unwrap()
+        .len();
+    assert_eq!(before_executions, 1);
+
+    // Repeated scans over unchanged and moved heads record the decline,
+    // emit no arm, add no decision, mint no successor and reserve nothing.
+    for (head, display) in [("h-1", 31), ("h-2", 31), ("h-3", 31)] {
+        let report = scan(
+            &store,
+            &repository,
+            &[pull("cr-cancel-910", display, head)],
+            16,
+            None,
+        );
+        assert_eq!(report.armed, 0, "a cancelled Work emits no arm: {report:?}");
+        let row = coverage_of(&store, &repository)
+            .into_iter()
+            .find(|r| r.change == cr)
+            .expect("the scan records per-head coverage evidence");
+        assert_eq!(row.class, CoverageClass::Declined, "{row:?}");
+        assert!(row.decision.starts_with("declined"), "{row:?}");
+        service(&store, &config(), NOW + DEBOUNCE as i64);
+    }
+    assert_eq!(arms_of(&store, &cr).len(), arms.len(), "no new arm row");
+    assert_eq!(
+        decision_count(&store),
+        before_decisions,
+        "no new arm decision"
+    );
+    assert_eq!(
+        store
+            .transact(|tx| tx.executions_for_work(&work))
+            .unwrap()
+            .len(),
+        before_executions,
+        "no successor Execution"
+    );
+    assert!(
+        store.transact(|tx| tx.reservations()).unwrap().is_empty(),
+        "no reservations acquired for the cancelled Work"
+    );
+
+    // A concurrent external push after cancel does not arm or mint, and
+    // writes no new arm row or decision.
+    let outcome = arm_now(&store, &request(&cr, &rev("h-4")));
+    assert!(
+        matches!(&outcome, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+        "external movement on the cancelled Work is a terminal skip: {outcome:?}"
+    );
+    assert_eq!(arms_of(&store, &cr).len(), arms.len(), "no new arm row");
+    assert_eq!(decision_count(&store), before_decisions);
+
+    // Replay of the cancel key and a second cancel under a different key
+    // are both accepted no-ops with no new version.
+    for (key, expected_version) in [("cancel-910", 1), ("cancel-910-again", 2)] {
+        let decision = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: key.into(),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: expected_version,
+                    execution_id: None,
+                },
+            },
+            NOW + 100,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                decision,
+                CommandDecision::Accepted {
+                    work_version: Some(2),
+                    ..
+                }
+            ),
+            "second cancel is an accepted no-op: {decision:?}"
+        );
+    }
+    let after_cancel = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+    assert_eq!(after_cancel.version, 2, "no new version on the no-op");
+
+    // Another live-bound PR keeps its genuine review path: the terminal
+    // Work's suppression is scoped to its own bound Work.
+    let (live_work, live_exec) = submit_work(&store, "k-live-910");
+    let cr_live = change("cr-live-910", 32);
+    bind_change(&store, &live_work, &cr_live);
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&live_exec)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Waiting;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let outcome = arm_now(&store, &request(&cr_live, &rev("h-live")));
+    assert!(
+        matches!(outcome, ArmOutcome::Recorded { .. }),
+        "the live-bound PR still records its arm: {outcome:?}"
+    );
+    service(&store, &config(), NOW + DEBOUNCE as i64);
+    let live_arm = arms_of(&store, &cr_live)
+        .into_iter()
+        .last()
+        .expect("the live-bound arm exists");
+    assert_eq!(live_arm.state, ArmState::Armed, "{live_arm:?}");
+    assert_eq!(live_arm.bound_work_id.as_ref(), Some(&live_work));
+    assert!(
+        store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .any(|r| r.role == InvocationRole::Review && r.work_id == live_work),
+        "the live-bound PR still mints its Review request"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #910 positive controls: `failed` and `succeeded` terminal Works keep
+/// the legitimate review-arm successor path (docs/review-arming.md D3),
+/// and it stays bounded by the automatic-time ceiling.
+#[test]
+fn failed_and_succeeded_works_keep_the_review_successor_path() {
+    for (label, terminal) in [
+        ("failed", ExecutionState::Failed),
+        ("succeeded", ExecutionState::Succeeded),
+    ] {
+        let store = SqliteStore::in_memory(2).unwrap();
+        let (work, e1) = submit_work(&store, &format!("k-pos-{label}"));
+        let cr = change(&format!("cr-pos-{label}"), 40);
+        bind_change(&store, &work, &cr);
+        store
+            .transact(|tx| {
+                let mut execution = tx.execution(&e1)?.unwrap();
+                let from = execution.state.clone();
+                execution.state = terminal.clone();
+                execution.terminal_code = Some(label.into());
+                tx.apply(&Effect::UpdateExecution {
+                    execution,
+                    expected_state: from,
+                })
+            })
+            .unwrap();
+
+        let outcome = arm_now(&store, &request(&cr, &rev("h-1")));
+        assert!(
+            matches!(outcome, ArmOutcome::Recorded { .. }),
+            "{label}: the arm records pending: {outcome:?}"
+        );
+        service(&store, &config(), NOW + DEBOUNCE as i64);
+        let arm = arms_of(&store, &cr)
+            .into_iter()
+            .last()
+            .expect("the arm row exists");
+        assert_eq!(arm.state, ArmState::Armed, "{label}: {arm:?}");
+        let executions = store.transact(|tx| tx.executions_for_work(&work)).unwrap();
+        assert_eq!(
+            executions.len(),
+            2,
+            "{label}: a terminal Work mints its review successor: {executions:?}"
+        );
+        let successor = executions.last().unwrap();
+        assert_eq!(
+            successor.input.input.get("kind").and_then(|v| v.as_str()),
+            Some("review_arm"),
+            "{label}: the successor is the review-arm vehicle"
+        );
+        assert!(
+            store
+                .transact(|tx| tx.pending_requests())
+                .unwrap()
+                .iter()
+                .any(|r| r.role == InvocationRole::Review
+                    && r.work_id == work
+                    && r.execution_id == successor.id),
+            "{label}: the successor admits its Review request"
+        );
+
+        // The automatic-time ceiling still settles the arm dropped with
+        // no successor instead of minting unboundedly.
+        let store2 = SqliteStore::in_memory(2).unwrap();
+        let (work2, e2) = submit_work(&store2, &format!("k-pos-limit-{label}"));
+        let cr2 = change(&format!("cr-pos-limit-{label}"), 41);
+        bind_change(&store2, &work2, &cr2);
+        store2
+            .transact(|tx| {
+                let mut execution = tx.execution(&e2)?.unwrap();
+                let from = execution.state.clone();
+                execution.state = terminal.clone();
+                execution.terminal_code = Some(label.into());
+                tx.apply(&Effect::UpdateExecution {
+                    execution,
+                    expected_state: from,
+                })?;
+                let limit = config().policy.automatic_time_limit_seconds;
+                let mut usage = tx
+                    .work_usage(&work2)?
+                    .unwrap_or_else(|| WorkUsage::new(&work2));
+                usage.first_dispatch_unix_seconds = Some(NOW - limit as i64 - 3600);
+                tx.apply(&Effect::UpdateWorkUsage { usage })
+            })
+            .unwrap();
+        arm_now(&store2, &request(&cr2, &rev("h-limit")));
+        service(&store2, &config(), NOW + DEBOUNCE as i64);
+        let limited = arms_of(&store2, &cr2)
+            .into_iter()
+            .last()
+            .expect("the limited arm exists");
+        assert_eq!(
+            limited.state,
+            ArmState::Dropped,
+            "{label}: ceiling settles the arm dropped: {limited:?}"
+        );
+        assert_eq!(
+            limited.closed_reason.as_deref(),
+            Some("automatic_time_exhausted")
+        );
+        assert_eq!(
+            store2
+                .transact(|tx| tx.executions_for_work(&work2))
+                .unwrap()
+                .len(),
+            1,
+            "{label}: no successor past the spent ceiling"
+        );
+    }
+}
+
+/// Move an Execution to terminal `Failed` without an operator cancel:
+/// these #831 wait-linkage tests need a terminal Work that still has a
+/// live machinery continuation, which a cancelled Work deliberately no
+/// longer is (#910 closes its open arms).
+fn fail_execution(store: &SqliteStore, id: &ExecutionId) {
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(id)?.expect("execution exists");
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Failed;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+}
+
+fn set_wait_marker(store: &SqliteStore, work_id: &WorkId, at: i64) {
+    store
+        .transact(|tx| {
+            let mut usage = tx
+                .work_usage(work_id)?
+                .unwrap_or_else(|| WorkUsage::new(work_id));
+            usage.human_wait_open_since_unix_seconds = Some(at);
+            tx.apply(&Effect::UpdateWorkUsage { usage })
+        })
+        .unwrap();
 }
 
 fn read_execution_state(store: &SqliteStore, id: &ExecutionId) -> ExecutionState {

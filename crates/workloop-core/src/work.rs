@@ -1744,10 +1744,17 @@ fn decide_adopt(
     // live conflict is a re-checkable condition (#326), never a
     // replayable decision: once the bound Work settles the same
     // adoption re-decides fresh.
+    let cancelled_works: Vec<WorkId> = tx
+        .works()?
+        .into_iter()
+        .filter(|w| w.terminal_intent.is_some())
+        .map(|w| w.id)
+        .collect();
     let live: Vec<WorkId> = tx
         .nonterminal_executions()?
         .iter()
         .map(|e| e.work_id.clone())
+        .filter(|id| !cancelled_works.contains(id))
         .collect();
     for other in tx.works()? {
         let Some(binding) = &other.change_binding else {
@@ -2157,6 +2164,7 @@ fn admit_work(
         provenance: WorkProvenance::Lane,
         created_seq: seq,
         change_binding,
+        terminal_intent: None,
     };
     let mut spec = spec;
     spec.work_id = work.id.clone();
@@ -2416,6 +2424,20 @@ fn decide_retry(
             return Ok((d, vec![]));
         }
     };
+    if work.terminal_intent.is_some() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![
+                    "Work is cancelled; recover into a new Work (adopt for an existing change) instead"
+                        .into(),
+                ],
+            ),
+            vec![],
+        ));
+    }
     let executions = tx.executions_for_work(work_id)?;
     let Some(latest) = executions.last() else {
         return Ok((
@@ -2848,6 +2870,20 @@ fn decide_resume(
             return Ok((d, vec![]));
         }
     };
+    if work.terminal_intent.is_some() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![
+                    "Work is cancelled; recover into a new Work (adopt for an existing change) instead"
+                        .into(),
+                ],
+            ),
+            vec![],
+        ));
+    }
     let Some(execution) = tx.active_execution(work_id)? else {
         return Ok((
             rejected_now(
@@ -4531,6 +4567,24 @@ fn decide_cancel(
             return Ok((d, vec![]));
         }
     };
+    // Durable Work-level terminal intent (#910): once cancelled, a
+    // second cancel with any key is the documented accepted no-op with
+    // no new version — even if a legacy later-created Execution still
+    // sits nonterminal under the Work.
+    if work.terminal_intent.is_some() {
+        let command_id = CommandId(tx.alloc_id("cmd")?);
+        let seq = tx.alloc_seq()?;
+        return Ok((
+            CommandDecision::Accepted {
+                command_id,
+                work_id: Some(work_id.clone()),
+                work_version: Some(work.version),
+                effect: CommandEffect::StateChanged,
+                committed_at: seq,
+            },
+            vec![],
+        ));
+    }
     let Some(execution) = tx.active_execution(work_id)? else {
         // Nothing to cancel: an already-terminal Work gets an accepted no-op
         // with no new version.
@@ -4560,10 +4614,34 @@ fn decide_cancel(
             vec![],
         ));
     }
+    // A stop already in flight under cancel/fail keeps its recorded
+    // cause: the contract's idempotent no-op, no Work version bump and
+    // no terminal intent (a fail stop is not an operator cancellation).
+    if matches!(
+        (&execution.state, &execution.desired_action),
+        (
+            ExecutionState::Stopping | ExecutionState::Uncertain,
+            Some(DesiredAction::Cancel | DesiredAction::Fail)
+        )
+    ) {
+        let command_id = CommandId(tx.alloc_id("cmd")?);
+        let seq = tx.alloc_seq()?;
+        return Ok((
+            CommandDecision::Accepted {
+                command_id,
+                work_id: Some(work_id.clone()),
+                work_version: Some(work.version),
+                effect: CommandEffect::StateChanged,
+                committed_at: seq,
+            },
+            vec![],
+        ));
+    }
     let seq = tx.alloc_seq()?;
     let command_id = CommandId(tx.alloc_id("cmd")?);
     let mut next_work = work.clone();
     next_work.version += 1;
+    next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
     let bump = Effect::UpdateWork {
         work: next_work.clone(),
         expected: work.version,
@@ -4571,6 +4649,13 @@ fn decide_cancel(
     let release_claims = Effect::ReleaseIssueClaims {
         work_id: work_id.clone(),
     };
+    // Operator cancellation closes every open arm bound to this Work in
+    // the decision commit (#910): the arm ledger records
+    // `skipped{work_cancelled}` and no reconciler pass may keep a
+    // review obligation alive for the terminal Work. Applied directly
+    // so the settle-wait effects below observe the arms already closed
+    // (the attempt savepoint rolls them back with any apply failure).
+    crate::arm::close_arms_for_cancelled_work(tx, &work)?;
     // A cancel revokes the Work's unattempted writes with the decision:
     // the tombstone commits with the terminal transition (or the
     // stopping intent), so a `pending` intent can never outlive its
@@ -5603,6 +5688,20 @@ fn decide_release_judgment(
             return Ok((d, vec![]));
         }
     };
+    if work.terminal_intent.is_some() {
+        return Ok((
+            rejected_now(
+                tx,
+                RejectionCode::Ineligible,
+                Some(work_id.clone()),
+                vec![
+                    "Work is cancelled; recover into a new Work (adopt for an existing change) instead"
+                        .into(),
+                ],
+            ),
+            vec![],
+        ));
+    }
     let Some(execution) = tx.active_execution(work_id)? else {
         return Ok((
             rejected_now(

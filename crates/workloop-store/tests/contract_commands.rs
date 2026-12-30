@@ -14931,6 +14931,7 @@ fn review_target_move_reassessment_ranks_adopted_work_target_timeline() {
                 provenance: WorkProvenance::Adopted,
                 created_seq: seq,
                 change_binding: None,
+                terminal_intent: None,
             };
             let mut spec = template_spec.clone();
             spec.work_id = work_id.clone();
@@ -16075,7 +16076,7 @@ fn a_v2_store_upgrades_to_the_current_format_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     // A second open must not re-migrate — the schema is already current.
     let _ = SqliteStore::open(&db, 1).unwrap();
@@ -16140,7 +16141,7 @@ fn a_v9_store_gains_the_retirement_generation_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -16192,7 +16193,7 @@ fn a_v12_store_gains_the_observation_execution_index() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     drop(store);
     // Re-opening after the upgrade is a no-op, not a second migration.
@@ -16285,7 +16286,7 @@ fn a_v27_store_admits_adopted_verification_subjects() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
         let fenced: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
@@ -16383,7 +16384,7 @@ fn a_v28_store_gains_the_paused_seconds_total_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') \
@@ -16492,7 +16493,7 @@ fn a_v16_store_gains_the_placement_binding_column() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     // The pre-placement request row reads back unbound — its executor
     // is the coordinator host's local one, never a retarget.
@@ -16552,7 +16553,7 @@ fn a_v17_store_gains_the_handoff_verification_placement_column() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -16688,7 +16689,7 @@ fn a_v41_store_anchors_the_wait_marker_on_already_dead_works() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -17160,7 +17161,7 @@ fn a_pre_v23_store_without_the_adoption_column_still_upgrades() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -17300,7 +17301,7 @@ fn a_staged_arm_and_binding_still_hold_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -17386,7 +17387,7 @@ fn a_raw_spelling_binding_and_arm_still_hold_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -17530,7 +17531,7 @@ fn a_v41_store_tolerates_malformed_repository_json() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -18001,7 +18002,7 @@ fn a_raw_spelling_adoption_record_keeps_the_marker_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 44, "the upgrade lands on the current format");
+    assert_eq!(version, 45, "the upgrade lands on the current format");
     drop(conn);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -18625,16 +18626,16 @@ fn a_stale_binding_row_cannot_hold_the_wait() {
     let root = temp_root("stale-binding-wait");
     let db = root.join("store.db");
     let store = SqliteStore::open(&db, 3).unwrap();
-    let (old_work, _e1) = accepted_with_execution(
+    let (old_work, e1) = accepted_with_execution(
         &handle_command(&store, &config(), &submit("u-stale-old"), NOW).unwrap(),
     );
-    let (new_work, _e2) = accepted_with_execution(
+    let (new_work, e2) = accepted_with_execution(
         &handle_command(&store, &config(), &submit("u-stale-new"), NOW).unwrap(),
     );
-    let (lonely_work, _e3) = accepted_with_execution(
+    let (lonely_work, e3) = accepted_with_execution(
         &handle_command(&store, &config(), &submit("u-stale-lonely"), NOW).unwrap(),
     );
-    let (paired_work, _e4) = accepted_with_execution(
+    let (paired_work, e4) = accepted_with_execution(
         &handle_command(&store, &config(), &submit("u-stale-paired"), NOW).unwrap(),
     );
     // The old Work still carries its embedded adoption record for the
@@ -18761,116 +18762,32 @@ fn a_stale_binding_row_cannot_hold_the_wait() {
         .unwrap();
     }
     let store = SqliteStore::open(&db, 3).unwrap();
-    // The superseded Work's marker opens: its stale row cannot hold
-    // the wait closed.
-    let d = handle_command(
-        &store,
-        &config(),
-        &req(
-            "u-stale-old-cancel",
-            CommandBody::Cancel {
-                work_id: old_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        ),
-        NOW,
-    )
-    .unwrap();
+    // A terminal non-cancelled Execution exposes the wait-linkage
+    // predicate directly (cancellation now deliberately closes arms,
+    // #910): the stale binding/arm linkage cannot hold the superseded
+    // Work's wait, while each live linkage still does.
+    for id in [&e1, &e2, &e3, &e4] {
+        force_state(&store, id, ExecutionState::Failed);
+    }
+    let opens = |work: &WorkId| {
+        store
+            .transact(|tx| workloop_core::work::execution_less_wait_opens(tx, work, None))
+            .unwrap()
+    };
     assert!(
-        matches!(d, CommandDecision::Accepted { .. }),
-        "cancel settles: {d:?}"
-    );
-    let usage = store
-        .transact(|tx| tx.work_usage(&old_work))
-        .unwrap()
-        .expect("usage row exists");
-    assert_eq!(
-        usage.human_wait_open_since_unix_seconds,
-        Some(NOW),
+        opens(&old_work),
         "the stale binding row does not hold the superseded Work's wait"
     );
-    // The live-bound Work's marker stays off while its open arm stands.
-    let d = handle_command(
-        &store,
-        &config(),
-        &req(
-            "u-stale-new-cancel",
-            CommandBody::Cancel {
-                work_id: new_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        ),
-        NOW,
-    )
-    .unwrap();
     assert!(
-        matches!(d, CommandDecision::Accepted { .. }),
-        "cancel settles: {d:?}"
-    );
-    let usage = store
-        .transact(|tx| tx.work_usage(&new_work))
-        .unwrap()
-        .expect("usage row exists");
-    assert_eq!(
-        usage.human_wait_open_since_unix_seconds, None,
+        !opens(&new_work),
         "the live binding still holds the bound Work's wait off"
     );
-    // An arm whose bound_work_id names the Work on a change with no
-    // binding row is current linkage — it holds the wait off.
-    let d = handle_command(
-        &store,
-        &config(),
-        &req(
-            "u-stale-lonely-cancel",
-            CommandBody::Cancel {
-                work_id: lonely_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        ),
-        NOW,
-    )
-    .unwrap();
     assert!(
-        matches!(d, CommandDecision::Accepted { .. }),
-        "cancel settles: {d:?}"
-    );
-    let usage = store
-        .transact(|tx| tx.work_usage(&lonely_work))
-        .unwrap()
-        .expect("usage row exists");
-    assert_eq!(
-        usage.human_wait_open_since_unix_seconds, None,
+        !opens(&lonely_work),
         "the bound_work_id arm with no binding row holds the Work's wait off"
     );
-    // A Work carrying a stale row alongside a live binding + open arm
-    // keeps its wait closed — the live linkage holds it.
-    let d = handle_command(
-        &store,
-        &config(),
-        &req(
-            "u-stale-paired-cancel",
-            CommandBody::Cancel {
-                work_id: paired_work.clone(),
-                expected_work_version: 1,
-                execution_id: None,
-            },
-        ),
-        NOW,
-    )
-    .unwrap();
     assert!(
-        matches!(d, CommandDecision::Accepted { .. }),
-        "cancel settles: {d:?}"
-    );
-    let usage = store
-        .transact(|tx| tx.work_usage(&paired_work))
-        .unwrap()
-        .expect("usage row exists");
-    assert_eq!(
-        usage.human_wait_open_since_unix_seconds, None,
+        !opens(&paired_work),
         "a live linkage on another change still holds the wait off"
     );
     drop(store);
@@ -18954,7 +18871,7 @@ fn a_v28_store_gains_the_resume_note_columns() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     // The pre-note rows read back unbound — the added columns are NULL on
     // rows written before they existed.
@@ -23466,7 +23383,7 @@ fn a_previous_release_v1_store_is_upgraded_in_place() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     // Re-opening after the upgrade is a no-op, not a second migration.
     drop(store);
@@ -23572,7 +23489,7 @@ fn a_pre_v34_store_releases_parked_claim_conflict_refusals() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
         let parked: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM commands WHERE command_id='cmd-parked'",
@@ -26903,7 +26820,7 @@ fn a_v40_store_gains_the_fair_refresh_cursors_preserving_rows() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44, "the upgrade lands on the current format");
+        assert_eq!(version, 45, "the upgrade lands on the current format");
     }
     let usage = store
         .transact(|tx| tx.work_usage(&work_id))
