@@ -5907,6 +5907,179 @@ fn own_verdict_review_on_a_prior_head_records_the_empty_stream_round_for_the_new
     );
 }
 
+/// #903 shadow-review finding: own-verdict suppression is scoped to
+/// the Work in the implementation, not global to the change. A terminal
+/// Work's recorded publication on the same head is still taisan's own
+/// artifact and never becomes independent review evidence, but when a
+/// new Work is re-adopted on that head it must still record and seal the
+/// complete-empty stream round for its current target instead of
+/// returning early on the prior Work's own review.
+#[test]
+fn a_readopted_work_records_the_empty_stream_round_past_a_prior_works_own_verdict_review() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    adapter.client_mut().set_host_instance("test-host");
+    adapter.client_mut().set_viewer("pub-agent");
+    let head = rev(&hex40('a'));
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "feat-adopted", &head.object);
+    adapter
+        .client_mut()
+        .seed_branch(&repo(), "main", &hex40('b'));
+    let pull = adapter
+        .client_mut()
+        .open_pull(&repo(), "feat-adopted", "main", "t", "b")
+        .unwrap();
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted(pull.id.clone()),
+        display_number: Some(pull.display_number),
+    };
+    let adopt = |key: &str| -> (WorkId, ExecutionId) {
+        let d = handle_command(
+            &store,
+            &cfg,
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "op".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: key.into(),
+                body: CommandBody::Adopt {
+                    intent: "converge the existing change".into(),
+                    sources: vec![],
+                    constraints: vec![],
+                    verification_argv: vec![],
+                    verification_writable_paths: vec![],
+                    invariant_set: None,
+                    binding: Box::new(AdoptBinding {
+                        change: change.clone(),
+                        source_branch: "feat-adopted".into(),
+                        target_branch: "main".into(),
+                        head: head.clone(),
+                        base: rev(&hex40('b')),
+                    }),
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+        let CommandDecision::Accepted {
+            work_id,
+            effect: CommandEffect::WorkCreated { execution_id },
+            ..
+        } = d
+        else {
+            panic!("adopt {key}: {d:?}")
+        };
+        (work_id.unwrap(), execution_id)
+    };
+    // The terminal Work's findings verdict committed a publication on
+    // this head.
+    let (old_work, old_eid) = adopt("k-adopt-old-own-verdict");
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &old_work,
+                &old_eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: DiffTarget {
+                        change: change.clone(),
+                        head: head.clone(),
+                        base: None,
+                        target_revision: None,
+                    },
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-old".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-old".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:1".into()),
+                        thread_id: None,
+                        summary: Some("old finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&old_work))
+        .unwrap()
+        .remove(0);
+    finish_execution(&store, &old_eid);
+    // The new Work is re-adopted on the same head, beside the terminal
+    // Work's surviving binding.
+    let (new_work, _new_eid) = adopt("k-adopt-new-own-verdict");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+
+    let recorded = observations(&store, &new_work);
+    assert!(
+        recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                target,
+                completeness: Completeness::Complete,
+                occurrences,
+                source,
+                ..
+            } if target.head.object == head.object
+                && occurrences.is_empty()
+                && source == "github.reviews"
+        )),
+        "the re-adopted Work records its complete-empty stream round"
+    );
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source_revision: Some(id),
+                ..
+            } if id == "rv-publication"
+        )),
+        "the prior Work's own verdict review stays excluded as review evidence"
+    );
+    let rounds = store.transact(|tx| tx.rounds_for_work(&new_work)).unwrap();
+    let current = rounds
+        .iter()
+        .find(|round| round.target.head.object == head.object)
+        .expect("the empty stream seals a round for the re-adopted Work");
+    assert_eq!(current.completeness, "complete");
+    assert!(
+        store
+            .transact(|tx| tx.occurrences(&current.id))
+            .unwrap()
+            .is_empty(),
+        "the re-adopted Work's current-head round is the complete-empty round"
+    );
+}
+
 /// #903 shadow-review FIND-003: taisan's own posted verdict review is
 /// never ingested as review evidence. The production review poll reads
 /// every remote review; a review authored by the bound review actor

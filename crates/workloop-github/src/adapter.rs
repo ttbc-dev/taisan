@@ -3633,15 +3633,20 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 }),
             ))
         })?;
-        let is_own_verdict_publication = |review: &RemoteReview| {
+        let matches_publication = |review: &RemoteReview, own_work_only: bool| {
             bound_review_actor.as_deref() == Some(review.author.as_str())
                 && publications.iter().any(|publication| {
-                    publication.head.object == review.commit_sha && publication.body == review.body
+                    (!own_work_only || &publication.work_id == work_id)
+                        && publication.head.object == review.commit_sha
+                        && publication.body == review.body
                 })
         };
+        let is_verdict_publication_artifact =
+            |review: &RemoteReview| matches_publication(review, false);
+        let is_own_verdict_publication = |review: &RemoteReview| matches_publication(review, true);
         let has_independent_review = reviews
             .iter()
-            .any(|review| !is_own_verdict_publication(review));
+            .any(|review| !is_verdict_publication_artifact(review));
         if !has_independent_review {
             // The stream answered with no independent reviews (either
             // zero remote reviews, or only taisan's own posted
@@ -3684,13 +3689,18 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         .map_err(|detail| StoreError::Internal { detail })?
                 }
             };
-            // An own verdict-publication review sitting on this head is
-            // the artifact itself, not an independent empty stream:
-            // never record a complete-empty round for that head (it
-            // would re-ingest the artifact as a clean review and could
-            // supersede its own inconclusive/findings verdict). When
-            // the own reviews sit only on prior heads, this head still
-            // gets its empty-stream fact.
+            // A verdict-publication review this Work itself posted on
+            // this head is the artifact itself, not an independent
+            // empty stream: never record a complete-empty round for
+            // that head (it would re-ingest the artifact as a clean
+            // review and could supersede its own inconclusive/findings
+            // verdict). When the own reviews sit only on prior heads,
+            // this head still gets its empty-stream fact. A verdict
+            // publication recorded for a *different* Work on this head
+            // (a terminal Work's obligation beside a re-adopted Work)
+            // is still excluded from independent review evidence, but
+            // it never suppresses this Work's complete-empty stream
+            // round.
             if reviews.iter().any(|review| {
                 is_own_verdict_publication(review) && review.commit_sha == head.object
             }) {
@@ -3758,7 +3768,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
             return Ok(());
         }
         for review in &reviews {
-            if is_own_verdict_publication(review) {
+            if is_verdict_publication_artifact(review) {
                 continue;
             }
             let review_head =

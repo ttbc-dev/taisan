@@ -300,20 +300,24 @@ vehicle's own review is therefore adopted without a duplicate post.
 
 The production review poll never ingests taisan's own posted
 verdict-publication review as independent review evidence: a remote
-review authored by the Work's bound review actor whose exact body and
-bound `commit_id` match a recorded publication obligation for the
-change is skipped by `ingest_review_state` (a genuine review by the
-same actor with different content is still ingested). Without that
-exclusion, the findings-free verdict review body would be read as a
-complete clean review on the same head and could seal a pass round that
-supersedes an inconclusive or findings verdict. When the remote stream
-holds only own verdict-publication reviews from a prior head and the
-current poll head has no independent review, the poll still records the
-complete-empty stream round for the current head; an own review sitting
-on the poll head itself never produces a complete-empty round. The
-adapter-generated `github.reviews` complete-empty stream fact seals for
-a bound reviewer identity as well, while foreign non-empty review
-sources never seal.
+review authored by the bound review actor whose exact body and bound
+`commit_id` match a recorded publication obligation for the change is
+skipped as an own artifact by `ingest_review_state` (a genuine review
+by the same actor with different content is still ingested). Without
+that exclusion, the findings-free verdict review body would be read as
+a complete clean review on the same head and could seal a pass round
+that supersedes an inconclusive or findings verdict. When the remote
+stream holds only own verdict-publication reviews from a prior head and
+the current poll head has no independent review, the poll still records
+the complete-empty stream round for the current head; an own review
+sitting on the poll head itself never produces a complete-empty round
+*for the Work whose publication it is*. A recorded publication belonging
+to a different (for example, terminal) Work on that head — a Work
+re-adopted on the same head — is still excluded from independent review
+evidence, but it does not suppress the new Work's complete-empty stream
+round. The adapter-generated `github.reviews` complete-empty stream fact
+seals for a bound reviewer identity as well, while foreign non-empty
+review sources never seal.
 
 The dedup key `(repository, change_request, head, verdict,
 findings_count)` and its `publication_id` are unchanged — the
