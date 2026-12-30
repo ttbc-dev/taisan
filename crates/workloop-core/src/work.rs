@@ -8548,6 +8548,9 @@ fn assess(
     let Some(execution) = execution else {
         return Ok(());
     };
+    let work_cancelled = tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some());
     match &obs.fact {
         ObservationFact::ProcessState {
             invocation_id,
@@ -8571,7 +8574,7 @@ fn assess(
             // Execution to `paused`. The refusal still resolves the
             // Invocation itself — a spawn that never happened is not an
             // unresolved writer.
-            if execution.state == ExecutionState::Ready {
+            if execution.state == ExecutionState::Ready && !work_cancelled {
                 let mut next = execution.clone();
                 // The refund binds to the attempt the current `ready`
                 // admission minted — `<eid>:inv:<invocations_used - 1>`
@@ -8642,8 +8645,9 @@ fn assess(
             // resurrected — the state guard lives inside
             // `pause_for_repair`.
             mark_invocation(tx, invocation_id, |_| InvocationState::Unknown)?;
-            if execution.desired_action.is_none()
-                || execution.desired_action == Some(DesiredAction::Continue)
+            if !work_cancelled
+                && (execution.desired_action.is_none()
+                    || execution.desired_action == Some(DesiredAction::Continue))
             {
                 pause_for_repair(
                     tx,
@@ -8677,6 +8681,9 @@ fn assess(
             // holds the Execution in `stopping`/`uncertain`/`paused`.
             if let Some(invocation_id) = invocation_id {
                 mark_invocation(tx, invocation_id, |_| InvocationState::Unknown)?;
+            }
+            if work_cancelled {
+                return Ok(());
             }
             let detail = format!("repair: remote fence {}: {detail}", class.as_str());
             let unheld = execution.desired_action.is_none()
@@ -8735,7 +8742,7 @@ fn assess(
             // never resurrects a cancelled or settled one. The
             // durable refusal record keeps the typed code for audit;
             // the pause reason carries it verbatim for the operator.
-            if execution.state == ExecutionState::Ready {
+            if execution.state == ExecutionState::Ready && !work_cancelled {
                 let mut next = execution.clone();
                 // The refund binds to the request the current `ready`
                 // admission minted — `<eid>:inv:<invocations_used - 1>`
@@ -10318,6 +10325,12 @@ fn assess_source_gate(
     if matches!(work.source_gate, SourceGate::NotApplicable) {
         return Ok(());
     }
+    // A durably cancelled Work owes no automatic source-gate rewrite or
+    // repair pause: an observation arriving on a legacy nonterminal
+    // Execution must not revive operator Attention (#910).
+    if work.terminal_intent.is_some() {
+        return Ok(());
+    }
     let spec = tx
         .spec(work_id, Some(work.approved_spec))?
         .ok_or_else(|| StoreError::Internal {
@@ -11122,6 +11135,12 @@ fn assess_artifact(
     state: &ArtifactFact,
     now_unix_seconds: i64,
 ) -> Result<(), StoreError> {
+    if tx
+        .work(&execution.work_id)?
+        .is_some_and(|work| work.terminal_intent.is_some())
+    {
+        return Ok(());
+    }
     match state {
         // Required evidence missing after a confirmed exit → bounded
         // recovery. The deadline is durable from the first transition in.

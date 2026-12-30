@@ -25394,6 +25394,195 @@ fn cancelled_work_check_failures_do_not_override_the_cancel_stop() {
     );
 }
 
+/// Finding (work.rs:10315/11118/8566): observation-driven handlers do
+/// not mutate a durably cancelled Work's legacy nonterminal Execution —
+/// no artifact-recovery re-park, launch pause, remote-fence pause, or
+/// source-gate repair on the cancelled Work.
+#[test]
+fn cancelled_work_observation_handlers_do_not_mutate_legacy_execution() {
+    // (a) Artifact missing must not re-park on ArtifactRecovery.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("cw-art"), NOW).unwrap(),
+    );
+    force_state(&store, &e, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: InvocationId("inv-cw-art".into()),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Missing,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_ne!(after.waiting_reason, Some(WaitingReason::ArtifactRecovery));
+    assert_eq!(after.recovery_deadline_unix_seconds, None);
+
+    // (b) Launch refusal must not pause a Ready legacy Execution.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-lr"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Ready);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::LaunchRefused {
+                invocation_id: InvocationId("inv-cw-lr".into()),
+                reason: "refused".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(read_execution(&store, &e).state, ExecutionState::Ready);
+
+    // (c) Launch absence unprovable must not pause an Uncertain one.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-la"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Uncertain);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::LaunchAbsenceUnprovable {
+                invocation_id: InvocationId("inv-cw-la".into()),
+                reason: "unprovable".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Uncertain);
+    assert_eq!(after.desired_action, None);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "absence_unprovable")
+    );
+
+    // (d) Remote fence must not pause or write fence Attention.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) =
+        accepted_with_execution(&handle_command(&store, &config(), &submit("cw-rf"), NOW).unwrap());
+    force_state(&store, &e, ExecutionState::Waiting);
+    mark_work_cancelled(&store, &w);
+    workloop_core::work::handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: Some(e.clone()),
+            fact: ObservationFact::RemoteFence {
+                request_id: "req-cw-rf".into(),
+                invocation_id: None,
+                class: RemoteFenceClass::TransportExhausted,
+                detail: "fence".into(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = read_execution(&store, &e);
+    assert_eq!(after.state, ExecutionState::Waiting);
+    assert_eq!(after.desired_action, None);
+    assert!(
+        store
+            .transact(|tx| tx.recovery_decisions(&w))
+            .unwrap()
+            .iter()
+            .all(|d| d.classification != "remote_fence")
+    );
+    let attention = store
+        .transact(|tx| workloop_core::projection::attention(tx, Some(&w), NOW))
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: views, .. } = attention else {
+        panic!("attention resolves")
+    };
+    assert!(
+        views.iter().all(|v| v.reason != "remote_fence"),
+        "no fence Attention on the cancelled Work: {views:?}"
+    );
+
+    // (e) Source gate must not rewrite or pause on a changed source read.
+    let store = SqliteStore::in_memory(1).unwrap();
+    let source = SourceSnapshot {
+        issue: issue(9),
+        source_revision: "rev-1".into(),
+        content_digest: "digest-1".into(),
+    };
+    let (w, e) = accepted_with_execution(
+        &handle_command(
+            &store,
+            &config_with_issue_read(),
+            &submit_with_sources("cw-sg", vec![source]),
+            NOW,
+        )
+        .unwrap(),
+    );
+    mark_work_cancelled(&store, &w);
+    let before = store
+        .transact(|tx| tx.work(&w))
+        .unwrap()
+        .unwrap()
+        .source_gate;
+    workloop_core::work::handle_observation(
+        &store,
+        &config_with_issue_read(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Issue {
+                issue: issue(9),
+                source_revision: "rev-2".into(),
+                content_digest: "digest-2".into(),
+                state: IssueState::Open,
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let after = store
+        .transact(|tx| tx.work(&w))
+        .unwrap()
+        .unwrap()
+        .source_gate;
+    assert_eq!(
+        after, before,
+        "the cancelled Work's source gate is untouched"
+    );
+    assert_eq!(read_execution(&store, &e).state, ExecutionState::Queued);
+}
+
 /// Regression: `display_number` is presentation metadata — a source read
 /// that omits or renumbers it still identifies the same issue and
 /// resolves the gate.
