@@ -13,7 +13,7 @@ use workloop_core::store::*;
 use workloop_core::work::{
     HostTemplate, IngestReceipt, WorkloopConfig, admit_queued, handle_command, handle_observation,
 };
-use workloop_github::fixture::FixtureGithub;
+use workloop_github::fixture::{CredentialBook, FixtureGithub};
 use workloop_store::sqlite::SqliteStore;
 
 const NOW: i64 = 1_700_000_000;
@@ -54,6 +54,13 @@ fn publisher() -> HostActorRef {
     }
 }
 
+fn reviewer() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("coding-worker-shadow-review[bot]"),
+    }
+}
+
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
@@ -64,11 +71,18 @@ fn config() -> WorkloopConfig {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
             contract_version: 1,
-            actors: vec![RoleBinding {
-                role: ActorRole::Publication,
-                actor: publisher(),
-                credential_ref: CredentialRef::trusted("cred-publication"),
-            }],
+            actors: vec![
+                RoleBinding {
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    credential_ref: CredentialRef::trusted("cred-publication"),
+                },
+                RoleBinding {
+                    role: ActorRole::Review,
+                    actor: reviewer(),
+                    credential_ref: CredentialRef::trusted("cred-review"),
+                },
+            ],
         },
         declared_capabilities: BTreeSet::from([
             HostCapability::RepositoryRead,
@@ -77,6 +91,7 @@ fn config() -> WorkloopConfig {
             HostCapability::ChangeRequestRead,
             HostCapability::ChecksRead,
             HostCapability::ReviewFindingsRead,
+            HostCapability::ReviewFeedback,
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec!["ci".into()],
@@ -102,9 +117,13 @@ fn artifact(kind: &str) -> RequiredArtifact {
 }
 
 fn submit(store: &SqliteStore, key: &str) -> (WorkId, ExecutionId) {
+    submit_with(store, &config(), key)
+}
+
+fn submit_with(store: &SqliteStore, config: &WorkloopConfig, key: &str) -> (WorkId, ExecutionId) {
     let d = handle_command(
         store,
-        &config(),
+        config,
         &CommandRequest {
             actor: Actor {
                 kind: ActorKind::Human,
@@ -159,6 +178,53 @@ fn authorize(store: &SqliteStore, capabilities: &[HostCapability]) {
         NOW,
     )
     .unwrap();
+}
+
+/// Seal one complete, finding-free review verdict for `head` under the
+/// given config — the commit path that mints the publication obligation.
+fn seal_pass_verdict(store: &SqliteStore, config: &WorkloopConfig, work_id: &WorkId, head: &str) {
+    handle_observation(
+        store,
+        config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target(head),
+                source: reviewer().actor.as_str().into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+}
+
+/// Mirror the hermes watcher's `VERDICT_RE` extraction over a review
+/// body: `verdict \`<1-12+ lowercase hex>\` on \`<1-12+ lowercase hex>\``.
+fn hermes_watcher_verdict(body: &str) -> Option<(String, String)> {
+    let needle = "verdict `";
+    let start = body.find(needle)?;
+    let rest = &body[start + needle.len()..];
+    let (verdict, rest) = rest.split_once("` on `")?;
+    let head = rest.split('`').next()?;
+    let hex_len = |value: &str| {
+        (6..=64).contains(&value.len()) && value.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+    };
+    if hex_len(verdict) && hex_len(head) {
+        // Mirror Python's `[:12]` slice: a valid 6..=11 hex token has
+        // no panic and yields the whole token.
+        Some((
+            verdict[..verdict.len().min(12)].to_string(),
+            head[..head.len().min(12)].to_string(),
+        ))
+    } else {
+        None
+    }
 }
 
 fn insert_intent(store: &SqliteStore, work_id: &WorkId, action: HostAction) -> String {
@@ -938,7 +1004,7 @@ fn head_bound_evidence_drives_success_only_for_the_current_head() {
         });
         emit(ObservationFact::Review {
             target: target("old"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![],
@@ -969,7 +1035,7 @@ fn head_bound_evidence_drives_success_only_for_the_current_head() {
     });
     emit(ObservationFact::Review {
         target: target("new"),
-        source: "reviewer".into(),
+        source: reviewer().actor.as_str().into(),
         source_revision: None,
         completeness: Completeness::Complete,
         occurrences: vec![],
@@ -1475,7 +1541,7 @@ fn superseded_check_evidence_does_not_complete_the_work() {
     });
     emit(ObservationFact::Review {
         target: target("sha-1"),
-        source: "reviewer".into(),
+        source: reviewer().actor.as_str().into(),
         source_revision: None,
         completeness: Completeness::Complete,
         occurrences: vec![],
@@ -1564,7 +1630,7 @@ fn delayed_check_success_cannot_complete_the_work() {
         NOW + 20,
         ObservationFact::Review {
             target: target("sha-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![],
@@ -1711,7 +1777,7 @@ fn delayed_review_on_a_superseded_target_does_not_complete_the_work() {
         NOW + 10,
         ObservationFact::Review {
             target: target("sha-0"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![],
@@ -1729,7 +1795,7 @@ fn delayed_review_on_a_superseded_target_does_not_complete_the_work() {
         NOW + 30,
         ObservationFact::Review {
             target: target("sha-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![],
@@ -2106,16 +2172,20 @@ fn crash_after_publication_keeps_the_push_receipt_durable() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// #312 + #334 — a sealed verdict's committed obligations deliver
-/// through the real outbox path: the verdict's `PostComment` vehicle
-/// applies against the guarded head alongside the settled signal's
+/// #312 + #334 + #903 — a sealed verdict's committed obligations
+/// deliver through the real outbox path: the verdict's
+/// `PublishReviewFeedback` PR review vehicle applies under the review
+/// actor against the guarded head alongside the settled signal's
 /// `PostComment` + the status artifact's `UpsertComment`, and every
-/// `CommentPosted` receipt marks its ledger row `delivered`.
+/// receipt marks its ledger row `delivered`.
 #[test]
-fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
+fn a_sealed_verdicts_obligation_delivers_as_a_pr_review_through_the_fixture_outbox() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, _eid) = submit(&store, "pub-e2e");
-    authorize(&store, &[HostCapability::CommentWrite]);
+    authorize(
+        &store,
+        &[HostCapability::CommentWrite, HostCapability::ReviewFeedback],
+    );
     let mut gh = FixtureGithub::new();
     gh.set_head("cr-1", "head-1");
 
@@ -2130,7 +2200,7 @@ fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
             subject_execution_id: None,
             fact: ObservationFact::Review {
                 target: target("head-1"),
-                source: "reviewer".into(),
+                source: reviewer().actor.as_str().into(),
                 source_revision: None,
                 completeness: Completeness::Complete,
                 occurrences: vec![],
@@ -2148,11 +2218,11 @@ fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
         &[
             // The settled lifecycle artifact, then the upserted status
             // comment — the signal obligations mint inside the verdict
-            // commit (#334) — then the verdict publication's own
-            // vehicle (#312).
+            // commit (#334) — then the verdict publication's own PR
+            // review vehicle (#312/#903).
             "post_comment:test-host/local-repo:cr-1",
             "upsert_comment:test-host/local-repo:cr-1",
-            "post_comment:test-host/local-repo:cr-1",
+            "publish_review_feedback:test-host/local-repo:cr-1",
         ]
     );
     let rows = store
@@ -2162,7 +2232,22 @@ fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
     assert_eq!(
         rows[0].state,
         workloop_core::publication::PublicationState::Delivered,
-        "the applied comment receipt settled the obligation"
+        "the applied review receipt settled the obligation"
+    );
+    let reviews = gh.review_records(&change());
+    assert_eq!(reviews.len(), 1, "one PR review posted for the verdict");
+    assert_eq!(
+        reviews[0].actor,
+        reviewer(),
+        "the review App identity authors it"
+    );
+    assert_eq!(
+        reviews[0].body, rows[0].body,
+        "the artifact body posts verbatim"
+    );
+    assert_eq!(
+        reviews[0].head, "head-1",
+        "the review binds the examined head"
     );
     let signals = store.transact(|tx| tx.signals_for_work(&work_id)).unwrap();
     assert_eq!(signals.len(), 2);
@@ -2175,6 +2260,249 @@ fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
     }
 }
 
+/// #903 — an own-authored review already on the remote (the landed
+/// write whose receipt was lost) is adopted by the pre-write reconcile
+/// and settles the obligation without a duplicate post.
+#[test]
+fn a_seeded_own_review_is_adopted_without_a_duplicate_post() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "pub-e2e-own");
+    authorize(
+        &store,
+        &[HostCapability::CommentWrite, HostCapability::ReviewFeedback],
+    );
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "head-1");
+    seal_pass_verdict(&store, &config(), &work_id, "head-1");
+    let row = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    gh.seed_review(&change(), "rv-own", &reviewer(), &row.body, "head-1");
+
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    let row = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        row.state,
+        workloop_core::publication::PublicationState::Delivered,
+        "the own review settles the obligation"
+    );
+    assert_eq!(
+        gh.review_records(&change()).len(),
+        1,
+        "the own review is adopted, never posted twice"
+    );
+    assert!(
+        !gh.applied()
+            .iter()
+            .any(|a| a.starts_with("publish_review_feedback:")),
+        "the adoption performed no write: {:?}",
+        gh.applied()
+    );
+}
+
+/// #903 — a foreign-authored review carrying the exact verdict body on
+/// the bound head is never adopted as the obligation's own review: it
+/// records `reviewer_actor_mismatch`, stays outstanding, and posts no
+/// second review.
+#[test]
+fn a_foreign_review_with_the_verdict_body_is_never_adopted() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "pub-e2e-foreign");
+    authorize(
+        &store,
+        &[HostCapability::CommentWrite, HostCapability::ReviewFeedback],
+    );
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "head-1");
+    seal_pass_verdict(&store, &config(), &work_id, "head-1");
+    let row = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    let intruder = HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("intruder"),
+    };
+    gh.seed_review(&change(), "rv-foreign", &intruder, &row.body, "head-1");
+
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    let row = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        row.state,
+        workloop_core::publication::PublicationState::Pending,
+        "a foreign review never settles the obligation"
+    );
+    let action_id = row.action_id.clone().expect("vehicle stays outstanding");
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id))
+        })
+        .unwrap()
+        .expect("vehicle intent");
+    assert_eq!(
+        intent.status,
+        HostActionStatus::Unknown {
+            reason: "reviewer_actor_mismatch".into()
+        },
+        "the foreign author records the review-lane mismatch class"
+    );
+    let reviews = gh.review_records(&change());
+    assert_eq!(
+        reviews.len(),
+        1,
+        "no own duplicate post beside the foreign one"
+    );
+    assert_eq!(reviews[0].actor, intruder);
+    assert!(
+        !gh.applied()
+            .iter()
+            .any(|a| a.starts_with("publish_review_feedback:")),
+        "no write ran: {:?}",
+        gh.applied()
+    );
+}
+
+/// #903 shadow-review finding: the mirrored VERDICT_RE accepts hex
+/// tokens of length 6..=64, so short tokens (6-11 chars) must yield
+/// the whole token rather than panicking on a fixed 12-byte slice.
+#[test]
+fn hermes_watcher_verdict_truncates_short_hex_tokens_without_panicking() {
+    assert_eq!(
+        hermes_watcher_verdict("verdict `abcdef` on `123456`"),
+        Some(("abcdef".to_string(), "123456".to_string()))
+    );
+    assert_eq!(
+        hermes_watcher_verdict("verdict `abcdef12` on `12345678`"),
+        Some(("abcdef12".to_string(), "12345678".to_string()))
+    );
+    assert_eq!(
+        hermes_watcher_verdict("verdict `abcdef1234567` on `1234567890abc`"),
+        Some(("abcdef123456".to_string(), "1234567890ab".to_string()))
+    );
+    assert_eq!(
+        hermes_watcher_verdict(&format!("verdict `{}` on `abcdef`", "a".repeat(65))),
+        None,
+        "over-long tokens stay rejected"
+    );
+    assert_eq!(
+        hermes_watcher_verdict("verdict `abcde` on `123456`"),
+        None,
+        "tokens shorter than six hex characters stay rejected"
+    );
+}
+
+/// #903 — the posted PR review is authored by the configured review
+/// App login and carries the `verdict \`<sha12>\` on \`<head12>\``
+/// line, so hermes `shadow_verdict_watch_lib._latest_verdict` reads it
+/// through its author filter and VERDICT_RE without a hermes-side
+/// change.
+#[test]
+fn a_taisan_verdict_review_is_readable_by_the_hermes_watcher() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "pub-e2e-watcher");
+    authorize(
+        &store,
+        &[HostCapability::CommentWrite, HostCapability::ReviewFeedback],
+    );
+    let mut gh = FixtureGithub::new();
+    // A real commit object id is lowercase hex; the hermes watcher's
+    // VERDICT_RE only accepts `[0-9a-f]{6,64}` for both shas.
+    let head = "abcdef1234567890abcdef1234567890abcdef12";
+    gh.set_head("cr-1", head);
+    seal_pass_verdict(&store, &config(), &work_id, head);
+    let row = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    let reviews = gh.review_records(&change());
+    // The watcher's author filter: SHADOW_REVIEW_AUTHOR is the
+    // review App login `coding-worker-shadow-review[bot]`.
+    let bodies: Vec<&str> = reviews
+        .iter()
+        .filter(|r| {
+            r.actor.actor.as_str() == "coding-worker-shadow-review[bot]" && !r.body.is_empty()
+        })
+        .map(|r| r.body.as_str())
+        .collect();
+    let latest = bodies.last().expect("a review authored by the review App");
+    let (verdict_sha, head_sha) =
+        hermes_watcher_verdict(latest).expect("the watcher verdict line parses");
+    assert_eq!(verdict_sha, row.verdict_sha256[..12]);
+    assert_eq!(head_sha, row.head.object[..12]);
+    assert_eq!(
+        *latest,
+        row.body.as_str(),
+        "the posted review body is the artifact body"
+    );
+}
+
+/// #903 — the review vehicle's adapter-boundary credential is the
+/// review role's slot, not the publication slot: the bound credential
+/// authenticates the review App actor and the applied receipt carries
+/// that identity.
+#[test]
+fn a_verdict_publication_review_authenticates_with_the_review_credential() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors[0].credential_ref = CredentialRef::trusted("env:TAISAN_TEST_PUB_CRED");
+    cfg.host.actors[1].credential_ref = CredentialRef::trusted("env:TAISAN_TEST_REVIEW_CRED");
+    let (work_id, _eid) = submit_with(&store, &cfg, "pub-e2e-cred");
+    authorize(
+        &store,
+        &[HostCapability::CommentWrite, HostCapability::ReviewFeedback],
+    );
+    let mut book = CredentialBook::new();
+    book.seat_env("TAISAN_TEST_PUB_CRED", "pub-token");
+    book.seat_actor("pub-token", publisher());
+    book.seat_env("TAISAN_TEST_REVIEW_CRED", "review-token");
+    book.seat_actor("review-token", reviewer());
+    let mut gh = FixtureGithub::new().with_credentials(book);
+    gh.set_head("cr-1", "head-1");
+    seal_pass_verdict(&store, &cfg, &work_id, "head-1");
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    let action_id = publication
+        .action_id
+        .clone()
+        .expect("minted review vehicle");
+    gh.apply_outbox(&store, &cfg, NOW).unwrap();
+
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id))
+        })
+        .unwrap()
+        .expect("vehicle intent");
+    assert_eq!(intent.status, HostActionStatus::Applied);
+    assert_eq!(intent.role, ActorRole::Review);
+    assert_eq!(intent.actor, reviewer());
+    assert_eq!(
+        intent.authenticated_actor,
+        Some(reviewer()),
+        "the review credential, not the publication credential, authenticates the write"
+    );
+}
+
 /// #312 — a head that already moved refuses the vehicle: the
 /// obligation stays `pending` with the failure recorded, for the
 /// service pass's supersede-or-reissue decision.
@@ -2182,7 +2510,10 @@ fn a_sealed_verdicts_obligation_delivers_through_the_fixture_outbox() {
 fn a_moved_head_refuses_the_vehicle_and_keeps_the_obligation_pending() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, _eid) = submit(&store, "pub-e2e-stale");
-    authorize(&store, &[HostCapability::CommentWrite]);
+    authorize(
+        &store,
+        &[HostCapability::CommentWrite, HostCapability::ReviewFeedback],
+    );
     let mut gh = FixtureGithub::new();
     // The remote head moved past the verdict's head before the vehicle
     // drained.
@@ -2197,7 +2528,7 @@ fn a_moved_head_refuses_the_vehicle_and_keeps_the_obligation_pending() {
             subject_execution_id: None,
             fact: ObservationFact::Review {
                 target: target("head-1"),
-                source: "reviewer".into(),
+                source: reviewer().actor.as_str().into(),
                 source_revision: None,
                 completeness: Completeness::Complete,
                 occurrences: vec![],
@@ -2211,6 +2542,10 @@ fn a_moved_head_refuses_the_vehicle_and_keeps_the_obligation_pending() {
     gh.apply_outbox(&store, &config(), NOW).unwrap();
 
     assert!(gh.applied().is_empty(), "the head guard refused the post");
+    assert!(
+        gh.review_records(&change()).is_empty(),
+        "no review landed on the moved head"
+    );
     let rows = store
         .transact(|tx| tx.publications_for_work(&work_id))
         .unwrap();

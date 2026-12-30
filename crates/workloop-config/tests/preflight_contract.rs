@@ -2154,12 +2154,12 @@ fn store_header_classification_covers_fresh_unversioned_and_newer_formats() {
         ),
         (
             "newer format",
-            header(1, 45),
+            header(1, 46),
             false,
             Some("store.unsupported"),
         ),
         ("recognized format", header(1, 11), true, None),
-        ("current format", header(1, 44), true, None),
+        ("current format", header(1, 45), true, None),
     ];
     for (name, bytes, should_pass, code) in cases {
         std::fs::write(&store, &bytes).unwrap();
@@ -3392,6 +3392,7 @@ fn a_diverged_record_floor_is_a_floor_mismatch() {
             "review_feedback",
             "thread_reply",
             "thread_resolve",
+            "comment_write",
         ]
         .into_iter()
         .map(String::from)
@@ -3444,6 +3445,7 @@ fn probe_asks_the_union_the_launch_gate_composes_for_every_bound_role() {
             "review_feedback",
             "thread_reply",
             "thread_resolve",
+            "comment_write",
         ]
         .into_iter()
         .map(String::from)
@@ -3460,7 +3462,7 @@ fn probe_asks_the_union_the_launch_gate_composes_for_every_bound_role() {
     assert!(report.success, "{report:?}");
 
     // The review role's question set is the union the launch gate
-    // composes: the structural floor (all five lane requirements)
+    // composes: the structural floor (all six lane requirements)
     // joined with the configured floors.
     let review: BTreeSet<&str> = probe.requested["review"]
         .iter()
@@ -3472,6 +3474,7 @@ fn probe_asks_the_union_the_launch_gate_composes_for_every_bound_role() {
         "review_feedback",
         "thread_reply",
         "thread_resolve",
+        "comment_write",
     ]
     .into_iter()
     .collect();

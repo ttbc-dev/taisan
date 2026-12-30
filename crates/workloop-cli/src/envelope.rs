@@ -121,6 +121,7 @@ pub fn command_kind(body: &CommandBody) -> &'static str {
         CommandBody::Resume { .. } => "resume",
         CommandBody::ExtendBudget { .. } => "extend_budget",
         CommandBody::ExtendFixBudget { .. } => "extend_fix_budget",
+        CommandBody::ExtendTransportBudget { .. } => "extend_transport_budget",
         CommandBody::Cancel { .. } => "cancel",
         CommandBody::Acknowledge { .. } => "acknowledge",
         CommandBody::AcknowledgeMany { .. } => "acknowledge_many",

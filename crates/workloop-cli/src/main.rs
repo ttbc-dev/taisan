@@ -275,6 +275,25 @@ enum Commands {
         #[arg(long)]
         rationale: String,
     },
+    /// Extend a Work's recorded `transport_max_retries` — the recorded
+    /// operator answer to a `transport_exhausted` pause (#579/#911).
+    /// Consumed usage stays cumulative; the widened bound lets a later
+    /// resume/republish proceed instead of instantly re-parking on the
+    /// unchanged bound, so an extension that leaves the bound below
+    /// consumed transport retries is `invalid_request` naming that
+    /// figure (an equal bound already clears the `>` gates).
+    ExtendTransportBudget {
+        #[command(flatten)]
+        target: WorkTarget,
+        /// Transport retries added to the recorded bound; must be
+        /// positive.
+        #[arg(long)]
+        retries: u32,
+        /// The human justification recorded with the decision (at most
+        /// 2048 UTF-8 bytes).
+        #[arg(long)]
+        rationale: String,
+    },
     Cancel {
         #[command(flatten)]
         target: WorkTarget,
@@ -753,6 +772,7 @@ fn command_writes(command: &Commands) -> bool {
         | Commands::Resume { .. }
         | Commands::ExtendBudget { .. }
         | Commands::ExtendFixBudget { .. }
+        | Commands::ExtendTransportBudget { .. }
         | Commands::Cancel { .. }
         | Commands::Acknowledge { .. }
         | Commands::JudgeFindings { .. }
@@ -1127,6 +1147,16 @@ fn run(cli: Cli) -> i32 {
             work_id: WorkId(target.work),
             expected_work_version: target.expected_version,
             additional_invocations: invocations,
+            rationale,
+        })),
+        Commands::ExtendTransportBudget {
+            target,
+            retries,
+            rationale,
+        } => mutation(request(CommandBody::ExtendTransportBudget {
+            work_id: WorkId(target.work),
+            expected_work_version: target.expected_version,
+            additional_retries: retries,
             rationale,
         })),
         Commands::Cancel { target, execution } => mutation(request(CommandBody::Cancel {

@@ -12,7 +12,7 @@ The following names are target configuration keys, not implemented options. All 
 
 | Target key | Default | Meaning |
 | --- | --- | --- |
-| `recovery.transport.max_retries` | 3 | Retries after the initial transient-failure attempt |
+| `recovery.transport.max_retries` | 3 | Retries after the initial transient-failure attempt; gates publication transport accounting and is extendable by `extend-transport-budget` (#579/#911). Advisory/review-delivery host-effect failures are charged to a separate cumulative account and never consume this bound (#911) |
 | `recovery.transport.backoff_seconds` | `[10, 30, 90]` | Waiting schedule; respect a valid server retry instruction without exceeding the remaining deadline |
 | `recovery.transport.backoff_jitter_ratio` | `0.0` | Symmetric jitter applied to each scheduled wait; `0.0` keeps the schedule deterministic |
 | `recovery.effect_reconcile_seconds` | 600 | Automatic reconciliation window for an unknown host effect; expiry requests human action, not a new write or a failed receipt |

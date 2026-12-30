@@ -72,6 +72,13 @@ fn publisher() -> HostActorRef {
     }
 }
 
+fn reviewer() -> HostActorRef {
+    HostActorRef {
+        host: host(),
+        actor: HostActorId::trusted("review-bot[bot]"),
+    }
+}
+
 fn config() -> WorkloopConfig {
     WorkloopConfig {
         placement: Ok(workloop_core::placement::PlacementPolicy::default()),
@@ -82,11 +89,18 @@ fn config() -> WorkloopConfig {
             adapter: AdapterId::trusted("fixture"),
             repository: repo(),
             contract_version: 1,
-            actors: vec![RoleBinding {
-                role: ActorRole::Publication,
-                actor: publisher(),
-                credential_ref: CredentialRef::trusted("cred-publication"),
-            }],
+            actors: vec![
+                RoleBinding {
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    credential_ref: CredentialRef::trusted("cred-publication"),
+                },
+                RoleBinding {
+                    role: ActorRole::Review,
+                    actor: reviewer(),
+                    credential_ref: CredentialRef::trusted("cred-review"),
+                },
+            ],
         },
         declared_capabilities: BTreeSet::from([
             HostCapability::RepositoryRead,
@@ -96,6 +110,7 @@ fn config() -> WorkloopConfig {
             HostCapability::ChecksRead,
             HostCapability::ReviewFindingsRead,
             HostCapability::CommentWrite,
+            HostCapability::ReviewFeedback,
         ]),
         lanes: LanePolicy::default(),
         required_checks: vec![],
@@ -204,8 +219,9 @@ fn emit_scoped_at(
     .unwrap();
 }
 
-/// The capability report the mint gate reads: `comment_create` is the
-/// capability both comment vehicles require.
+/// The capability report the mint gates read: `comment_write` covers
+/// the comment/Upsert signal vehicles, and `review_feedback` covers
+/// the publication vehicle a verdict seal mints alongside them.
 fn grant_comment_write(store: &SqliteStore) {
     handle_observation(
         store,
@@ -216,11 +232,18 @@ fn grant_comment_write(store: &SqliteStore) {
             subject_execution_id: None,
             fact: ObservationFact::CapabilityReport {
                 host: host(),
-                capabilities: vec![CapabilityEntry {
-                    capability: HostCapability::CommentWrite,
-                    support: CapabilityState::Supported,
-                    authorization: CapabilityState::Authorized,
-                }],
+                capabilities: vec![
+                    CapabilityEntry {
+                        capability: HostCapability::CommentWrite,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    },
+                    CapabilityEntry {
+                        capability: HostCapability::ReviewFeedback,
+                        support: CapabilityState::Supported,
+                        authorization: CapabilityState::Authorized,
+                    },
+                ],
             },
             observed_unix_seconds: NOW,
         },
@@ -406,7 +429,7 @@ fn seal_review(store: &SqliteStore, work_id: &WorkId, head: &str, source_keys: &
         work_id,
         ObservationFact::Review {
             target: target(head),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: source_keys
@@ -469,6 +492,37 @@ fn deliver(
                 marker: marker.into(),
                 body_digest,
                 target: None,
+            }],
+        },
+    );
+}
+
+/// The adapter's applied receipt for a publication vehicle — the
+/// `ReviewPublished` effect echoes the intent's change and bound head.
+fn deliver_review(
+    store: &SqliteStore,
+    work_id: &WorkId,
+    action_id: &str,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    body: &str,
+) {
+    let body_digest = sha256_hex(
+        "review-v1",
+        &canonical_json(&serde_json::json!({ "body": body })),
+    );
+    emit(
+        store,
+        work_id,
+        ObservationFact::HostActionResult {
+            action_id: action_id.into(),
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: change.clone(),
+                review_id: "rv-1".into(),
+                head: head.clone(),
+                body_digest,
             }],
         },
     );
@@ -1561,12 +1615,12 @@ fn a_retryable_pending_signal_holds_the_terminal_settle() {
         .transact(|tx| tx.publications_for_work(&work))
         .unwrap()
         .remove(0);
-    deliver(
+    deliver_review(
         &store,
         &work,
         publication.action_id.as_deref().unwrap(),
         &publication.change,
-        &publication.marker,
+        &publication.head,
         &publication.body,
     );
     let status_row = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
@@ -1998,7 +2052,7 @@ fn shadow_status_lists_open_findings_and_omits_accept_dismiss_decisions() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![
@@ -2197,7 +2251,7 @@ fn shadow_status_uses_newest_recorded_finding_decision_per_occurrence() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![
@@ -2308,7 +2362,7 @@ fn accepted_judgment_refreshes_the_shadow_status_comment() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![OccurrenceInput {
@@ -2430,7 +2484,7 @@ fn head_move_status_refresh_reaches_the_fix_pending_state() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![OccurrenceInput {
@@ -2586,12 +2640,12 @@ fn publications_for_change_preserves_commit_order_after_delivery_bump() {
     // Deliver head-1 late: its recorded_seq (optimistic version) bumps
     // above head-2's commit seq, while the ReadView contract keeps
     // oldest-first commit (insertion) order.
-    deliver(
+    deliver_review(
         &store,
         &work,
         pub1.action_id.as_deref().unwrap(),
         &pub1.change,
-        &pub1.marker,
+        &pub1.head,
         &pub1.body,
     );
     let ordered: Vec<String> = store
@@ -2883,12 +2937,12 @@ fn head_revert_prefers_the_reverted_heads_own_verdict() {
         .into_iter()
         .next()
         .expect("head-1 publication");
-    deliver(
+    deliver_review(
         &store,
         &work,
         head1_pub.action_id.as_deref().unwrap(),
         &head1_pub.change,
-        &head1_pub.marker,
+        &head1_pub.head,
         &head1_pub.body,
     );
     let head1_status = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
@@ -3291,7 +3345,7 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
         &work,
         ObservationFact::Review {
             target: target("head-1"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![OccurrenceInput {
@@ -3394,6 +3448,95 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
     );
 }
 
+/// #911 regression: real review-delivery vehicles (PostComment and
+/// UpsertComment minted under the publication role by the signal /
+/// publication ledgers) charge only the advisory transport account.
+/// Their failures stay visible on the receipts and obligation rows and
+/// never consume the publication-gating account.
+#[test]
+fn review_delivery_failures_charge_only_the_advisory_transport_account() {
+    let store = store();
+    let (work, _) = submit(&store, "adv-signals");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled").clone();
+    let mut vehicle = settled.action_id.clone().expect("commit-time vehicle");
+    let first_vehicle = vehicle.clone();
+
+    for i in 0..5 {
+        fail_delivery(
+            &store,
+            &work,
+            &vehicle,
+            "reconciled: no comment with the marker (gh api POST timed out)",
+        );
+        let rows = signals(&store, &work);
+        let settled = signal_for(&rows, "settled");
+        assert_eq!(settled.state, SignalStatus::Pending);
+        assert_eq!(
+            settled.last_failure.as_deref(),
+            Some("reconciled: no comment with the marker (gh api POST timed out)"),
+            "the failure stays visible on the obligation row"
+        );
+        assert!(settled.action_id.is_none());
+        if i < 4 {
+            let report = service(&store, None);
+            assert_eq!(report.reissued, 1, "the freed row re-mints");
+            vehicle = signal_for(&signals(&store, &work), "settled")
+                .action_id
+                .clone()
+                .expect("reissued vehicle");
+        }
+    }
+    // A duplicate/late Failed receipt for the original vehicle arrives
+    // after the first failure cleared the obligation's live `action_id`
+    // and the service pass reissued. The durable decision log still
+    // identifies the vehicle as review delivery, so it never falls into
+    // the publication account (#911 shadow round 2).
+    fail_delivery(
+        &store,
+        &work,
+        &first_vehicle,
+        "reconciled: duplicate receipt after reissue (gh api POST timed out)",
+    );
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(
+        usage.transport_retries_used, 0,
+        "review-delivery failures and duplicate receipts never consume the publication account"
+    );
+    assert_eq!(
+        usage.advisory_transport_retries_used, 6,
+        "every failure, including a duplicate receipt, is charged to the advisory account"
+    );
+    let warnings = store
+        .transact(|tx| tx.recovery_decisions(&work))
+        .unwrap()
+        .iter()
+        .filter(|d| d.classification == "review_delivery_warning")
+        .count();
+    assert_eq!(
+        warnings, 6,
+        "each failure, including a duplicate receipt, leaves a durable warning decision"
+    );
+    // The Work's Execution was never parked on transport_exhausted.
+    let execution = store
+        .transact(|tx| tx.active_execution(&work))
+        .unwrap()
+        .expect("execution exists");
+    assert_ne!(execution.state, ExecutionState::Paused);
+    assert!(
+        execution
+            .pause_reason
+            .as_deref()
+            .is_none_or(|r| !r.contains("transport retry bound reached")),
+        "advisory failures never pause the lane on transport_exhausted"
+    );
+}
+
 /// The judgment status refresh reads the same shared covered-head
 /// predicate: a pending `kind: review_arm` successor arm whose
 /// resolved head is still the arming-time head covers the moved head
@@ -3426,7 +3569,7 @@ fn pending_successor_covering_moved_head_keeps_judgment_status_in_progress() {
         &work,
         ObservationFact::Review {
             target: target("head-2"),
-            source: "reviewer".into(),
+            source: reviewer().actor.as_str().into(),
             source_revision: None,
             completeness: Completeness::Complete,
             occurrences: vec![OccurrenceInput {

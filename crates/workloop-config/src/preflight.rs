@@ -52,7 +52,7 @@ use crate::profile::{
 /// store itself stays authoritative at open; this constant only lets
 /// `check` name a newer header without linking the store — `check`
 /// never opens, migrates, or writes the store.
-const KNOWN_STORE_FORMAT_MAX: i64 = 44;
+const KNOWN_STORE_FORMAT_MAX: i64 = 45;
 
 /// The SQLite header magic ("SQLite format 3\0") — a file without it
 /// is not a store at all.
@@ -2666,6 +2666,7 @@ fn documented_required_capabilities() -> BTreeMap<&'static str, Vec<&'static str
             "review_feedback",
             "thread_reply",
             "thread_resolve",
+            "comment_write",
         ],
     );
     required.insert("discussion", vec!["comment_read", "comment_write"]);

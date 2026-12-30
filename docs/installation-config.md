@@ -60,10 +60,10 @@ host = "h1"
 actor = "taisan-publisher"            # verified adapter-side actor identity
 credential_ref = "env:TAISAN_GH_TOKEN"
 
-[roles.review]                        # recommended: a distinct reviewer identity
+[roles.review]                        # review App identity for review effects and verdict publication
 host = "h1"
-actor = "taisan-reviewer"
-credential_ref = "file:/home/user/.secrets/taisan-review.token"
+actor = "coding-worker-shadow-review[bot]"  # the App slug's GitHub bot login
+credential_ref = "command:/path/to/mint-app-token.py"  # mints the review App installation token envelope
 
 [roles.discussion]
 host = "h1"
@@ -98,7 +98,7 @@ publication = ["repository_read", "branch_read", "push_ref",
                "change_request_read", "change_request_create",
                "change_request_update", "comment_write", "ready"]
 review      = ["repository_read", "branch_read", "review_feedback",
-               "thread_reply", "thread_resolve"]
+               "thread_reply", "thread_resolve", "comment_write"]
 discussion  = ["comment_read", "comment_write"]
 
 [recovery]  # keys defined by recovery-policy.md; defaults apply when omitted
@@ -309,6 +309,8 @@ semantics are specified in the
 by the [v0.2 walkthrough](v0.2.md#operation-walkthrough). Changing only
 the selector binding is a configuration-only adapter replacement; it
 never rewrites accepted Work bindings.
+
+Review-verdict publications (`docs/review-publication.md`) are PR reviews posted under the `review` role's bound actor and credential slot, requiring the `review_feedback` capability — never the `publication` role's issue-comment actor. Bind `roles.review` to the review App's GitHub login (`<app-slug>[bot]`, in the worker-repo deployment `coding-worker-shadow-review[bot]` for the `github-app:coding-worker-review` App config) with a `command:` credential slot minting that App's installation token envelope; a Work accepted without a `review` actor mints no review-verdict vehicle (it stays `pending` / `vehicle_unavailable`) and does not fall back to the publication actor. The hermes shadow-verdict watcher filters PR reviews by author `coding-worker-shadow-review[bot]`; a deployment using a different review App slug must align the watcher's author filter with this binding. Capability reports probe publication-class capabilities under the `publication` role binding's credential and actor, `review_feedback` under the `review` role binding's credential and actor, and thread writes (`thread_reply`, `thread_resolve`) under every bound reviewer role that performs them — both `review` and `discussion` when both are bound — so a Discussion-role thread write is never authorized by the review credential alone and each role's grant is verified with the credential that will perform the write. `comment_write` is performed by the publication role for signal/status comments and by `review`/`discussion` for advisory review comments, so it is verified on the publication credential when bound and every bound reviewer credential that can perform the write — a denial or unproven credential on any applicable role keeps it denied or unknown; when no dedicated reviewer binding exists at all, the legacy single-token publication probe stands in — any bound reviewer role disables that fallback, so a review-lane capability with no applicable bound role (for example `review_feedback` with only a `discussion` binding) records `unknown` rather than borrowing the publication credential. A scoped (`run --work`) refresh treats the Work's required set plus every declared implicit Work capability (`comment_write` for publication-role signal/status comment vehicles, and the review-lane capabilities `review_feedback`, `thread_reply`, `thread_resolve`) as in scope, because accepted Work bindings never list those capabilities in their frozen required set yet Work-driven effects depend on all of them (or the legacy publication-probe fallback): a fresh role Denial/Authorization replaces a stale row rather than carrying it verbatim, and a failed probe of any role an in-scope capability uses never ingests a merged report carrying the previous authorization. An implicit capability the installation does not declare is absent from the report, so an unrelated role's unproven credential never gates the scoped publication result or its re-drive (_#903 FIND-009_, _#903 FIND-010_, _#903 FIND-011_, _#903 FIND-012_, _#903 FIND-016_, _#903 FIND-020_).
 
 ## Credential references and secret hygiene
 

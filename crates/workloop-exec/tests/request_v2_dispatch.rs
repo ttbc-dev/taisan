@@ -5822,6 +5822,7 @@ fn a_review_launch_refuses_naming_the_denied_reviewer_permission() {
     let (probe, reads) = probe_reporting(&[
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
+        ("comment_write", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Denied),
@@ -5870,6 +5871,7 @@ fn a_permission_complete_reviewer_launches_the_review() {
     let (probe, ..) = probe_reporting(&[
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
+        ("comment_write", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Allowed),
@@ -5929,6 +5931,7 @@ fn a_configured_review_floor_reaches_the_launch_gate() {
     let (probe, reads) = probe_reporting(&[
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
+        ("comment_write", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Allowed),
@@ -5975,6 +5978,7 @@ fn a_review_launch_probes_a_discussion_bound_reviewer_identity() {
     let (probe, reads) = probe_reporting(&[
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
+        ("comment_write", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Denied),
@@ -6021,6 +6025,7 @@ fn a_review_launch_probes_every_bound_reviewer_identity() {
     let (probe, reads) = probe_reporting(&[
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
+        ("comment_write", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Allowed),
@@ -6076,6 +6081,7 @@ fn a_configured_discussion_floor_reaches_the_launch_gate() {
     let (probe, reads) = probe_reporting(&[
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
+        ("comment_write", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Allowed),
@@ -6126,6 +6132,7 @@ fn a_remote_review_launch_refuses_naming_the_denied_reviewer_permission() {
     let (probe, ..) = probe_reporting(&[
         ("repository_read", CapabilityGrant::Allowed),
         ("branch_read", CapabilityGrant::Allowed),
+        ("comment_write", CapabilityGrant::Allowed),
         ("review_feedback", CapabilityGrant::Allowed),
         ("thread_reply", CapabilityGrant::Allowed),
         ("thread_resolve", CapabilityGrant::Denied),
@@ -6249,6 +6256,7 @@ fn a_remote_review_request_past_its_recorded_start_spends_no_probe() {
     let (probe, reads) = probe_reporting(&[
         ("repository_read", CapabilityGrant::Denied),
         ("branch_read", CapabilityGrant::Denied),
+        ("comment_write", CapabilityGrant::Denied),
         ("review_feedback", CapabilityGrant::Denied),
         ("thread_reply", CapabilityGrant::Denied),
         ("thread_resolve", CapabilityGrant::Denied),
