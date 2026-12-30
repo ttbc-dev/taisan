@@ -1,0 +1,302 @@
+//! Equivalent-failure signature semantics shared by the required-check
+//! and bound-verification repair paths (#914).
+//!
+//! A failure signature is the tuple of:
+//!
+//! 1. the failed **requirement identity** (for example the failing
+//!    invariant item, or `checks` for the required-check path),
+//! 2. the **stable failure kind**, and
+//! 3. the normalized, sorted, deduplicated **failure identity set**.
+//!
+//! Equivalence is exact equality of the canonical signature only. A
+//! subset, superset, partial overlap, or an identity-unknown observation
+//! is never equivalent. The module also owns the streak update and limit
+//! decision so both verification paths apply the same counting contract:
+//! the first observation counts as 1; the same signature increments; a
+//! different signature resets to 1; an unknown observation breaks
+//! continuity without incrementing.
+
+use serde::Serialize;
+
+use crate::domain::WorkUsage;
+
+/// Requirement identity used by the required-checks failure path.
+pub const REQUIRED_CHECKS_REQUIREMENT: &str = "checks";
+/// Stable kind used by the required-checks failure path.
+pub const REQUIRED_CHECKS_FAILURE_KIND: &str = "failure";
+/// Stable failure kind used by bound-verification failures.
+pub const BOUND_VERIFICATION_FAILURE_KIND: &str = "bound_verification_failure";
+
+/// One normalized failure signature. `requirements` and `identities` are
+/// always sorted and deduplicated through [`FailureSignature::new`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FailureSignature {
+    pub requirements: Vec<String>,
+    pub kind: String,
+    pub identities: Vec<String>,
+}
+
+impl FailureSignature {
+    /// Build a normalized signature. Returns `None` when either the
+    /// requirement set or the failure identity set is empty — an empty
+    /// identity set is identity-unknown, never an equivalence claim.
+    pub fn new(
+        requirements: impl IntoIterator<Item = String>,
+        kind: impl Into<String>,
+        identities: impl IntoIterator<Item = String>,
+    ) -> Option<Self> {
+        let requirements = sorted_unique(requirements);
+        let identities = sorted_unique(identities);
+        if requirements.is_empty() || identities.is_empty() {
+            return None;
+        }
+        Some(Self {
+            requirements,
+            kind: kind.into(),
+            identities,
+        })
+    }
+
+    /// The required-checks path signature. Its canonical key keeps the
+    /// legacy `checks:<ids>:failure` spelling existing durable rows and
+    /// contract tests already carry.
+    pub fn required_checks(failing_checks: impl IntoIterator<Item = String>) -> Option<Self> {
+        Self::new(
+            [REQUIRED_CHECKS_REQUIREMENT.to_string()],
+            REQUIRED_CHECKS_FAILURE_KIND,
+            failing_checks,
+        )
+    }
+
+    /// The bound-verification path signature.
+    pub fn bound_verification(
+        requirements: impl IntoIterator<Item = String>,
+        identities: impl IntoIterator<Item = String>,
+    ) -> Option<Self> {
+        Self::new(requirements, BOUND_VERIFICATION_FAILURE_KIND, identities)
+    }
+
+    /// The durable string stored in `work_usage.equivalent_signature`.
+    /// Exact string equality is the equivalence relation.
+    pub fn canonical_key(&self) -> String {
+        if self.kind == REQUIRED_CHECKS_FAILURE_KIND
+            && self.requirements.as_slice() == [REQUIRED_CHECKS_REQUIREMENT]
+        {
+            return format!(
+                "{}:{}:{}",
+                REQUIRED_CHECKS_REQUIREMENT,
+                self.identities.join("+"),
+                REQUIRED_CHECKS_FAILURE_KIND
+            );
+        }
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+/// What one observed failure contributes to the equivalent-failure
+/// streak. `Unknown` is a real observation — it never increments and it
+/// breaks continuity so identical failures separated by an unknown
+/// observation are not treated as consecutive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailureObservation {
+    Known(FailureSignature),
+    Unknown,
+}
+
+impl FailureObservation {
+    /// Convert an optional extracted signature: extraction failure maps
+    /// to `Unknown`, never to an empty known signature.
+    pub fn from_optional(signature: Option<FailureSignature>) -> Self {
+        match signature {
+            Some(signature) => Self::Known(signature),
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// Record one new failure observation on the Work's durable usage row.
+/// Returns whether the equivalent-failure limit is reached after the
+/// update. Callers must deduplicate repeated processing of the *same*
+/// verification evidence before calling this.
+pub fn record_failure_observation(
+    usage: &mut WorkUsage,
+    observation: FailureObservation,
+    limit: u32,
+) -> bool {
+    match observation {
+        FailureObservation::Known(signature) => {
+            let key = signature.canonical_key();
+            if usage.equivalent_signature.as_deref() == Some(key.as_str()) {
+                usage.equivalent_failure_streak = usage.equivalent_failure_streak.saturating_add(1);
+            } else {
+                usage.equivalent_failure_streak = 1;
+                usage.equivalent_signature = Some(key);
+            }
+            usage.equivalent_failure_streak >= limit
+        }
+        FailureObservation::Unknown => {
+            usage.equivalent_failure_streak = 0;
+            usage.equivalent_signature = None;
+            false
+        }
+    }
+}
+
+/// Whether a material-progress event clears the equivalent-failure
+/// streak. Accepting a produced artifact is not evidence the failure
+/// cleared — the produced revision may carry the identical failure
+/// (#914) — so only a passing validation resets the streak. The other
+/// progress bases still advance the no-progress clock.
+pub fn resets_equivalent_failure(basis: crate::domain::MaterialProgressBasis) -> bool {
+    matches!(basis, crate::domain::MaterialProgressBasis::CheckNowPassing)
+}
+
+fn sorted_unique(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut values: Vec<String> = values.into_iter().collect();
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::WorkUsage;
+
+    fn signature(requirements: &[&str], identities: &[&str]) -> FailureSignature {
+        FailureSignature::new(
+            requirements.iter().map(|s| s.to_string()),
+            BOUND_VERIFICATION_FAILURE_KIND,
+            identities.iter().map(|s| s.to_string()),
+        )
+        .expect("non-empty signature")
+    }
+
+    fn usage() -> WorkUsage {
+        WorkUsage::new(&crate::domain::WorkId("w-test".into()))
+    }
+
+    #[test]
+    fn exact_set_equivalence_table() {
+        let a = signature(&["checks-pass"], &["A"]).canonical_key();
+        let b = signature(&["checks-pass"], &["B"]).canonical_key();
+        let ab = signature(&["checks-pass"], &["A", "B"]).canonical_key();
+        let ba = signature(&["checks-pass"], &["B", "A"]).canonical_key();
+        let aab = signature(&["checks-pass"], &["A", "A", "B"]).canonical_key();
+        let a_only = signature(&["checks-pass"], &["A"]).canonical_key();
+        assert_eq!(ab, ba, "{{A,B}} and {{B,A}} normalize to one signature");
+        assert_eq!(ab, aab, "{{A,B}} and {{A,A,B}} normalize to one signature");
+        assert_eq!(a, a_only);
+        assert_ne!(ab, a_only, "{{A,B}} vs {{A}} is not equivalent");
+        assert_ne!(a_only, ab, "{{A}} vs {{A,B}} is not equivalent");
+        assert_ne!(a, b, "{{A}} vs {{B}} is not equivalent");
+    }
+
+    #[test]
+    fn requirement_and_kind_are_part_of_the_signature() {
+        let one = signature(&["checks-pass"], &["A"]).canonical_key();
+        let other_requirement = signature(&["other-check"], &["A"]).canonical_key();
+        let other_kind =
+            FailureSignature::new(["checks-pass".to_string()], "other_kind", ["A".to_string()])
+                .unwrap()
+                .canonical_key();
+        assert_ne!(one, other_requirement);
+        assert_ne!(one, other_kind);
+    }
+
+    #[test]
+    fn required_checks_canonical_key_keeps_legacy_spelling() {
+        let sig = FailureSignature::required_checks(["lint".into(), "ci".into()]).unwrap();
+        assert_eq!(sig.canonical_key(), "checks:ci+lint:failure");
+        let dup =
+            FailureSignature::required_checks(["ci".into(), "lint".into(), "ci".into()]).unwrap();
+        assert_eq!(sig, dup);
+    }
+
+    #[test]
+    fn empty_identity_set_is_unknown_not_a_signature() {
+        assert!(
+            FailureSignature::new(
+                ["checks-pass".to_string()],
+                BOUND_VERIFICATION_FAILURE_KIND,
+                Vec::<String>::new(),
+            )
+            .is_none()
+        );
+        assert!(
+            FailureSignature::new(
+                Vec::<String>::new(),
+                BOUND_VERIFICATION_FAILURE_KIND,
+                ["A".to_string()],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn first_observation_is_one_and_second_reaches_limit_two() {
+        let mut u = usage();
+        let sig = signature(&["checks-pass"], &["A"]);
+        assert!(!record_failure_observation(
+            &mut u,
+            FailureObservation::Known(sig.clone()),
+            2
+        ));
+        assert_eq!(u.equivalent_failure_streak, 1);
+        assert!(
+            record_failure_observation(&mut u, FailureObservation::Known(sig), 2),
+            "the second identical failure reaches limit 2"
+        );
+        assert_eq!(u.equivalent_failure_streak, 2);
+    }
+
+    #[test]
+    fn different_signature_resets_to_one_and_unknown_breaks_continuity() {
+        let mut u = usage();
+        let a = signature(&["checks-pass"], &["A"]);
+        let b = signature(&["checks-pass"], &["B"]);
+        record_failure_observation(&mut u, FailureObservation::Known(a.clone()), 2);
+        assert_eq!(u.equivalent_failure_streak, 1);
+        assert!(
+            !record_failure_observation(&mut u, FailureObservation::Known(b.clone()), 2),
+            "a different signature resets instead of incrementing"
+        );
+        assert_eq!(u.equivalent_failure_streak, 1);
+        assert_eq!(
+            u.equivalent_signature.as_deref(),
+            Some(b.canonical_key().as_str())
+        );
+
+        // {A,B} vs {A} is not equivalent.
+        let ab = signature(&["checks-pass"], &["A", "B"]);
+        let a_only = signature(&["checks-pass"], &["A"]);
+        record_failure_observation(&mut u, FailureObservation::Known(ab), 2);
+        assert_eq!(u.equivalent_failure_streak, 1);
+        record_failure_observation(&mut u, FailureObservation::Known(a_only), 2);
+        assert_eq!(u.equivalent_failure_streak, 1);
+
+        // Unknown clears continuity and never reaches the limit.
+        assert!(!record_failure_observation(
+            &mut u,
+            FailureObservation::Unknown,
+            2
+        ));
+        assert_eq!(u.equivalent_failure_streak, 0);
+        assert!(u.equivalent_signature.is_none());
+        assert!(
+            !record_failure_observation(&mut u, FailureObservation::Known(a), 2),
+            "the same failure after Unknown restarts at 1, never 2"
+        );
+        assert_eq!(u.equivalent_failure_streak, 1);
+    }
+
+    #[test]
+    fn produced_artifact_progress_does_not_reset_equivalent_failure() {
+        assert!(!resets_equivalent_failure(
+            crate::domain::MaterialProgressBasis::AcceptedArtifact
+        ));
+        assert!(resets_equivalent_failure(
+            crate::domain::MaterialProgressBasis::CheckNowPassing
+        ));
+    }
+}

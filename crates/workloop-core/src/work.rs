@@ -14,6 +14,9 @@ use crate::command::{
 };
 use crate::domain::*;
 use crate::executor::{MAX_VERIFY_ATTEMPTS, VerificationRunRecord};
+use crate::failure_signature::{
+    FailureObservation, FailureSignature, record_failure_observation, resets_equivalent_failure,
+};
 use crate::identity::{
     ActorRole, ChangeRequestId, ChangeRequestRef, CommitRevision, DiffTarget, EvidenceRef,
     HostActorRef, HostBinding, HostCapability, HostInstanceId, IssueRef, RepositoryRef,
@@ -8431,8 +8434,11 @@ fn assess(
             now_unix_seconds,
         )?;
     }
-    // Material progress resets the equivalent-failure streak and stamps
-    // the no-progress clock with its durable basis.
+    // Material progress stamps the no-progress clock with its durable
+    // basis. Only a passing validation clears the equivalent-failure
+    // streak: accepting a produced artifact is not evidence the failure
+    // cleared, so the same failure keeps accumulating across fix
+    // revisions (#914).
     if let Some(basis) = material_progress_basis(&obs.fact)
         && let Some(work_id) = &obs.subject_work_id
     {
@@ -8441,8 +8447,10 @@ fn assess(
             .unwrap_or_else(|| WorkUsage::new(work_id));
         usage.last_progress_unix_seconds = Some(now_unix_seconds);
         usage.last_progress_basis = Some(basis);
-        usage.equivalent_failure_streak = 0;
-        usage.equivalent_signature = None;
+        if resets_equivalent_failure(basis) {
+            usage.equivalent_failure_streak = 0;
+            usage.equivalent_signature = None;
+        }
         tx.apply(&Effect::UpdateWorkUsage { usage })?;
     }
     let execution = match (&obs.subject_execution_id, &obs.subject_work_id) {
@@ -10531,32 +10539,32 @@ fn assess_check_failure(
     // stored signature under multiple failures and never reach the limit.
     let spec = tx.spec(&work.id, Some(work.approved_spec))?;
     let Some(spec) = spec else { return Ok(()) };
-    let mut failing: Vec<&str> = spec
+    let mut failing: Vec<String> = spec
         .payload
         .required_checks
         .iter()
-        .map(|id| id.as_str())
         .filter(|check_id| {
             latest
-                .get(*check_id)
+                .get(check_id.as_str())
                 .is_some_and(|(_, _, c)| c == &CheckConclusion::Failure)
         })
+        .cloned()
         .collect();
     failing.sort_unstable();
+    failing.dedup();
     if failing.is_empty() {
         return Ok(());
     }
-    let signature = format!("checks:{}:failure", failing.join("+"));
+    let signature = FailureSignature::required_checks(failing.iter().cloned())
+        .expect("a non-empty failing set is a valid signature");
     let mut usage = tx
         .work_usage(&work.id)?
         .unwrap_or_else(|| WorkUsage::new(&work.id));
-    if usage.equivalent_signature.as_deref() == Some(signature.as_str()) {
-        usage.equivalent_failure_streak += 1;
-    } else {
-        usage.equivalent_failure_streak = 1;
-        usage.equivalent_signature = Some(signature.clone());
-    }
-    let over = usage.equivalent_failure_streak >= work.policy.equivalent_failure_limit;
+    let over = record_failure_observation(
+        &mut usage,
+        FailureObservation::Known(signature),
+        work.policy.equivalent_failure_limit,
+    );
     tx.apply(&Effect::UpdateWorkUsage { usage })?;
     if over {
         let detail = format!(
@@ -12793,6 +12801,48 @@ enum MechanicalSettle {
     Checker,
 }
 
+/// Build the normalized equivalent-failure signature for one
+/// bound-verification negative resolution (#914). The requirement
+/// identity is the sorted negative invariant item ids; the failure
+/// identity set is the sorted union of normalized identities extracted
+/// from every failing VerificationResult row, each prefixed by its
+/// requirement slot so distinct slots never collide. Any failing row
+/// whose output yields no stable identity makes the whole observation
+/// identity-unknown (`None`), never a partial equivalence claim.
+fn bound_verification_failure_signature(
+    negative_items: &[&str],
+    negative_result_ids: &BTreeSet<&str>,
+    results: &[VerificationResult],
+) -> Option<FailureSignature> {
+    let mut failing: Vec<&VerificationResult> = results
+        .iter()
+        .filter(|r| {
+            negative_result_ids.contains(r.id.as_str())
+                && r.result == VerificationOutcome::Fail
+                && !is_bound_marker(&r.environment_digest)
+        })
+        .collect();
+    if failing.is_empty() {
+        return None;
+    }
+    failing.sort_by(|a, b| {
+        a.requirement
+            .cmp(&b.requirement)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut identities = Vec::new();
+    for result in failing {
+        let extracted = crate::verification_output::normalized_failure_identities(&result.output)?;
+        for identity in extracted {
+            identities.push(format!("{}|{}", result.requirement, identity));
+        }
+    }
+    FailureSignature::bound_verification(
+        negative_items.iter().map(|id| (*id).to_string()),
+        identities,
+    )
+}
+
 /// The invariant lane's mechanical settlement (#602): when every
 /// declared item resolves `Positive` on the assessed artifact the lane
 /// is satisfied without an `invariant_check` Invocation — the durable
@@ -12970,10 +13020,13 @@ fn mechanical_lane_settle(
         // invocation — its origin is `review` when the current target's
         // latest sealed round carries a judgment with Fix dispositions,
         // else `prepublication` carrying the stored verify output
-        // verbatim. The Work-wide `recovery.max_fix_invocations` bound
-        // re-pauses on `operator_decision` when the account is spent
-        // (the equivalent-failure streak tracks required-check
-        // observations only, never VerificationResult rows). Every other
+        // verbatim. The failure counts toward the same equivalent-
+        // failure streak and `recovery.equivalent_failure_limit` as
+        // required checks (#914): at the limit the pause becomes
+        // `equivalent_failure` on the operator hold and no further Fix
+        // requeue is admitted; below it the Work-wide
+        // `recovery.max_fix_invocations` bound re-pauses on
+        // `operator_decision` when the account is spent. Every other
         // class keeps the operator hold: an all-pre-existing failure
         // (`invariant_base_degradation` — the change is not the
         // defect), and an adopted-head artifact — the head is
@@ -13031,44 +13084,106 @@ fn mechanical_lane_settle(
                 "negative_items": negative_items,
             })
             .to_string();
-            let already_recorded = tx.recovery_decisions(&work.id)?.iter().any(|decision| {
+            let decisions = tx.recovery_decisions(&work.id)?;
+            let already_recorded = decisions.iter().any(|decision| {
                 decision.classification == "invariant_violation"
                     && decision.signature.as_deref() == Some(evidence_signature.as_str())
             });
-            // One durable decision per identical evidence set: a repeat
-            // pass never appends a duplicate `invariant_violation`
-            // ledger row. The operational continuation is still
-            // re-armed when the Execution is not already paused under
-            // it (a consumed requeue that reopened the lane, or a
-            // preempted requeue): the pause helper is a no-op on an
-            // already-paused row and de-dupes pending requeues, while
-            // suppressing the decision row only. Re-arming admits the
-            // next bounded Fix or reaches the `fix_budget_exhausted`
-            // operator escalation described by the failure path,
-            // instead of stranding a waiting lane with no recovery
-            // intent and no operator hold. Returning `Violated` keeps
-            // both publish and completion gates closed on this
-            // evidence, and a newer produced artifact drives the next
-            // evidence state.
-            pause_for_repair_continuation(
-                tx,
-                &execution,
-                classification,
-                &format!(
-                    "{detail} — automatic fix requeue authorized: artifact \
-                     {}, failed verification results [{evidence}]; bound \
-                     recovery.max_fix_invocations",
-                    artifact.artifact_id,
-                ),
-                vec![RepairPrerequisite::AutomaticRequeue],
-                Some(RepairContinuation {
-                    role: Some(InvocationRole::Fix),
-                    decision_signature: Some(evidence_signature),
-                    record_decision: !already_recorded,
-                    preserve_waiting: false,
-                }),
-                now_unix_seconds,
-            )?;
+            let already_equivalent = decisions.iter().any(|decision| {
+                decision.classification == "equivalent_failure"
+                    && decision.signature.as_deref() == Some(evidence_signature.as_str())
+            });
+            // The existing evidence signature also dedupes the streak
+            // observation: one evidence set is counted once across
+            // repeated passes, restarts, and replay (#914). The failure
+            // signature itself stays separate from the recovery
+            // decision signature.
+            let already_counted = decisions.iter().any(|decision| {
+                decision.signature.as_deref() == Some(evidence_signature.as_str())
+                    && matches!(
+                        decision.classification.as_str(),
+                        "invariant_violation" | "equivalent_failure"
+                    )
+            });
+            let mut usage = tx
+                .work_usage(&work.id)?
+                .unwrap_or_else(|| WorkUsage::new(&work.id));
+            if !already_counted {
+                let failure_signature = bound_verification_failure_signature(
+                    &negative_items,
+                    &negative_result_ids,
+                    &results,
+                );
+                record_failure_observation(
+                    &mut usage,
+                    FailureObservation::from_optional(failure_signature),
+                    work.policy.equivalent_failure_limit,
+                );
+                tx.apply(&Effect::UpdateWorkUsage {
+                    usage: usage.clone(),
+                })?;
+            }
+            let over = usage.equivalent_signature.is_some()
+                && usage.equivalent_failure_streak >= work.policy.equivalent_failure_limit;
+            if over {
+                // The same bound-verification failure recurred to the
+                // existing policy limit: stop the automatic repair loop
+                // on the operator hold. The invariant verdict remains
+                // negative and the gate stays closed; already-executed
+                // fix budget accounting is untouched.
+                pause_for_repair_continuation(
+                    tx,
+                    &execution,
+                    "equivalent_failure",
+                    &format!(
+                        "{detail} — equivalent bound-verification failures reached \
+                         the policy limit; automatic fix requeue suppressed"
+                    ),
+                    vec![RepairPrerequisite::OperatorDecision],
+                    Some(RepairContinuation {
+                        role: None,
+                        decision_signature: Some(evidence_signature),
+                        record_decision: !already_equivalent,
+                        preserve_waiting: false,
+                    }),
+                    now_unix_seconds,
+                )?;
+            } else {
+                // One durable decision per identical evidence set: a repeat
+                // pass never appends a duplicate `invariant_violation`
+                // ledger row. The operational continuation is still
+                // re-armed when the Execution is not already paused under
+                // it (a consumed requeue that reopened the lane, or a
+                // preempted requeue): the pause helper is a no-op on an
+                // already-paused row and de-dupes pending requeues, while
+                // suppressing the decision row only. Re-arming admits the
+                // next bounded Fix or reaches the `fix_budget_exhausted`
+                // operator escalation described by the failure path,
+                // instead of stranding a waiting lane with no recovery
+                // intent and no operator hold. Returning `Violated` keeps
+                // both publish and completion gates closed on this
+                // evidence, and a newer produced artifact drives the next
+                // evidence state.
+                pause_for_repair_continuation(
+                    tx,
+                    &execution,
+                    classification,
+                    &format!(
+                        "{detail} — automatic fix requeue authorized: artifact \
+                         {}, failed verification results [{evidence}]; bound \
+                         recovery.max_fix_invocations",
+                        artifact.artifact_id,
+                    ),
+                    vec![RepairPrerequisite::AutomaticRequeue],
+                    Some(RepairContinuation {
+                        role: Some(InvocationRole::Fix),
+                        decision_signature: Some(evidence_signature),
+                        record_decision: !already_recorded,
+                        preserve_waiting: false,
+                    }),
+                    now_unix_seconds,
+                )?;
+            }
         } else {
             pause_for_repair(
                 tx,

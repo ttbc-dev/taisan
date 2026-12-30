@@ -10,6 +10,8 @@
 //! single line-classification rule and the bounded excerpt composer so
 //! the two sides cannot drift.
 
+use std::collections::BTreeSet;
+
 /// Maximum number of failure identity lines retained from one command
 /// output.
 pub const MAX_FAILURE_IDENTITIES: usize = 16;
@@ -110,6 +112,391 @@ pub fn merge_failure_identities(first: &[String], second: &[String]) -> Vec<Stri
         collector.push_line(line);
     }
     collector.finish()
+}
+
+/// Stable kind marker for a TAP `not ok` failure line.
+pub const FAILURE_KIND_TAP_NOT_OK: &str = "tap_not_ok";
+/// Stable kind marker for a lint/compiler diagnostic failure line.
+pub const FAILURE_KIND_DIAGNOSTIC: &str = "diagnostic";
+
+/// Extract the normalized, sorted, deduplicated failure identity set
+/// from one failed verification output (#914).
+///
+/// This is the equivalence-signature extraction path, distinct from the
+/// bounded retention list [`failure_identities`] returns: a `# fail N`
+/// summary is a count, never an identity, and volatile execution
+/// details (TAP test numbers, temporary path roots, timestamps,
+/// durations, line/column positions) are normalized away. Recognized
+/// failure kinds are kept distinct by prefix, so a description and a
+/// diagnostic with the same text can never collide. Returns `None`
+/// (identity-unknown) when the output is empty, summary-only, or a
+/// recognized failure line carries no stable identity; callers must
+/// never turn `None` into an equivalence claim.
+pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
+    let mut identities = BTreeSet::new();
+    let mut saw_failure_line = false;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() || is_fail_summary(line) {
+            continue;
+        }
+        if is_tap_not_ok(line) {
+            saw_failure_line = true;
+            identities.insert(normalized_tap_identity(line)?);
+        } else if is_diagnostic(line)
+            || (line.starts_with("error:")
+                && !raw.starts_with(char::is_whitespace)
+                && !line.ends_with('|'))
+        {
+            saw_failure_line = true;
+            identities.insert(normalized_diagnostic_identity(line)?);
+        }
+    }
+    if saw_failure_line && !identities.is_empty() {
+        Some(identities.into_iter().collect())
+    } else {
+        None
+    }
+}
+
+fn normalized_tap_identity(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("not ok")?.trim_start();
+    let rest = strip_leading_digits(rest).trim_start();
+    let rest = rest
+        .strip_prefix('-')
+        .map_or(rest, |after| after.trim_start());
+    let description = normalize_volatile(strip_tap_directive(rest.trim()));
+    if description.is_empty() {
+        return None;
+    }
+    Some(format!("{FAILURE_KIND_TAP_NOT_OK}:{description}"))
+}
+
+fn strip_leading_digits(line: &str) -> &str {
+    let end = line
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_digit())
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    &line[end..]
+}
+
+fn strip_tap_directive(description: &str) -> &str {
+    let lower = description.to_ascii_lowercase();
+    for marker in [" # todo", " # skip"] {
+        if let Some(pos) = lower.rfind(marker) {
+            let tail = &lower[pos + marker.len()..];
+            if tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with(':') {
+                return description[..pos].trim_end();
+            }
+        }
+    }
+    description
+}
+
+fn normalized_diagnostic_identity(line: &str) -> Option<String> {
+    if let Some(pos) = error_ts_marker_start(line) {
+        let path = normalize_diagnostic_path(line[..pos].trim());
+        let message = normalize_volatile(line[pos..].trim());
+        if message.is_empty() {
+            return None;
+        }
+        let identity = if path.is_empty() {
+            format!("{FAILURE_KIND_DIAGNOSTIC}:{message}")
+        } else {
+            format!("{FAILURE_KIND_DIAGNOSTIC}:{path}:{message}")
+        };
+        return Some(identity);
+    }
+    let rest = strip_leading_line_col(line);
+    let identity = normalize_volatile(rest);
+    if identity.is_empty() {
+        return None;
+    }
+    Some(format!("{FAILURE_KIND_DIAGNOSTIC}:{identity}"))
+}
+
+fn normalize_diagnostic_path(raw: &str) -> String {
+    let mut path = raw
+        .trim()
+        .trim_end_matches(|c: char| c == ':' || c == '-' || c.is_whitespace());
+    if path.ends_with(')')
+        && let Some(open) = path.rfind('(')
+    {
+        let inner = &path[open + 1..path.len() - 1];
+        if let Some((line, col)) = inner.split_once(',')
+            && digits(line)
+            && digits(col)
+        {
+            path = path[..open].trim_end();
+        }
+    }
+    if let Some((rest, col)) = path.rsplit_once(':')
+        && digits(col)
+        && let Some((rest, line)) = rest.rsplit_once(':')
+        && digits(line)
+    {
+        path = rest.trim_end();
+    }
+    let path = path.strip_prefix("./").unwrap_or(path);
+    normalize_volatile(path)
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_leading_line_col(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() || bytes[i] != b':' {
+        return line;
+    }
+    i += 1;
+    let col_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == col_start || i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return line;
+    }
+    line[i..].trim_start()
+}
+
+/// Normalize non-essential execution details out of a failure identity:
+/// whitespace, temporary path roots, timestamps, and durations. Only
+/// details proven volatile are dropped; test names, diagnostics, error
+/// codes, and file names stay verbatim so distinct failures cannot
+/// collide.
+fn normalize_volatile(input: &str) -> String {
+    let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return collapsed;
+    }
+    let with_tmp = replace_temp_paths(&collapsed);
+    let with_time = replace_timestamps(&with_tmp);
+    replace_durations(&with_time)
+}
+
+fn replace_temp_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+    while i < input.len() {
+        let rest = &input[i..];
+        let prev_is_boundary =
+            prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '.');
+        if prev_is_boundary && let Some(consumed) = temp_path_prefix_len(rest) {
+            out.push_str("<tmp>");
+            i += consumed;
+            prev = Some('>');
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty remainder");
+        out.push(ch);
+        i += ch.len_utf8();
+        prev = Some(ch);
+    }
+    out
+}
+
+fn temp_path_prefix_len(rest: &str) -> Option<usize> {
+    for root in ["/private/var/folders/", "/var/folders/"] {
+        if rest.starts_with(root) {
+            let mut pos = root.len();
+            for _ in 0..2 {
+                pos += consume_segment_slash(&rest[pos..])?;
+            }
+            if !rest[pos..].starts_with("T/") {
+                return None;
+            }
+            pos += 1;
+            return Some(pos + extra_temp_segment_len(&rest[pos..]));
+        }
+    }
+    for root in ["/private/var/tmp", "/private/tmp", "/var/tmp", "/tmp"] {
+        if let Some(after) = rest.strip_prefix(root)
+            && after.starts_with('/')
+        {
+            return Some(root.len() + extra_temp_segment_len(after));
+        }
+    }
+    None
+}
+
+fn consume_segment_slash(rest: &str) -> Option<usize> {
+    let end = rest.find(|c: char| {
+        c == '/' || c.is_whitespace() || matches!(c, ':' | ')' | ']' | '}' | ',' | ';' | '"' | '\'')
+    })?;
+    if end == 0 || rest.as_bytes().get(end) != Some(&b'/') {
+        return None;
+    }
+    Some(end + 1)
+}
+
+/// For a path remainder starting at a temp root's `/segment`, consume
+/// the first segment only when another `/` follows it — the segment is
+/// then a per-run temp directory, never the stable file name itself.
+fn extra_temp_segment_len(after: &str) -> usize {
+    if !after.starts_with('/') {
+        return 0;
+    }
+    for (index, ch) in after[1..].char_indices() {
+        let pos = index + 1;
+        if ch == '/' {
+            return pos;
+        }
+        if ch.is_whitespace() || matches!(ch, ':' | ')' | ']' | '}' | ',' | ';' | '"' | '\'') {
+            break;
+        }
+    }
+    0
+}
+
+fn replace_timestamps(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+    while i < input.len() {
+        let boundary_before = prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if boundary_before
+            && let Some(end) = timestamp_end(bytes, i)
+            && boundary_after(bytes, end)
+        {
+            out.push_str("<timestamp>");
+            i = end;
+            prev = Some('>');
+            continue;
+        }
+        if boundary_before
+            && let Some(end) = time_end(bytes, i)
+            && boundary_after(bytes, end)
+        {
+            out.push_str("<time>");
+            i = end;
+            prev = Some('>');
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("non-empty remainder");
+        out.push(ch);
+        i += ch.len_utf8();
+        prev = Some(ch);
+    }
+    out
+}
+
+fn boundary_after(bytes: &[u8], end: usize) -> bool {
+    match bytes.get(end) {
+        None => true,
+        Some(b) => !b.is_ascii_alphanumeric() && *b != b'_',
+    }
+}
+
+fn timestamp_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if !digits_at(bytes, start, 4)
+        || bytes.get(start + 4) != Some(&b'-')
+        || !digits_at(bytes, start + 5, 2)
+        || bytes.get(start + 7) != Some(&b'-')
+        || !digits_at(bytes, start + 8, 2)
+    {
+        return None;
+    }
+    let mut pos = start + 10;
+    if matches!(bytes.get(pos), Some(b'T') | Some(b' '))
+        && let Some(end) = clock_end(bytes, pos + 1)
+    {
+        pos = end;
+        if bytes.get(pos) == Some(&b'Z') {
+            pos += 1;
+        } else if matches!(bytes.get(pos), Some(b'+') | Some(b'-'))
+            && digits_at(bytes, pos + 1, 2)
+            && bytes.get(pos + 3) == Some(&b':')
+            && digits_at(bytes, pos + 4, 2)
+        {
+            pos += 6;
+        }
+    }
+    Some(pos)
+}
+
+fn time_end(bytes: &[u8], start: usize) -> Option<usize> {
+    clock_end(bytes, start)
+}
+
+fn clock_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if !digits_at(bytes, start, 2)
+        || bytes.get(start + 2) != Some(&b':')
+        || !digits_at(bytes, start + 3, 2)
+        || bytes.get(start + 5) != Some(&b':')
+        || !digits_at(bytes, start + 6, 2)
+    {
+        return None;
+    }
+    let mut pos = start + 8;
+    if bytes.get(pos) == Some(&b'.') && digits_at(bytes, pos + 1, 1) {
+        pos += 1;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+    }
+    Some(pos)
+}
+
+fn digits_at(bytes: &[u8], start: usize, count: usize) -> bool {
+    bytes
+        .get(start..start + count)
+        .is_some_and(|slice| slice.iter().all(u8::is_ascii_digit))
+}
+
+fn replace_durations(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+    while i < input.len() {
+        let boundary_before = prev.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if boundary_before
+            && input.as_bytes()[i].is_ascii_digit()
+            && let Some(end) = duration_end(input, i)
+        {
+            out.push_str("<duration>");
+            i = end;
+            prev = Some('>');
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("non-empty remainder");
+        out.push(ch);
+        i += ch.len_utf8();
+        prev = Some(ch);
+    }
+    out
+}
+
+fn duration_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut pos = start;
+    while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+    }
+    for unit in ["ms", "µs", "us", "ns", "s", "m", "h"] {
+        if input[pos..].starts_with(unit) {
+            let end = pos + unit.len();
+            if boundary_after(bytes, end) {
+                return Some(end);
+            }
+        }
+    }
+    None
 }
 
 fn push_unique(bucket: &mut Vec<String>, line: String, cap: usize) {
@@ -759,5 +1146,98 @@ mod tests {
             identities[0].chars().count() <= MAX_FAILURE_IDENTITY_CHARS,
             "the retained identity stays bounded: {identities:?}"
         );
+    }
+    #[test]
+    fn normalized_failure_identities_are_order_and_duplicate_independent() {
+        let first =
+            "TAP version 13\nnot ok 3400 - first failure\nnot ok 3401 - second failure\n# fail 2\n";
+        let second = "not ok 900 - second failure\nnot ok 12 - first failure\nnot ok 5 - first failure\n# fail 3\n";
+        let first_ids = normalized_failure_identities(first).expect("known identities");
+        let second_ids = normalized_failure_identities(second).expect("known identities");
+        assert_eq!(first_ids, second_ids);
+        assert_eq!(
+            first_ids,
+            vec![
+                "tap_not_ok:first failure".to_string(),
+                "tap_not_ok:second failure".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn normalized_failure_identities_ignore_volatile_execution_details() {
+        let first = "not ok 1 - starts in /tmp/run-aaa/work/a.test.js at 2026-12-29T10:11:12Z after 123ms (issue #249 review)\n# fail 1\n";
+        let second = "not ok 77 - starts in /tmp/run-bbb/work/a.test.js at 2026-12-29 10:11:13Z after 456s (issue #249 review)\n# fail 1\n";
+        let first_ids = normalized_failure_identities(first).expect("known identities");
+        let second_ids = normalized_failure_identities(second).expect("known identities");
+        assert_eq!(first_ids, second_ids);
+        assert!(
+            first_ids[0].contains("issue #249 review"),
+            "meaningful numbers survive normalization: {first_ids:?}"
+        );
+        assert!(
+            first_ids[0].contains("<tmp>/work/a.test.js"),
+            "{first_ids:?}"
+        );
+    }
+
+    #[test]
+    fn normalized_failure_identities_never_collapse_distinct_sets() {
+        let a = normalized_failure_identities("not ok 1 - alpha\n# fail 1\n").unwrap();
+        let b = normalized_failure_identities("not ok 1 - beta\n# fail 1\n").unwrap();
+        let ab =
+            normalized_failure_identities("not ok 1 - alpha\nnot ok 2 - beta\n# fail 2\n").unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, ab, "subset is not equivalent");
+        assert_ne!(ab, a, "superset is not equivalent");
+        assert_ne!(b, ab);
+        assert_eq!(ab.len(), 2);
+    }
+
+    #[test]
+    fn normalized_failure_identities_strip_diagnostic_positions_but_keep_identity() {
+        let ts_a = "src/worker.ts(42,7): error TS6133: 'outDir' is declared but its value is never read.\n";
+        let ts_b = "src/worker.ts(99,2): error TS6133: 'outDir' is declared but its value is never read.\n";
+        assert_eq!(
+            normalized_failure_identities(ts_a),
+            normalized_failure_identities(ts_b)
+        );
+        let ts_other_code = "src/worker.ts(42,7): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let ts_other_path =
+            "src/other.ts(42,7): error TS6133: 'outDir' is declared but its value is never read.\n";
+        assert_ne!(
+            normalized_failure_identities(ts_a),
+            normalized_failure_identities(ts_other_code)
+        );
+        assert_ne!(
+            normalized_failure_identities(ts_a),
+            normalized_failure_identities(ts_other_path)
+        );
+
+        let eslint_a = " 14:5  error  'x' is assigned a value but never used  no-unused-vars\n";
+        let eslint_b = " 80:1  error  'x' is assigned a value but never used  no-unused-vars\n";
+        assert_eq!(
+            normalized_failure_identities(eslint_a),
+            normalized_failure_identities(eslint_b)
+        );
+        let eslint_other = " 14:5  error  'y' is assigned a value but never used  no-unused-vars\n";
+        assert_ne!(
+            normalized_failure_identities(eslint_a),
+            normalized_failure_identities(eslint_other)
+        );
+
+        let tap =
+            normalized_failure_identities("not ok 1 - error TS6133: 'outDir' unused\n").unwrap();
+        let diagnostic = normalized_failure_identities(ts_a).unwrap();
+        assert_ne!(tap, diagnostic, "distinct failure kinds never collide");
+    }
+
+    #[test]
+    fn normalized_failure_identities_are_unknown_without_stable_identities() {
+        assert!(normalized_failure_identities("").is_none());
+        assert!(normalized_failure_identities("# tests 3\n# pass 2\n# fail 1\n").is_none());
+        assert!(normalized_failure_identities("checks failed").is_none());
+        assert!(normalized_failure_identities("not ok 1\n").is_none());
+        assert!(normalized_failure_identities("not ok\n").is_none());
     }
 }

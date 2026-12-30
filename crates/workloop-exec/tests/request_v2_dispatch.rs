@@ -12098,6 +12098,9 @@ fn mechanical_negative_rig(tag: &str, with_code_review: bool) -> (WorkloopConfig
 #[path = "request_v2_dispatch/issue_915_assessment.rs"]
 mod issue_915_assessment;
 
+#[path = "request_v2_dispatch/issue_914_equivalent_failure.rs"]
+mod issue_914_equivalent_failure;
+
 #[path = "request_v2_dispatch/issue_915_direction.rs"]
 mod issue_915_direction;
 

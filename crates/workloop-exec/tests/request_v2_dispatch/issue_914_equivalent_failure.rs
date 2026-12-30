@@ -1,0 +1,533 @@
+use super::*;
+
+const TAP_TWO_FAILURES: &str = "TAP version 13\n\
+not ok 3400 - a deliberately failing fixture still cleans its owned directory in a child test process\n\
+not ok 3401 - an early top-level setup throw still cleans its owned directory\n\
+# tests 3523\n# pass 3521\n# fail 2\n";
+
+const TAP_TWO_FAILURES_REORDERED: &str = "TAP version 13\n\
+not ok 2207 - an early top-level setup throw still cleans its owned directory\n\
+not ok 12 - a deliberately failing fixture still cleans its owned directory in a child test process\n\
+# tests 3523\n# pass 3521\n# fail 2\n";
+
+const TAP_ONE_FAILURE: &str = "not ok 3400 - a deliberately failing fixture still cleans its owned directory in a child test process\n# fail 1\n";
+
+const TAP_OTHER_FAILURE: &str = "not ok 2207 - the readiness deadline starts after the version probe, not at function entry (issue #249 review)\n# fail 1\n";
+
+const TAP_SUMMARY_ONLY: &str = "# tests 3523\n# pass 3521\n# fail 2\n";
+
+/// Seed one bound `Fail` result for `verification_argv[1]` with an
+/// explicit captured output.
+fn seed_bound_failure_on(
+    store: &SqliteStore,
+    id: &str,
+    artifact_id: &str,
+    produced: &str,
+    output: &str,
+) {
+    store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertVerificationResult {
+                result: VerificationResult {
+                    id: id.into(),
+                    artifact_id: artifact_id.into(),
+                    requirement: "verification_argv[1]".into(),
+                    argv: vec!["cargo".into(), "clippy".into()],
+                    produced: produced.into(),
+                    environment_digest: "env-1".into(),
+                    result: VerificationOutcome::Fail,
+                    output: output.into(),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+}
+
+fn seed_bound_failure(rig: &AssessRig, id: &str, artifact_id: &str, produced: &str, output: &str) {
+    seed_bound_failure_on(&rig.store, id, artifact_id, produced, output);
+}
+
+fn mechanical_failure_rig(tag: &str, output: &str, limit: u32) -> (WorkloopConfig, AssessRig) {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = limit;
+    let rig = assess_rig_full(tag, ic_argv("[]"), true, &cfg, items);
+    seed_bound_failure(
+        &rig,
+        "vr-914-initial",
+        &rig.artifact_id,
+        &rig.produced,
+        output,
+    );
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    for _ in 0..20 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    (cfg, rig)
+}
+
+/// Simulate the next produced Fix revision: an acknowledged handoff
+/// artifact, the ingested `Artifact Present` progress fact, one bound
+/// `Fail` verification row for the new artifact, and a reopened
+/// waiting lane for the next mechanical settle.
+fn add_fix_revision(
+    rig: &AssessRig,
+    cfg: &WorkloopConfig,
+    invocation_id: &str,
+    produced: &str,
+    output: Option<&str>,
+) -> String {
+    let artifact_id = pending_v2_fix_produced(rig, invocation_id, produced);
+    // Ingest the accepted-artifact progress fact through the real
+    // observation path so the material-progress streak rule is covered.
+    handle_observation(
+        &rig.store,
+        cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::Artifact {
+                invocation_id: InvocationId(invocation_id.into()),
+                required_artifact: "artifact.json".into(),
+                state: ArtifactFact::Present {
+                    digest: "ef".repeat(32),
+                },
+            },
+            observed_unix_seconds: NOW + 1,
+        },
+        NOW + 1,
+    )
+    .unwrap();
+    if let Some(output) = output {
+        seed_bound_failure(
+            rig,
+            &format!("vr-{invocation_id}"),
+            &artifact_id,
+            produced,
+            output,
+        );
+    }
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    artifact_id
+}
+
+fn usage(rig: &AssessRig) -> WorkUsage {
+    rig.store
+        .transact(|tx| tx.work_usage(&rig.work_id))
+        .unwrap()
+        .expect("work usage recorded")
+}
+
+fn equivalent_failure_decisions(rig: &AssessRig) -> Vec<RecoveryDecision> {
+    rig.store
+        .transact(|tx| tx.recovery_decisions(&rig.work_id))
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.classification == "equivalent_failure")
+        .collect()
+}
+
+fn fix_invocations(rig: &AssessRig) -> usize {
+    rig.store
+        .transact(|tx| tx.invocations_for_execution(&rig.execution_id))
+        .unwrap()
+        .iter()
+        .filter(|i| i.role == InvocationRole::Fix)
+        .count()
+}
+
+fn settle_once(rig: &AssessRig, cfg: &WorkloopConfig) {
+    for _ in 0..5 {
+        sweep(&rig.store, cfg, NOW).unwrap();
+        if execution(&rig.store, &rig.execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+}
+
+#[test]
+fn repeated_bound_verification_failure_stops_at_equivalent_limit_without_new_fix() {
+    let (cfg, rig) = mechanical_failure_rig("ic-914-limit", TAP_TWO_FAILURES, 2);
+    let first = usage(&rig);
+    assert_eq!(first.equivalent_failure_streak, 1);
+    let first_signature = first
+        .equivalent_signature
+        .clone()
+        .expect("signature recorded");
+    assert_eq!(invariant_violation_decisions(&rig).len(), 1);
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+
+    // The first failure's authorized requeue fires; one Fix invocation
+    // was already paid for before the second identical failure lands.
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 1, "{scan:?}");
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.fix_invocations_used = 1;
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+
+    // The fix produced a new revision; the same two failures recur in a
+    // different output order with different test numbers.
+    add_fix_revision(
+        &rig,
+        &cfg,
+        "inv-fix-914-limit",
+        "head-fix-914-limit",
+        Some(TAP_TWO_FAILURES_REORDERED),
+    );
+    settle_once(&rig, &cfg);
+
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision],
+        "the limit turns the repair continuation into the operator hold: {e:?}"
+    );
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_failure_streak, 2,
+        "the same signature continues across produced revisions"
+    );
+    assert_eq!(
+        after.equivalent_signature,
+        Some(first_signature),
+        "the normalized signature is stable across revisions"
+    );
+    assert_eq!(
+        after.fix_invocations_used, 1,
+        "budget accounting is preserved"
+    );
+    let decisions = equivalent_failure_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    assert!(decisions[0].detail.contains("equivalent"), "{decisions:?}");
+    assert_eq!(invariant_violation_decisions(&rig).len(), 1);
+
+    // The invariant gate stayed closed on negative evidence.
+    let (complete, _, verdicts) =
+        newest_assessment(&rig.store, &rig.work_id).expect("negative assessment recorded");
+    assert!(!complete);
+    assert_eq!(
+        verdicts.as_slice(),
+        [("tests-pass".to_string(), AssessmentVerdict::Negative)]
+    );
+
+    // No new Fix is admitted after the limit; the scheduled requeue is
+    // suppressed and the pending Fix request set stays empty.
+    let fixes_before = fix_invocations(&rig);
+    assert_eq!(fixes_before, 1);
+    let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    assert_eq!(scan.requeued, 0, "{scan:?}");
+    assert!(
+        scan.held
+            .iter()
+            .any(|(_, reason)| reason == "equivalent_failure_suppressed"),
+        "the existing requeue suppression holds the limit pause: {scan:?}"
+    );
+    let scan = rig
+        .store
+        .transact(|tx| dispatch_scan(tx, &cfg, &mut || NOW, None, None))
+        .unwrap();
+    assert!(
+        scan.admitted.is_empty(),
+        "no Fix admitted after the limit: {scan:?}"
+    );
+    assert_eq!(fix_invocations(&rig), fixes_before);
+    assert_eq!(usage(&rig).fix_invocations_used, 1);
+    assert!(
+        rig.store
+            .transact(|tx| tx.pending_requests())
+            .unwrap()
+            .iter()
+            .all(|r| r.role != InvocationRole::Fix),
+        "no new Fix request minted after the limit"
+    );
+}
+
+#[test]
+fn different_bound_failure_resets_the_equivalent_streak() {
+    let (cfg, rig) = mechanical_failure_rig("ic-914-different", TAP_ONE_FAILURE, 2);
+    let first_signature = usage(&rig).equivalent_signature.expect("signature");
+    consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    add_fix_revision(
+        &rig,
+        &cfg,
+        "inv-fix-914-different",
+        "head-fix-914-different",
+        Some(TAP_OTHER_FAILURE),
+    );
+    settle_once(&rig, &cfg);
+
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_failure_streak, 1,
+        "a different failure signature resets the streak"
+    );
+    assert_ne!(after.equivalent_signature, Some(first_signature));
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "below the limit the robot continues the bounded repair: {e:?}"
+    );
+    assert!(equivalent_failure_decisions(&rig).is_empty());
+}
+
+#[test]
+fn unknown_failure_identity_does_not_increment_or_preserve_continuity() {
+    let (cfg, rig) = mechanical_failure_rig("ic-914-unknown", TAP_ONE_FAILURE, 2);
+    let first_signature = usage(&rig).equivalent_signature.expect("signature");
+    consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    add_fix_revision(
+        &rig,
+        &cfg,
+        "inv-fix-914-unknown",
+        "head-fix-914-unknown",
+        Some(TAP_SUMMARY_ONLY),
+    );
+    settle_once(&rig, &cfg);
+
+    let unknown = usage(&rig);
+    assert_eq!(
+        unknown.equivalent_failure_streak, 0,
+        "an unknown-identity observation is never counted"
+    );
+    assert!(unknown.equivalent_signature.is_none());
+    assert!(equivalent_failure_decisions(&rig).is_empty());
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "unknown identity never becomes an equivalent-failure stop"
+    );
+
+    // The same failure as step 1 returning after the unknown observation
+    // restarts at 1 — continuity is not carried across the unknown step.
+    consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    add_fix_revision(
+        &rig,
+        &cfg,
+        "inv-fix-914-after-unknown",
+        "head-fix-914-after-unknown",
+        Some(TAP_ONE_FAILURE),
+    );
+    settle_once(&rig, &cfg);
+    let after = usage(&rig);
+    assert_eq!(after.equivalent_failure_streak, 1);
+    assert_eq!(after.equivalent_signature, Some(first_signature));
+    assert!(equivalent_failure_decisions(&rig).is_empty());
+    assert_eq!(
+        execution(&rig.store, &rig.execution_id).repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue]
+    );
+}
+
+#[test]
+fn reprocessing_the_same_bound_verification_evidence_does_not_double_count() {
+    let (cfg, rig) = mechanical_failure_rig("ic-914-reprocess", TAP_ONE_FAILURE, 2);
+    let first_signature = usage(&rig).equivalent_signature.expect("signature");
+    assert_eq!(invariant_violation_decisions(&rig).len(), 1);
+    consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+
+    for _ in 0..3 {
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::AutomaticRequeue],
+        "{e:?}"
+    );
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_failure_streak, 1,
+        "same evidence reprocessing never double-counts"
+    );
+    assert_eq!(after.equivalent_signature, Some(first_signature));
+    assert_eq!(invariant_violation_decisions(&rig).len(), 1);
+    assert!(equivalent_failure_decisions(&rig).is_empty());
+}
+
+fn force_waiting_for_mechanical(store: &SqliteStore, execution_id: &ExecutionId) {
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(execution_id)?.expect("execution exists");
+            let expected = e.state.clone();
+            e.state = ExecutionState::Waiting;
+            e.waiting_reason = Some(WaitingReason::Reconciliation);
+            e.pause_reason = None;
+            e.repair_prerequisites.clear();
+            e.next_role = None;
+            e.desired_action = None;
+            e.paused_since_unix_seconds = None;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+}
+
+#[test]
+fn bound_verification_streak_survives_store_restart_without_recount() {
+    let root = tmp_root("ic-914-restart");
+    let db = root.join("store.db");
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    let spec_argv = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+        vec!["cargo".to_string(), "doc".to_string()],
+    ];
+    let (work_id, execution_id, first_signature) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, execution_id, rid0) = admit_ex_cfg(
+            &store,
+            "v2-914-restart",
+            vec![],
+            spec_argv.clone(),
+            vec![],
+            &cfg,
+        );
+        let artifact_id = done_writer_with_handoff(
+            &store,
+            &work_id,
+            &execution_id,
+            &rid0,
+            "base-sha",
+            "produced-1",
+        );
+        seed_bound_failure_on(
+            &store,
+            "vr-914-restart-1",
+            &artifact_id,
+            "produced-1",
+            TAP_ONE_FAILURE,
+        );
+        force_waiting_for_mechanical(&store, &execution_id);
+        sweep(&store, &cfg, NOW).unwrap();
+        let u = store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage recorded");
+        assert_eq!(u.equivalent_failure_streak, 1);
+        let signature = u.equivalent_signature.expect("signature recorded");
+        (work_id, execution_id, signature)
+    };
+
+    // Restart: the streak, signature, and counted-evidence decision are
+    // durable; reprocessing the same verification evidence does not
+    // increment the streak again.
+    let store = SqliteStore::open(&db, 1).unwrap();
+    let reopened = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage survives restart");
+    assert_eq!(reopened.equivalent_failure_streak, 1);
+    assert_eq!(reopened.equivalent_signature, Some(first_signature.clone()));
+    force_waiting_for_mechanical(&store, &execution_id);
+    sweep(&store, &cfg, NOW).unwrap();
+    let replayed = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage survives replay");
+    assert_eq!(
+        replayed.equivalent_failure_streak, 1,
+        "replayed evidence after restart never double-counts"
+    );
+    assert_eq!(replayed.equivalent_signature, Some(first_signature.clone()));
+
+    // The next produced revision with the same normalized failure
+    // continues the durable streak to the limit after the restart.
+    insert_request(
+        &store,
+        &work_id,
+        &execution_id,
+        "req-fix-914-restart",
+        InvocationRole::Fix,
+        serde_json::json!({"required_artifacts": []}),
+    );
+    let artifact_id = done_writer_named_role_with_handoff(
+        &store,
+        &work_id,
+        &execution_id,
+        "inv-fix-914-restart",
+        "req-fix-914-restart",
+        "base-sha",
+        "produced-2",
+        InvocationRole::Fix,
+    );
+    save_v2_request_body(
+        &store,
+        &work_id,
+        &execution_id,
+        "req-fix-914-restart",
+        "inv-fix-914-restart",
+        "base-sha",
+    );
+    seed_bound_failure_on(
+        &store,
+        "vr-914-restart-2",
+        &artifact_id,
+        "produced-2",
+        "not ok 99 - a deliberately failing fixture still cleans its owned directory in a child test process\n# fail 1\n",
+    );
+    force_waiting_for_mechanical(&store, &execution_id);
+    for _ in 0..5 {
+        sweep(&store, &cfg, NOW).unwrap();
+        if execution(&store, &execution_id).state == ExecutionState::Paused {
+            break;
+        }
+    }
+    let e = execution(&store, &execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    assert_eq!(
+        e.repair_prerequisites,
+        vec![RepairPrerequisite::OperatorDecision]
+    );
+    let at_limit = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage recorded");
+    assert_eq!(at_limit.equivalent_failure_streak, 2);
+    assert_eq!(at_limit.equivalent_signature, Some(first_signature));
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|d| d.classification == "equivalent_failure")
+            .count(),
+        1,
+        "{decisions:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
