@@ -808,6 +808,317 @@ fn verification_runs_on_the_handed_off_commit() {
     );
 }
 
+/// #913 shadow review: coordinator-side local verification also
+/// records the failure identity for a noisy run even when the failing
+/// test precedes the 64 KiB retained tail.
+#[test]
+fn local_verification_keeps_failure_identity_beyond_the_retained_tail() {
+    let root = tmp_root("verify-identity");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-identity");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-identity");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let noise = "head -c 70000 /dev/zero | tr '\\0' x";
+    let command = format!(
+        "printf 'not ok 1 - local early failure\\n'; {noise}; printf '\\n# tests 2\\n# pass 1\\n# fail 1\\n'; exit 1"
+    );
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command],
+        &scratch,
+        &[],
+        &[],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Fail, "{res:?}");
+    assert_eq!(res.produced, produced);
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the excerpt stays inside the v1 output cap: {} bytes",
+        res.output.len()
+    );
+    assert!(
+        res.output.contains("not ok 1 - local early failure"),
+        "the early failure identity survives: {:?}",
+        res.output
+    );
+    assert!(
+        res.output.contains("# fail 1"),
+        "the trailing summary survives: {:?}",
+        res.output
+    );
+}
+
+#[test]
+fn local_identity_scan_stays_inside_the_negotiated_output_cap() {
+    let root = tmp_root("verify-identity-cap");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-identity-cap");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-identity-cap");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let command = "head -c 70000 /dev/zero | tr '\\0' a; \
+        printf '\\nnot ok 1 - beyond scan cap\\n'; \
+        head -c 70000 /dev/zero | tr '\\0' b; \
+        printf '\\n# fail 1\\n'; exit 1";
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command.into()],
+        &scratch,
+        &[],
+        &[],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Fail, "{res:?}");
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the excerpt stays inside the v1 output cap: {} bytes",
+        res.output.len()
+    );
+    assert!(
+        !res.output.contains("beyond scan cap"),
+        "an identity outside the negotiated cap and the retained tail is never injected"
+    );
+}
+
+#[test]
+fn local_inconclusive_verification_keeps_its_synthetic_diagnostic_in_the_excerpt() {
+    let root = tmp_root("verify-timeout-diagnostic");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-timeout-diagnostic");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-timeout-diagnostic");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let noise = "head -c 70000 /dev/zero | tr '\\0' x";
+    let command = format!("printf 'not ok 1 - timed out local failure\\n'; {noise}; sleep 5");
+    let res = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command],
+        &scratch,
+        Duration::from_millis(500),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Inconclusive, "{res:?}");
+    assert!(
+        res.output.starts_with("runner exceeded "),
+        "the synthetic diagnostic stays ahead of the excerpt: {:?}",
+        &res.output[..res.output.len().min(120)]
+    );
+    assert!(
+        res.output.contains("not ok 1 - timed out local failure"),
+        "the early failure identity survives: {:?}",
+        &res.output[..res.output.len().min(240)]
+    );
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the excerpt including the diagnostic stays inside the cap: {} bytes",
+        res.output.len()
+    );
+}
+
+/// #917 shadow review: a retry with the same requirement reuses the
+/// tag-derived log path. A refusal or pre-log spawn failure must not
+/// prepend stale failure identities from the previous attempt's log.
+#[test]
+fn local_verification_does_not_read_a_prior_attempts_log() {
+    let root = tmp_root("verify-stale-log");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-stale-log");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-stale-log");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let first = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &[
+            "sh".into(),
+            "-c".into(),
+            "printf 'not ok 1 - previous attempt failure\n# fail 1\n'; exit 1".into(),
+        ],
+        &scratch,
+        &[],
+        &[],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(first.result, VerificationOutcome::Fail, "{first:?}");
+    assert!(
+        first.output.contains("previous attempt failure"),
+        "the first attempt records its own failure identity: {:?}",
+        first.output
+    );
+
+    // An empty argv fails before `File::create` truncates the log, so
+    // this retry never writes a fresh log of its own.
+    let retry = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &[],
+        &scratch,
+        Duration::from_secs(5),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(retry.result, VerificationOutcome::Inconclusive, "{retry:?}");
+    assert_eq!(retry.output, "spawn: empty verification argv");
+    assert!(
+        !retry.output.contains("previous attempt failure"),
+        "stale failure identities from the prior attempt are never prepended: {:?}",
+        retry.output
+    );
+}
+
+/// #917 shadow review: a timeout with no recognised failure identity
+/// still owns the selected output budget — the synthetic diagnostic
+/// must not push the captured tail past the cap.
+#[test]
+fn local_timeout_without_a_failure_identity_stays_inside_the_output_cap() {
+    let root = tmp_root("verify-timeout-budget");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-timeout-budget");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-timeout-budget");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let command = "head -c 70000 /dev/zero | tr '\\0' x; sleep 5";
+    let res = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command.into()],
+        &scratch,
+        Duration::from_millis(500),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Inconclusive, "{res:?}");
+    assert!(
+        res.output.starts_with("runner exceeded "),
+        "the synthetic diagnostic is kept: {:?}",
+        &res.output[..res.output.len().min(120)]
+    );
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the diagnostic plus captured tail stay inside the cap: {} bytes",
+        res.output.len()
+    );
+}
+
+/// #917 shadow review: the same output-budget composition holds for an
+/// out-of-contract exit with no recognised failure identity.
+#[test]
+fn local_out_of_contract_exit_without_an_identity_stays_inside_the_output_cap() {
+    let root = tmp_root("verify-exit-budget");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-exit-budget");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-exit-budget");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let command = "head -c 70000 /dev/zero | tr '\\0' x; exit 123";
+    let res = handoff::verify_with_timeout(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &[
+            VERIFICATION_TYPED_EXIT_CONTRACT_TOKEN.to_string(),
+            "sh".into(),
+            "-c".into(),
+            command.into(),
+        ],
+        &scratch,
+        Duration::from_secs(5),
+        64 * 1024,
+        &[],
+        &[],
+        &Ok(None),
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Inconclusive, "{res:?}");
+    assert!(
+        res.output
+            .starts_with("exit code 123 is outside the typed verification exit contract"),
+        "the synthetic diagnostic is kept: {:?}",
+        &res.output[..res.output.len().min(120)]
+    );
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the diagnostic plus captured tail stay inside the cap: {} bytes",
+        res.output.len()
+    );
+}
+
 /// #854: the typed exit-code contract opt-in is honored by the local
 /// runner — the reserved marker is stripped before execution, exits
 /// 0/1/2/3/4 record Pass/Fail/Insufficient/InfrastructureError/
@@ -1071,6 +1382,52 @@ fn multibyte_verification_output_truncates_without_a_panic() {
         res.output.len() <= 64 * 1024 + 8,
         "bounded output: {} bytes",
         res.output.len()
+    );
+}
+
+/// #917 shadow verdict: a passing local run still owns the output
+/// budget. `read_log_tail` decodes up to `output_cap` bytes with
+/// `from_utf8_lossy`, and invalid bytes expand threefold, so a pass
+/// built from invalid UTF-8 must be trimmed back inside the cap rather
+/// than persisted at up to ~3x the selected v1/v2 budget.
+#[test]
+fn local_passing_verification_output_stays_inside_the_output_cap() {
+    let root = tmp_root("verify-pass-budget");
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (w, e) = admit(&store, "h-verify-pass-budget");
+    let (layout, ws_dir) = layout(&root, &w);
+    let (base, _produced) = git_workspace(&ws_dir, &w);
+    let invocation = done_invocation(&e, "inv-h-pass-budget");
+    insert_invocation(&store, &invocation);
+    let aid = artifact_id(&invocation);
+    let s = seed(&invocation, &w, &base);
+    handoff::drive(&store, &layout, &aid, &s, 3, &Ok(None), &mut || 0).unwrap();
+
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let command = "head -c 70000 /dev/zero | LC_ALL=C tr '\\000' '\\377'; exit 0";
+    let res = handoff::verify(
+        &store,
+        &layout,
+        &aid,
+        "verification_argv[0]",
+        &["sh".into(), "-c".into(), command.into()],
+        &scratch,
+        &[],
+        &[],
+        &Ok(None),
+        &mut || 0,
+    )
+    .unwrap();
+    assert_eq!(res.result, VerificationOutcome::Pass, "{res:?}");
+    assert!(
+        res.output.len() <= 64 * 1024,
+        "the lossy-decoded passing output stays inside the v1 cap: {} bytes",
+        res.output.len()
+    );
+    assert!(
+        res.output.contains('\u{fffd}'),
+        "the invalid bytes were rendered lossily before trimming"
     );
 }
 

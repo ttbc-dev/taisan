@@ -696,11 +696,14 @@ other wire-contract divergence.
 The collected body is bounded by `MAX_VERIFY_RESULT_BYTES` (1 MiB) and the
 endpoint's verifier bounds its own write to that limit: the negotiated
 `output_cap` bounds each command's *capture*, not the collected body, so
-the retained `output_tail` windows share the slack the tail-less members
-leave — each command keeps the largest trailing window its equal share of
-the declared command set's budget buys, measured on the canonical wire
-rendering. `output_bytes` stays the honest total and `output_digest`
-covers the retained window, so a trimmed tail is recorded, never silent.
+the retained `output_tail` excerpts share the slack the tail-less members
+leave — each command keeps a bounded failure-identity list (TAP `not ok`
+lines, a nonzero `# fail` summary, and lint/compiler diagnostics scanned
+from a bounded prefix of the log: no larger than the negotiated
+`output_cap` and at most 8 MiB, under a wall-clock bound)
+ahead of the largest trailing window its equal share of the declared
+command set's budget buys, measured on the canonical wire rendering. `output_bytes` stays the honest total and `output_digest`
+covers the retained excerpt, so a trimmed tail is recorded, never silent.
 A body whose members alone exceed the bound yields a `refused` verdict
 with the results withheld — bounded, parseable evidence either way, never
 an oversized collection member that fails at collect time.

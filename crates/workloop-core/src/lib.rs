@@ -23,6 +23,7 @@ pub mod signal;
 pub mod stage;
 pub mod store;
 pub mod text;
+pub mod verification_output;
 pub mod work;
 pub mod worker;
 pub mod worker_v2;

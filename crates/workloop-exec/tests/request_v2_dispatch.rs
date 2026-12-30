@@ -826,6 +826,15 @@ fn publish_predecessor(layout: &HandoffLayout, src: &Path, artifact_id: &str, pr
 /// Record one failed verification result against the acknowledged
 /// artifact — the pre-publication evidence a Fix binds.
 fn failed_verification(store: &SqliteStore, artifact_id: &str, produced: &str) {
+    failed_verification_with_output(store, artifact_id, produced, "checks failed".into());
+}
+
+fn failed_verification_with_output(
+    store: &SqliteStore,
+    artifact_id: &str,
+    produced: &str,
+    output: String,
+) {
     store
         .transact(|tx| {
             let seq = tx.alloc_seq()?;
@@ -838,7 +847,7 @@ fn failed_verification(store: &SqliteStore, artifact_id: &str, produced: &str) {
                     produced: produced.into(),
                     environment_digest: "env-1".into(),
                     result: VerificationOutcome::Fail,
-                    output: "checks failed".into(),
+                    output,
                     recorded_seq: seq,
                 },
             })
@@ -1655,6 +1664,65 @@ fn fix_dispatch_binds_the_acknowledged_predecessor_and_failed_evidence() {
         invocation_state(&store, &rid1),
         Some(InvocationState::Done),
         "the fix worker resolves Done"
+    );
+}
+
+/// #913 shadow review: FailedEvidenceBody used to clone the raw recorded
+/// output (up to 8 MiB per local v2 run), so a noisy failure could exceed
+/// MAX_INPUT_BODY_BYTES and permanently refuse the Fix dispatch with
+/// BodyOversize. The same identity-preserving 64 KiB excerpt as the
+/// InvariantCheck evidence path keeps the dispatch admissible and the
+/// failing identity legible.
+#[test]
+fn fix_dispatch_bounds_a_noisy_failed_evidence_body_and_keeps_its_identity() {
+    let root = tmp_root("fix-huge-evidence");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (src, base, produced) = git_source(&root);
+    let (w, e, rid0) = admit(&store, "v2-fix-huge-evidence", vec![]);
+    let sup = supervisor_v2(&root, &state_root, &src, "clean-exit", true);
+    let lo = layout(&root);
+    let artifact_id = done_writer_with_handoff(&store, &w, &e, &rid0, &base, &produced);
+    let huge_output = format!(
+        "not ok 1 - huge failing test\n{}\n# fail 1\n",
+        "x".repeat(8 * 1024 * 1024 + 1024)
+    );
+    assert!(huge_output.len() > 8 * 1024 * 1024);
+    failed_verification_with_output(&store, &artifact_id, &produced, huge_output);
+    publish_predecessor(&lo, &src, &artifact_id, &produced);
+    let rid1 = format!("{}:inv:1", e.0);
+    insert_request(
+        &store,
+        &w,
+        &e,
+        &rid1,
+        InvocationRole::Fix,
+        serde_json::json!({}),
+    );
+
+    sup.consume_requests(&store, NOW).unwrap();
+
+    let wire = WorkerRequestV2::parse(&request_body(&store, &rid1).canonical_body).unwrap();
+    assert_eq!(wire.role, InvocationRole::Fix);
+    let invocation = invocation_for(&store, &rid1).expect("fix invocation admitted");
+    let input = invocation_io_root(&root.join("ws"))
+        .join(&invocation.id.0)
+        .join("input");
+    let evidence = std::fs::read_to_string(input.join("evidence-0.json"))
+        .expect("the bounded failed-evidence body materializes");
+    assert!(
+        evidence.len() < 128 * 1024,
+        "the failed-evidence body stays bounded: {} bytes",
+        evidence.len()
+    );
+    assert!(
+        evidence.contains("not ok 1 - huge failing test"),
+        "the early failing identity survives the excerpt: {evidence}"
+    );
+    assert!(
+        evidence.contains("# fail 1"),
+        "the trailing failure summary survives the excerpt: {evidence}"
     );
 }
 
