@@ -11355,6 +11355,194 @@ fn external_semantic_assessment_with_verification_refs_still_pauses_for_operator
     );
 }
 
+/// #915 shadow review round 4: a legacy non-v2 newest writer has no
+/// handoff row or v2 body, so it never produces `PendingNewest`; the
+/// Work's durable head keeps its semantic violation hold.
+#[test]
+fn legacy_non_v2_newest_writer_keeps_work_owned_head_violation_hold() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-legacy-v1-writer", ic_argv("[]"), true, &cfg, items);
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("inv-legacy-v1-newest".into()),
+                    request_id: "req-legacy-v1-newest".into(),
+                    execution_id: rig.execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![RequiredArtifact {
+                        kind: "artifact.json".into(),
+                        path: "artifact.json".into(),
+                        expected_digest: None,
+                    }],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: None,
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Artifact {
+                        invocation_id: InvocationId("inv-legacy-v1-newest".into()),
+                        required_artifact: "artifact.json".into(),
+                        state: ArtifactFact::Present {
+                            digest: "ef".repeat(32),
+                        },
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: rig.head.clone(),
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "{decisions:?}"
+    );
+}
+
+/// #915 shadow review round 3: an `adopted_artifact` provenance row
+/// minted for the current accepted head is not proof that the head is
+/// Work-owned — the adopted sweep mints rows for external pushes too.
+/// An older acknowledged v2 handoff must not suppress the externally
+/// moved current head's negative assessment through that row.
+#[test]
+fn adopted_artifact_row_for_external_head_keeps_current_head_violation_hold() {
+    let items = vec![
+        InvariantItem::Id("no-todo".into()),
+        InvariantItem::Id("tests-pass".into()),
+    ];
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    let rig = assess_rig_full("ic-915-adopted-ext-head", ic_argv("[]"), true, &cfg, items);
+    pending_v2_fix_produced(&rig, "inv-fix-915-adopted-ext", "internal-produced-head");
+    let external_head = CommitRevision::new(repo(), "external-adopted-head-915").unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: external_head.clone(),
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    let artifact_id = format!(
+        "{ADOPTED_ARTIFACT_PREFIX}{}/{}",
+        rig.work_id.0, external_head.object
+    );
+    rig.store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertAdoptedArtifact {
+                artifact: AdoptedArtifact {
+                    artifact_id,
+                    work_id: rig.work_id.clone(),
+                    produced: external_head.object.clone(),
+                    base: rig.base.clone(),
+                    verification_placement: None,
+                    manifest_digest: "ef".repeat(32),
+                    recorded_seq: seq,
+                },
+            })
+        })
+        .unwrap();
+    reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+    let target = workloop_core::identity::DiffTarget {
+        change: rig.change.clone(),
+        head: external_head,
+        base: None,
+        target_revision: Some(fixture_target_revision()),
+    };
+    rig.store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::Assessment {
+                        invocation_id: None,
+                        target,
+                        set_digest: "invariants-1".into(),
+                        complete: false,
+                        items: vec![AssessmentItem {
+                            id: "no-todo".into(),
+                            verdict: AssessmentVerdict::Negative,
+                            refs: vec![],
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            })
+        })
+        .unwrap();
+    sweep(&rig.store, &cfg, NOW).unwrap();
+    let e = execution(&rig.store, &rig.execution_id);
+    assert_eq!(e.state, ExecutionState::Paused, "{e:?}");
+    let decisions = invariant_violation_decisions(&rig);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(
+        decisions[0].detail, "invariant assessment recorded a violation",
+        "{decisions:?}"
+    );
+}
+
 /// #915 shadow review round 2 FIND-001: a pending in-flight production
 /// must not hide a current-head negative assessment when the accepted
 /// head is not a Work-owned produced revision (external move).
@@ -11560,6 +11748,224 @@ fn a_new_failed_artifact_records_a_new_violation_decision_and_intent() {
         2,
         "a new failed artifact earns its own requeue intent"
     );
+}
+
+/// #915 pi review round 3 FIND-001: each mechanical-exemption
+/// subcondition is independently pinned — mixed verification/semantic
+/// items, missing event prefix, and non-core source all keep the
+/// semantic operator hold.
+#[test]
+fn mechanical_exemption_requires_core_mech_provenance_and_all_verification_items() {
+    let cases = [
+        (
+            "mixed-items",
+            workloop_core::observation::DeliveryId {
+                scope: workloop_core::observation::DeliveryScope::Local,
+                source: "core".into(),
+                event_id: "mech-assessment:mixed".into(),
+            },
+            vec![
+                AssessmentItem {
+                    id: "no-todo".into(),
+                    verdict: AssessmentVerdict::Negative,
+                    refs: vec![],
+                },
+                AssessmentItem {
+                    id: "tests-pass".into(),
+                    verdict: AssessmentVerdict::Positive,
+                    refs: vec![EvidenceRef {
+                        id: "verification:vr-1".into(),
+                        digest: "b".repeat(64),
+                    }],
+                },
+            ],
+        ),
+        (
+            "wrong-event-prefix",
+            workloop_core::observation::DeliveryId {
+                scope: workloop_core::observation::DeliveryScope::Local,
+                source: "core".into(),
+                event_id: "not-mech-assessment:1".into(),
+            },
+            vec![AssessmentItem {
+                id: "no-todo".into(),
+                verdict: AssessmentVerdict::Negative,
+                refs: vec![EvidenceRef {
+                    id: "verification:vr-1".into(),
+                    digest: "b".repeat(64),
+                }],
+            }],
+        ),
+        (
+            "non-core-source",
+            workloop_core::observation::DeliveryId {
+                scope: workloop_core::observation::DeliveryScope::Local,
+                source: "external.semantic".into(),
+                event_id: "mech-assessment:1".into(),
+            },
+            vec![AssessmentItem {
+                id: "no-todo".into(),
+                verdict: AssessmentVerdict::Negative,
+                refs: vec![EvidenceRef {
+                    id: "verification:vr-1".into(),
+                    digest: "b".repeat(64),
+                }],
+            }],
+        ),
+    ];
+    for (tag, delivery, items) in cases {
+        let set = vec![
+            InvariantItem::Id("no-todo".into()),
+            InvariantItem::Id("tests-pass".into()),
+        ];
+        let mut cfg = stamped_cfg(&set);
+        cfg.lanes = LanePolicy {
+            invariant_check: true,
+            code_review: false,
+        };
+        let rig = assess_rig_full(
+            &format!("ic-915-provenance-{tag}"),
+            ic_argv("[]"),
+            true,
+            &cfg,
+            set,
+        );
+        reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+        let target = workloop_core::identity::DiffTarget {
+            change: rig.change.clone(),
+            head: rig.head.clone(),
+            base: None,
+            target_revision: Some(fixture_target_revision()),
+        };
+        rig.store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: Some(delivery),
+                        subject_work_id: Some(rig.work_id.clone()),
+                        subject_execution_id: None,
+                        fact: ObservationFact::Assessment {
+                            invocation_id: None,
+                            target,
+                            set_digest: "invariants-1".into(),
+                            complete: false,
+                            items,
+                        },
+                        observed_unix_seconds: NOW,
+                    },
+                })
+            })
+            .unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_eq!(e.state, ExecutionState::Paused, "{tag}: {e:?}");
+        let decisions = invariant_violation_decisions(&rig);
+        assert_eq!(decisions.len(), 1, "{tag}: {decisions:?}");
+        assert_eq!(
+            decisions[0].detail, "invariant assessment recorded a violation",
+            "{tag}: {decisions:?}"
+        );
+    }
+}
+
+/// #915 pi review round 3 FIND-003: stale incomplete/unproven
+/// assessments on a superseded head must not hold, terminal, or park
+/// the lane through the incomplete/unproven reads either.
+#[test]
+fn superseded_incomplete_unproven_assessment_does_not_hold_or_park_the_lane() {
+    for (tag, fact) in [
+        ("incomplete", (false, Vec::<AssessmentItem>::new())),
+        (
+            "unproven",
+            (
+                true,
+                vec![AssessmentItem {
+                    id: "no-todo".into(),
+                    verdict: AssessmentVerdict::Inconclusive,
+                    refs: vec![],
+                }],
+            ),
+        ),
+    ] {
+        let set = vec![
+            InvariantItem::Id("no-todo".into()),
+            InvariantItem::Id("tests-pass".into()),
+        ];
+        let mut cfg = stamped_cfg(&set);
+        cfg.lanes = LanePolicy {
+            invariant_check: true,
+            code_review: false,
+        };
+        let rig = assess_rig_full(
+            &format!("ic-915-stale-{tag}"),
+            ic_argv("[]"),
+            true,
+            &cfg,
+            set,
+        );
+        pending_v2_fix_produced(
+            &rig,
+            &format!("inv-fix-915-stale-{tag}"),
+            "newer-produced-915",
+        );
+        reopen_waiting_without_hold(&rig.store, &rig.execution_id);
+        let target = workloop_core::identity::DiffTarget {
+            change: rig.change.clone(),
+            head: rig.head.clone(),
+            base: None,
+            target_revision: Some(fixture_target_revision()),
+        };
+        let (complete, items) = fact;
+        rig.store
+            .transact(|tx| {
+                tx.apply(&Effect::InsertObservation {
+                    observation: Observation {
+                        delivery: None,
+                        subject_work_id: Some(rig.work_id.clone()),
+                        subject_execution_id: None,
+                        fact: ObservationFact::Assessment {
+                            invocation_id: None,
+                            target,
+                            set_digest: "invariants-1".into(),
+                            complete,
+                            items,
+                        },
+                        observed_unix_seconds: NOW,
+                    },
+                })
+            })
+            .unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+        let e = execution(&rig.store, &rig.execution_id);
+        assert_ne!(
+            e.state,
+            ExecutionState::Failed,
+            "{tag}: stale assessment must not terminal the lane: {e:?}"
+        );
+        assert!(
+            e.terminal_code.is_none(),
+            "{tag}: stale assessment sets no terminal code: {e:?}"
+        );
+        assert!(
+            e.repair_prerequisites.is_empty(),
+            "{tag}: stale assessment adds no repair prerequisite: {e:?}"
+        );
+        let decisions = rig
+            .store
+            .transact(|tx| tx.recovery_decisions(&rig.work_id))
+            .unwrap();
+        assert!(
+            !decisions.iter().any(|d| {
+                matches!(
+                    d.classification.as_str(),
+                    "invariant_violation"
+                        | "invariant_unproven"
+                        | "invariant_assessment_incomplete"
+                )
+            }),
+            "{tag}: stale assessment records no hold/terminal decision: {decisions:?}"
+        );
+    }
 }
 
 /// #915 acceptance 4: a semantic checker violation — a bound v2 check

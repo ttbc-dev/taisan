@@ -11287,10 +11287,10 @@ fn work_owned_produced_revision(
     {
         return Ok(true);
     }
-    let adopted_id = format!("{ADOPTED_ARTIFACT_PREFIX}{}/{}", work.id.0, produced);
-    if tx.adopted_artifact(&adopted_id)?.is_some() {
-        return Ok(true);
-    }
+    // An `adopted_artifact` row alone is not work-ownership proof: the
+    // adopted verification sweep mints rows for the current accepted head
+    // regardless of who pushed it, so counting that row would classify an
+    // external head move as Work-owned and drop its live assessment.
     for execution in tx.executions_for_work(&work.id)? {
         for invocation in tx.invocations_for_execution(&execution.id)? {
             if !matches!(
@@ -11335,7 +11335,10 @@ fn lane_assessment_target(
         None => Ok(Some(target)),
         // An in-flight newer production supersedes only a head this Work
         // itself produced. A current head moved externally past the Work's
-        // production keeps its assessment reads live.
+        // production keeps its assessment reads live. `lane_assessed_artifact`
+        // reports `PendingNewest` only for v2 production whose handoff/body is
+        // in flight — a legacy file-only producer reads `Absent` — so no
+        // request-body check is owed here.
         Some(LaneArtifactReadiness::PendingNewest) => {
             if work_owned_produced_revision(tx, work, &target.head.object)? {
                 Ok(None)
