@@ -10714,9 +10714,9 @@ fn operator_authorized_reassessment_refused_target_unobserved_keeps_authorizatio
         "the refund restores the operator authorization: {refund:?}"
     );
 
-    // The branch observation resolves the wait: the re-admission stays
-    // operator-authorized, so it neither re-pauses at the spent bound nor
-    // consumes another automatic reassessment slot.
+    // The branch observation resolves the wait; the restored decision
+    // keeps the re-admission from re-pausing at the spent bound or
+    // consuming another automatic reassessment slot.
     emit_branch_state(&store, &work_id, "r4", NOW + 7);
     let resumed = read_execution(&store, &e1);
     assert_eq!(resumed.state, ExecutionState::Ready, "{resumed:?}");
