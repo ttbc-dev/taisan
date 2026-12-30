@@ -10602,6 +10602,92 @@ fn conflict_repair_queued_rewrite_supersedes_target_observation_wait() {
     assert_superseded_wait_does_not_leak_to_next_episode(&store, &config, &w, &e1);
 }
 
+/// Conflict repair on a queued preserved target-observation wait clears
+/// the preserved wait marker it abandons, so the Fix continuation is not
+/// deferred indefinitely by the preserved-wait admission guard.
+#[test]
+fn conflict_repair_on_queued_preserved_wait_clears_wait_and_admits_fix() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = seed_armed_target_observation_review(&store, &config, "conflict-preserved-wait");
+    store
+        .transact(|tx| {
+            let mut e = tx.execution(&e1)?.unwrap();
+            let from = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.waiting_reason = None;
+            e.paused_waiting_reason = Some(WaitingReason::TargetObservation);
+            e.pause_reason = Some("source_unavailable".into());
+            e.paused_since_unix_seconds = Some(NOW + 1);
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let version = store.transact(|tx| tx.work(&w)).unwrap().unwrap().version;
+    accepted(
+        &handle_command(
+            &store,
+            &config,
+            &req(
+                "conflict-preserved-wait-resume",
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
+                    work_id: w.clone(),
+                    expected_work_version: version,
+                    execution_id: e1.clone(),
+                },
+            ),
+            NOW + 2,
+        )
+        .unwrap(),
+    );
+    let queued = read_execution(&store, &e1);
+    assert_eq!(queued.state, ExecutionState::Queued, "{queued:?}");
+    assert_eq!(
+        queued.paused_waiting_reason,
+        Some(WaitingReason::TargetObservation)
+    );
+
+    handle_observation(
+        &store,
+        &config,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(w.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Mergeability {
+                target: DiffTarget {
+                    change: change(),
+                    head: rev("h1"),
+                    base: Some(rev("b1")),
+                    target_revision: Some(rev("r1")),
+                },
+                state: workloop_core::mergeability::MergeabilityState::Conflicting,
+                conflicting_paths: vec!["src/a.rs".into()],
+                reason: None,
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+    let admitted = read_execution(&store, &e1);
+    assert_eq!(admitted.state, ExecutionState::Ready, "{admitted:?}");
+    assert_eq!(admitted.paused_waiting_reason, None);
+    assert_eq!(admitted.next_role, None);
+    assert_eq!(admitted.invocations_used, 2);
+    let requests = store.transact(|tx| tx.pending_requests()).unwrap();
+    assert_eq!(
+        requests.last().map(|r| r.role.clone()),
+        Some(InvocationRole::Fix),
+        "the conflict repair Fix request is admitted instead of wedging: {requests:?}"
+    );
+}
+
 /// Release-judgment's queued rewrite also closes the active
 /// target-observation wait before requeueing the judged role.
 #[test]

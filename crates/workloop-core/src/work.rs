@@ -7828,8 +7828,10 @@ fn pause_for_repair_continuation(
             execution.state,
             ExecutionState::Waiting | ExecutionState::Uncertain | ExecutionState::Queued
         );
-    if carries_target_wait && !preserves_target_wait && classification != TARGET_OBSERVATION_TIMEOUT
-    {
+    let abandons_target_wait = carries_target_wait
+        && !preserves_target_wait
+        && classification != TARGET_OBSERVATION_TIMEOUT;
+    if abandons_target_wait {
         supersede_target_observation_wait(
             tx,
             &execution.work_id,
@@ -7840,6 +7842,11 @@ fn pause_for_repair_continuation(
     match execution.state {
         ExecutionState::Queued => {
             let mut next = execution.clone();
+            if abandons_target_wait
+                && next.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+            {
+                next.paused_waiting_reason = None;
+            }
             next.state = ExecutionState::Paused;
             next.pause_reason = Some(detail.to_string());
             next.repair_prerequisites = prerequisites.clone();
@@ -7861,6 +7868,11 @@ fn pause_for_repair_continuation(
         }
         ExecutionState::Ready | ExecutionState::Running | ExecutionState::Waiting => {
             let mut next = execution.clone();
+            if abandons_target_wait
+                && next.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+            {
+                next.paused_waiting_reason = None;
+            }
             next.state = ExecutionState::Stopping;
             next.desired_action = Some(DesiredAction::Pause);
             next.pause_reason = Some(detail.to_string());
@@ -7885,6 +7897,11 @@ fn pause_for_repair_continuation(
         }
         ExecutionState::Uncertain => {
             let mut next = execution.clone();
+            if abandons_target_wait
+                && next.paused_waiting_reason == Some(WaitingReason::TargetObservation)
+            {
+                next.paused_waiting_reason = None;
+            }
             next.desired_action = Some(DesiredAction::Pause);
             // The pause supersedes any fail intent the uncertainty
             // carried — its recorded cause goes with it.
@@ -9164,6 +9181,7 @@ fn trigger_conflict_repair(
                 next.state = ExecutionState::Queued;
                 next.enqueued_seq = seq;
                 next.waiting_reason = None;
+                next.paused_waiting_reason = None;
                 next.next_role = Some(InvocationRole::Fix);
                 next.input.input = payload;
                 tx.apply(&Effect::UpdateExecution {
