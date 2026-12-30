@@ -440,27 +440,6 @@ pub fn phase_of(execution: &Execution, invocations: &[Invocation]) -> WorkPhase 
     }
 }
 
-/// The committed sequence of the operator cancellation that first recorded
-/// this Work's durable terminal intent. Commands are append-only, so the
-/// earliest accepted `cancel` for the Work is the transition that introduced
-/// the intent; a later cancel under another key is the documented accepted
-/// no-op and must not move the boundary.
-fn terminal_intent_seq(
-    tx: &dyn ReadView,
-    work_id: &WorkId,
-) -> Result<Option<EventSequence>, StoreError> {
-    Ok(tx
-        .commands()?
-        .into_iter()
-        .filter(|record| {
-            record.accepted
-                && record.kind.as_deref() == Some("cancel")
-                && record.work_id.as_ref() == Some(work_id)
-        })
-        .filter_map(|record| record.committed_at)
-        .min())
-}
-
 /// The Work's attention-carrying Execution: the nonterminal one, else the
 /// most recent (its terminal failure may still need a retry decision).
 pub(crate) fn current_execution(
@@ -473,9 +452,11 @@ pub(crate) fn current_execution(
     if let Some(active) = tx.active_execution(work_id)? {
         return Ok(Some(active));
     }
-    let terminal_intent = tx
-        .work(work_id)?
+    let work = tx.work(work_id)?;
+    let terminal_intent = work
+        .as_ref()
         .is_some_and(|work| work.terminal_intent.is_some());
+    let intent_seq = work.as_ref().and_then(|work| work.terminal_intent_seq);
     let executions = tx.executions_for_work(work_id)?;
     if terminal_intent {
         // Once no Execution is active, a durable Work terminal intent keeps
@@ -486,7 +467,17 @@ pub(crate) fn current_execution(
             .rev()
             .find(|e| e.state == ExecutionState::Cancelled)
         {
-            return Ok(Some(cancelled.clone()));
+            let mut cancelled = cancelled.clone();
+            // The `work_terminal` Attention boundary is the Command that
+            // recorded the Work terminal intent, not a later writer-stop
+            // settlement: an arm drop recorded after the operator cancel
+            // but before settlement is still a fresh obligation (#910).
+            if let Some(intent_seq) = intent_seq
+                && let Some(outcome) = cancelled.outcome.as_mut()
+            {
+                outcome.recorded_seq = intent_seq;
+            }
+            return Ok(Some(cancelled));
         }
         // A Work cancelled after its last Execution already settled has no
         // Cancelled Execution row to point at. Project that terminal outcome
@@ -500,7 +491,7 @@ pub(crate) fn current_execution(
             // `failed`/`succeeded` settle but before the operator cancel is
             // still retired as `work_terminal`, while a fresh drop after
             // the cancellation remains actionable (#910).
-            let recorded_seq = terminal_intent_seq(tx, work_id)?
+            let recorded_seq = intent_seq
                 .or_else(|| latest.outcome.as_ref().map(|outcome| outcome.recorded_seq))
                 .unwrap_or_default();
             latest.state = ExecutionState::Cancelled;

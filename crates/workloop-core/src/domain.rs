@@ -1370,6 +1370,11 @@ pub struct Work {
     /// Absent from pre-v45 rows and decodes as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_intent: Option<WorkTerminalIntent>,
+    /// The committed sequence of the Command that recorded
+    /// `terminal_intent` — the Work's `work_terminal` Attention boundary.
+    /// Absent from pre-v46 rows and decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_intent_seq: Option<EventSequence>,
 }
 
 /// The `artifact_id` prefix every adopted-head provenance row carries

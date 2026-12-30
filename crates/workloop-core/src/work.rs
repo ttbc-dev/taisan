@@ -2564,6 +2564,7 @@ fn admit_work(
         created_seq: seq,
         change_binding,
         terminal_intent: None,
+        terminal_intent_seq: None,
     };
     let mut spec = spec;
     spec.work_id = work.id.clone();
@@ -5015,6 +5016,7 @@ fn decide_cancel(
         let mut next_work = work.clone();
         next_work.version += 1;
         next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+        next_work.terminal_intent_seq = Some(seq);
         let bump = Effect::UpdateWork {
             work: next_work.clone(),
             expected: work.version,
@@ -5065,16 +5067,14 @@ fn decide_cancel(
             let mut next_work = work.clone();
             next_work.version += 1;
             next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            next_work.terminal_intent_seq = Some(seq);
             let bump = Effect::UpdateWork {
                 work: next_work.clone(),
                 expected: work.version,
             };
-            let release_claims = Effect::ReleaseIssueClaims {
-                work_id: work_id.clone(),
-            };
             crate::arm::close_arms_for_cancelled_work(tx, &work, now_unix_seconds)?;
             let retire = retire_pending_intent_effects(tx, work_id)?;
-            let mut effects = vec![bump, release_claims];
+            let mut effects = vec![bump];
             effects.extend(retire);
             return Ok((
                 CommandDecision::Accepted {
@@ -5103,6 +5103,7 @@ fn decide_cancel(
     let mut next_work = work.clone();
     next_work.version += 1;
     next_work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+    next_work.terminal_intent_seq = Some(seq);
     let bump = Effect::UpdateWork {
         work: next_work.clone(),
         expected: work.version,
@@ -11010,6 +11011,7 @@ fn settle_after_writer_gone(
         if work.terminal_intent.is_none() {
             let expected = work.version;
             work.terminal_intent = Some(WorkTerminalIntent::Cancelled);
+            work.terminal_intent_seq = Some(seq);
             work.version += 1;
             tx.apply(&Effect::UpdateWork {
                 work: work.clone(),

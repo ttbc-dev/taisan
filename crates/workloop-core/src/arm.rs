@@ -1749,6 +1749,7 @@ fn adopt_change(
         created_seq: seq,
         change_binding: None,
         terminal_intent: None,
+        terminal_intent_seq: None,
     };
     let mut execution = new_execution(
         tx,

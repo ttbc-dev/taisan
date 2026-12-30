@@ -864,6 +864,7 @@ fn a_bound_drop_on_a_dead_subject_supersedes() {
                     created_seq: 0,
                     change_binding: None,
                     terminal_intent: None,
+                    terminal_intent_seq: None,
                 },
                 spec: SpecSnapshot {
                     work_id: dead.clone(),

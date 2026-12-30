@@ -5111,6 +5111,49 @@ fn cancelled_terminal_work_bounds_work_terminal_attention_at_the_cancel() {
             cancel_committed_at > prior_decision_seq && cancel_committed_at >= cancel_seq,
             "{label}: the cancel boundary follows the pre-cancel drop: {cancel_committed_at} <= {prior_decision_seq}"
         );
+        let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+        assert_eq!(
+            stored.terminal_intent_seq,
+            Some(cancel_committed_at),
+            "{label}: the Work records the cancel command's committed sequence"
+        );
+        // A repeat cancel under a different key is a no-op and must not
+        // move the recorded boundary forward.
+        let repeat = handle_command(
+            &store,
+            &config(),
+            &CommandRequest {
+                actor: Actor {
+                    kind: ActorKind::Human,
+                    external_id: "operator".into(),
+                },
+                origin: Origin("cli".into()),
+                idempotency_key: format!("ck-cancel-bound-repeat-{label}"),
+                body: CommandBody::Cancel {
+                    work_id: work.clone(),
+                    expected_work_version: 2,
+                    execution_id: None,
+                },
+            },
+            NOW + 100,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                repeat,
+                CommandDecision::Accepted {
+                    work_version: Some(2),
+                    ..
+                }
+            ),
+            "{label}: repeat cancel is a no-op: {repeat:?}"
+        );
+        let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+        assert_eq!(
+            stored.terminal_intent_seq,
+            Some(cancel_committed_at),
+            "{label}: a repeat cancel leaves the boundary unchanged"
+        );
 
         let scan = store
             .transact(|tx| {
@@ -5188,6 +5231,11 @@ fn cancel_during_a_fail_stop_records_durable_terminal_intent() {
         let (work, e1) = submit_work(&store, &format!("k-fail-stop-{label}"));
         let cr = change(&format!("cr-fail-stop-{label}"), 63);
         bind_change(&store, &work, &cr);
+        let issue_ref = IssueRef {
+            repository: repo(),
+            issue: IssueId::trusted(format!("issue-fail-stop-{label}")),
+            display_number: Some(63),
+        };
         let mut arm = arm_row(
             &format!("arm-fail-stop-{label}"),
             &cr,
@@ -5205,6 +5253,10 @@ fn cancel_during_a_fail_stop_records_durable_terminal_intent() {
                 tx.apply(&Effect::UpdateExecution {
                     execution,
                     expected_state: ExecutionState::Queued,
+                })?;
+                tx.apply(&Effect::InsertIssueClaims {
+                    work_id: work.clone(),
+                    issues: vec![issue_ref.clone()],
                 })
             })
             .unwrap();
@@ -5263,6 +5315,14 @@ fn cancel_during_a_fail_stop_records_durable_terminal_intent() {
             .expect("the arm remains as history");
         assert_eq!(arm.state, ArmState::Skipped, "{label}: {arm:?}");
         assert_eq!(arm.closed_reason.as_deref(), Some("work_cancelled"));
+        assert_eq!(
+            store
+                .transact(|tx| tx.issue_claim(&issue_ref))
+                .unwrap()
+                .as_ref(),
+            Some(&work),
+            "{label}: cancel while a writer stop is unproven keeps the issue claim"
+        );
 
         if state == ExecutionState::Stopping {
             assert!(
@@ -5281,6 +5341,11 @@ fn cancel_during_a_fail_stop_records_durable_terminal_intent() {
                 stored.terminal_intent,
                 Some(WorkTerminalIntent::Cancelled),
                 "{label}: settle keeps the durable operator cancellation"
+            );
+            assert_eq!(
+                store.transact(|tx| tx.issue_claim(&issue_ref)).unwrap(),
+                None,
+                "{label}: the settled stop releases the issue claim"
             );
         }
 
@@ -5361,6 +5426,125 @@ fn cancel_during_a_fail_stop_records_durable_terminal_intent() {
             "{label}: repeat cancel is a no-op: {repeat:?}"
         );
     }
+}
+
+/// Finding (projection.rs:488 / 1262): a Work cancelled while its
+/// Execution is still running records the cancel command's committed
+/// sequence as the `work_terminal` boundary; an arm drop recorded after
+/// the operator cancel but before writer-stop settlement stays actionable
+/// even after the Execution row settles `cancelled` later.
+#[test]
+fn arm_drop_after_cancel_before_writer_stop_settlement_stays_actionable() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work, e1) = submit_work(&store, "k-cancel-midstop");
+    store
+        .transact(|tx| {
+            let mut execution = tx.execution(&e1)?.unwrap();
+            let from = execution.state.clone();
+            execution.state = ExecutionState::Running;
+            tx.apply(&Effect::UpdateExecution {
+                execution,
+                expected_state: from,
+            })
+        })
+        .unwrap();
+    let decision = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-cancel-midstop".into(),
+            body: CommandBody::Cancel {
+                work_id: work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    let cancel_committed_at = match &decision {
+        CommandDecision::Accepted {
+            committed_at,
+            work_version: Some(2),
+            ..
+        } => *committed_at,
+        other => panic!("cancel records terminal intent: {other:?}"),
+    };
+    let stored = store.transact(|tx| tx.work(&work)).unwrap().unwrap();
+    assert_eq!(stored.terminal_intent_seq, Some(cancel_committed_at));
+    let execution = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(execution.state, ExecutionState::Stopping);
+
+    // The drop lands after the operator cancel, while the writer stop is
+    // still unproven, before writer-stop settlement records the terminal
+    // Execution outcome.
+    let decision_seq = store
+        .transact(|tx| {
+            let seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertRecoveryDecision {
+                decision: RecoveryDecision {
+                    id: "rd-after-cancel-midstop".into(),
+                    work_id: work.clone(),
+                    execution_id: Some(e1.clone()),
+                    classification: "review_arm_dropped:arm_bound".into(),
+                    signature: None,
+                    prerequisites: vec![],
+                    detail: "arm dropped after cancel, before writer-stop settlement".into(),
+                    usage_after: serde_json::to_value(WorkUsage::new(&work)).unwrap_or_default(),
+                    seq,
+                },
+            })?;
+            Ok(seq)
+        })
+        .unwrap();
+    assert!(decision_seq > cancel_committed_at);
+    assert!(
+        workloop_core::work::settle_writerless_stop(&store, &config(), &e1, NOW).unwrap(),
+        "the writerless stop settles"
+    );
+    let settled = store.transact(|tx| tx.execution(&e1)).unwrap().unwrap();
+    assert_eq!(settled.state, ExecutionState::Cancelled);
+    assert!(
+        settled
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.recorded_seq > decision_seq),
+        "settlement records a later outcome sequence than the arm drop"
+    );
+
+    let scan = store
+        .transact(|tx| {
+            workloop_core::projection::attention_bounded(
+                tx,
+                Some(&work),
+                NOW,
+                usize::MAX,
+                0,
+                &mut || NOW,
+                None,
+            )
+        })
+        .unwrap();
+    let workloop_core::projection::QueryResult::Found { value: scan, .. } = scan else {
+        panic!("attention scan resolves")
+    };
+    assert!(
+        scan.views.iter().any(|v| v.reason == "review_arm_dropped"),
+        "the post-cancel arm drop stays actionable after settlement: {:?}",
+        scan.views
+    );
+    assert!(
+        scan.superseded
+            .iter()
+            .all(|s| s.superseded != workloop_core::projection::AttentionSupersession::WorkTerminal),
+        "settlement must not move the work_terminal boundary past the cancel: {:?}",
+        scan.superseded
+    );
 }
 
 /// Finding (work.rs:4978): cancel on a Work with no active Execution still

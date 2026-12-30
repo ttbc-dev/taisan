@@ -94,6 +94,7 @@ fn populate(db: &Path) {
         created_seq: 0,
         change_binding: None,
         terminal_intent: None,
+        terminal_intent_seq: None,
     };
     let spec = SpecSnapshot {
         work_id: work.id.clone(),
@@ -684,6 +685,7 @@ fn append_plan_artifact(db: &Path) -> (String, String) {
         created_seq: 0,
         change_binding: None,
         terminal_intent: None,
+        terminal_intent_seq: None,
     };
     store
         .append_event(
