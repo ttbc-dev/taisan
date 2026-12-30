@@ -4311,6 +4311,28 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 }
             };
 
+        let wire = WorkerRequestV2::parse(&body.canonical_body).map_err(|e| {
+            ExecError::Fault(format!(
+                "recorded worker request body for {} does not parse: {e}",
+                request.request_id
+            ))
+        })?;
+        if let (
+            InvocationRole::Review,
+            workloop_core::worker_v2::TaskBody::CodeReview { target, .. },
+        ) = (&request.role, &wire.task)
+        {
+            store.transact(|tx| {
+                workloop_core::work::bind_armed_review_request_target(
+                    tx,
+                    &request.work_id,
+                    &request.execution_id,
+                    &request.request_id,
+                    target,
+                )
+            })?;
+        }
+
         // The binding's absolute deadline is the one the durable
         // request body itself recorded: the Execution's active-runtime
         // bound — `started + runtime_limit` shifted by the durably
@@ -4319,15 +4341,7 @@ impl<P: ProcessControlPort> Supervisor<P> {
         // identical binding and a restart can never refund runtime
         // (contract §8); a body built after a resume carries the
         // pause-shifted instant the worker was granted.
-        let deadline_unix_ms = WorkerRequestV2::parse(&body.canonical_body)
-            .map(|wire| wire.budget.deadline_unix_seconds)
-            .map_err(|e| {
-                ExecError::Fault(format!(
-                    "recorded worker request body for {} does not parse: {e}",
-                    request.request_id
-                ))
-            })?
-            .saturating_mul(1000);
+        let deadline_unix_ms = wire.budget.deadline_unix_seconds.saturating_mul(1000);
         // The request's own bound endpoint descriptor carries the
         // limits this request was admitted under (contract §8, #670):
         // sealed at admission, so a config reload never rewrites an
@@ -4652,6 +4666,13 @@ impl<P: ProcessControlPort> Supervisor<P> {
             required_artifacts: required_artifacts(request),
             evidence_refs: vec![],
         };
+        let review_target = match (&request.role, &wire.task) {
+            (
+                InvocationRole::Review,
+                workloop_core::worker_v2::TaskBody::CodeReview { target, .. },
+            ) => Some(target.clone()),
+            _ => None,
+        };
         store.transact(|tx| {
             if request.adapter_binding.is_none()
                 && let Some(binding) = &binding
@@ -4662,6 +4683,15 @@ impl<P: ProcessControlPort> Supervisor<P> {
                 })?;
             }
             tx.apply(&Effect::InsertWorkerRequestBody { body: body.clone() })?;
+            if let Some(target) = &review_target {
+                workloop_core::work::bind_armed_review_request_target(
+                    tx,
+                    &request.work_id,
+                    &request.execution_id,
+                    &request.request_id,
+                    target,
+                )?;
+            }
             tx.apply(&Effect::InsertInvocation {
                 invocation: invocation.clone(),
             })?;

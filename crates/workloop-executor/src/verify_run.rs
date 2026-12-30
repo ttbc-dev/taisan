@@ -20,8 +20,12 @@ use workloop_core::executor::{
     verify_environment_digest, verify_result_set_digest,
 };
 use workloop_core::ports::WorkerEnv;
+use workloop_core::verification_output::{
+    failure_identities, merge_failure_identities, retained_excerpt,
+};
 use workloop_exec::verify_cmd::{
-    VerificationRun, read_log_tail, run_verification_command, verification_path_digest,
+    VerificationRun, read_log_failure_identities, read_log_tail, run_verification_command,
+    verification_path_digest,
 };
 
 use crate::state::write_atomic;
@@ -348,6 +352,12 @@ pub fn run(params: &VerifyRun) -> i32 {
     }
 
     let mut results: Vec<VerifyCommandEvidence> = Vec::new();
+    // Failure identities per command, extracted from a bounded
+    // prefix of the log — no larger than the negotiated output cap
+    // and the scanner's 8 MiB ceiling (`read_log_tail` keeps only the
+    // end, so an early failing test is otherwise out of reach for
+    // every later consumer).
+    let mut identity_lists: Vec<Vec<String>> = Vec::new();
     let mut status = "complete";
     let mut refusal_reason = refusal;
     if refusal_reason.is_none() {
@@ -444,6 +454,22 @@ pub fn run(params: &VerifyRun) -> i32 {
                     (exec_command.to_vec(), command_env)
                 }
             };
+            // The log path is fixed per command index and can outlive a
+            // prior attempt in the same out dir. Clear it before this
+            // attempt can inherit it: a contained command can fchmod its
+            // inherited log descriptor read-only, so a re-driven attempt's
+            // `File::create` would fail and leave a stale regular log
+            // readable as current evidence. Remove the entry itself,
+            // never follow a link.
+            match std::fs::symlink_metadata(&log_path) {
+                Ok(meta) if meta.is_dir() => {
+                    let _ = std::fs::remove_dir_all(&log_path);
+                }
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&log_path);
+                }
+                Err(_) => {}
+            }
             let started = Instant::now();
             let run = run_verification_command(
                 &exec_argv,
@@ -453,14 +479,34 @@ pub fn run(params: &VerifyRun) -> i32 {
                 Duration::from_millis(task.bounds.per_command_timeout_ms),
             );
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            let output_bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            // Only a run that actually produced this attempt's log may
+            // supply captured bytes or failure identities: a spawn failure
+            // before the log is created must not read a prior attempt's
+            // file back.
+            let log_produced = matches!(
+                &run,
+                VerificationRun::Finished(_) | VerificationRun::TimedOut
+            );
+            let output_bytes = if log_produced {
+                std::fs::symlink_metadata(&log_path)
+                    .ok()
+                    .filter(|meta| meta.is_file())
+                    .map(|meta| meta.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             // A retained window can never outsize the wire result
             // bound the body answers to, so the capture is capped by
             // it even when the task negotiates a larger output cap.
-            let mut output_tail = read_log_tail(
-                &log_path,
-                task.bounds.output_cap_bytes.min(MAX_VERIFY_RESULT_BYTES),
-            );
+            let mut output_tail = if log_produced {
+                read_log_tail(
+                    &log_path,
+                    task.bounds.output_cap_bytes.min(MAX_VERIFY_RESULT_BYTES),
+                )
+            } else {
+                String::new()
+            };
             // The lossy UTF-8 rendering expands each invalid byte to a
             // three-byte replacement char — the recorded tail must
             // stay inside the declared byte count the wire validator
@@ -553,6 +599,19 @@ pub fn run(params: &VerifyRun) -> i32 {
                 Ok(d) => d,
                 Err(_) => break,
             };
+            let identities = if outcome == "pass" || !log_produced {
+                Vec::new()
+            } else {
+                // The prefix scan covers an early failing test; the
+                // already-captured tail may carry a diagnostic past the
+                // scan cap. Merge both so `render_body`'s equal-share
+                // trim never drops a failure identity the capture
+                // already held.
+                let scanned = read_log_failure_identities(&log_path, task.bounds.output_cap_bytes);
+                let captured = failure_identities(&output_tail);
+                merge_failure_identities(&scanned, &captured)
+            };
+            identity_lists.push(identities);
             results.push(VerifyCommandEvidence {
                 argv_digest,
                 argv: argv.clone(),
@@ -579,6 +638,7 @@ pub fn run(params: &VerifyRun) -> i32 {
                 },
                 refusal_reason.clone(),
                 &results,
+                &identity_lists,
             ) {
                 return code;
             }
@@ -593,6 +653,7 @@ pub fn run(params: &VerifyRun) -> i32 {
         status,
         refusal_reason,
         &results,
+        &identity_lists,
     ) {
         Ok(()) => 0,
         Err(code) => code,
@@ -611,6 +672,7 @@ fn commit(
     status: &str,
     refusal_reason: Option<String>,
     results: &[VerifyCommandEvidence],
+    identity_lists: &[Vec<String>],
 ) -> Result<(), i32> {
     let bytes = render_body(
         task,
@@ -619,6 +681,7 @@ fn commit(
         status,
         refusal_reason,
         results,
+        identity_lists,
     )?;
     write_atomic(&out_dir.join("verification.json"), &bytes).map_err(|_| 2)
 }
@@ -626,16 +689,18 @@ fn commit(
 /// Serialize the evidence body under the wire `verify-result/1`
 /// bound (`MAX_VERIFY_RESULT_BYTES`). The negotiated `output_cap`
 /// bounds each command's *capture*, not the collected body: the
-/// retained tails are the slack — the tail-less body is measured
-/// first, then every command keeps the largest trailing window its
-/// equal share of the remaining budget buys. `output_bytes` stays
-/// the honest total and `output_digest` covers the retained window,
-/// so a trimmed tail is recorded, never silent, and the incremental
-/// commits divide the same declared-command budget rather than
-/// drifting with how much has run. A body whose members alone exceed
-/// the bound cannot carry per-command evidence at all — the verdict
-/// degrades to a bounded `refused` body instead of an unparseable
-/// collection member.
+/// retained excerpts are the slack — the tail-less body is measured
+/// first, then every command keeps bounded failure-identity lines
+/// scanned from a bounded prefix of its log (within the negotiated
+/// per-command output cap) ahead of the largest trailing window its
+/// equal share of the remaining budget buys. `output_bytes` stays the
+/// honest total and `output_digest` covers the retained excerpt, so a
+/// trimmed tail is recorded, never silent, and the incremental commits
+/// divide the same declared-command budget rather than drifting with
+/// how much has run. A body whose members alone exceed the bound
+/// cannot carry per-command evidence at all — the verdict degrades to
+/// a bounded `refused` body instead of an unparseable collection
+/// member.
 #[allow(clippy::too_many_arguments)]
 fn render_body(
     task: &VerifyTaskV1,
@@ -644,6 +709,7 @@ fn render_body(
     status: &str,
     refusal_reason: Option<String>,
     results: &[VerifyCommandEvidence],
+    identity_lists: &[Vec<String>],
 ) -> Result<Vec<u8>, i32> {
     let environment_digest = verify_environment_digest(
         environment,
@@ -696,11 +762,23 @@ fn render_body(
     // trailing suffix whose JSON-serialized cost fits the share, so
     // escaped renderings cannot drift the body over the bound.
     let share = (MAX_VERIFY_RESULT_BYTES - fixed_len) / task.argv.len().max(1) as u64;
-    for (entry, source) in trimmed.iter_mut().zip(results.iter()) {
+    let canonical_cost = |s: &str| {
+        executor_canonical_json(&serde_json::json!(s))
+            .map(|w| w.len() as u64 - 2)
+            .unwrap_or(u64::MAX)
+    };
+    for (index, (entry, source)) in trimmed.iter_mut().zip(results.iter()).enumerate() {
         if source.output_tail.is_empty() {
             continue;
         }
-        let kept = retained_tail(&source.output_tail, share);
+        let identities = identity_lists.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        let kept = retained_excerpt(
+            &source.output_tail,
+            identities,
+            share,
+            usize::try_from(source.output_bytes).unwrap_or(usize::MAX),
+            canonical_cost,
+        );
         entry.output_digest = item_content_digest(kept.as_bytes());
         entry.output_tail = kept;
     }
@@ -713,50 +791,17 @@ fn render_body(
     Ok(body)
 }
 
-/// The largest trailing window of `tail` whose canonical-serialized
-/// cost fits `serialized_budget` — contract-canonical escapes expand
-/// bytes on the wire (a `\n` renders as `\u000a`), so the budget is
-/// measured through the same canonical renderer the body uses, not
-/// the raw length.
+/// Test shim over the shared suffix selector: the verifier's
+/// production path composes identities through `retained_excerpt`,
+/// while the suffix-cost contract stays pinned here.
+#[cfg(test)]
 fn retained_tail(tail: &str, serialized_budget: u64) -> String {
     let cost = |s: &str| {
         executor_canonical_json(&serde_json::json!(s))
             .map(|w| w.len() as u64 - 2)
             .unwrap_or(u64::MAX)
     };
-    if cost(tail) <= serialized_budget {
-        return tail.to_string();
-    }
-    // Binary search the longest suffix (fewest leading bytes
-    // dropped) whose rendered cost fits: the cost is non-increasing
-    // in `start`. Only char-boundary positions are evaluated — a mid
-    // inside a multi-byte char says nothing about feasibility, so it
-    // rounds to a boundary instead of counting as infeasible (a
-    // non-monotone probe would skip the smallest feasible start).
-    let mut lo = 0usize; // infeasible: cost(tail[lo..]) > budget
-    let mut hi = tail.len(); // feasible: the empty suffix always fits
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        let mut probe = mid;
-        while !tail.is_char_boundary(probe) {
-            probe -= 1;
-        }
-        if probe <= lo {
-            probe = mid;
-            while !tail.is_char_boundary(probe) {
-                probe += 1;
-            }
-            if probe >= hi {
-                break;
-            }
-        }
-        if cost(&tail[probe..]) <= serialized_budget {
-            hi = probe;
-        } else {
-            lo = probe;
-        }
-    }
-    tail[hi..].to_string()
+    workloop_core::verification_output::retained_suffix(tail, serialized_budget, usize::MAX, cost)
 }
 
 /// The in-sandbox relay entry point — `taisan-verifier
@@ -1045,6 +1090,251 @@ mod tests {
     }
 
     #[test]
+    fn a_long_noisy_test_failure_retains_its_identity_within_the_result_bound() {
+        // #913: the failing TAP line sits ~0.7 MB into a 1.5 MB log —
+        // far outside the retained trailing window once two commands
+        // share the result bound. The stored evidence must still carry
+        // the failing test identity alongside the hidden summary tail.
+        let dir = fixture_dir("long-failure-identity");
+        let noisy_fail = "head -c 700000 /dev/zero | tr '\\0' x; \
+            printf '\\nnot ok 1 - long noisy failing test\\n'; \
+            head -c 800000 /dev/zero | tr '\\0' y; \
+            printf '\\n# tests 2\\n# pass 1\\n# fail 1\\n'; exit 1";
+        let mut task = task(vec![
+            vec!["sh".into(), "-c".into(), noisy_fail.into()],
+            vec!["sh".into(), "-c".into(), "exit 0".into()],
+        ]);
+        task.bounds.output_cap_bytes = 8 * 1024 * 1024;
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let bytes = std::fs::read(dir.join("out").join("verification.json")).unwrap();
+        assert!(
+            bytes.len() as u64 <= MAX_VERIFY_RESULT_BYTES,
+            "the collected member fits the wire result bound: {} bytes",
+            bytes.len()
+        );
+        let result = VerifyResultV1::parse(&bytes, 64).unwrap();
+        assert_eq!(result.status, "complete");
+        assert_eq!(result.results[0].outcome, "fail");
+        let kept = &result.results[0].output_tail;
+        assert!(
+            kept.contains("not ok 1 - long noisy failing test"),
+            "the failing test identity survives retention: {kept:?}"
+        );
+        assert!(kept.contains("# fail 1"), "summary stays: {kept:?}");
+        assert!(
+            kept.len() as u64 <= result.results[0].output_bytes,
+            "excerpt stays inside the command's honest output byte count"
+        );
+        assert_eq!(result.results[1].outcome, "pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_identity_scan_stays_inside_the_negotiated_output_cap() {
+        // #917 shadow verdict: a task that negotiated a 64 KiB output
+        // cap must not make the verifier scan up to the 8 MiB ceiling
+        // or inject identities from beyond the declared capture.
+        let dir = fixture_dir("identity-cap");
+        let script = "printf 'not ok 1 - early within cap\\n'; \
+            head -c 65536 /dev/zero | tr '\\0' a; \
+            printf '\\nnot ok 2 - beyond scan cap\\n'; \
+            head -c 131072 /dev/zero | tr '\\0' b; exit 1";
+        let task = task(vec![vec!["sh".into(), "-c".into(), script.into()]]);
+        assert_eq!(task.bounds.output_cap_bytes, 64 * 1024);
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "fail");
+        assert!(
+            entry.output_bytes > 2 * 65536,
+            "the log spans past the scan cap: {}",
+            entry.output_bytes
+        );
+        assert!(
+            entry.output_tail.contains("not ok 1 - early within cap"),
+            "an identity inside the negotiated cap is retained: {:?}",
+            &entry.output_tail[..entry.output_tail.len().min(200)]
+        );
+        assert!(
+            !entry.output_tail.contains("beyond scan cap"),
+            "an identity past the negotiated cap is never injected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_redriven_attempt_never_attributes_a_prior_log_to_this_command() {
+        // #917 shadow verdict: the per-command log path is reused across
+        // attempts. A contained command can fchmod its inherited log fd
+        // read-only, so on a re-driven attempt `File::create` would fail
+        // while the stale regular log stays readable. The verifier clears
+        // the path before running and only reads a log this attempt
+        // produced, so the prior failure is never recorded as current
+        // evidence and the fresh attempt runs normally.
+        let dir = fixture_dir("stale-log");
+        let task = task(vec![vec!["sh".into(), "-c".into(), "exit 0".into()]]);
+        let params = stage(&dir, &task);
+        let stale = params.out_dir.join("verify-cmd-0.log");
+        std::fs::write(&stale, "not ok 1 - previous attempt failure\n# fail 1\n").unwrap();
+        let mut perms = std::fs::metadata(&stale).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o444);
+        std::fs::set_permissions(&stale, perms).unwrap();
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "pass");
+        assert_eq!(
+            entry.output_bytes, 0,
+            "a fresh empty log, not the stale file's length"
+        );
+        assert!(
+            !entry.output_tail.contains("previous attempt failure"),
+            "stale output is never attributed to the current command: {:?}",
+            entry.output_tail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_spawn_failure_after_a_prior_log_records_no_stale_evidence() {
+        // Same re-driven shape with a command that cannot spawn: the log
+        // this attempt creates stays empty, and the stale prior content
+        // must not become current output or failure identities.
+        let dir = fixture_dir("stale-log-spawn-fail");
+        let task = task(vec![vec!["/nonexistent-verify-bin-7c1d".into()]]);
+        let params = stage(&dir, &task);
+        let stale = params.out_dir.join("verify-cmd-0.log");
+        std::fs::write(&stale, "not ok 1 - previous attempt failure\n# fail 1\n").unwrap();
+        let mut perms = std::fs::metadata(&stale).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o444);
+        std::fs::set_permissions(&stale, perms).unwrap();
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "unavailable");
+        assert_eq!(entry.output_bytes, 0);
+        assert!(
+            !entry.output_tail.contains("previous attempt failure"),
+            "stale output is never attributed to the failed spawn: {:?}",
+            entry.output_tail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tail_only_failure_identity_survives_the_result_share_trim() {
+        // #917 shadow verdict: a failure identity inside the captured
+        // tail but outside the prefix scan must still be retained when
+        // `render_body` shrinks each command's `output_tail` to its
+        // equal share of the 1 MiB result bound.
+        let dir = fixture_dir("tail-only-identity");
+        let script = "head -c 80000 /dev/zero | tr '\\0' x; \
+            printf '\\nnot ok 1 - tail-only failure\\n'; \
+            head -c 30000 /dev/zero | tr '\\0' y; \
+            printf '\\n# tests 2\\n# pass 1\\n# fail 1\\n'; exit 1";
+        let padding = "p".repeat(3000);
+        let mut argvs = vec![vec![
+            "sh".into(),
+            "-c".into(),
+            script.into(),
+            padding.clone(),
+        ]];
+        for _ in 1..64 {
+            argvs.push(vec![
+                "sh".into(),
+                "-c".into(),
+                "exit 0".into(),
+                padding.clone(),
+            ]);
+        }
+        let task = task(argvs);
+        assert_eq!(task.bounds.output_cap_bytes, 64 * 1024);
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let bytes = std::fs::read(dir.join("out").join("verification.json")).unwrap();
+        assert!(
+            bytes.len() as u64 <= MAX_VERIFY_RESULT_BYTES,
+            "the collected member fits the wire result bound: {} bytes",
+            bytes.len()
+        );
+        let result = VerifyResultV1::parse(&bytes, 64).unwrap();
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "fail");
+        assert!(
+            entry.output_bytes > 100_000,
+            "the identity sits past the prefix scan: {}",
+            entry.output_bytes
+        );
+        assert!(
+            entry.output_tail.contains("not ok 1 - tail-only failure"),
+            "an identity captured in the tail survives the share trim: {:?}",
+            &entry.output_tail[..entry.output_tail.len().min(400)]
+        );
+        assert!(
+            entry.output_tail.contains("# fail 1"),
+            "the summary identity survives too: {:?}",
+            &entry.output_tail[..entry.output_tail.len().min(400)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_timeout_records_millisecond_detail_separate_from_raw_tail() {
+        // #917 shadow verdict: the endpoint's timeout reason is the
+        // `detail` member (`runner exceeded <ms>ms`), not a prefix on
+        // `output_tail`; remote collection joins them after the
+        // bounded body is collected.
+        let dir = fixture_dir("timeout-detail");
+        let script = "printf 'not ok 1 - timeout identity\\n'; \
+            head -c 70000 /dev/zero | tr '\\0' x; sleep 5";
+        let mut task = task(vec![vec!["sh".into(), "-c".into(), script.into()]]);
+        task.bounds.per_command_timeout_ms = 500;
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.status, "complete");
+        let entry = &result.results[0];
+        assert_eq!(entry.outcome, "inconclusive");
+        assert_eq!(entry.detail, "runner exceeded 500ms");
+        assert!(
+            !entry.output_tail.starts_with("runner exceeded"),
+            "the synthetic diagnostic stays in detail, not output_tail"
+        );
+        assert!(
+            entry.output_tail.contains("not ok 1 - timeout identity"),
+            "the failure identity is retained ahead of the tail"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lint_failure_retains_its_typescript_diagnostic() {
+        let dir = fixture_dir("lint-identity");
+        let task = task(vec![vec![
+            "sh".into(),
+            "-c".into(),
+            "printf \"src/worker.ts(42,7): error TS6133: 'outDir' is declared but its value is never read.\\n\"; exit 1"
+                .into(),
+        ]]);
+        let params = stage(&dir, &task);
+        assert_eq!(run(&params), 0);
+        let result = evidence(&dir);
+        assert_eq!(result.results[0].outcome, "fail");
+        assert!(
+            result.results[0].output_tail.contains("error TS6133"),
+            "lint diagnostic survives: {:?}",
+            result.results[0].output_tail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn evidence_members_alone_over_the_bound_refuse_bounded() {
         // The floor: fixed members alone — a maximal argv echo plus
         // bounded details — over the wire bound yields a `refused`
@@ -1085,6 +1375,7 @@ mod tests {
             "complete",
             None,
             &results,
+            &[],
         )
         .unwrap();
         assert!(

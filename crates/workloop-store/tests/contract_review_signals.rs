@@ -3447,3 +3447,150 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
         SignalStatus::Superseded
     );
 }
+
+/// The judgment status refresh reads the same shared covered-head
+/// predicate: a pending `kind: review_arm` successor arm whose
+/// resolved head is still the arming-time head covers the moved head
+/// its pending Review request will bind, so an accepted judgment on
+/// that head keeps the comment InProgress instead of dropping it.
+#[test]
+fn pending_successor_covering_moved_head_keeps_judgment_status_in_progress() {
+    let store = store();
+    let (work, execution) = submit(&store, "sig-shadow-judgment-pending-successor");
+    grant_comment_write(&store);
+    bind_open(&store, &work, "head-1");
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::ChangeHead {
+                change: change(),
+                head: rev("head-2"),
+            },
+            observed_unix_seconds: NOW + 10,
+        },
+        NOW + 10,
+    )
+    .unwrap();
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-2"),
+            source: "reviewer".into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![OccurrenceInput {
+                source_key: "f2".into(),
+                content_digest: None,
+                severity: Some("bug".into()),
+                position: Some("src/a.rs:20".into()),
+                thread_id: None,
+                summary: Some("moved-head bug".into()),
+                disposition: None,
+            }],
+        },
+    );
+    let request_id = format!("{}:inv:9", execution.0);
+    let arm = ReviewArm {
+        arm_id: "arm-pending-successor".into(),
+        change: change(),
+        event_head: rev("head-1"),
+        resolved_head: Some(rev("head-1")),
+        source: ArmSource::Webhook,
+        author: Some("human-author".into()),
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: Some("work/x".into()),
+        target_branch: Some("main".into()),
+        base: None,
+        target_revision: None,
+        state: ArmState::Armed,
+        hold_reason: None,
+        bound_work_id: Some(work.clone()),
+        bound_execution_id: Some(execution.clone()),
+        deferred_since_unix_seconds: None,
+        revisit_count: 0,
+        next_revisit_unix_seconds: None,
+        last_head_update_unix_seconds: NOW,
+        recorded_seq: 0,
+        armed_seq: Some(1),
+        armed_execution_id: Some(execution.clone()),
+        armed_request_id: Some(request_id.clone()),
+        closed_reason: None,
+    };
+    store
+        .transact(|tx| {
+            tx.apply(&Effect::UpsertReviewArm {
+                arm,
+                expected_seq: 0,
+            })?;
+            let mut exec = tx.execution(&execution)?.expect("execution");
+            let expected_state = exec.state.clone();
+            exec.input.input = serde_json::json!({
+                "kind": "review_arm",
+                "arm_id": "arm-pending-successor",
+                "source": "webhook",
+            });
+            tx.apply(&Effect::UpdateExecution {
+                execution: exec,
+                expected_state,
+            })?;
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.clone(),
+                    work_id: work.clone(),
+                    execution_id: execution.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({"required_artifacts": []}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            })
+        })
+        .unwrap();
+
+    let occurrence = occurrence_ids(&store, &work).remove(0);
+    let judge = handle_command(
+        &store,
+        &config(),
+        &command(
+            "judge-pending-successor",
+            CommandBody::JudgeFindings {
+                work_id: work.clone(),
+                expected_work_version: work_version(&store, &work),
+                expected_head: rev("head-2"),
+                decisions: vec![FindingDecision {
+                    occurrence_id: occurrence,
+                    choice: FindingChoice::Dismiss,
+                    rationale: Some("not actionable".into()),
+                }],
+            },
+        ),
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(judge, CommandDecision::Accepted { .. }),
+        "judgment accepted: {judge:?}"
+    );
+    let rows = signals(&store, &work);
+    let judgment_status = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact.starts_with("status:judgment:"))
+        .expect("accepted judgment status refresh");
+    assert_eq!(judgment_status.state, SignalStatus::Pending);
+    assert!(
+        judgment_status
+            .body
+            .contains("**⏳ Review in progress on this head**"),
+        "pending successor coverage keeps the judgment status InProgress: {}",
+        judgment_status.body
+    );
+}

@@ -9992,6 +9992,125 @@ fn armed_review_rebind_targets_only_the_refused_opener_arm() {
     assert_eq!(older.recorded_seq, 0);
 }
 
+/// The wire-target rebind used at Review request consume is scoped to
+/// the arm that already recorded that request id: a request-less paused
+/// arm keeps its continuation semantics and an older armed arm for a
+/// different request/head keeps its own binding untouched.
+#[test]
+fn bind_armed_review_target_scopes_to_request_owner_and_preserves_paused_and_older_arms() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let config = budget_config(10, 5);
+    let (w, e1) = accepted_with_execution(
+        &handle_command(&store, &config, &submit("bind-target-scope"), NOW).unwrap(),
+    );
+    let arm = |arm_id: &str, request_id: Option<&str>, head: &str| workloop_core::arm::ReviewArm {
+        arm_id: arm_id.into(),
+        change: change(),
+        event_head: rev(head),
+        resolved_head: Some(rev(head)),
+        source: workloop_core::arm::ArmSource::Reconciler,
+        author: None,
+        delivery: None,
+        emitted_at_unix_seconds: Some(NOW),
+        source_branch: None,
+        target_branch: Some("main".into()),
+        base: None,
+        target_revision: None,
+        state: workloop_core::arm::ArmState::Armed,
+        hold_reason: None,
+        bound_work_id: Some(w.clone()),
+        bound_execution_id: Some(e1.clone()),
+        deferred_since_unix_seconds: None,
+        revisit_count: 0,
+        next_revisit_unix_seconds: None,
+        last_head_update_unix_seconds: NOW,
+        recorded_seq: 0,
+        armed_seq: Some(1),
+        armed_execution_id: Some(e1.clone()),
+        armed_request_id: request_id.map(str::to_string),
+        closed_reason: None,
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::UpsertReviewArm {
+                arm: arm("arm-owner", Some("owner-request"), "h1"),
+                expected_seq: 0,
+            },
+            Effect::UpsertReviewArm {
+                arm: arm("arm-paused", None, "h1"),
+                expected_seq: 0,
+            },
+            Effect::UpsertReviewArm {
+                arm: arm("arm-older", Some("older-request"), "h0"),
+                expected_seq: 0,
+            },
+        ],
+    );
+    let target = workloop_core::worker_v2::DiffTarget {
+        change: change().change_request.as_str().to_string(),
+        base: "b".repeat(40),
+        head: "h2".into(),
+        diff_digest: "d".repeat(64),
+        target_revision: None,
+    };
+    store
+        .transact(|tx| {
+            workloop_core::work::bind_armed_review_request_target(
+                tx,
+                &w,
+                &e1,
+                "owner-request",
+                &target,
+            )
+        })
+        .unwrap();
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    let owner = arms.iter().find(|a| a.arm_id == "arm-owner").unwrap();
+    assert_eq!(owner.armed_request_id.as_deref(), Some("owner-request"));
+    assert_eq!(owner.resolved_head.as_ref(), Some(&rev("h2")));
+    let paused = arms.iter().find(|a| a.arm_id == "arm-paused").unwrap();
+    assert_eq!(paused.armed_request_id, None);
+    assert_eq!(paused.resolved_head.as_ref(), Some(&rev("h1")));
+    assert_eq!(paused.recorded_seq, 0);
+    let older = arms.iter().find(|a| a.arm_id == "arm-older").unwrap();
+    assert_eq!(older.armed_request_id.as_deref(), Some("older-request"));
+    assert_eq!(older.resolved_head.as_ref(), Some(&rev("h0")));
+    assert_eq!(older.recorded_seq, 0);
+
+    // A request id no armed arm claims never rebinds the request-less
+    // paused arm either: the wire-target sync is owner-only.
+    let unrelated = workloop_core::worker_v2::DiffTarget {
+        change: change().change_request.as_str().to_string(),
+        base: "b".repeat(40),
+        head: "h3".into(),
+        diff_digest: "d".repeat(64),
+        target_revision: None,
+    };
+    store
+        .transact(|tx| {
+            workloop_core::work::bind_armed_review_request_target(
+                tx,
+                &w,
+                &e1,
+                "unrelated-request",
+                &unrelated,
+            )
+        })
+        .unwrap();
+    let arms = store.transact(|tx| tx.arms_for_work(&w)).unwrap();
+    let owner = arms.iter().find(|a| a.arm_id == "arm-owner").unwrap();
+    assert_eq!(owner.armed_request_id.as_deref(), Some("owner-request"));
+    assert_eq!(owner.resolved_head.as_ref(), Some(&rev("h2")));
+    let paused = arms.iter().find(|a| a.arm_id == "arm-paused").unwrap();
+    assert_eq!(paused.armed_request_id, None);
+    assert_eq!(paused.resolved_head.as_ref(), Some(&rev("h1")));
+    assert_eq!(paused.recorded_seq, 0);
+    let older = arms.iter().find(|a| a.arm_id == "arm-older").unwrap();
+    assert_eq!(older.armed_request_id.as_deref(), Some("older-request"));
+    assert_eq!(older.resolved_head.as_ref(), Some(&rev("h0")));
+}
+
 /// A wait-preserving source/spec pause on a TargetObservation wait
 /// requeues back into Waiting(TargetObservation) rather than minting
 /// the stale Review continuation, and the expired wait still escalates.

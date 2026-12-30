@@ -1412,6 +1412,60 @@ fn supersede_target_observation_wait(
     Ok(())
 }
 
+/// Bind the armed ReviewArm that recorded a durably built Review request
+/// to the exact `(change, head)` wire target that request body carries.
+/// An accepted head can move between arming and request consumption —
+/// the review-arm successor path deliberately dispatches on the moved
+/// target (#912) — so coverage classification and launch-signal
+/// correlation must follow the wire target, never the stale arm head.
+/// Only an arm that already records this request id is rebound: a
+/// paused-dispatch arm (`armed_request_id: None`) keeps its documented
+/// request-less continuation semantics, and older arms keep theirs.
+pub fn bind_armed_review_request_target(
+    tx: &mut dyn TxView,
+    work_id: &WorkId,
+    execution_id: &ExecutionId,
+    request_id: &str,
+    wire_target: &crate::worker_v2::DiffTarget,
+) -> Result<(), StoreError> {
+    let Some(work) = tx.work(work_id)? else {
+        return Ok(());
+    };
+    let target_change = ChangeRequestRef {
+        repository: work.binding.repository.clone(),
+        change_request: ChangeRequestId::new(wire_target.change.clone()).map_err(|detail| {
+            StoreError::Internal {
+                detail: format!("review wire target change: {detail}"),
+            }
+        })?,
+        display_number: None,
+    };
+    let target_head =
+        CommitRevision::new(work.binding.repository.clone(), wire_target.head.clone()).map_err(
+            |detail| StoreError::Internal {
+                detail: format!("review wire target head: {detail}"),
+            },
+        )?;
+    let claimed = tx.arms_for_work(work_id)?.iter().any(|arm| {
+        arm.state == crate::arm::ArmState::Armed
+            && arm.change == target_change
+            && arm.armed_execution_id.as_ref() == Some(execution_id)
+            && arm.armed_request_id.as_deref() == Some(request_id)
+    });
+    if !claimed {
+        return Ok(());
+    }
+    rebind_armed_review_request(
+        tx,
+        work_id,
+        execution_id,
+        request_id,
+        request_id,
+        &target_change,
+        &target_head,
+    )
+}
+
 /// Rebind armed review arms on the Execution to the freshly admitted
 /// Review request, so coverage and launch-signal correlation follow the
 /// live request instead of the refused request id that armed the arm
@@ -1603,6 +1657,7 @@ fn settle_target_observation_wait(
         Some(RepairContinuation {
             role: Some(InvocationRole::Review),
             decision_signature: None,
+            record_decision: true,
             preserve_waiting: false,
         }),
         now_unix_seconds,
@@ -6458,9 +6513,7 @@ pub fn admit_queued(
         // judgment release would slip past the all-accept/dismiss
         // suppression below through `produce_owed = !adopted` (#618).
         None => {
-            if adopted
-                || execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm")
-            {
+            if adopted || execution.is_review_arm_successor() {
                 InvocationRole::Review
             } else {
                 InvocationRole::Coding
@@ -6981,6 +7034,7 @@ fn admit_queued_role_with_review_credit(
                     Some(RepairContinuation {
                         role: Some(InvocationRole::Review),
                         decision_signature: None,
+                        record_decision: true,
                         preserve_waiting: false,
                     }),
                     now_unix_seconds,
@@ -7379,8 +7433,7 @@ fn unpublished_produced_head(
     // The successor's custody is the current observed target, so the
     // produced-head gate abstains for it (the ordinary lane/converge
     // Review mint above still binds the Work-wide produced head).
-    let review_arm_successor =
-        execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm");
+    let review_arm_successor = execution.is_review_arm_successor();
     match role {
         InvocationRole::Review
             if work.provenance != WorkProvenance::Adopted && !review_arm_successor =>
@@ -7790,6 +7843,7 @@ fn pause_preserving_waiting(
         Some(RepairContinuation {
             role: None,
             decision_signature: None,
+            record_decision: true,
             preserve_waiting: true,
         }),
         now_unix_seconds,
@@ -7812,6 +7866,12 @@ fn pause_anchor(previous: Option<i64>, now_unix_seconds: i64) -> Option<i64> {
 struct RepairContinuation {
     role: Option<InvocationRole>,
     decision_signature: Option<String>,
+    /// Whether this pause also appends its recovery decision row. A
+    /// re-armed continuation for an evidence set whose decision is
+    /// already durable suppresses only the duplicate ledger row — the
+    /// pause transition and pending requeue still run, so a consumed
+    /// requeue never strands a reopened Execution (#915 shadow review).
+    record_decision: bool,
     /// A source-gate repair holds dispatch/publication dependent on the
     /// source; it must not discard an already-progressed Waiting lane's
     /// verification/publication obligation. The paused row carries the
@@ -7963,23 +8023,27 @@ fn pause_for_repair_continuation(
         // states keep their recorded path.
         _ => return Ok(None),
     }
-    let usage = tx
-        .work_usage(&execution.work_id)?
-        .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
-    let seq = tx.alloc_seq()?;
-    tx.apply(&Effect::InsertRecoveryDecision {
-        decision: RecoveryDecision {
-            id: new_id("rd"),
-            work_id: execution.work_id.clone(),
-            execution_id: Some(execution.id.clone()),
-            classification: classification.into(),
-            signature: continuation.and_then(|c| c.decision_signature),
-            prerequisites,
-            detail: detail.into(),
-            usage_after: serde_json::to_value(&usage).unwrap_or_default(),
-            seq,
-        },
-    })?;
+    let record_decision = continuation.as_ref().is_none_or(|c| c.record_decision);
+    let decision_signature = continuation.and_then(|c| c.decision_signature);
+    if record_decision {
+        let usage = tx
+            .work_usage(&execution.work_id)?
+            .unwrap_or_else(|| WorkUsage::new(&execution.work_id));
+        let seq = tx.alloc_seq()?;
+        tx.apply(&Effect::InsertRecoveryDecision {
+            decision: RecoveryDecision {
+                id: new_id("rd"),
+                work_id: execution.work_id.clone(),
+                execution_id: Some(execution.id.clone()),
+                classification: classification.into(),
+                signature: decision_signature,
+                prerequisites,
+                detail: detail.into(),
+                usage_after: serde_json::to_value(&usage).unwrap_or_default(),
+                seq,
+            },
+        })?;
+    }
     // The pause's potential recovery is scheduled in the same deciding
     // transaction — the requeue intent is persisted before any pass can
     // act on it. It is due immediately; the firing guards decide
@@ -9428,6 +9492,7 @@ fn escalate_conflict(
             signature.map(|decision_signature| RepairContinuation {
                 role: None,
                 decision_signature: Some(decision_signature),
+                record_decision: true,
                 preserve_waiting: false,
             }),
             now_unix_seconds,
@@ -11180,6 +11245,22 @@ fn lane_pending_produced(
     }
 }
 
+/// Whether the current Execution's producing writer is still the
+/// Work-wide newest producing writer whose artifact owns the publish
+/// subject. A newer produced revision recorded in another Execution
+/// supersedes an older Execution's pending subject; Work-wide results
+/// (mechanical proof, `PendingProduced` report classes) must not
+/// authorize the older Execution to publish its stale revision (#915
+/// shadow review).
+fn publish_subject_is_newest_producer(
+    tx: &dyn ReadView,
+    work: &Work,
+    producing: Option<&Invocation>,
+) -> Result<bool, StoreError> {
+    let (_, newest) = newest_producing_artifact_with_writer(tx, &work.id)?;
+    Ok(newest.as_ref() == producing.map(|writer| &writer.id))
+}
+
 fn check_subject(
     tx: &dyn ReadView,
     work: &Work,
@@ -11371,21 +11452,29 @@ fn unavailable_check_results(tx: &dyn TxView, work_id: &WorkId) -> Result<u32, S
 /// report surface — the newest fact on the target keeps its legacy
 /// unbound authority. `bound_to` is `Some(check.id)` exactly when the
 /// latest check carries a durable v2 request body.
+fn lane_assessment_observation<'o>(
+    observations: &'o [Observation],
+    target: &DiffTarget,
+    bound_to: Option<&InvocationId>,
+) -> Option<&'o Observation> {
+    observations.iter().rev().find(|o| {
+        matches!(
+            &o.fact,
+            ObservationFact::Assessment {
+                target: t,
+                invocation_id,
+                ..
+            } if t == target && bound_to.is_none_or(|id| invocation_id.as_ref() == Some(id))
+        )
+    })
+}
+
 fn lane_assessment<'o>(
     observations: &'o [Observation],
     target: &DiffTarget,
     bound_to: Option<&InvocationId>,
 ) -> Option<&'o ObservationFact> {
-    observations.iter().rev().find_map(|o| match &o.fact {
-        fact @ ObservationFact::Assessment {
-            target: t,
-            invocation_id,
-            ..
-        } if t == target && bound_to.is_none_or(|id| invocation_id.as_ref() == Some(id)) => {
-            Some(fact)
-        }
-        _ => None,
-    })
+    lane_assessment_observation(observations, target, bound_to).map(|o| &o.fact)
 }
 
 /// One declared invariant item's machine verdict (#602): resolved by
@@ -11882,6 +11971,16 @@ fn newest_producing_artifact(
     tx: &dyn ReadView,
     work_id: &WorkId,
 ) -> Result<ProducingArtifactState, StoreError> {
+    Ok(newest_producing_artifact_with_writer(tx, work_id)?.0)
+}
+
+/// The newest producing writer's artifact state plus that writer's
+/// Invocation id — the identity direction evidence needs to compare
+/// the produced artifact against the accepted head claim.
+fn newest_producing_artifact_with_writer(
+    tx: &dyn ReadView,
+    work_id: &WorkId,
+) -> Result<(ProducingArtifactState, Option<InvocationId>), StoreError> {
     for execution in tx.executions_for_work(work_id)?.iter().rev() {
         for writer in tx.invocations_for_execution(&execution.id)?.iter().rev() {
             if !matches!(writer.role, InvocationRole::Coding | InvocationRole::Fix)
@@ -11891,11 +11990,11 @@ fn newest_producing_artifact(
             }
             match producing_artifact_state(tx, &execution.id, writer)? {
                 ProducingArtifactState::Absent => continue,
-                state => return Ok(state),
+                state => return Ok((state, Some(writer.id.clone()))),
             }
         }
     }
-    Ok(ProducingArtifactState::Absent)
+    Ok((ProducingArtifactState::Absent, None))
 }
 
 /// What the lane can assess (Stage C, M01): `PendingNewest` while the
@@ -11968,6 +12067,231 @@ fn lane_assessed_artifact(
         })));
     }
     Ok(None)
+}
+
+/// Whether `produced` was ever a revision this Work's own producing
+/// writers handed off or adopted. Direction normally comes from the
+/// observation order between the accepted head claim and the newest
+/// produced writer's evidence; this ownership predicate is the
+/// fallback for a target with no comparable ordering evidence.
+fn work_owned_produced_revision(
+    tx: &dyn ReadView,
+    work: &Work,
+    produced: &str,
+) -> Result<bool, StoreError> {
+    if work
+        .change_binding
+        .as_ref()
+        .is_some_and(|binding| binding.head.object == produced)
+    {
+        return Ok(true);
+    }
+    // An `adopted_artifact` row alone is not work-ownership proof: the
+    // adopted verification sweep mints rows for the current accepted head
+    // regardless of who pushed it, so counting that row would classify an
+    // external head move as Work-owned and drop its live assessment.
+    for execution in tx.executions_for_work(&work.id)? {
+        for invocation in tx.invocations_for_execution(&execution.id)? {
+            if !matches!(
+                invocation.role,
+                InvocationRole::Coding | InvocationRole::Fix
+            ) {
+                continue;
+            }
+            for required in &invocation.required_artifacts {
+                let artifact_id = format!("{}/{}", invocation.id.0, required.kind);
+                if let Some(row) = tx.artifact_handoff(&artifact_id)?
+                    && row.work_id == work.id
+                    && row.state == HandoffState::Acknowledged
+                    && row.produced.as_deref() == Some(produced)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The position where `target.head` became the accepted head in the
+/// Work's ordered observation stream — the last `ChangeHead`
+/// transition into that head using the same
+/// `(observed_unix_seconds, index)` ordering `current_target` applies.
+/// A repeated observation of the same head is not a new transition:
+/// anchoring at the transition keeps a later re-observation of an
+/// older external head from overtaking a newer produced revision.
+fn target_head_observation_position(
+    observations: &[Observation],
+    target: &DiffTarget,
+) -> Option<(i64, usize)> {
+    let mut heads: Vec<(i64, usize, &crate::identity::CommitRevision)> = observations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, o)| match &o.fact {
+            ObservationFact::ChangeHead { change, head } if change == &target.change => {
+                Some((o.observed_unix_seconds, index, head))
+            }
+            _ => None,
+        })
+        .collect();
+    heads.sort_by_key(|(t, i, _)| (*t, *i));
+    let mut anchor = None;
+    let mut previous: Option<&crate::identity::CommitRevision> = None;
+    for (observed_unix, index, head) in heads {
+        if previous != Some(head) && head == &target.head {
+            anchor = Some((observed_unix, index));
+        }
+        previous = Some(head);
+    }
+    anchor
+}
+
+/// Pure direction decision over already-extracted positions: ordered
+/// evidence (same stream) wins; otherwise a distinct global head
+/// timestamp can decide; `None` leaves the ownership fallback to the
+/// caller.
+fn classify_produced_direction(
+    head_position: Option<(i64, usize)>,
+    produced_position: Option<(i64, usize)>,
+    global_head_unix: Option<i64>,
+) -> Option<bool> {
+    if let (Some(head), Some(produced)) = (head_position, produced_position) {
+        return Some(produced > head);
+    }
+    match (global_head_unix, produced_position) {
+        (Some(head_unix), Some((produced_unix, _))) if produced_unix != head_unix => {
+            Some(produced_unix > head_unix)
+        }
+        _ => None,
+    }
+}
+
+/// The earliest `Artifact` fact position for `invocation` in the
+/// Work's ordered observation stream — the point the revision's
+/// production was first observed. Later artifacts of a multi-artifact
+/// writer, re-observations, and ProcessState exits never move this
+/// anchor: they can land after a later external head push even though
+/// the produced revision (the thing direction compares) predates it.
+fn invocation_evidence_position(
+    observations: &[Observation],
+    invocation: &InvocationId,
+) -> Option<(i64, usize)> {
+    observations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, o)| match &o.fact {
+            ObservationFact::Artifact { invocation_id, .. } if invocation_id == invocation => {
+                Some((o.observed_unix_seconds, index))
+            }
+            _ => None,
+        })
+        .min_by_key(|(t, i)| (*t, *i))
+}
+
+/// Whether the newest produced artifact (`writer`) actually supersedes
+/// the accepted target head: its own produce evidence was recorded
+/// after the `ChangeHead` observation that established that head. The
+/// comparison uses the Work's observation stream ordering (timestamp
+/// then insertion order, the same rule `current_target` applies), with
+/// a cross-stream timestamp fallback for a head claim outside that
+/// stream and an ownership fallback only when no ordering evidence
+/// exists. This keeps a later produced revision superseding an
+/// externally pushed head, while an external push that lands after the
+/// produced revision leaves the current head's assessment live.
+fn produced_artifact_supersedes_target(
+    tx: &dyn ReadView,
+    work: &Work,
+    target: &DiffTarget,
+    writer: &InvocationId,
+) -> Result<bool, StoreError> {
+    let observations = tx.observations_for_work(&work.id)?;
+    let head_position = target_head_observation_position(&observations, target);
+    let produced_position = invocation_evidence_position(&observations, writer);
+    let ordered = classify_produced_direction(head_position, produced_position, None);
+    if let Some(direction) = ordered {
+        return Ok(direction);
+    }
+    // Adopted/global head claims may sit outside the Work's subject-
+    // scoped stream: compare the claimed head time with the writer's
+    // own evidence time when both are recorded and distinct.
+    let change_observations = tx.observations_for_change(&target.change)?;
+    let global_head =
+        target_head_observation_position(&change_observations, target).map(|(t, _)| t);
+    let evidence = classify_produced_direction(head_position, produced_position, global_head);
+    resolve_produced_direction(evidence, || {
+        work_owned_produced_revision(tx, work, &target.head.object)
+    })
+}
+
+/// Apply the ownership fallback only when ordering/timestamp evidence
+/// left the direction unresolved.
+fn resolve_produced_direction(
+    evidence: Option<bool>,
+    ownership_fallback: impl FnOnce() -> Result<bool, StoreError>,
+) -> Result<bool, StoreError> {
+    match evidence {
+        Some(direction) => Ok(direction),
+        None => ownership_fallback(),
+    }
+}
+
+/// The accepted target assessment reads settle on: the current diff
+/// target only while the newest produced artifact is that revision (or
+/// a legacy fixture whose artifact token is not a v2 produced commit).
+/// A newer produced revision supersedes the target's assessment — an
+/// old negative or incomplete verdict bound to the displaced head must
+/// never pause or terminal the lane while the newer revision's evidence
+/// is still being judged (#915). The direction matters: a produced
+/// revision recorded after an externally pushed head supersedes that
+/// head, while an external push recorded after the newest produced
+/// revision leaves the current head's assessment live (#915 shadow
+/// review).
+fn lane_assessment_target(
+    tx: &dyn ReadView,
+    work: &Work,
+) -> Result<Option<DiffTarget>, StoreError> {
+    let Some(target) = current_target(tx, &work.id)? else {
+        return Ok(None);
+    };
+    match lane_assessed_artifact(tx, work)? {
+        None => Ok(Some(target)),
+        // `lane_assessed_artifact` reports `PendingNewest` only for v2
+        // production whose handoff/body is in flight — a legacy
+        // file-only producer reads `Absent` — so no request-body check
+        // is owed here. Direction compares the pending writer's own
+        // evidence against the accepted head claim.
+        Some(LaneArtifactReadiness::PendingNewest) => {
+            let supersedes = match newest_producing_artifact_with_writer(tx, &work.id)?.1 {
+                Some(writer) => produced_artifact_supersedes_target(tx, work, &target, &writer)?,
+                None => work_owned_produced_revision(tx, work, &target.head.object)?,
+            };
+            if supersedes {
+                Ok(None)
+            } else {
+                Ok(Some(target))
+            }
+        }
+        Some(LaneArtifactReadiness::Ready(artifact)) => {
+            if artifact.produced == target.head.object {
+                return Ok(Some(target));
+            }
+            // Legacy v1/fixture rows carry a payload/digest token as their
+            // produced revision while the accepted head is a separate
+            // observed token; only a durable v2 produced handoff proves
+            // which revision is newer.
+            let supersedes = match tx.artifact_handoff(&artifact.artifact_id)? {
+                Some(row) if tx.worker_request_body(&row.request_id)?.is_some() => {
+                    produced_artifact_supersedes_target(tx, work, &target, &row.invocation_id)?
+                }
+                _ => false,
+            };
+            if supersedes {
+                Ok(None)
+            } else {
+                Ok(Some(target))
+            }
+        }
+    }
 }
 
 /// The verification-lifecycle class one unresolved bound requirement
@@ -12708,6 +13032,41 @@ fn mechanical_lane_settle(
                     "verification_argv": spec.payload.verification_argv,
                 });
             }
+            let mut negative_items: Vec<&str> = resolution
+                .items
+                .iter()
+                .filter(|item| item.verdict == crate::observation::AssessmentVerdict::Negative)
+                .map(|item| item.id.as_str())
+                .collect();
+            negative_items.sort_unstable();
+            let mut verification_results: Vec<&str> = negative_result_ids.iter().copied().collect();
+            verification_results.sort_unstable();
+            let evidence_signature = serde_json::json!({
+                "kind": "mechanical-invariant-violation",
+                "artifact": artifact.artifact_id.as_str(),
+                "verification_results": verification_results,
+                "negative_items": negative_items,
+            })
+            .to_string();
+            let already_recorded = tx.recovery_decisions(&work.id)?.iter().any(|decision| {
+                decision.classification == "invariant_violation"
+                    && decision.signature.as_deref() == Some(evidence_signature.as_str())
+            });
+            // One durable decision per identical evidence set: a repeat
+            // pass never appends a duplicate `invariant_violation`
+            // ledger row. The operational continuation is still
+            // re-armed when the Execution is not already paused under
+            // it (a consumed requeue that reopened the lane, or a
+            // preempted requeue): the pause helper is a no-op on an
+            // already-paused row and de-dupes pending requeues, while
+            // suppressing the decision row only. Re-arming admits the
+            // next bounded Fix or reaches the `fix_budget_exhausted`
+            // operator escalation described by the failure path,
+            // instead of stranding a waiting lane with no recovery
+            // intent and no operator hold. Returning `Violated` keeps
+            // both publish and completion gates closed on this
+            // evidence, and a newer produced artifact drives the next
+            // evidence state.
             pause_for_repair_continuation(
                 tx,
                 &execution,
@@ -12721,7 +13080,8 @@ fn mechanical_lane_settle(
                 vec![RepairPrerequisite::AutomaticRequeue],
                 Some(RepairContinuation {
                     role: Some(InvocationRole::Fix),
-                    decision_signature: None,
+                    decision_signature: Some(evidence_signature),
+                    record_decision: !already_recorded,
                     preserve_waiting: false,
                 }),
                 now_unix_seconds,
@@ -12903,8 +13263,9 @@ fn invariant_lane_gate(
     // the violation pause without waiting on an in-flight check, and
     // pending machine evidence holds every check mint — machine-owned
     // unresolved is never a reason for LLM re-evaluation (Stage B, D-1).
+    let subject_is_newest = publish_subject_is_newest_producer(tx, work, producing)?;
     let hold = match mechanical_lane_settle(tx, config, work, execution, now_unix_seconds)? {
-        MechanicalSettle::Proven => return Ok(true),
+        MechanicalSettle::Proven => return Ok(subject_is_newest),
         MechanicalSettle::Violated | MechanicalSettle::Nonpositive => return Ok(false),
         MechanicalSettle::Hold => true,
         MechanicalSettle::Checker => false,
@@ -13078,8 +13439,10 @@ fn invariant_lane_gate(
                         if classification == ReportClassification::Success {
                             // Publication lands the checked revision as
                             // the head; the post-publish bound
-                            // assessment decides completion.
-                            return Ok(true);
+                            // assessment decides completion. A newer
+                            // Work-wide produced revision owns the
+                            // publish subject instead.
+                            return Ok(subject_is_newest);
                         }
                         if classification == ReportClassification::Unproven {
                             // Machine evidence the judgment lacked can
@@ -13209,7 +13572,7 @@ fn invariant_lane_gate(
                                     )?;
                                     return Ok(false);
                                 }
-                                return Ok(true);
+                                return Ok(subject_is_newest);
                             }
                             let detail = if uncovered.len() < substantiated.len() {
                                 format!(
@@ -13388,7 +13751,7 @@ fn invariant_lane_gate(
     // incomplete shape (#793): the refs-empty claim an `Inconclusive`
     // item binds back to a `violates` claim is unsettled evidence —
     // the recheck owns it, never the satisfied gate's `waiting` park.
-    let incomplete = assessment_incomplete(tx, &work.id, bound_to)?
+    let incomplete = assessment_incomplete(tx, work, bound_to)?
         || assessment_unsubstantiated_claims(tx, work, bound_to)?;
     if checked && !unjudged && !incomplete && !hold {
         if !v2 {
@@ -13401,8 +13764,11 @@ fn invariant_lane_gate(
         // to the current head: the pass is the bound positive
         // Assessment — `None` means the deferred bind still owes the
         // verdict, and the lane waits on the collection rather than
-        // minting a recheck the bind may stale.
-        let Some(target) = current_target(tx, &work.id)? else {
+        // minting a recheck the bind may stale. A target the newest
+        // produced revision superseded owes that revision its own
+        // assessment; its displaced positive fact never opens the
+        // publish gate (#915 shadow review).
+        let Some(target) = lane_assessment_target(tx, work)? else {
             return Ok(false);
         };
         // Item-level satisfaction under operator override (#772): a
@@ -15392,6 +15758,7 @@ fn pause_review_target_move_reassessment_bound(
         Some(RepairContinuation {
             role: Some(InvocationRole::Review),
             decision_signature: None,
+            record_decision: true,
             preserve_waiting: false,
         }),
         now_unix_seconds,
@@ -15851,14 +16218,14 @@ fn unjudged_conclusive_evidence(
 /// into the fix lane is a separate follow-up.
 fn assessment_incomplete(
     tx: &dyn ReadView,
-    work_id: &WorkId,
+    work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<bool, StoreError> {
-    let Some(target) = current_target(tx, work_id)? else {
+    let Some(target) = lane_assessment_target(tx, work)? else {
         return Ok(false);
     };
     Ok(
-        lane_assessment(&tx.observations_for_work(work_id)?, &target, bound_to).is_some_and(
+        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).is_some_and(
             |fact| match fact {
                 ObservationFact::Assessment {
                     complete, items, ..
@@ -15903,6 +16270,38 @@ fn assessment_items_satisfied(
     .then_some(overridden)
 }
 
+/// Whether an `Assessment` observation is Core-minted mechanical
+/// evidence: minted by `mint_mechanical_assessment` with the store's
+/// Local `core` delivery identity `mech-assessment:...` and no check
+/// Invocation. Those verdicts are owned by `mechanical_lane_settle` and
+/// the #713 automatic-repair continuation, never by the semantic
+/// checker's operator hold (#915). External or legacy facts — even
+/// with `verification:*` refs — carry no such provenance and keep the
+/// operator gate.
+fn mechanical_assessment(observation: &Observation) -> bool {
+    let core_minted = matches!(
+        &observation.delivery,
+        Some(crate::observation::DeliveryId {
+            scope: crate::observation::DeliveryScope::Local,
+            source,
+            event_id,
+        }) if source == "core" && event_id.starts_with("mech-assessment:")
+    );
+    core_minted
+        && matches!(
+            &observation.fact,
+            ObservationFact::Assessment {
+                invocation_id: None,
+                items,
+                ..
+            } if !items.is_empty()
+                && items.iter().all(|item| {
+                    !item.refs.is_empty()
+                        && item.refs.iter().all(|r| r.id.starts_with("verification:"))
+                })
+        )
+}
+
 /// Evidence the lane's newest assessment records a conclusive
 /// violation: the newest `Assessment` fact on the current target
 /// carries a `Negative` item — the check affirmatively judged an
@@ -15916,23 +16315,27 @@ fn assessment_records_violation(
     work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<bool, StoreError> {
-    let Some(target) = current_target(tx, &work.id)? else {
+    let Some(target) = lane_assessment_target(tx, work)? else {
         return Ok(false);
     };
     // A `Negative` item discharged by a recorded operator override —
     // scoped to this produced revision — no longer pauses the lane
     // (#772). The judgment itself stays durable evidence forever.
     let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
+    let observations = tx.observations_for_work(&work.id)?;
     Ok(
-        lane_assessment(&tx.observations_for_work(&work.id)?, &target, bound_to).is_some_and(
-            |fact| match fact {
-                ObservationFact::Assessment { items, .. } => items.iter().any(|i| {
-                    i.verdict == crate::observation::AssessmentVerdict::Negative
-                        && !discharged.contains(&i.id)
-                }),
+        lane_assessment_observation(&observations, &target, bound_to).is_some_and(|observation| {
+            match &observation.fact {
+                ObservationFact::Assessment { items, .. } => {
+                    !mechanical_assessment(observation)
+                        && items.iter().any(|i| {
+                            i.verdict == crate::observation::AssessmentVerdict::Negative
+                                && !discharged.contains(&i.id)
+                        })
+                }
                 _ => false,
-            },
-        ),
+            }
+        }),
     )
 }
 
@@ -15958,7 +16361,7 @@ fn assessment_unproven_items(
     work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<Option<Vec<String>>, StoreError> {
-    let Some(target) = current_target(tx, &work.id)? else {
+    let Some(target) = lane_assessment_target(tx, work)? else {
         return Ok(None);
     };
     let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
@@ -16033,7 +16436,7 @@ fn assessment_unsubstantiated_claims(
     work: &Work,
     bound_to: Option<&InvocationId>,
 ) -> Result<bool, StoreError> {
-    let Some(target) = current_target(tx, &work.id)? else {
+    let Some(target) = lane_assessment_target(tx, work)? else {
         return Ok(false);
     };
     let discharged = invariant_overrides_for(tx, work, &target.head.object)?;
@@ -16214,6 +16617,7 @@ fn pause_for_undispositioned_findings(
                 Some(RepairContinuation {
                     role: Some(InvocationRole::Review),
                     decision_signature: None,
+                    record_decision: true,
                     preserve_waiting: false,
                 }),
                 now_unix_seconds,
@@ -16461,7 +16865,7 @@ fn assess_completion(
         // a sealed complete round on the current target — is its
         // completion (#618). Holding it to a `Coding|Fix` `Done` it
         // can never record parks it `waiting` forever.
-        if execution.input.input.get("kind").and_then(|k| k.as_str()) == Some("review_arm") {
+        if execution.is_review_arm_successor() {
             return assess_review_arm_discharge(tx, config, &work, execution, now_unix_seconds);
         }
         return Ok(());
@@ -16787,6 +17191,12 @@ fn assess_completion(
         );
     let mut overridden_items: Vec<String> = Vec::new();
     if spec.payload.lanes.invariant_check && !mechanical_satisfied {
+        // A target the newest produced revision superseded cannot settle
+        // completion on its displaced positive assessment (#915 shadow
+        // review); the superseding revision owns the lane evidence.
+        if lane_assessment_target(tx, &work)? != Some(target.clone()) {
+            return Ok(());
+        }
         let producing_pos = invocations.iter().rposition(|i| {
             matches!(i.role, InvocationRole::Coding | InvocationRole::Fix)
                 && i.state == InvocationState::Done
@@ -18739,6 +19149,176 @@ mod lifecycle_tests {
             output: format!("deferred ({class})"),
             recorded_seq: 1,
         }
+    }
+
+    /// #915 shadow review round 4 FIND-005: when the accepted head
+    /// claim is outside the Work stream, a distinct global head
+    /// timestamp decides direction; a same-second tie leaves the
+    /// ownership fallback unresolved.
+    #[test]
+    fn direction_falls_back_to_change_head_timestamp_for_global_head_claim() {
+        assert_eq!(
+            classify_produced_direction(None, Some((200, 3)), Some(100)),
+            Some(true),
+            "produced evidence later than the global head claim supersedes it"
+        );
+        assert_eq!(
+            classify_produced_direction(None, Some((100, 3)), Some(200)),
+            Some(false),
+            "global head claim later than produced evidence keeps the head live"
+        );
+        assert_eq!(
+            classify_produced_direction(None, Some((100, 3)), Some(100)),
+            None,
+            "same-second timestamps defer to the ownership fallback"
+        );
+    }
+
+    /// #915 shadow review round 5 FIND-001: the global/change-scoped
+    /// head fallback anchors at the last transition into target.head
+    /// too, so re-observing the same external head after a newer
+    /// produced revision keeps the supersession direction.
+    #[test]
+    fn global_head_reobservation_after_produced_revision_still_supersedes() {
+        let host = HostInstanceId::trusted("h");
+        let repository =
+            RepositoryRef::new(host.clone(), crate::identity::RepositoryId::trusted("r"));
+        let change = ChangeRequestRef {
+            repository: repository.clone(),
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        let head = |s: &str| CommitRevision::new(repository.clone(), s).unwrap();
+        let observations = vec![
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("h0"),
+                },
+                observed_unix_seconds: 10,
+            },
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("hext"),
+                },
+                observed_unix_seconds: 20,
+            },
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("hext"),
+                },
+                observed_unix_seconds: 40,
+            },
+        ];
+        let target = DiffTarget {
+            change,
+            head: head("hext"),
+            base: None,
+            target_revision: None,
+        };
+        let global_head = target_head_observation_position(&observations, &target).map(|(t, _)| t);
+        assert_eq!(
+            global_head,
+            Some(20),
+            "re-observation keeps the transition anchor"
+        );
+        assert_eq!(
+            classify_produced_direction(None, Some((30, 5)), global_head),
+            Some(true),
+            "produced after the anchored external head transition still supersedes"
+        );
+    }
+
+    /// #915 shadow review round 4 FIND-005: with no Artifact fact for
+    /// the producing writer the direction evidence stays unresolved
+    /// and the ownership predicate decides.
+    #[test]
+    fn direction_falls_back_to_ownership_when_writer_has_no_artifact_fact() {
+        let unresolved = classify_produced_direction(Some((100, 1)), None, Some(100));
+        assert_eq!(unresolved, None);
+        assert!(
+            resolve_produced_direction(unresolved, || Ok(true)).unwrap(),
+            "an owned target head supersedes when ordering evidence is unavailable"
+        );
+        assert!(
+            !resolve_produced_direction(unresolved, || Ok(false)).unwrap(),
+            "an external target head keeps its assessment when ordering evidence is unavailable"
+        );
+        assert!(
+            resolve_produced_direction(Some(true), || Ok(false)).unwrap(),
+            "resolved ordering evidence never consults the ownership fallback"
+        );
+    }
+
+    /// #915 shadow review round 4 FIND-001: a repeated ChangeHead of
+    /// the same head is not a new transition — the anchor stays at the
+    /// first observation of the transition into that head.
+    #[test]
+    fn repeated_same_head_observation_keeps_transition_anchor() {
+        let host = HostInstanceId::trusted("h");
+        let repository =
+            RepositoryRef::new(host.clone(), crate::identity::RepositoryId::trusted("r"));
+        let change = ChangeRequestRef {
+            repository,
+            change_request: ChangeRequestId::trusted("cr-1"),
+            display_number: Some(1),
+        };
+        let repository = change.repository.clone();
+        let head = |s: &str| CommitRevision::new(repository.clone(), s).unwrap();
+        let observations = vec![
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("h0"),
+                },
+                observed_unix_seconds: 10,
+            },
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("hext"),
+                },
+                observed_unix_seconds: 20,
+            },
+            Observation {
+                delivery: None,
+                subject_work_id: None,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: change.clone(),
+                    head: head("hext"),
+                },
+                observed_unix_seconds: 40,
+            },
+        ];
+        let target = DiffTarget {
+            change,
+            head: head("hext"),
+            base: None,
+            target_revision: None,
+        };
+        assert_eq!(
+            target_head_observation_position(&observations, &target),
+            Some((20, 1)),
+            "the repeated same-head observation at index 2 does not move the anchor"
+        );
     }
 
     /// #831: the pause anchor helper keeps an existing anchor when a

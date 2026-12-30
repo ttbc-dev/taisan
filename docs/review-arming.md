@@ -342,9 +342,14 @@ coverage scan ──(reconciler)───────────────┤
   when an external head push supersedes that handoff,
   `unpublished_produced_head` abstains for the `kind: review_arm`
   successor instead of parking it on a head observation the old commit
-  can never satisfy, and a pending requeue intent whose bound pin left
-  the Work's produced lineage retires `bound_pin_moved` ahead of any
-  explicit operator or conflict hold (#894).
+  can never satisfy, a pending requeue intent whose bound pin left the
+  Work's produced lineage retires `bound_pin_moved` ahead of any
+  explicit operator or conflict hold (#894), and the successor's
+  Review request binds the arm's accepted target head against the
+  recorded handoff fork point rather than refusing `request.head_stale`
+  on the predecessor handoff's older produced commit; its review
+  binding still seals only while the accepted target matches the exact
+  `(change, base, head, target_revision)` wire triple (#912).
 - **Unowned/adopted PR** — no bound Work exists. Per D2, an adopted
   review-only Work keyed by `(repository, change)` carries the arm:
   created once per PR, provenance-marked, re-used by later arms —
