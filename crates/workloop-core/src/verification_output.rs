@@ -241,26 +241,34 @@ pub fn retained_suffix(
     if tail.len() <= raw_budget && cost(tail) <= cost_budget {
         return tail.to_string();
     }
+    // Q(j) = "the suffix starting at the first char boundary >= j
+    // fits" is monotone in j, so binary search the smallest feasible
+    // byte offset and then round it up to its boundary. Probing
+    // `mid` directly and skipping to `hi` when `mid` lands inside a
+    // multi-byte char would discard feasible boundaries between `mid`
+    // and `hi` (e.g. "a€" with a 3-byte budget).
+    let first_boundary_at_or_after = |mut i: usize| {
+        while i < tail.len() && !tail.is_char_boundary(i) {
+            i += 1;
+        }
+        i
+    };
+    let fits = |start: usize| {
+        let candidate = &tail[start..];
+        candidate.len() <= raw_budget && cost(candidate) <= cost_budget
+    };
     let mut lo = 0usize; // infeasible: the whole tail does not fit
     let mut hi = tail.len(); // feasible: the empty suffix always fits
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
-        let mut start = mid;
-        while start < hi && !tail.is_char_boundary(start) {
-            start += 1;
-        }
-        if start >= hi {
-            lo = mid;
-            continue;
-        }
-        let candidate = &tail[start..];
-        if candidate.len() <= raw_budget && cost(candidate) <= cost_budget {
-            hi = start;
+        if fits(first_boundary_at_or_after(mid)) {
+            hi = mid;
         } else {
             lo = mid;
         }
     }
-    tail[hi..].to_string()
+    let start = first_boundary_at_or_after(hi);
+    tail[start..].to_string()
 }
 
 #[cfg(test)]
@@ -335,6 +343,23 @@ mod tests {
         assert!(kept.contains("not ok 1 - failing test"), "{kept:?}");
         assert!(kept.contains("# fail 1"), "{kept:?}");
         assert!(kept.contains(RETAINED_EXCERPT_SEPARATOR), "{kept:?}");
+    }
+
+    #[test]
+    fn retained_suffix_does_not_skip_feasible_multi_byte_boundaries() {
+        // #917 shadow verdict: "a€" has boundaries 0, 1, 4; a 3-byte
+        // budget fits "€" (bytes 1..4). The old probe rounded mid=2 up
+        // to 4 and discarded the feasible start at 1.
+        let cost = |s: &str| s.len() as u64;
+        assert_eq!(retained_suffix("a€", 3, usize::MAX, cost), "€");
+        assert_eq!(retained_suffix("a€", 2, usize::MAX, cost), "");
+        assert_eq!(retained_suffix("a€", 4, usize::MAX, cost), "a€");
+        assert_eq!(retained_suffix("a€b", 3, usize::MAX, cost), "b");
+        assert_eq!(retained_suffix("a€b", 4, usize::MAX, cost), "€b");
+        assert_eq!(retained_suffix("ああ", 3, usize::MAX, cost), "あ");
+        assert_eq!(retained_suffix("ああ", 2, usize::MAX, cost), "");
+        // Raw byte budget participates in the same monotone predicate.
+        assert_eq!(retained_suffix("a€", 10, 3, cost), "€");
     }
 
     #[test]
