@@ -328,14 +328,13 @@ pub fn arm_review(
 /// while the arm keeps resolving its own head. Subject stays part of
 /// the key so an unattributed or differently-bound record of the same
 /// head is re-recorded for the resolved Work's subject-bound read.
-fn observation_matches_request(obs: &Observation, req: &ArmRequest, now_unix_seconds: i64) -> bool {
-    let expected_emit = req
-        .emitted_at_unix_seconds
-        .map(|t| t.min(now_unix_seconds))
-        .unwrap_or(now_unix_seconds);
+fn observation_matches_request(obs: &Observation, req: &ArmRequest) -> bool {
+    // Compare the durable claim identity (change + head), never the
+    // ingest-clamped timestamp: a faithful redelivery re-clamps with a
+    // later `now`, and an event with no emit stamp or a future stamp
+    // was already clamped at its first ingest.
     matches!(&obs.fact, ObservationFact::ChangeHead { change, head }
         if change == &req.change && head == &req.event_head)
-        && obs.observed_unix_seconds == expected_emit
 }
 
 fn record_head_claim(
@@ -366,19 +365,34 @@ fn record_head_claim(
     } else {
         None
     };
-    if let Some(delivery) = &delivery
-        && tx.observation_for_delivery(delivery)?.is_some()
-    {
+    if persist_delivery && let Some(delivery) = &delivery {
+        // The cancelled-Work skip has no arm row to carry the delivery
+        // identity, so it must persist a delivery-keyed observation
+        // even when an equal-or-fresher head observation already
+        // exists — otherwise a later conflicting redelivery under the
+        // same id would have no durable record to be refused against.
+        if tx.observation_for_delivery(delivery)?.is_some() {
+            return Ok(());
+        }
+        tx.apply(&Effect::InsertObservation {
+            observation: Observation {
+                delivery: Some(delivery.clone()),
+                subject_work_id: claim_work,
+                subject_execution_id: None,
+                fact: ObservationFact::ChangeHead {
+                    change: req.change.clone(),
+                    head: req.event_head.clone(),
+                },
+                observed_unix_seconds: head_claim_unix_seconds,
+            },
+        })?;
         return Ok(());
     }
     if !claim_seen_at.is_some_and(|t| t >= head_claim_unix_seconds) {
         tx.apply(&Effect::InsertObservation {
             observation: Observation {
-                // Normal arm paths persist the delivery on the arm row;
-                // only a cancelled-Work skip (which mints no arm row)
-                // carries it on the observation so replay/conflict
-                // dedup stays durable.
-                delivery,
+                // Normal arm paths persist the delivery on the arm row.
+                delivery: None,
                 subject_work_id: claim_work,
                 subject_execution_id: None,
                 fact: ObservationFact::ChangeHead {
@@ -457,7 +471,7 @@ pub(crate) fn arm_review_tx(
     if let Some(delivery) = &req.delivery
         && let Some(existing) = tx.observation_for_delivery(delivery)?
         && matches!(existing.fact, ObservationFact::ChangeHead { .. })
-        && !observation_matches_request(&existing, req, now_unix_seconds)
+        && !observation_matches_request(&existing, req)
     {
         return Ok(ArmOutcome::Rejected {
             reason: "delivery identity reused with different content".into(),

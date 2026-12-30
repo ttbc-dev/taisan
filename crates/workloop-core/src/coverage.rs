@@ -201,12 +201,13 @@ pub fn classify_coverage(
     // complete round (below) remains truthful evidence; otherwise the
     // head is `declined`, never `covered` off a leftover open arm and
     // never re-armed by the scan.
-    let cancelled_work = match &effective_work_id {
-        Some(id) => tx
-            .work(id)?
-            .is_some_and(|work| work.terminal_intent.is_some()),
-        None => crate::arm::cancelled_work_for_change(tx, change)?.is_some(),
-    };
+    let cancelled_work = crate::arm::cancelled_work_for_change(tx, change)?.is_some()
+        || match &effective_work_id {
+            Some(id) => tx
+                .work(id)?
+                .is_some_and(|work| work.terminal_intent.is_some()),
+            None => false,
+        };
     if !cancelled_work && open.is_some_and(|arm| &arm.event_head == head) {
         return Ok(CoverageClass::Covered);
     }

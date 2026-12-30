@@ -3214,7 +3214,11 @@ fn armed_arm_bound_to_a_live_superseded_work_does_not_cover_a_cancelled_live_wor
         CoverageClass::Covered,
         "the stale live Work's armed arm must not cover the cancelled live Work"
     );
-    assert_eq!(class, CoverageClass::NeverRun);
+    assert_eq!(
+        class,
+        CoverageClass::Declined,
+        "the live bound Work's cancellation is consulted even through a stale passed work_id"
+    );
 }
 
 /// #910: operator cancellation is a durable Work-level terminal intent.
@@ -4456,6 +4460,50 @@ fn cancelled_work_retires_due_recovery_intents_on_paused_and_stopping_executions
             "{label}: the legacy Execution stays parked"
         );
     }
+}
+
+/// Finding (coverage.rs:210): classify_coverage consults the live Work
+/// cancellation even when the caller passes a stale non-cancelled
+/// Work id — the early open-arm return must not classify `Covered`.
+#[test]
+fn classify_coverage_consults_live_cancellation_over_a_stale_passed_work_id() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (stale_work, _stale_exec) = submit_work(&store, "k-stale-passed");
+    let (live_work, _live_exec) = submit_work(&store, "k-cancelled-passed");
+    let cr = change("cr-cancelled-passed", 67);
+    let head = rev("h-cancelled-passed");
+    bind_change(&store, &live_work, &cr);
+    let cancel = handle_command(
+        &store,
+        &config(),
+        &CommandRequest {
+            actor: Actor {
+                kind: ActorKind::Human,
+                external_id: "operator".into(),
+            },
+            origin: Origin("cli".into()),
+            idempotency_key: "ck-cancelled-passed".into(),
+            body: CommandBody::Cancel {
+                work_id: live_work.clone(),
+                expected_work_version: 1,
+                execution_id: None,
+            },
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(matches!(cancel, CommandDecision::Accepted { .. }));
+    let mut open = arm_row("arm-passed-open", &cr, &head, ArmState::Pending);
+    open.bound_work_id = Some(stale_work.clone());
+    insert_arm(&store, open);
+    let class = store
+        .transact(|tx| classify_coverage(tx, &cr, &head, Some(&stale_work), &config(), NOW))
+        .unwrap();
+    assert_eq!(
+        class,
+        CoverageClass::Declined,
+        "the live bound Work's cancellation outranks a stale passed work_id"
+    );
 }
 
 /// Move an Execution to terminal `Failed` without an operator cancel:
@@ -6199,12 +6247,49 @@ fn cancelled_work_delivery_skip_rejects_reused_delivery_id() {
         "the recorded claim names the delivered head: {recorded:?}"
     );
 
-    // Identical replay is not a conflict and writes no duplicate row.
+    // Identical replay is not a conflict (even when the emit stamp is
+    // absent or was clamped against an earlier `now`) and writes no
+    // duplicate row.
     let replay = arm_now(&store, &req);
     assert!(
         matches!(&replay, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
         "an identical redelivery stays the cancelled skip: {replay:?}"
     );
+    for (label, replay_req) in [
+        ("absent-emit", {
+            let mut r = req.clone();
+            r.delivery = Some(DeliveryId {
+                scope: DeliveryScope::Host { host: host() },
+                source: "github.webhook".into(),
+                event_id: "evt-cancel-no-emit".into(),
+            });
+            r.emitted_at_unix_seconds = None;
+            r
+        }),
+        ("future-emit", {
+            let mut r = req.clone();
+            r.delivery = Some(DeliveryId {
+                scope: DeliveryScope::Host { host: host() },
+                source: "github.webhook".into(),
+                event_id: "evt-cancel-future".into(),
+            });
+            r.emitted_at_unix_seconds = Some(NOW + 10_000);
+            r
+        }),
+    ] {
+        let first = arm_now(&store, &replay_req);
+        assert!(
+            matches!(&first, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+            "{label}: first delivery skipped: {first:?}"
+        );
+        // Replay at a later observed clock with the same emit stamp.
+        let later =
+            workloop_core::arm::arm_review(&store, &config(), &replay_req, NOW + 5_000).unwrap();
+        assert!(
+            matches!(&later, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+            "{label}: faithful later replay stays skipped, not conflict: {later:?}"
+        );
+    }
 
     // Different content under the same delivery identity is refused and
     // never records the conflicting head observation.
@@ -6237,6 +6322,36 @@ fn cancelled_work_delivery_skip_rejects_reused_delivery_id() {
         latest_head,
         Some(head1),
         "the rejected redelivery cannot inject a newer head observation"
+    );
+
+    // Even when the head claim itself dedups against an equal-or-fresher
+    // observation, the delivery identity must still be persisted so a
+    // later conflicting reuse is refused.
+    let mut deduped = req.clone();
+    let delivery2 = DeliveryId {
+        scope: DeliveryScope::Host { host: host() },
+        source: "github.webhook".into(),
+        event_id: "evt-cancel-dedup".into(),
+    };
+    deduped.delivery = Some(delivery2.clone());
+    let recorded_dedup = arm_now(&store, &deduped);
+    assert!(
+        matches!(&recorded_dedup, ArmOutcome::Skipped { reason, .. } if reason == "work_cancelled"),
+        "the deduped head claim is still a cancelled skip: {recorded_dedup:?}"
+    );
+    assert!(
+        store
+            .transact(|tx| tx.observation_for_delivery(&delivery2))
+            .unwrap()
+            .is_some(),
+        "the delivery identity persists even when the head observation dedups"
+    );
+    let mut deduped_conflict = deduped.clone();
+    deduped_conflict.event_head = head2.clone();
+    let rejected_dedup = arm_now(&store, &deduped_conflict);
+    assert!(
+        matches!(&rejected_dedup, ArmOutcome::Rejected { reason } if reason.contains("delivery")),
+        "a conflicting reuse after a deduped claim is rejected: {rejected_dedup:?}"
     );
 }
 
