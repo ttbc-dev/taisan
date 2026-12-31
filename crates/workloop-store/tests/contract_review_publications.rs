@@ -454,9 +454,8 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     assert_eq!(row.run_id, execution.0);
     let visible = visible_body(&row.body);
     assert!(
-        visible.contains(
-            "✅ clean — reviewed `head-1`, no findings, all threads resolved\nverdict `"
-        ),
+        visible
+            .contains("✅ clean — reviewed `head-1`, no findings, all threads resolved\nverdict `"),
         "{}",
         row.body
     );

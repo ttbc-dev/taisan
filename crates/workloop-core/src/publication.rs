@@ -660,6 +660,13 @@ fn findings_block(
 /// and this keeps a verdict with many distinct categories bounded too.
 const MAX_COUNTS_SEGMENT_BYTES: usize = 1000;
 
+/// Bound for the displayed snapshot id inside its Markdown code span.
+/// It covers the hermes live form for the longest valid GitHub
+/// repository id (owner 39 + `/` + repo 100) plus the `live-`/`-pr-`
+/// affixes and a PR number, while still bounding a legacy stored or
+/// fallback opaque snapshot id (#927).
+const MAX_SNAPSHOT_ID_CHARS: usize = 200;
+
 /// Sanitize one identifier rendered inside a Markdown code span: keep
 /// the safe identifier alphabet, replace anything else, and bound the
 /// displayed length so an untrusted head/id can neither break the code
@@ -899,7 +906,7 @@ fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]
     );
     let snapshot_line = format!(
         "snapshot `{}` · snapshot_sha256 `{}`",
-        code_span_token(&publication.snapshot_id, 80),
+        code_span_token(&publication.snapshot_id, MAX_SNAPSHOT_ID_CHARS),
         code_span_token(&publication.snapshot_sha256, 16),
     );
     let mut body = format!("{SHADOW_REVIEW_HEADER}\n\n{state_line}\n{verdict_line}");
@@ -2757,9 +2764,41 @@ mod tests {
             rendered_id.starts_with("review-snapshot-?evil?"),
             "{snapshot_line}"
         );
-        assert!(rendered_id.chars().count() <= 80, "{snapshot_line}");
+        assert!(
+            rendered_id.chars().count() <= MAX_SNAPSHOT_ID_CHARS,
+            "{snapshot_line}"
+        );
         assert!(!rendered_id.contains('\n'), "{snapshot_line}");
         assert!(!body.contains("`evil`"));
+    }
+
+    #[test]
+    fn snapshot_line_keeps_full_hermes_live_id_for_long_repository() {
+        let owner = "a".repeat(39);
+        let name = "b".repeat(100);
+        let repo = RepositoryRef::new(
+            HostInstanceId::trusted("github.com"),
+            RepositoryId::trusted(format!("{owner}/{name}")),
+        );
+        let change = ChangeRequestRef {
+            repository: repo.clone(),
+            change_request: ChangeRequestId::trusted("PR_kwDOLong"),
+            display_number: Some(123456),
+        };
+        let target = DiffTarget {
+            change,
+            head: CommitRevision::new(repo, "head-1").unwrap(),
+            base: None,
+            target_revision: None,
+        };
+        let (id, _) = review_snapshot(&target);
+        assert_eq!(id, format!("live-{owner}-{name}-pr-123456"));
+        assert!(id.chars().count() <= MAX_SNAPSHOT_ID_CHARS);
+        let mut p = publication(PublicationVerdict::Pass, 0);
+        p.snapshot_id = id.clone();
+        let body = artifact_body(&p, &[]);
+        let expected = format!("snapshot `{id}` · snapshot_sha256 `");
+        assert!(body.contains(&expected), "{body}");
     }
 
     #[test]

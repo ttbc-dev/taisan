@@ -231,8 +231,11 @@ snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
   `review-snapshot-<snapshot_sha12>` spelling because the snapshot line
   is read by the same hermes shadow-verdict consumers; the immutable
   content identity remains `snapshot_sha256`, which still moves with
-  head, base, or target revision. Rows committed before #927 keep their
-  already-rendered body.
+  head, base, or target revision. The displayed id is bounded to 200
+  characters inside its Markdown code span — enough for the longest
+  valid GitHub repository id plus the live affixes and PR number, while
+  still bounding a legacy stored or fallback value (#927). Rows
+  committed before #927 keep their already-rendered body.
 - Every verdict body ends with one verdict-level hidden
   `<!-- shadow-review {...} -->` marker after the snapshot line,
   carrying the hermes verdict payload shape (#901): `verdict_sha256`
