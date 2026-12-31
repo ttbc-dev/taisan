@@ -11198,8 +11198,10 @@ fn assess_check_failure(
     // producer or a changed failing set still counts.
     let duplicate_reread = usage.equivalent_signature.as_deref() == Some(signature_key.as_str())
         && earlier_required_failure_on_head
-        && prior_latest.is_some_and(|(_, _, conclusion, prior_producer)| {
-            conclusion == &CheckConclusion::Failure && prior_producer == producer
+        && prior_latest.is_some_and(|(prior_time, _, conclusion, prior_producer)| {
+            prior_time != obs.observed_unix_seconds
+                && conclusion == &CheckConclusion::Failure
+                && prior_producer == producer
         });
     if duplicate_reread {
         return Ok(());
