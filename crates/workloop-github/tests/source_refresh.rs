@@ -1084,6 +1084,7 @@ fn discussion_and_ready_links_attribute_their_change_to_the_work() {
             change: change_ref("cr-1"),
             head: rev("head-1"),
             body: "feedback".into(),
+            inline_comments: Vec::new(),
         },
         HostAction::ReplyToThread {
             change: change_ref("cr-1"),

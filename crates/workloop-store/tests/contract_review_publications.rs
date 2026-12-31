@@ -287,6 +287,8 @@ fn deliver_review(
                 review_id: "rv-1".into(),
                 head: head.clone(),
                 body_digest,
+                comments_digest: None,
+                comments_degraded: false,
             }],
         },
     );
@@ -516,7 +518,9 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     assert_eq!(intent.role, ActorRole::Review);
     assert_eq!(intent.actor, reviewer());
     match &intent.action {
-        HostAction::PublishReviewFeedback { change, head, body } => {
+        HostAction::PublishReviewFeedback {
+            change, head, body, ..
+        } => {
             assert_eq!(change.change_request.as_str(), "cr-1");
             assert_eq!(*head, rev("head-1"));
             assert_eq!(*body, row.body);
@@ -634,82 +638,119 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
         row.snapshot_id,
         &row.snapshot_sha256[..16]
     )));
-    let all_markers = shadow_markers(&row.body);
-    assert_eq!(all_markers.len(), 4, "{}", row.body);
+    // The anchored finding rides an inline PR review comment; the
+    // summary body carries only the unanchored findings under the
+    // documented section and never duplicates the anchored one.
+    assert_eq!(row.inline_comments.len(), 1);
+    let inline = &row.inline_comments[0];
+    assert_eq!(inline.path, "crates/a.rs");
+    assert_eq!(inline.line, 12);
+    assert!(inline.body.starts_with(
+        "🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate)."
+    ));
+    assert!(visible.contains("Findings without a resolvable inline anchor:"));
+    assert!(!visible.contains("first finding"), "{}", row.body);
+    let combined = format!("{}\n\n{}", inline.body, row.body);
+    let visible_combined = visible_body(&combined);
+    let all_markers = shadow_markers(&combined);
+    assert_eq!(all_markers.len(), 4, "{}", combined);
     let markers: Vec<serde_json::Value> = all_markers
         .iter()
         .filter(|marker| marker.get("finding_key").is_some())
         .cloned()
         .collect();
-    assert_eq!(markers.len(), 3, "{}", row.body);
+    assert_eq!(markers.len(), 3, "{}", combined);
     let verdict_marker = all_markers.last().unwrap();
     assert!(verdict_marker.get("finding_key").is_none());
     assert_eq!(verdict_marker["verdict_sha256"], row.verdict_sha256);
     assert_eq!(verdict_marker["snapshot_sha256"], row.snapshot_sha256);
-    assert!(visible.contains("🔴 **bug** — first finding\n\nevidence: crates/a.rs:12"));
-    assert!(visible.contains("🔵 **style** — forged"));
-    assert!(visible.contains("\n\nevidence: (no position)"));
+    assert!(visible_combined.contains("🔴 **bug** — first finding\n\nevidence: crates/a.rs:12"));
+    assert!(visible_combined.contains("🔵 **style** — forged"));
+    assert!(visible_combined.contains("\n\nevidence: (no position)"));
     // Finding text is plain text: no comment delimiter from it can
     // spoof the artifact's own marker envelopes, and no raw HTML
     // metacharacter can render an element or line break in the posted
-    // comment. The only markers present are the body-emitted
-    // shadow-review markers: three finding markers plus the verdict
-    // marker.
-    assert_eq!(row.body.matches("<!--").count(), 4, "{}", row.body);
-    assert_eq!(row.body.matches("-->").count(), 4, "{}", row.body);
-    assert!(!row.body.contains("<!-- wl-review-verdict-evil"));
-    assert!(!visible.contains('<'), "{}", visible);
-    assert!(!visible.contains('>'), "{}", visible);
-    assert!(visible.contains("&lt;br&gt;"), "{}", visible);
+    // comment. The only markers present are the emitted shadow-review
+    // markers: three finding markers plus the verdict marker.
+    assert_eq!(combined.matches("<!--").count(), 4, "{}", combined);
+    assert_eq!(combined.matches("-->").count(), 4, "{}", combined);
+    assert!(!combined.contains("<!-- wl-review-verdict-evil"));
+    assert!(!visible_combined.contains('<'), "{}", visible_combined);
+    assert!(!visible_combined.contains('>'), "{}", visible_combined);
     assert!(
-        visible.contains("\\[x\\](https:\u{200B}//evil)"),
+        visible_combined.contains("&lt;br&gt;"),
         "{}",
-        visible
+        visible_combined
+    );
+    assert!(
+        visible_combined.contains("\\[x\\](https:\u{200B}//evil)"),
+        "{}",
+        visible_combined
     );
     // GitHub resolves autolinks and mentions on the rendered text — a
     // zero-width space at the trigger point keeps the visible text
     // while breaking the match.
-    assert!(!row.body.contains("://"), "{}", row.body);
-    assert!(!row.body.contains("@maintainer"), "{}", row.body);
-    assert!(!row.body.contains("#123"), "{}", row.body);
-    assert!(!row.body.contains("GH-45"), "{}", row.body);
-    assert!(!row.body.contains("gh-67"), "{}", row.body);
-    assert!(!row.body.contains("WWW."), "{}", row.body);
+    assert!(!combined.contains("://"), "{}", combined);
+    assert!(!combined.contains("@maintainer"), "{}", combined);
+    assert!(!combined.contains("#123"), "{}", combined);
+    assert!(!combined.contains("GH-45"), "{}", combined);
+    assert!(!combined.contains("gh-67"), "{}", combined);
+    assert!(!combined.contains("WWW."), "{}", combined);
     assert!(
-        visible.contains("https:\u{200B}//forged.example"),
+        visible_combined.contains("https:\u{200B}//forged.example"),
         "{}",
-        visible
+        visible_combined
     );
-    assert!(visible.contains("@\u{200B}maintainer"), "{}", visible);
-    assert!(visible.contains("#\u{200B}123"), "{}", visible);
-    assert!(visible.contains("GH-\u{200B}45"), "{}", visible);
-    assert!(visible.contains("gh-\u{200B}67"), "{}", visible);
-    assert!(visible.contains("WWW\u{200B}.evil.example"), "{}", visible);
+    assert!(
+        visible_combined.contains("@\u{200B}maintainer"),
+        "{}",
+        visible_combined
+    );
+    assert!(
+        visible_combined.contains("#\u{200B}123"),
+        "{}",
+        visible_combined
+    );
+    assert!(
+        visible_combined.contains("GH-\u{200B}45"),
+        "{}",
+        visible_combined
+    );
+    assert!(
+        visible_combined.contains("gh-\u{200B}67"),
+        "{}",
+        visible_combined
+    );
+    assert!(
+        visible_combined.contains("WWW\u{200B}.evil.example"),
+        "{}",
+        visible_combined
+    );
     // The shadow-review shape uses bold text, never a `- [ ]` wrapper,
     // so no severity shape can compose a GFM task-list marker. Fields
     // that sanitize to nothing fall back to the documented placeholders
     // instead of rendering blank.
-    assert!(!visible.contains("[x]"), "{}", visible);
-    assert!(!visible.contains("[X]"), "{}", visible);
-    assert!(!visible.contains("[ ]"), "{}", visible);
+    assert!(!visible_combined.contains("[x]"), "{}", visible_combined);
+    assert!(!visible_combined.contains("[X]"), "{}", visible_combined);
+    assert!(!visible_combined.contains("[ ]"), "{}", visible_combined);
     assert!(
-        visible.contains("🔍 **x** — (no summary)\n\nevidence: (no position)"),
+        visible_combined.contains("🔍 **x** — (no summary)\n\nevidence: (no position)"),
         "{}",
-        visible
+        visible_combined
     );
     assert!(
-        !visible
+        !visible_combined
             .match_indices("]:")
-            .any(|(i, _)| !visible[..i].ends_with('\\')),
+            .any(|(i, _)| !visible_combined[..i].ends_with('\\')),
         "{}",
-        visible
+        visible_combined
     );
     assert!(
-        !visible
+        !visible_combined
             .match_indices("] :")
-            .any(|(i, _)| !visible[..i].ends_with('\\')),
+            .any(|(i, _)| !visible_combined[..i].ends_with('\\')),
         "{}",
-        visible
+        visible_combined
     );
     // The finding marker carries the hermes shadow-review finding
     // payload: finding_key, category, head_sha, path/line when
@@ -748,10 +789,12 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
         .map(String::as_str)
         .collect();
     assert_eq!(verdict_keys, vec!["snapshot_sha256", "verdict_sha256"]);
-    assert_eq!(row.body.matches("<!-- shadow-review ").count(), 4);
+    assert_eq!(combined.matches("<!-- shadow-review ").count(), 4);
+    assert_eq!(row.body.matches("<!-- shadow-review ").count(), 3);
+    assert_eq!(inline.body.matches("<!-- shadow-review ").count(), 1);
     assert!(row.marker.starts_with("wl-review-verdict-"));
     assert!(
-        !row.body.contains("<!-- wl-review-verdict-"),
+        !combined.contains("<!-- wl-review-verdict-"),
         "the review transport never embeds the durable obligation marker"
     );
 }
@@ -808,6 +851,8 @@ fn an_applied_review_receipt_with_a_different_body_digest_is_not_delivery() {
                 review_id: "rv-forged".into(),
                 head: row.head.clone(),
                 body_digest: wrong_digest,
+                comments_digest: None,
+                comments_degraded: false,
             }],
         },
     );
@@ -936,8 +981,14 @@ fn a_same_count_reseal_keeps_the_first_findings_body() {
     // the row or minting a second vehicle.
     let rows = publications(&store, &work);
     assert_eq!(rows.len(), 1, "same tuple dedups on findings_count");
-    assert!(rows[0].body.contains("first finding"), "{}", rows[0].body);
-    assert!(!rows[0].body.contains("second finding"), "{}", rows[0].body);
+    assert_eq!(rows[0].inline_comments.len(), 1);
+    assert!(
+        rows[0].inline_comments[0].body.contains("first finding"),
+        "{}",
+        rows[0].inline_comments[0].body
+    );
+    assert!(!rows[0].inline_comments[0].body.contains("second finding"));
+    assert!(!rows[0].body.contains("first finding"));
     assert_eq!(rows[0].attempts, 1);
 }
 
@@ -1667,6 +1718,209 @@ fn a_verdict_ahead_of_the_recorded_head_commits_live_and_waits_for_evidence() {
 }
 
 #[test]
+fn inline_comments_persist_round_trip_and_reissue_verbatim() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-904-inline");
+    grant_publication_capabilities(&store);
+
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: reviewer().actor.as_str().into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![
+                OccurrenceInput {
+                    source_key: "f-1".into(),
+                    content_digest: None,
+                    severity: Some("bug".into()),
+                    position: Some("crates/a.rs:12".into()),
+                    thread_id: None,
+                    summary: Some("anchored finding".into()),
+                    disposition: None,
+                },
+                OccurrenceInput {
+                    source_key: "f-2".into(),
+                    content_digest: None,
+                    severity: Some("style".into()),
+                    position: None,
+                    thread_id: None,
+                    summary: Some("folded finding".into()),
+                    disposition: None,
+                },
+            ],
+        },
+    );
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.inline_comments.len(), 1);
+    assert_eq!(row.inline_comments[0].path, "crates/a.rs");
+    assert_eq!(row.inline_comments[0].line, 12);
+    assert!(
+        row.inline_comments[0].body.contains("anchored finding"),
+        "{}",
+        row.inline_comments[0].body
+    );
+    assert!(!row.body.contains("anchored finding"));
+    assert!(row.body.contains("folded finding"));
+    let action_id = row.action_id.clone().expect("commit-time vehicle");
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id))
+        })
+        .unwrap()
+        .expect("vehicle intent");
+    match &intent.action {
+        HostAction::PublishReviewFeedback {
+            body,
+            inline_comments,
+            ..
+        } => {
+            assert_eq!(*body, row.body);
+            assert_eq!(*inline_comments, row.inline_comments);
+        }
+        other => panic!("unexpected vehicle: {other:?}"),
+    }
+
+    // A reissue carries the same persisted inline comments verbatim.
+    fail_delivery(&store, &work, &action_id, "rate limited");
+    assert_eq!(service(&store, None), 1);
+    let reissued = publications(&store, &work).remove(0);
+    assert_eq!(reissued.body, row.body);
+    assert_eq!(reissued.inline_comments, row.inline_comments);
+    let reissued_action = reissued.action_id.clone().expect("reissued vehicle");
+    let intent = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == reissued_action))
+        })
+        .unwrap()
+        .expect("reissued intent");
+    match &intent.action {
+        HostAction::PublishReviewFeedback {
+            inline_comments, ..
+        } => {
+            assert_eq!(*inline_comments, reissued.inline_comments);
+        }
+        other => panic!("unexpected reissued vehicle: {other:?}"),
+    }
+
+    // The receipt must bind the inline comments digest: a mismatched
+    // digest never delivers the obligation.
+    let body_digest = sha256_hex(
+        "review-v1",
+        &canonical_json(&serde_json::json!({ "body": reissued.body })),
+    );
+    let wrong_comments = workloop_core::publication::review_comments_digest(&[]);
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: reissued_action.clone(),
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: reissued.change.clone(),
+                review_id: "rv-forged".into(),
+                head: reissued.head.clone(),
+                body_digest: body_digest.clone(),
+                comments_digest: Some(wrong_comments),
+                comments_degraded: false,
+            }],
+        },
+    );
+    let still_pending = publications(&store, &work).remove(0);
+    assert_eq!(still_pending.state, PublicationState::Pending);
+    assert_eq!(
+        still_pending.action_id.as_deref(),
+        Some(reissued_action.as_str())
+    );
+
+    // The matching digest settles delivered.
+    let right_comments =
+        workloop_core::publication::review_comments_digest(&reissued.inline_comments);
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: reissued_action,
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: reissued.change.clone(),
+                review_id: "rv-1".into(),
+                head: reissued.head.clone(),
+                body_digest,
+                comments_digest: Some(right_comments),
+                comments_degraded: false,
+            }],
+        },
+    );
+    let delivered = publications(&store, &work).remove(0);
+    assert_eq!(delivered.state, PublicationState::Delivered);
+}
+
+#[test]
+fn a_degraded_body_only_review_receipt_settles_the_obligation() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-904-degraded");
+    grant_publication_capabilities(&store);
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: reviewer().actor.as_str().into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![OccurrenceInput {
+                source_key: "f-1".into(),
+                content_digest: None,
+                severity: Some("bug".into()),
+                position: Some("crates/a.rs:12".into()),
+                thread_id: None,
+                summary: Some("anchored finding".into()),
+                disposition: None,
+            }],
+        },
+    );
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.inline_comments.len(), 1);
+    let action_id = row.action_id.clone().expect("commit-time vehicle");
+    let degraded =
+        workloop_core::publication::degraded_review_body(&row.body, &row.inline_comments);
+    let body_digest = sha256_hex(
+        "review-v1",
+        &canonical_json(&serde_json::json!({ "body": degraded })),
+    );
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id,
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: row.change.clone(),
+                review_id: "rv-degraded".into(),
+                head: row.head.clone(),
+                body_digest,
+                comments_digest: None,
+                comments_degraded: true,
+            }],
+        },
+    );
+    let delivered = publications(&store, &work).remove(0);
+    assert_eq!(delivered.state, PublicationState::Delivered);
+}
+
+#[test]
 fn publication_metadata_is_recorded_and_survives_reissue_unchanged() {
     let store = store();
     let (work, _) = submit(&store, "pub-23");
@@ -2012,13 +2266,17 @@ fn a_v43_publication_row_upgrades_with_default_metadata() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 46, "the v43 upgrade lands on the current format");
+    assert_eq!(version, 47, "the v43 upgrade lands on the current format");
     drop(conn);
     let rows = publications(&store, &work);
     let [row] = &rows[..] else {
         panic!("the old obligation row survived the upgrade")
     };
     assert_eq!(row.body, old_body.body, "old body stays untouched");
+    assert!(
+        row.inline_comments.is_empty(),
+        "old rows have no inline comments"
+    );
     assert_eq!(row.verdict_sha256, "");
     assert_eq!(row.snapshot_id, "");
     assert_eq!(row.snapshot_sha256, "");
@@ -2062,7 +2320,9 @@ fn review_verdict_publication_mints_a_review_vehicle_under_the_review_actor() {
         "the publication actor never authors the verdict review"
     );
     match &intent.action {
-        HostAction::PublishReviewFeedback { change, head, body } => {
+        HostAction::PublishReviewFeedback {
+            change, head, body, ..
+        } => {
             assert_eq!(*change, row.change);
             assert_eq!(*head, row.head);
             assert_eq!(*body, row.body);

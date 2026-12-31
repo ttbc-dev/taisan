@@ -897,6 +897,7 @@ fn review_on_old_revision_does_not_settle_new_revision_intent() {
             change: change("cr-5"),
             head: rev("head-2"),
             body: "looks good".into(),
+            inline_comments: Vec::new(),
         },
         HostActionStatus::Unknown {
             reason: "response lost".into(),
@@ -923,6 +924,7 @@ fn review_on_old_revision_does_not_settle_new_revision_intent() {
             change: change("cr-5"),
             head: rev("head-2"),
             body: "looks good".into(),
+            inline_comments: Vec::new(),
         },
     );
     gh.apply_outbox(&store, &config, NOW).unwrap();

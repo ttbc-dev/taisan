@@ -5,9 +5,11 @@ hermes-setup shadow-review comment format for #882; summary body
 aligned for #900; shadow-review marker payloads and finding entry
 rendering aligned for #901; delivery channel and author identity
 aligned to the PR review surface under the configured review App for
-#903; summary wording and live snapshot identity aligned for #927),
-implemented in `crates/workloop-core/src/publication.rs`
-(schema v44). Every terminal review verdict commits a durable publication
+#903; anchored findings posted as inline PR review comments and
+unanchored findings folded into the summary body for #904; summary
+wording and live snapshot identity aligned for #927), implemented in
+`crates/workloop-core/src/publication.rs` (schema v47). Every terminal
+review verdict commits a durable publication
 obligation in the same transaction as the verdict itself; delivery is a
 bounded retried `HostAction`, never an inline best-effort post the
 Execution's termination can lose.
@@ -18,8 +20,10 @@ body aligned to the hermes summary shape for #900 on 2026-12-29;
 finding and verdict shadow-review markers aligned to the worker repo's
 review-post payloads for #901 on 2026-12-29; publication delivery moved
 to PR reviews under the review App identity for #903 on 2026-12-29;
-state-line wording, reconciled recap, and live snapshot identity
-aligned to hermes for #927 on 2026-12-31)
+to PR reviews under the review App identity for #903 on 2026-12-29;
+inline finding comments and summary folding added for #904 on
+2026-12-31; state-line wording, reconciled recap, and live snapshot
+identity aligned to hermes for #927 on 2026-12-31)
 
 ## 1. Terms
 
@@ -36,9 +40,10 @@ aligned to hermes for #927 on 2026-12-31)
   `commit_id` bound to the verdict head, `event: COMMENT`) minted under
   `ActorRole::Review` — the Work binding's configured review App
   identity (for example `coding-worker-shadow-review[bot]`), never the
-  publication role's issue-comment actor. `PostComment` remains the
-  delivery vehicle for review head-signal comments
-  (`docs/review-signals.md`), not for verdict publication.
+  publication role's issue-comment actor. The review POST may carry an
+  inline `comments` array of anchored finding comments (#904).
+  `PostComment` remains the delivery vehicle for review head-signal
+  comments (`docs/review-signals.md`), not for verdict publication.
 - **Receipt** — the `HostActionResult` the adapter records for a
   vehicle, folded into the ledger by `reconcile_intent`'s
   `note_publication_receipt` hook.
@@ -90,9 +95,11 @@ casualty of a stale verdict, and an unproven head's vehicle lets its
 
 ## 3. The artifact and its vehicle
 
-The artifact body uses the hermes-setup shadow-review summary format
-(#882/#900/#901/#927) so the same review-verdict body is readable on the
-review stream by the hermes shadow-verdict consumers:
+The summary artifact body uses the hermes-setup shadow-review summary
+format (#882/#900/#901/#927) so the review is readable on the review
+stream by the hermes shadow-verdict consumers; anchored findings are
+posted as inline PR review comments attached to the same head-bound
+review (#904):
 
 ```text
 🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).
@@ -103,7 +110,9 @@ verdict `<verdict_sha12>` on `<head_sha12>` — 🔴 bug×2  🔵 docs×1.
 reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported.
 <n> inconclusive candidate(s) withheld from inline output.
 
-🔴 **<category>** — <claim>
+Findings without a resolvable inline anchor:
+
+🔵 **<category>** — <claim>
 
 evidence: <position>
 
@@ -156,28 +165,39 @@ snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
   the occurrences the reviewer expressly marked
   `FindingDecidability::Inconclusive` and renders only as the separate
   optional line above when non-zero (#927). Those occurrences still
-  appear in taisan's bounded findings block (taisan posts no separate
-  inline finding comments; that channel is a follow-up), so the
-  withheld count reports the producer's inconclusive claim rather than
-  hiding the entry. These are recorded facts from the obligation, never
+  appear in taisan's rendered output (as an inline comment when
+  anchored, or in the unanchored section otherwise), so the withheld
+  count reports the producer's inconclusive claim rather than hiding
+  the entry. These are recorded facts from the obligation, never
   invented reconciliation state.
-- For a `findings` verdict with occurrences, the body carries a
-  **bounded findings block** (#845/#882/#901): one entry per finding
-  occurrence in the round's recorded order in the hermes finding entry
-  shape `<category marker> **<category>** — <claim>` +
-  `evidence: <position>`, with explicit placeholders (`unspecified`,
-  `(no position)`, `(no summary)`) when the occurrence recorded none.
-- At most 20 findings are listed, each rendered visible field
-  truncated to 200 chars (an ellipsis is included in the bound), and
-  the whole findings block capped at 4000 bytes. Each entry carries its
-  own hidden marker, so the byte cap can stop the list before 20. The
-  marker fields are bounded on the emitted escaped JSON so expansion
-  under JSON/unicode escaping (`@`, quotes, backslashes, hyphens)
-  cannot consume the block cap; a non-empty findings list always lists
-  the first finding. Deterministic, explicit truncation: when findings
-  are omitted or the byte cap stops the list, the block ends with
-  `… and N more finding(s) (see taisan store)` naming the omitted
-  count.
+- For a `findings` verdict with occurrences, the render splits findings
+  by anchor (#845/#882/#901/#904): one entry per finding occurrence in
+  the round's recorded order in the hermes finding entry shape
+  `<category marker> **<category>** — <claim>` + `evidence: <position>`,
+  with explicit placeholders (`unspecified`, `(no position)`,
+  `(no summary)`) when the occurrence recorded none.
+  - **Anchored findings** (a resolvable, safe `path:line` position whose
+    path fits the 200-byte marker bound) are posted as one inline PR
+    review comment per finding at that `path:line` (RIGHT side): the
+    advisory heading, the finding entry, and its per-finding
+    `<!-- shadow-review {...} -->` marker. They are never repeated in
+    the summary body.
+  - **Unanchored findings** (missing/unsafe/over-long positions) are
+    folded into the summary body under the documented section heading
+    `Findings without a resolvable inline anchor:`, in the same entry
+    and marker shape.
+- At most 20 findings are rendered, each visible field is truncated to
+  200 chars (an ellipsis is included in the bound), and the combined
+  rendered findings payload (all inline comment bodies plus the
+  summary's unanchored section) is capped at 4000 bytes. Each entry
+  carries its own hidden marker, so the byte cap can stop the list
+  before 20. The marker fields are bounded on the emitted escaped JSON
+  so expansion under JSON/unicode escaping (`@`, quotes, backslashes,
+  hyphens) cannot consume the cap; a non-empty findings list always
+  renders the first finding. Deterministic, explicit truncation: when
+  findings are omitted or the byte cap stops the list, the summary body
+  carries `… and N more finding(s) (see taisan store)` naming the
+  omitted count.
 - Each finding entry is followed by a hidden
   `<!-- shadow-review {...} -->` marker line carrying deterministic
   canonical JSON in the hermes finding payload shape (#901):
@@ -217,6 +237,19 @@ snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
   expose the marker body as visible Markdown; the escapes also keep
   marker data from forging markup or mention-notifying on any surface
   that reads it.
+- **Follow-up head re-check / verified-fixed lifecycle.** Taisan does
+  not perform hermes' cross-round finding matching, so it does not
+  post the hermes `verifiedFixedBody` / `verifiedFixedUnresolvedBody`
+  replies, resolve prior inline threads, or mark markers
+  `outdated: true` / `status: "verified_fixed"` itself. Each verdict's
+  inline comments bind their own `head_sha` in the finding marker; a
+  later head's verdict posts a fresh head-bound review with its own
+  inline comments, and GitHub marks prior-head inline comments outdated
+  when their lines change, leaving the prior threads as review
+  history. The `reconciled_counts.verified_fixed` count therefore stays
+  `0` for a fresh verdict (it is recorded, never fabricated); explicit
+  thread resolution remains an operator/discussion action through the
+  ordinary `resolve_thread` capability.
 - The **snapshot line** prints
   ``snapshot `<snapshot_id>` · snapshot_sha256 `<snapshot_sha16>` ``.
   `snapshot_sha256` is `sha256("review-snapshot-v1", canonical_json(target))`
@@ -260,16 +293,19 @@ snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
   hermes fields are omitted rather than fabricated. The marker carries
   no `finding_key`, so a finding inventory skips it while still reading
   the verdict identity. A `pass` or `inconclusive` verdict body carries
-  only this marker; a `findings` verdict body carries its finding
-  markers plus this verdict marker.
+  only this verdict marker; a `findings` verdict body carries its folded
+  finding markers (when any) plus this verdict marker, while inline
+  comments carry their own finding markers.
 - All summary-body data — `verdict_sha256`, `snapshot_id`,
   `snapshot_sha256`, the sorted `category_counts` buckets, and the
   `reconciled_counts` recap — is recorded on the durable
-  `review_publications` obligation row (schema v44 columns) and the
-  rendered body is derived from those recorded fields, so the posted
-  body and the queryable obligation never disagree. Rows written before
-  v44 decode to empty/default metadata and keep their already-rendered
-  body untouched. The visible summary lines and code-span tokens are
+  `review_publications` obligation row (schema v44 columns, plus the
+  rendered `inline_comments` JSON column added in schema v47 for #904)
+  and the rendered body/comments are derived from those recorded fields,
+  so the posted artifact and the queryable obligation never disagree.
+  Rows written before v44 decode to empty/default metadata and keep
+  their already-rendered body untouched; rows written before v47 decode
+  to empty inline comments and keep their body-only rendering untouched. The visible summary lines and code-span tokens are
   sanitized and bounded the same way as finding fields; category text
   in the counts line is the same display-sanitized value the finding
   entries use, so untrusted severities cannot inject markers, raw HTML,
@@ -320,12 +356,18 @@ vehicle still carries the trailing
 embedded marker substring elsewhere in another comment's body;
 `logical_comment_body` strips exactly that tail to compare the stored
 body. The GitHub reconcile path
-matches the recorded body on the bound head and then binds the
-host-reported review author: a review is adopted as this row's own only
-when body, `commit_id`, and author all match the obligation's recorded
-artifact and bound review actor, and the receipt's `body_digest` equals
-the recorded body digest (a receipt with the right change/head but a
-different body never matches the intent). A foreign-authored review
+matches the recorded body (normal or degraded body-only) on the bound
+head and then binds the host-reported review author: a review is
+adopted as this row's own only when body, `commit_id`, and author all
+match the obligation's recorded artifact or its deterministic degraded
+body and bound review actor, and the receipt's `body_digest` equals the
+matched body digest with `comments_digest` derived from the inline
+comments actually observed on the remote review (via the findings
+surface's `review_id` + `path`/`line`/`body`) — never recomputed from
+the intent. A review whose observed inline comments differ from the
+payload (missing, extra, or mutated) stays indeterminate and never
+settles `applied`; a degraded body must carry no inline comments. A
+foreign-authored review
 with the same body/head never settles `applied` (the durable ingest
 records `reviewer_actor_mismatch`), multiple matching reviews stay
 indeterminate and authorize no second write, and a body-identical
@@ -339,8 +381,11 @@ matching publication — resolved through that owning Work's frozen
 binding, so a review-actor replacement does not make an older Work's
 artifact look independent — whose exact body and bound `commit_id` match
 a recorded publication obligation for the change is skipped as an own
-artifact by `ingest_review_state` (a genuine review by the same actor
-with different content is still ingested). Without
+artifact by `ingest_review_state`, and the inline review comments
+belonging to that artifact's review id are filtered out of the polled
+findings set so they are never ingested as independent findings either
+(a genuine review by the same actor with different content is still
+ingested). Without
 that exclusion, the findings-free verdict review body would be read as
 a complete clean review on the same head and could seal a pass round
 that supersedes an inconclusive or findings verdict. When the remote
@@ -419,6 +464,22 @@ rate.
 
 Pending obligations minted before #903 keep whatever vehicle their row already names: a legacy `PostComment` vehicle still pending or `unknown` settles through its own receipt (`applied` → `delivered`, absent reconcile → `failed`), and only a failed or dead legacy vehicle is reissued — through the review channel when the frozen binding names a review actor, and through its original publication-role `PostComment` channel when that binding has no review actor, so the upgrade never strands it. A legacy `unknown` vehicle reconciles before any reissue, so an upgrade cannot post both a legacy comment and a review for one obligation.
 
+**Degraded body-only fallback.** When the host refuses the inline-comment
+review POST (a definite refusal, not an unknown/lost response), the
+adapter retries once with `comments: []` and a deterministic degraded
+body: the recorded summary body with the inline finding entries folded
+in before the snapshot line under
+`Findings not posted inline (host rejected the inline anchors):`
+(`publication::degraded_review_body`). The applied receipt carries
+`comments_degraded: true`, the digest of that degraded body, and no
+inline comments digest. Reconcile identifies either the normal body or
+the degraded body (recomputed from the payload), observes the remote
+review's actual inline comments, and the own-review poll exclusion
+matches both bodies so a degraded self-review is never ingested as
+independent evidence. Only a definite refusal triggers the fallback; an
+unknown response stays outstanding and reconciles rather than risking a
+duplicate post.
+
 ## 4. Receipts, retry, supersede, exhaustion
 
 - `applied` → `delivered` (`delivered_seq` recorded). A late `applied`
@@ -464,13 +525,25 @@ change names its cause.
 
 ## 6. What this deliberately does not do
 
-- **No inline posting.** The verdict commit never calls the adapter;
-  delivery is always the outbox vehicle, so a post that needs a retry
-  needs no verdict re-commit.
-- **No new action kind.** `PublishReviewFeedback` is the existing
-  head-bound PR-review effect the real adapter implements; verdict
-  publication rides it rather than adding a second delivery contract.
-  `PostComment` remains the signal-lane comment vehicle.
+- **No adapter call at verdict commit and no separate inline action.**
+  The verdict commit never calls the adapter; delivery is always the
+  outbox vehicle, so a post that needs a retry needs no verdict
+  re-commit. Anchored findings ride the same `PublishReviewFeedback`
+  review POST as its `comments` array rather than adding a second
+  delivery contract or a `post_inline_comment` action; `PostComment`
+  remains the signal-lane comment vehicle. A definite host refusal of
+  the inline-anchor review POST (for example a `path:line` outside the
+  reviewed diff) degrades once to a body-only review whose body folds
+  the intended inline entries under `Findings not posted inline (host
+  rejected the inline anchors):` before the snapshot line; a lost
+  `unknown` response is never retried blindly. If the degraded retry is
+  also refused, the vehicle fails and follows the bounded reissue /
+  exhaustion path. Anchor diff-membership is still validated by the
+  host, not locally against a snapshot.
+- **No cross-round verified-fixed reconciliation.** Prior inline
+  threads are not auto-resolved or re-labeled; each verdict is a fresh
+  head-bound review, and GitHub's own outdated marking handles moved
+  lines.
 - **No cross-change dedup.** Obligations of different changes are
   independent rows; supersedure is scoped to the change the verdict
   names.
