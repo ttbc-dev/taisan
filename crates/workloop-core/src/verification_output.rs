@@ -78,19 +78,27 @@ pub struct FailureIdentityCollector {
     /// The cargo test section source (`tests/a.rs`, `src/lib.rs`, or a
     /// doctest crate) preceding the current `test ... FAILED` lines.
     rust_test_target: Option<String>,
-    /// Inside a libtest `---- <test> stdout ----` capture block: test
-    /// stdout is arbitrary and must not be mined for failure identities.
-    in_libtest_stdout_section: bool,
+    /// Libtest output state: captured stdout blocks are arbitrary and
+    /// must not be mined for failure identities.
+    libtest: LibtestState,
     /// The ESLint stylish formatter prints a filename line above its
     /// indented error rows; remember it so the identity keeps the path.
     eslint_file: Option<String>,
     /// A distinct failure identity exceeded a bucket or the total cap,
     /// or the input already carried the truncation marker.
     overflowed: bool,
-    /// Saw a `failures:` line inside a libtest stdout block and must
-    /// inspect the next line to distinguish the real summary (indented
-    /// failing-test list) from arbitrary captured stdout.
-    libtest_pending_failures: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LibtestState {
+    #[default]
+    TopLevel,
+    Stdout,
+    StdoutFailuresList,
+    AfterSummary {
+        saw_trailer: bool,
+    },
+    Ambiguous,
 }
 
 impl FailureIdentityCollector {
@@ -99,13 +107,11 @@ impl FailureIdentityCollector {
     /// retained identity is bounded to [`MAX_FAILURE_IDENTITY_CHARS`].
     pub fn push_line(&mut self, raw: &str) {
         let trimmed = raw.trim();
-        if self.libtest_pending_failures {
-            self.libtest_pending_failures = false;
-            if is_libtest_failures_list_line(raw) {
-                self.in_libtest_stdout_section = false;
-            } else {
-                return;
+        if consume_libtest_line(&mut self.libtest, raw) {
+            if self.libtest == LibtestState::Ambiguous {
+                self.overflowed = true;
             }
+            return;
         }
         if trimmed.is_empty() {
             self.eslint_file = None;
@@ -128,23 +134,6 @@ impl FailureIdentityCollector {
         // diagnostic's marker (`error TS`, `  error  `) can sit past
         // the character bound, and the bounded identity must still be
         // retained.
-        if self.in_libtest_stdout_section {
-            if is_libtest_stdout_header(trimmed) {
-                return;
-            }
-            if trimmed == "failures:" {
-                self.libtest_pending_failures = true;
-                return;
-            }
-            if is_libtest_result_summary(trimmed) {
-                self.in_libtest_stdout_section = false;
-                return;
-            }
-            return;
-        } else if is_libtest_stdout_header(trimmed) {
-            self.in_libtest_stdout_section = true;
-            return;
-        }
         if let Some(target) = cargo_test_target(trimmed) {
             self.rust_test_target = Some(target);
             return;
@@ -354,11 +343,16 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
     // the path becomes part of the diagnostic identity.
     let mut pending_rustc: Option<String> = None;
     let mut rust_test_target: Option<String> = None;
-    let mut in_libtest_stdout_section = false;
+    let mut libtest = LibtestState::TopLevel;
     let mut eslint_file: Option<String> = None;
-    let mut lines = output.lines().peekable();
-    while let Some(raw) = lines.next() {
+    for raw in output.lines() {
         let line = raw.trim();
+        if consume_libtest_line(&mut libtest, raw) {
+            if libtest == LibtestState::Ambiguous {
+                return None;
+            }
+            continue;
+        }
         if line == FAILURE_IDENTITIES_TRUNCATED_MARKER {
             return None;
         }
@@ -391,28 +385,6 @@ pub fn normalized_failure_identities(output: &str) -> Option<Vec<String>> {
                 &mut identities,
                 normalized_rustc_diagnostic_identity(&header, None)?,
             )?;
-        }
-        if in_libtest_stdout_section {
-            if is_libtest_stdout_header(line) {
-                continue;
-            }
-            if line == "failures:" {
-                if lines
-                    .peek()
-                    .is_some_and(|next| is_libtest_failures_list_line(next))
-                {
-                    in_libtest_stdout_section = false;
-                }
-                continue;
-            }
-            if is_libtest_result_summary(line) {
-                in_libtest_stdout_section = false;
-                continue;
-            }
-            continue;
-        } else if is_libtest_stdout_header(line) {
-            in_libtest_stdout_section = true;
-            continue;
         }
         if let Some(target) = cargo_test_target(line) {
             rust_test_target = Some(target);
@@ -942,6 +914,72 @@ fn cargo_test_target(line: &str) -> Option<String> {
 
 fn strip_dot_slash(value: &str) -> String {
     value.strip_prefix("./").unwrap_or(value).to_string()
+}
+
+/// Feed one raw line through the libtest output grammar. Returns true
+/// when the line is part of libtest framing or captured stdout and must
+/// not be classified as a failure identity. Captured stdout is
+/// arbitrary: summary-looking lines inside it either stay suppressed or
+/// mark the whole output ambiguous (identity-unknown) rather than
+/// allowing later captured lines to be mined.
+fn consume_libtest_line(state: &mut LibtestState, raw: &str) -> bool {
+    let line = raw.trim();
+    match *state {
+        LibtestState::TopLevel => {
+            if is_libtest_stdout_header(line) {
+                *state = LibtestState::Stdout;
+                true
+            } else {
+                false
+            }
+        }
+        LibtestState::Stdout => {
+            if is_libtest_stdout_header(line) {
+                return true;
+            }
+            if line == "failures:" {
+                *state = LibtestState::StdoutFailuresList;
+                return true;
+            }
+            if is_libtest_result_summary(line) {
+                *state = LibtestState::AfterSummary { saw_trailer: false };
+                return true;
+            }
+            true
+        }
+        LibtestState::StdoutFailuresList => {
+            if is_libtest_failures_list_line(raw) || line.is_empty() {
+                return true;
+            }
+            if is_libtest_result_summary(line) {
+                *state = LibtestState::AfterSummary { saw_trailer: false };
+                return true;
+            }
+            *state = LibtestState::Ambiguous;
+            true
+        }
+        LibtestState::AfterSummary { saw_trailer } => {
+            if line.is_empty() {
+                return true;
+            }
+            if is_libtest_summary_trailer(line) {
+                *state = LibtestState::AfterSummary { saw_trailer: true };
+                return true;
+            }
+            if saw_trailer && (line.starts_with("Running ") || line.starts_with("Doc-tests ")) {
+                *state = LibtestState::TopLevel;
+                return false;
+            }
+            *state = LibtestState::Ambiguous;
+            true
+        }
+        LibtestState::Ambiguous => true,
+    }
+}
+
+fn is_libtest_summary_trailer(line: &str) -> bool {
+    line.starts_with("error: test failed, to rerun pass ")
+        || line.starts_with("error: doctest failed, to rerun pass ")
 }
 
 fn is_libtest_stdout_header(line: &str) -> bool {
@@ -2300,8 +2338,7 @@ failures:\n\
 thread '{failing}' panicked at src/lib.rs:10:5:\n\
 assertion failed\n\
 \n\
-failures:\n\
-    {failing}\n\
+failures:\n    {failing}\n\
 \n\
 test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\
 error: test failed, to rerun pass `--lib`\n"
@@ -2635,8 +2672,7 @@ error[E0001]: fake diagnostic printed by captured stdout\n\
 test fake ... FAILED\n\
 thread fake panic\n\
 \n\
-failures:\n\
-    tests::alpha\n\
+failures:\n    tests::alpha\n\
 \n\
 test result: FAILED. 1 passed; 1 failed; 0 ignored\n\
 error: test failed, to rerun pass `--lib`\n";
@@ -3298,16 +3334,54 @@ error: test failed, to rerun pass `--lib`\n";
     }
 
     #[test]
+    fn libtest_stdout_truncation_marker_is_not_overflow() {
+        let output = "running 1 test\ntest tests::alpha ... FAILED\n\nfailures:\n\n---- tests::alpha stdout ----\n[verification failure identities truncated]\nerror[E0001]: fake diagnostic\n\nfailures:\n    tests::alpha\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\nerror: test failed, to rerun pass `--lib`\n";
+        let raw = normalized_failure_identities(output).expect("known top-level failure");
+        assert_eq!(raw, vec!["rust_test:tests::alpha".to_string()]);
+        let retained = failure_identities(output);
+        assert!(
+            !retained
+                .iter()
+                .any(|id| id == FAILURE_IDENTITIES_TRUNCATED_MARKER),
+            "captured stdout marker is not retention overflow: {retained:?}"
+        );
+        let reextracted =
+            normalized_failure_identities(&retained.join("\n")).expect("known retained");
+        assert_eq!(reextracted, raw);
+    }
+
+    #[test]
+    fn libtest_stdout_fake_summary_with_following_diagnostics_is_ambiguous() {
+        let output = "running 1 test\ntest tests::alpha ... FAILED\n\nfailures:\n\n---- tests::alpha stdout ----\nfailures:\n    fake name\nerror[E0001]: fake diagnostic\ntest fake ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n";
+        assert!(
+            normalized_failure_identities(output).is_none(),
+            "ambiguous captured stdout summary is treated as unknown"
+        );
+        let retained = failure_identities(output);
+        let reextracted = normalized_failure_identities(&retained.join("\n"));
+        assert!(
+            reextracted.is_none(),
+            "retained excerpt preserves unknown ambiguity: {retained:?}"
+        );
+    }
+
+    #[test]
     fn libtest_stdout_arbitrary_failures_lines_do_not_end_suppression() {
         let output = "running 1 test\ntest tests::alpha ... FAILED\n\nfailures:\n\n---- tests::alpha stdout ----\nfailures:\n    \nerror[E0001]: fake diagnostic printed by captured stdout\ntest result: fake summary\ntest fake ... FAILED\n\nfailures:\n    tests::alpha\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\nerror: test failed, to rerun pass `--lib`\n";
-        let raw = normalized_failure_identities(output).expect("known");
-        assert_eq!(raw, vec!["rust_test:tests::alpha".to_string()]);
+        assert!(
+            normalized_failure_identities(output).is_none(),
+            "ambiguous failures:-shaped captured stdout is identity-unknown"
+        );
         let retained = failure_identities(output);
         assert!(
             retained
                 .iter()
                 .all(|entry| !entry.contains("fake") && !entry.contains("E0001")),
             "{retained:?}"
+        );
+        assert!(
+            normalized_failure_identities(&retained.join("\n")).is_none(),
+            "retained excerpt preserves unknown ambiguity"
         );
     }
 

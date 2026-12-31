@@ -11110,6 +11110,8 @@ fn legacy_key_partition_count(candidates: &[String], joined: &str) -> usize {
 const EQUIVALENT_FAILURE_COUNTED_MARKER: &str = "[equivalent-failure-observation-counted-v1]";
 const EQUIVALENT_FAILURE_DEFERRED_MARKER: &str = "[equivalent-failure-observation-deferred-v1]";
 const EQUIVALENT_FAILURE_UNKNOWN_MARKER: &str = "[equivalent-failure-observation-unknown-v1]";
+const EQUIVALENT_FAILURE_UNKNOWN_DEFERRED_MARKER: &str =
+    "[equivalent-failure-observation-unknown-deferred-v1]";
 
 /// Persist a deferred invariant-violation decision when a current-head
 /// required-check failure arrives while known repairable bound-verification
@@ -11192,49 +11194,49 @@ fn persist_bound_deferral_on_check_failure(
         })
         .collect();
     let results = tx.verification_results(&artifact.artifact_id)?;
-    if bound_verification_failure_signature(&negative_items, &negative_result_ids, &results)
-        .is_none()
-    {
-        return Ok(());
-    }
-    let failing: BTreeSet<String> = results
-        .iter()
-        .filter(|r| {
-            negative_result_ids.contains(r.id.as_str())
-                && r.result == VerificationOutcome::Fail
-                && !is_bound_marker(&r.environment_digest)
-        })
-        .map(|r| r.requirement.clone())
-        .collect();
-    let failing: Vec<String> = failing.into_iter().collect();
-    let command_set_digest =
-        crate::executor::verify_command_set_digest(&spec.payload.verification_argv)
-            .unwrap_or_default();
-    let split = if artifact.remote_verify {
-        None
-    } else {
-        let environment_keys: std::collections::HashMap<String, String> = tx
-            .artifact_verify_envs(&artifact.artifact_id)?
-            .into_iter()
-            .map(|p| (p.requirement, p.environment_key))
+    let identity_unknown =
+        bound_verification_failure_signature(&negative_items, &negative_result_ids, &results)
+            .is_none();
+    if !identity_unknown {
+        let failing: BTreeSet<String> = results
+            .iter()
+            .filter(|r| {
+                negative_result_ids.contains(r.id.as_str())
+                    && r.result == VerificationOutcome::Fail
+                    && !is_bound_marker(&r.environment_digest)
+            })
+            .map(|r| r.requirement.clone())
             .collect();
-        baseline_failure_split(
-            tx,
-            &work.binding.repository.to_string(),
-            &artifact.base,
-            &command_set_digest,
-            &environment_keys,
-            &failing,
-        )?
-    };
-    if matches!(
-        split,
-        Some(split)
-            if !split.pre_existing.is_empty()
-                && split.introduced.is_empty()
-                && split.unclassified.is_empty()
-    ) {
-        return Ok(());
+        let failing: Vec<String> = failing.into_iter().collect();
+        let command_set_digest =
+            crate::executor::verify_command_set_digest(&spec.payload.verification_argv)
+                .unwrap_or_default();
+        let split = if artifact.remote_verify {
+            None
+        } else {
+            let environment_keys: std::collections::HashMap<String, String> = tx
+                .artifact_verify_envs(&artifact.artifact_id)?
+                .into_iter()
+                .map(|p| (p.requirement, p.environment_key))
+                .collect();
+            baseline_failure_split(
+                tx,
+                &work.binding.repository.to_string(),
+                &artifact.base,
+                &command_set_digest,
+                &environment_keys,
+                &failing,
+            )?
+        };
+        if matches!(
+            split,
+            Some(split)
+                if !split.pre_existing.is_empty()
+                    && split.introduced.is_empty()
+                    && split.unclassified.is_empty()
+        ) {
+            return Ok(());
+        }
     }
     let mut verification_results: Vec<&str> = negative_result_ids.iter().copied().collect();
     verification_results.sort_unstable();
@@ -11255,6 +11257,16 @@ fn persist_bound_deferral_on_check_failure(
     }) {
         return Ok(());
     }
+    let marker = if identity_unknown {
+        EQUIVALENT_FAILURE_UNKNOWN_DEFERRED_MARKER
+    } else {
+        EQUIVALENT_FAILURE_DEFERRED_MARKER
+    };
+    let prerequisites = if identity_unknown {
+        vec![RepairPrerequisite::OperatorDecision]
+    } else {
+        vec![RepairPrerequisite::AutomaticRequeue]
+    };
     let seq = tx.alloc_seq()?;
     tx.apply(&Effect::InsertRecoveryDecision {
         decision: RecoveryDecision {
@@ -11263,9 +11275,9 @@ fn persist_bound_deferral_on_check_failure(
             execution_id: Some(execution.id.clone()),
             classification: "invariant_violation".into(),
             signature: Some(evidence_signature),
-            prerequisites: vec![RepairPrerequisite::AutomaticRequeue],
+            prerequisites,
             detail: format!(
-                "invariant item's bound verification recorded a failure — deferred pending newer required-check failure {EQUIVALENT_FAILURE_DEFERRED_MARKER}"
+                "invariant item's bound verification recorded a failure — deferred pending newer required-check failure {marker}"
             ),
             usage_after: serde_json::to_value(&usage).unwrap_or_default(),
             seq,
@@ -11382,8 +11394,12 @@ fn assess_check_failure(
                 && spec.payload.required_checks.iter().any(|required| required == id)
         )
     });
-    // The latest decisive conclusion per named check on the current head.
+    // The latest decisive conclusion per named check on the current
+    // head, plus whether each check has reported at all (Pending
+    // included) so a long-running sibling does not suppress a known
+    // failing check indefinitely.
     let mut latest: BTreeMap<&str, (i64, usize, CheckConclusion)> = BTreeMap::new();
+    let mut observed_checks: BTreeSet<&str> = BTreeSet::new();
     for (index, o) in observations.iter().enumerate() {
         if let ObservationFact::Check {
             change,
@@ -11394,11 +11410,14 @@ fn assess_check_failure(
         } = &o.fact
             && change == &target.change
             && head == &target.head
-            && matches!(
+        {
+            observed_checks.insert(check_id.as_str());
+            if !matches!(
                 conclusion,
                 CheckConclusion::Failure | CheckConclusion::Success
-            )
-        {
+            ) {
+                continue;
+            }
             let replace = latest
                 .get(check_id.as_str())
                 .is_none_or(|(t, i, _)| (*t, *i) < (o.observed_unix_seconds, index));
@@ -11410,15 +11429,32 @@ fn assess_check_failure(
             }
         }
     }
-    // Wait until every required check has a decisive conclusion on the
-    // current head; a partial set must not be equated with a previously
-    // recorded full set while sibling checks are still in flight.
-    if spec
+    // Wait for a missing required check only when it has prior history
+    // and has not reported on this head yet: a previously failing
+    // sibling may still fail/pass on the new head, and a partial set
+    // must not be equated with the previous full set. A check that has
+    // never reported at all cannot block known failure accounting
+    // indefinitely, and a Pending report counts as reported (not
+    // failing) so a long-running sibling does not suppress a known
+    // failing check.
+    let missing_has_history = spec
         .payload
         .required_checks
         .iter()
-        .any(|required| !latest.contains_key(required.as_str()))
-    {
+        .filter(|required| !observed_checks.contains(required.as_str()))
+        .any(|required| {
+            observations.iter().any(|o| {
+                matches!(
+                    &o.fact,
+                    ObservationFact::Check {
+                        change: c,
+                        check_id,
+                        ..
+                    } if c == &target.change && check_id == required
+                )
+            })
+        });
+    if missing_has_history {
         return Ok(());
     }
     let mut failing: Vec<String> = spec
@@ -14112,6 +14148,13 @@ fn mechanical_lane_settle(
                     && decision.classification == "invariant_violation"
                     && decision.detail.contains(UNKNOWN_MARKER)
             });
+            let has_unknown_deferred_decision = decisions.iter().any(|decision| {
+                decision.signature.as_deref() == Some(evidence_signature.as_str())
+                    && decision.classification == "invariant_violation"
+                    && decision
+                        .detail
+                        .contains(EQUIVALENT_FAILURE_UNKNOWN_DEFERRED_MARKER)
+            });
             let deferred_detail = decisions
                 .iter()
                 .find(|decision| {
@@ -14138,10 +14181,13 @@ fn mechanical_lane_settle(
             let driven_by_newer_check_failure = standing_required_streak
                 && check_failure_ingest
                 && latest_observation_is_required_check_failure;
-            if identity_unknown && driven_by_newer_check_failure {
+            if identity_unknown && (has_unknown_deferred_decision || driven_by_newer_check_failure)
+            {
                 // Older unknown-identity bound evidence must not overwrite a
                 // newer required-check streak or replace its repair
-                // continuation with an unknown-identity operator hold.
+                // continuation with an unknown-identity operator hold. The
+                // durable unknown-deferred decision keeps this true across
+                // later sweeps and restarts.
                 return Ok(MechanicalSettle::Hold);
             }
             let deferred_now = !identity_unknown

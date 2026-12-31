@@ -994,18 +994,24 @@ fn required_check_failure_counts_only_new_failed_validation() {
     post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 10);
     let first = usage(&rig);
     assert_eq!(
-        first.equivalent_failure_streak, 0,
-        "partial required-check set is not recorded before siblings conclude"
+        first.equivalent_failure_streak, 1,
+        "a never-observed sibling does not suppress a known failing check"
     );
-    assert!(first.equivalent_signature.is_none());
+    assert_eq!(
+        first.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
 
     // A duplicate failure conclusion for the same check/head is not a
     // new failed validation, even within the same observed second.
     post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 12);
     post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 12);
     let duplicate = usage(&rig);
-    assert_eq!(duplicate.equivalent_failure_streak, 0);
-    assert!(duplicate.equivalent_signature.is_none());
+    assert_eq!(duplicate.equivalent_failure_streak, 1);
+    assert_eq!(
+        duplicate.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
 
     // A non-required check failure does not re-record the required set.
     post(
@@ -1014,12 +1020,12 @@ fn required_check_failure_counts_only_new_failed_validation() {
         CheckConclusion::Failure,
         NOW + 14,
     );
-    assert_eq!(usage(&rig).equivalent_failure_streak, 0);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
 
     // A failure on a stale head is ignored.
     let stale_head = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
     post("ci", stale_head, CheckConclusion::Failure, NOW + 16);
-    assert_eq!(usage(&rig).equivalent_failure_streak, 0);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
 
     // A new required-check failure completes the failing set.
     post("sec", rig.head.clone(), CheckConclusion::Failure, NOW + 18);
@@ -1990,11 +1996,40 @@ fn older_unknown_bound_evidence_does_not_reset_newer_required_check_streak() {
         "older unknown bound evidence must not erase newer required streak"
     );
     assert_eq!(after.equivalent_failure_streak, 1);
+    let deferred = invariant_violation_decisions(&rig);
     assert!(
-        invariant_violation_decisions(&rig)
+        deferred
             .iter()
             .all(|d| !d.detail.contains("failure identity is unknown")),
         "older unknown bound evidence must not replace check repair continuation with unknown hold"
+    );
+    assert!(
+        deferred.iter().any(|d| d
+            .detail
+            .contains("[equivalent-failure-observation-unknown-deferred-v1]")),
+        "older unknown bound evidence persists an unknown-deferred marker: {deferred:?}"
+    );
+    assert!(
+        deferred.iter().all(|d| !d
+            .detail
+            .contains("[equivalent-failure-observation-counted-v1]")),
+        "unknown-deferred evidence is never marked counted: {deferred:?}"
+    );
+    for _ in 0..5 {
+        rig.sup.run_once(&rig.store, NOW).unwrap();
+        sweep(&rig.store, &cfg, NOW).unwrap();
+    }
+    let after_sweeps = usage(&rig);
+    assert_eq!(
+        after_sweeps.equivalent_signature.as_deref(),
+        Some("checks:ci:failure"),
+        "subsequent sweeps keep the newer required streak"
+    );
+    assert_eq!(after_sweeps.equivalent_failure_streak, 1);
+    assert_eq!(
+        invariant_violation_decisions(&rig).len(),
+        deferred.len(),
+        "sweeps do not duplicate the unknown-deferred decision"
     );
     post("ci-agent-2", NOW + 10);
     let later = usage(&rig);
@@ -2004,4 +2039,165 @@ fn older_unknown_bound_evidence_does_not_reset_newer_required_check_streak() {
         Some("checks:ci:failure")
     );
     assert_eq!(equivalent_failure_decisions(&rig).len(), 1);
+}
+
+#[test]
+fn required_check_pending_sibling_does_not_block_known_failure_accounting() {
+    let (cfg, rig) = two_check_required_rig("ic-914-pending-sibling");
+    let post = |check_id: &str, conclusion: CheckConclusion, actor: &str, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head: rig.head.clone(),
+                    check_id: check_id.into(),
+                    producer: HostActorRef {
+                        host: host(),
+                        actor: HostActorId::trusted(actor),
+                    },
+                    conclusion,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+    post("sec", CheckConclusion::Pending, "sec-agent", NOW + 5);
+    post("ci", CheckConclusion::Failure, "ci-agent", NOW + 10);
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_failure_streak, 1,
+        "a pending sibling must not suppress a known failing check"
+    );
+    assert_eq!(
+        after.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+    post("ci", CheckConclusion::Failure, "ci-agent-2", NOW + 20);
+    let limited = usage(&rig);
+    assert_eq!(limited.equivalent_failure_streak, 2);
+    assert_eq!(equivalent_failure_decisions(&rig).len(), 1);
+}
+
+#[test]
+fn older_unknown_bound_evidence_survives_store_restart_without_overwrite() {
+    let root = tmp_root("ic-914-unknown-restart");
+    let db = root.join("store.db");
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into()];
+    let spec_argv = vec![
+        vec!["cargo".to_string(), "test".to_string()],
+        vec!["cargo".to_string(), "clippy".to_string()],
+        vec!["cargo".to_string(), "doc".to_string()],
+    ];
+    let change = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-unknown-restart"),
+        display_number: Some(1),
+    };
+    let head = CommitRevision::new(repo(), "produced-unknown-restart").unwrap();
+    let (work_id, execution_id) = {
+        let store = SqliteStore::open(&db, 1).unwrap();
+        let (work_id, execution_id, rid0) = admit_ex_cfg(
+            &store,
+            "v2-914-unknown-restart",
+            vec![],
+            spec_argv,
+            vec![],
+            &cfg,
+        );
+        let artifact_id = done_writer_with_handoff(
+            &store,
+            &work_id,
+            &execution_id,
+            &rid0,
+            "base-sha",
+            "produced-unknown-restart",
+        );
+        open_change_target(&store, &work_id, &change, &head, "main");
+        seed_bound_failure_on(
+            &store,
+            "vr-unknown-restart",
+            &artifact_id,
+            "produced-unknown-restart",
+            TAP_SUMMARY_ONLY,
+        );
+        force_waiting_for_mechanical(&store, &execution_id);
+        handle_observation(
+            &store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(work_id.clone()),
+                subject_execution_id: Some(execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: change.clone(),
+                    head: head.clone(),
+                    check_id: "ci".into(),
+                    producer: cfg.host.actors[0].actor.clone(),
+                    conclusion: CheckConclusion::Failure,
+                },
+                observed_unix_seconds: NOW + 5,
+            },
+            NOW + 5,
+        )
+        .unwrap();
+        let u = store
+            .transact(|tx| tx.work_usage(&work_id))
+            .unwrap()
+            .expect("usage recorded");
+        assert_eq!(u.equivalent_signature.as_deref(), Some("checks:ci:failure"));
+        assert_eq!(u.equivalent_failure_streak, 1);
+        (work_id, execution_id)
+    };
+
+    let store = SqliteStore::open(&db, 1).unwrap();
+    force_waiting_for_mechanical(&store, &execution_id);
+    for _ in 0..5 {
+        sweep(&store, &cfg, NOW + 10).unwrap();
+    }
+    let reopened = store
+        .transact(|tx| tx.work_usage(&work_id))
+        .unwrap()
+        .expect("usage survives restart");
+    assert_eq!(
+        reopened.equivalent_signature.as_deref(),
+        Some("checks:ci:failure"),
+        "restart/sweep preserves the newer required-check streak"
+    );
+    assert_eq!(reopened.equivalent_failure_streak, 1);
+    let decisions = store
+        .transact(|tx| tx.recovery_decisions(&work_id))
+        .unwrap();
+    let unknown_deferred: Vec<_> = decisions
+        .iter()
+        .filter(|d| {
+            d.detail
+                .contains("[equivalent-failure-observation-unknown-deferred-v1]")
+        })
+        .collect();
+    assert_eq!(
+        unknown_deferred.len(),
+        1,
+        "exactly one durable unknown-deferred decision survives restart: {decisions:?}"
+    );
+    assert!(
+        decisions.iter().all(|d| !d
+            .detail
+            .contains("[equivalent-failure-observation-counted-v1]")),
+        "unknown evidence is never marked counted"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
