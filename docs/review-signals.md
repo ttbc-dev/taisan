@@ -333,9 +333,10 @@ signal row so retries and reissues reuse identical bytes:
   review-lane effect, a pending, failed, or unknown head signal never
   holds terminal settlement: the settlement-blocking signal set excludes
   `head:*` and `settlement_blocking_actions` excludes advisory
-  review-lane intents (`is_advisory_review_effect`, #320), so neither
-  the obligation row nor its host-action intent defers the terminal
-  outcome; the bounded service pass still retries it while a live
+  review-lane intents (`is_advisory_review_effect`, #320) as well as
+  any `shadow-review-head`-marked upsert (covering the legacy
+  publication-role fallback), so neither the obligation row nor its
+  host-action intent defers the terminal outcome; the bounded service pass still retries it while a live
   Execution can carry the vehicle. On a duplicate-verdict resettle,
   the `status:*` and `head:*` classes are checked and re-settled
   independently, so a `status:head` refresh leaving one class inert

@@ -4248,6 +4248,64 @@ fn advisory_head_intents_are_not_settlement_blocking_actions() {
 }
 
 #[test]
+fn legacy_publication_head_intent_is_not_settlement_blocking() {
+    let store = store();
+    let mut legacy = config();
+    legacy.host.actors = vec![RoleBinding {
+        role: ActorRole::Publication,
+        actor: publisher(),
+        credential_ref: CredentialRef::trusted("cred-publication"),
+    }];
+    let (work, _execution) = submit_with(&store, &legacy, "sig-head-legacy-blocking");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+
+    let rows = signals(&store, &work);
+    let head = signal_for(&rows, &format!("head:armed:{}", arm.arm_id));
+    let head_intent = intent(&store, head.action_id.as_deref().unwrap());
+    assert_eq!(
+        head_intent.role,
+        ActorRole::Publication,
+        "legacy binding mints the head signal under Publication fallback"
+    );
+    let head_action = head.action_id.clone().expect("head vehicle minted");
+    let lifecycle_action = signal_for(&rows, "armed")
+        .action_id
+        .clone()
+        .expect("required lifecycle vehicle minted");
+
+    let blocking = store
+        .transact(|tx| workloop_core::projection::settlement_blocking_actions(tx, &work))
+        .unwrap();
+    assert!(
+        !blocking.contains(&head_action),
+        "legacy pending head intent must not block settlement: {blocking:?}"
+    );
+    assert!(blocking.contains(&lifecycle_action), "{blocking:?}");
+
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: head_action.clone(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Unknown {
+                reason: "transport lost".into(),
+            },
+            effects: vec![],
+        },
+    );
+    let blocking = store
+        .transact(|tx| workloop_core::projection::settlement_blocking_actions(tx, &work))
+        .unwrap();
+    assert!(
+        !blocking.contains(&head_action),
+        "legacy unknown head intent must not block settlement: {blocking:?}"
+    );
+    assert!(blocking.contains(&lifecycle_action), "{blocking:?}");
+}
+
+#[test]
 fn failed_advisory_head_signal_does_not_hold_the_terminal_settle() {
     let store = store();
     let mut cfg = config();

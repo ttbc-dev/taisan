@@ -2581,8 +2581,9 @@ pub fn outstanding_actions(tx: &dyn ReadView, work_id: &WorkId) -> Result<Vec<St
 /// effect to wait for; the terminal commit retires the row instead
 /// (lifecycle.md rule 6). Advisory review-lane side effects
 /// (`is_advisory_review_effect`, #320/#928 — review-role comment and
-/// thread bookkeeping, including the hermes `shadow-review-head`
-/// comment) never hold settlement in either state; a failed or lost
+/// thread bookkeeping, plus any `shadow-review-head`-marked upsert even
+/// on the legacy publication-role fallback) never hold settlement in
+/// either state; a failed or lost
 /// advisory write stays visible on its receipt/obligation row without
 /// deferring the terminal outcome.
 pub fn settlement_blocking_actions(
@@ -2600,6 +2601,11 @@ pub fn settlement_blocking_actions(
         .filter(|i| {
             &i.work_id == work_id
                 && !crate::work::is_advisory_review_effect(i)
+                && !matches!(
+                    &i.action,
+                    crate::store::HostAction::UpsertComment { marker, .. }
+                        if marker == crate::shadow_review_head::SHADOW_REVIEW_HEAD_MARKER
+                )
                 && match i.status {
                     HostActionStatus::Pending => attemptable,
                     HostActionStatus::Unknown { .. } => true,
