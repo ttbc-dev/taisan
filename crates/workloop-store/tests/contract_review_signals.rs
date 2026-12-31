@@ -4306,6 +4306,58 @@ fn legacy_publication_head_intent_is_not_settlement_blocking() {
 }
 
 #[test]
+fn legacy_failed_head_signal_records_advisory_warning_without_pause() {
+    let store = store();
+    let mut legacy = config();
+    legacy.host.actors = vec![RoleBinding {
+        role: ActorRole::Publication,
+        actor: publisher(),
+        credential_ref: CredentialRef::trusted("cred-publication"),
+    }];
+    let (work, execution) = submit_with(&store, &legacy, "sig-head-legacy-warning");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+    let rows = signals(&store, &work);
+    let head = signal_for(&rows, &format!("head:armed:{}", arm.arm_id));
+    let head_action = head.action_id.clone().expect("head vehicle minted");
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    if from != ExecutionState::Waiting {
+        set_execution_state(&store, &execution, from, ExecutionState::Waiting);
+    }
+    fail_delivery_as(
+        &store,
+        &work,
+        &head_action,
+        publisher(),
+        "the stage effect was denied or the actor was ineligible",
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "review_side_effect_warning"),
+        "legacy head failure takes the advisory warning path: {decisions:?}"
+    );
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification.contains("denied")),
+        "legacy head failure never pauses with an authorization verdict: {decisions:?}"
+    );
+    let state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_ne!(
+        state,
+        ExecutionState::Paused,
+        "advisory failure never pauses the lane"
+    );
+}
+
+#[test]
 fn failed_advisory_head_signal_does_not_hold_the_terminal_settle() {
     let store = store();
     let mut cfg = config();

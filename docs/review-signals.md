@@ -437,14 +437,16 @@ class. `review_signal_decisions` is the append-only audit log
 
 Contract cases the tests pin:
 
-- arm mints `armed` + `status:armed` obligations bound to the arm's
-  resolved head and request id; a replayed arm mints nothing (same
-  `signal_id`);
+- arm mints `armed` + `status:armed` + `head:armed` obligations bound
+  to the arm's resolved head and request id; a replayed arm mints
+  nothing (same `signal_id`);
 - `Running` on the review Invocation mints `running` +
-  `status:running`; a non-review Invocation mints nothing; a
-  re-reported `Running` (uncertain recovery) dedupes on the same row;
-- a sealed round mints `settled` + `status:settled:<publication_id>` with the round id
-  in `detail`; inconclusive verdict paths mint `settled` too; a same-head
+  `status:running` + `head:running`; a non-review Invocation mints
+  nothing; a re-reported `Running` (uncertain recovery) dedupes on the
+  same row;
+- a sealed round mints `settled` + `status:settled:<publication_id>` +
+  `head:settled:<publication_id>` with the round id in `detail`;
+  inconclusive verdict paths mint `settled` too; a same-head
   verdict publication change mints a fresh publication-keyed status
   obligation and supersedes the older pending status row (a same-count
   re-seal keeps the existing publication/body);
@@ -461,9 +463,10 @@ Contract cases the tests pin:
   upserted comment body reflects the newer verdict;
 - receipt hook: `applied` → `delivered`; `failed` → `delivery_failed`
   and the service pass re-mints, bounded by the attempt budget;
-- every non-status emitted body carries `head:`/`run:`/`work:`;
-  resolution bodies carry `decision:`/`evidence:` (field-presence
-  check);
+- every non-status, non-head emitted body (append-only lifecycle and
+  resolution artifacts) carries `head:`/`run:`/`work:`; resolution
+  bodies carry `decision:`/`evidence:` (field-presence check); the
+  `status:*` and `head:*` artifacts render the hermes shapes instead;
 - status artifacts render the hermes shadow-status shape with the
   two marker lines, header timestamp, headline for every derived
   state, bounded open-findings table filtered by recorded
