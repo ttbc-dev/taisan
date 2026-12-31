@@ -5658,23 +5658,32 @@ impl ReadView for Tx<'_> {
         change: &ChangeRequestRef,
     ) -> Result<Vec<Observation>, StoreError> {
         // The `observations_change` index keys the change identity in
-        // whichever recorded slot the serialized fact carries it —
-        // `$.change`, `$.subject.change`, or `$.target.change`. The
-        // host half is deliberately not in the key: rows written
-        // before host-instance unification carry raw endpoint
-        // spellings only the canonicalized parsed-fact comparison can
-        // match, so callers keep their own `==` on the parsed fact.
+        // whichever top-level recorded slot the serialized fact carries
+        // it — `$.change`, `$.subject.change`, or `$.target.change`.
+        // An applied `HostActionResult` carries the identity inside its
+        // normalized effects' `$.change` field instead, matched through
+        // the kind index (`observations_fact_kind`). The host half is deliberately not
+        // in the key: rows written before host-instance unification
+        // carry raw endpoint spellings only the canonicalized
+        // parsed-fact comparison can match, so callers keep their own
+        // `==` on the parsed fact.
         self.query_all(
             &format!(
                 "SELECT {OBSERVATION_COLS} FROM observations \
-                 WHERE COALESCE(\
+                 WHERE (COALESCE(\
                      json_extract(fact,'$.change.repository.repository'),\
                      json_extract(fact,'$.subject.change.repository.repository'),\
                      json_extract(fact,'$.target.change.repository.repository')) = ?1 \
                    AND COALESCE(\
                      json_extract(fact,'$.change.change_request'),\
                      json_extract(fact,'$.subject.change.change_request'),\
-                     json_extract(fact,'$.target.change.change_request')) = ?2 \
+                     json_extract(fact,'$.target.change.change_request')) = ?2) \
+                 OR (json_extract(fact,'$.kind') = 'host_action_result' \
+                   AND json_extract(fact,'$.status.kind') = 'applied' \
+                   AND EXISTS (\
+                     SELECT 1 FROM json_each(observations.fact,'$.effects') AS effect \
+                     WHERE json_extract(effect.value,'$.change.repository.repository') = ?1 \
+                       AND json_extract(effect.value,'$.change.change_request') = ?2)) \
                  ORDER BY id"
             ),
             params![

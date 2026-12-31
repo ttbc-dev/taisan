@@ -1879,6 +1879,99 @@ fn publication_snapshot_identity_resolves_display_number_from_recorded_evidence(
     );
 }
 
+/// #927 shadow review follow-up: an applied open-change receipt records
+/// the PR display number inside its `ChangeOpened` effect, not a
+/// top-level change slot. The publication seam must resolve that
+/// receipt evidence too — otherwise a target that omits the display
+/// number renders the opaque change-request id even though the durable
+/// opened-change receipt names the PR.
+#[test]
+fn publication_snapshot_identity_resolves_display_number_from_applied_open_receipt() {
+    let store = store();
+    let (work, _execution) = submit(&store, "pub-display-number-open-receipt");
+    grant_publication_capabilities(&store);
+
+    let numbered = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(9),
+    };
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: "act-open".into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ChangeOpened {
+                change: numbered,
+                head: rev("head-1"),
+                source_branch: "work/pub-display-number-open-receipt".into(),
+                target_branch: "main".into(),
+            }],
+        },
+    );
+    // A non-applied receipt naming a different number is attempt
+    // evidence only and must never win display-number resolution.
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: "act-open-failed".into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Failed {
+                reason: "host refused the open".into(),
+            },
+            effects: vec![NormalizedEffectFact::ChangeOpened {
+                change: ChangeRequestRef {
+                    display_number: Some(99),
+                    ..ChangeRequestRef {
+                        repository: repo(),
+                        change_request: ChangeRequestId::trusted("cr-1"),
+                        display_number: None,
+                    }
+                },
+                head: rev("head-1"),
+                source_branch: "work/pub-display-number-open-receipt".into(),
+                target_branch: "main".into(),
+            }],
+        },
+    );
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: DiffTarget {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-1"),
+                    display_number: None,
+                },
+                head: rev("head-1"),
+                base: None,
+                target_revision: None,
+            },
+            source: reviewer().actor.as_str().into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![],
+        },
+    );
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation per verdict")
+    };
+    assert_eq!(row.verdict, PublicationVerdict::Pass);
+    assert_eq!(row.snapshot_id, "live-local-repo-pr-9");
+    assert_eq!(row.change.display_number, Some(9));
+    let visible = visible_body(&row.body);
+    assert!(
+        visible.contains("snapshot `live-local-repo-pr-9` · snapshot_sha256 `"),
+        "{}",
+        row.body
+    );
+}
+
 #[test]
 fn a_v43_publication_row_upgrades_with_default_metadata() {
     let unique = format!(

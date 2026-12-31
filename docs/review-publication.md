@@ -230,11 +230,13 @@ snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
   change request's durably recorded `display_number` — resolved from
   the change's recorded evidence when a target reference omits it (an
   adopted `change_bindings` row carries no display number, while the
-  change's observations do), and resolved at the publication seam so
-  every verdict for the same change renders one identity regardless of
-  which target producer supplied it; only a change with no recorded
-  display number anywhere falls back to its sanitized opaque
-  change-request id.
+  change's change-scoped observations do: a direct change slot such as
+  a head claim, or an applied `HostActionResult`'s normalized effect
+  such as an opened-change receipt's `ChangeOpened`), and resolved at
+  the publication seam so every verdict for the same change renders
+  one identity regardless of which target producer supplied it; only a
+  change with no recorded display number anywhere falls back to its
+  sanitized opaque change-request id.
   Taisan chooses this hermes user-visible identity over the former
   `review-snapshot-<snapshot_sha12>` spelling because the snapshot line
   is read by the same hermes shadow-verdict consumers; the immutable

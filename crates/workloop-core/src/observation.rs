@@ -526,6 +526,53 @@ impl ObservationFact {
             _ => None,
         }
     }
+
+    /// Every change-request identity the fact durably carries: the
+    /// direct change slot (see [`Self::change`]) plus each normalized
+    /// effect's change on an applied `HostActionResult` receipt (an
+    /// opened-change receipt names the PR inside `ChangeOpened`, not a
+    /// top-level slot). A failed, unsupported, unknown, or retired
+    /// receipt is evidence of an attempt, never a recorded change
+    /// identity. `display_number` is presentation metadata and takes
+    /// no part in equality.
+    pub fn changes(&self) -> Vec<&ChangeRequestRef> {
+        let mut changes = Vec::new();
+        if let Some(change) = self.change() {
+            changes.push(change);
+        }
+        if let Self::HostActionResult {
+            status: HostActionStatus::Applied,
+            effects,
+            ..
+        } = self
+        {
+            changes.extend(effects.iter().filter_map(NormalizedEffectFact::change));
+        }
+        changes
+    }
+
+    /// Whether the fact carries `change` in any change slot or applied
+    /// host-action effect.
+    pub fn carries_change(&self, change: &ChangeRequestRef) -> bool {
+        self.changes().contains(&change)
+    }
+}
+
+impl NormalizedEffectFact {
+    /// The change-request identity the normalized effect names, when
+    /// it carries one (`RefPublished` names a branch, not a change).
+    pub fn change(&self) -> Option<&ChangeRequestRef> {
+        match self {
+            Self::ChangeOpened { change, .. }
+            | Self::MetadataUpdated { change, .. }
+            | Self::CommentPosted { change, .. }
+            | Self::ReviewPublished { change, .. }
+            | Self::ReplyPosted { change, .. }
+            | Self::ThreadResolved { change, .. }
+            | Self::ReadyObserved { change, .. } => Some(change),
+            Self::RefPublished { .. } => None,
+        }
+    }
 }
 
 /// A typed host read subject: the variant names the subject kind, the

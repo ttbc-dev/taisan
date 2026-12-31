@@ -720,10 +720,10 @@ fn review_snapshot_live_id(target: &DiffTarget) -> String {
 /// The presentation display number durably recorded for a change, if
 /// any. `DiffTarget` producers may omit it (the adopted
 /// `change_bindings` row stores no display number), while the change's
-/// recorded observations (an arm's head claim, an opened-change
-/// receipt) do; the publication identity resolves the number from that
-/// evidence without changing any target serialization or digest
-/// (#927).
+/// recorded observations (an arm's head claim, an applied
+/// opened-change receipt's `ChangeOpened` effect) do; the publication
+/// identity resolves the number from that evidence without changing
+/// any target serialization or digest (#927).
 fn recorded_display_number(
     tx: &dyn ReadView,
     change: &ChangeRequestRef,
@@ -732,7 +732,7 @@ fn recorded_display_number(
         .observations_for_change(change)?
         .iter()
         .rev()
-        .filter_map(|observation| observation.fact.change())
+        .flat_map(|observation| observation.fact.changes())
         .filter(|recorded| {
             recorded.repository == change.repository
                 && recorded.change_request == change.change_request
