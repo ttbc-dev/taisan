@@ -2685,6 +2685,84 @@ fn drive_run(
                     persist_run(store, run, &detail)?;
                     continue;
                 }
+                // A run that already spent a start ordinal may have a
+                // live verifier or an unproven endpoint-side start.
+                // The coordinator-side deferral binds only a *first*
+                // start mint and a run whose last start was answered
+                // verified slot saturation (docs/remote-executor.md
+                // §2.3): a genuinely unproven start bypasses the probe
+                // — its endpoint record may sit `live_unknown`, which
+                // peers already count as a held slot, so gating the
+                // resend would wait on itself forever. A verified
+                // saturation answer admitted no writer, so that run
+                // re-enters the ordinary slot_busy/queue admission
+                // (bounded FIFO fairness: it cannot overtake an older
+                // prepared waiter on the same endpoint).
+                let spent_start = detail.start_ordinal() > 0;
+                let unproven_start = spent_start && !detail.start_admission_refused;
+                if !unproven_start {
+                    // The endpoint's bounded execution slots may
+                    // still hold other live requests — capacity
+                    // admission is coordinator-side
+                    // (docs/remote-executor.md §2.3), so
+                    // possibly-live peers at the mint-time sealed
+                    // limit defer this start to a later pass rather
+                    // than spending a durable refused receipt on it.
+                    if crate::remote_reconcile::remote_slot_busy(
+                        store,
+                        &run.endpoint_id,
+                        &run.verification_id,
+                        detail.sealed_max_concurrent_invocations(),
+                    )? {
+                        // `queue_ahead` returns the head id and position
+                        // when an earlier waiter exists; a head waiter
+                        // is position 1, never the count of later
+                        // waiters behind it.
+                        let position = Some(
+                            queue_ahead(store, run, &detail)?
+                                .map(|(_, position)| position)
+                                .unwrap_or(1),
+                        );
+                        return record_slot_wait(
+                            store,
+                            remote,
+                            subject,
+                            spec,
+                            &produced,
+                            recorded,
+                            run,
+                            &mut detail,
+                            "slot_busy",
+                            position,
+                            "the endpoint's execution slots are held by \
+                             possibly-live peer bindings or verification runs",
+                        );
+                    }
+                    // A slot is free but bounded fairness holds a waiting
+                    // request for the oldest prepared waiter on this
+                    // endpoint: a newer arrival cannot overtake an earlier
+                    // queue entry, and a continuously producing Work
+                    // cannot starve later Works (#891).
+                    if let Some((head, position)) = queue_ahead(store, run, &detail)? {
+                        let note = format!(
+                            "the endpoint's execution slots are held by an \
+                             earlier queued verification request '{head}'"
+                        );
+                        return record_slot_wait(
+                            store,
+                            remote,
+                            subject,
+                            spec,
+                            &produced,
+                            recorded,
+                            run,
+                            &mut detail,
+                            "slot_busy",
+                            Some(position),
+                            &note,
+                        );
+                    }
+                }
                 // A start attempt whose answer is still outstanding
                 // resends byte-for-byte — the pending attempt is
                 // replayed verbatim before any fresh mint
@@ -2716,86 +2794,6 @@ fn drive_run(
                         Err(_) => return Ok(()),
                     }
                 } else {
-                    // A run that already spent a start ordinal may have a
-                    // live verifier or an unproven endpoint-side start.
-                    // The coordinator-side deferral binds only a *first*
-                    // start mint (docs/remote-executor.md §2.3): re-minting
-                    // under a fresh ordinal lets the endpoint's own
-                    // admission and replay fence answer, while two peers
-                    // holding each other's unproven residue would otherwise
-                    // defer one another until the deadline (#891). The
-                    // endpoint answers `started` for an already-recorded
-                    // process and never spawns a second one.
-                    let spent_start = detail.start_ordinal() > 0;
-                    // A verified `limit_exceeded` answer is not an unproven
-                    // start: the endpoint admitted no writer, so this
-                    // waiting run re-enters the ordinary slot_busy/queue
-                    // admission on its next turn instead of bypassing
-                    // every peer probe.
-                    let unproven_start = spent_start && !detail.start_admission_refused;
-                    if !unproven_start {
-                        // The endpoint's bounded execution slots may
-                        // still hold other live requests — capacity
-                        // admission is coordinator-side
-                        // (docs/remote-executor.md §2.3), so
-                        // possibly-live peers at the mint-time sealed
-                        // limit defer this start to a later pass rather
-                        // than spending a durable refused receipt on it.
-                        if crate::remote_reconcile::remote_slot_busy(
-                            store,
-                            &run.endpoint_id,
-                            &run.verification_id,
-                            detail.sealed_max_concurrent_invocations(),
-                        )? {
-                            // `queue_ahead` returns the head id and position
-                            // when an earlier waiter exists; a head waiter
-                            // is position 1, never the count of later
-                            // waiters behind it.
-                            let position = Some(
-                                queue_ahead(store, run, &detail)?
-                                    .map(|(_, position)| position)
-                                    .unwrap_or(1),
-                            );
-                            return record_slot_wait(
-                                store,
-                                remote,
-                                subject,
-                                spec,
-                                &produced,
-                                recorded,
-                                run,
-                                &mut detail,
-                                "slot_busy",
-                                position,
-                                "the endpoint's execution slots are held by \
-                                 possibly-live peer bindings or verification runs",
-                            );
-                        }
-                        // A slot is free but bounded fairness holds a waiting
-                        // request for the oldest prepared waiter on this
-                        // endpoint: a newer arrival cannot overtake an earlier
-                        // queue entry, and a continuously producing Work
-                        // cannot starve later Works (#891).
-                        if let Some((head, position)) = queue_ahead(store, run, &detail)? {
-                            let note = format!(
-                                "the endpoint's execution slots are held by an \
-                                 earlier queued verification request '{head}'"
-                            );
-                            return record_slot_wait(
-                                store,
-                                remote,
-                                subject,
-                                spec,
-                                &produced,
-                                recorded,
-                                run,
-                                &mut detail,
-                                "slot_busy",
-                                Some(position),
-                                &note,
-                            );
-                        }
-                    }
                     let mut payload = deadline_payload(&fields, now_unix_seconds);
                     payload["prepared_id"] = json!(
                         detail

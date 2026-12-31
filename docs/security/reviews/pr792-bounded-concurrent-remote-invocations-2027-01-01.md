@@ -73,6 +73,24 @@ classification, verification pending-start replay, and normative docs).
   and `a_faulted_pending_start_resend_holds_the_slot_fail_closed`
   regresses the faulted-resend shape.
 
+- **Finding (shadow review on `910e8a91`, concurrency):** the pending
+  verification-start replay ran before the `unproven_start` / slot-probe /
+  `queue_ahead` admission block, so a run whose last start was answered
+  verified slot saturation could bypass the bounded-FIFO gate and overtake
+  an older prepared waiter. **Disposition: fixed in the same change.** A
+  verified-saturated run re-enters the slot probe and queue gate (it holds
+  no slot, so saturated waiters do not deadlock each other), while a
+  genuinely unproven start still bypasses the probe and replays verbatim.
+  Covered by `a_verified_saturated_start_reenters_the_slot_probe`,
+  `a_verified_saturated_start_waits_behind_an_older_waiter`, and
+  `a_recorded_start_bypasses_the_slot_probe`.
+- **Finding (shadow review on `910e8a91`, docs):** the §4.1 decision table
+  said a foreign-scope `limit_exceeded` does not occupy a slot, while
+  `writer_state` classifies that durable refusal as `UnknownStart`
+  (possibly live) so the probe counts it and reconcile fences it.
+  **Disposition: fixed in the same change** — the table row now states the
+  fail-closed occupancy and the fence behavior.
+
 ## Verdict
 
 The change widens endpoint concurrency only through an

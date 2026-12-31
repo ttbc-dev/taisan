@@ -3046,12 +3046,12 @@ fn a_saturated_bounded_endpoint_parks_the_verify_run() {
     );
 }
 
-/// The probe gates only a run that has not yet spent a start op —
-/// once one is recorded the run's own endpoint record may sit
-/// `live_unknown`, which every peer's probe already counts as a held
-/// slot, so waiting on the probe would wait on itself: the
-/// fresh-ordinal resend is a second start ID for the same Invocation
-/// and the wire's fresh verdict is what resolves the record (the same
+/// The probe gates only a genuinely unproven start: once a start is
+/// recorded and its answer never landed (a faulted send may have
+/// spawned), the endpoint record may sit `live_unknown`, which every
+/// peer's probe already counts as a held slot, so waiting on the probe
+/// would wait on itself. The pending start replays verbatim and the
+/// wire's fresh verdict is what resolves the record (the same
 /// recorded-start bypass the worker dispatch path takes, #756). A
 /// saturated single-slot endpoint must not park such a run.
 #[test]
@@ -3061,18 +3061,19 @@ fn a_recorded_start_bypasses_the_slot_probe() {
     let aid = &fixture.handoff.artifact_id;
     let verification_id = format!("verify/{aid}");
     let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
-    // First pass: prepare lands, the start meets slot saturation —
-    // the run stays `prepared` with one start op spent.
-    let (driver, factory) = ScriptedFactory::up(vec![prepared(), refused_slot_saturation()]);
+    // First pass: prepare lands, the start send faults — the run stays
+    // `prepared` with one start op spent and no verified answer.
+    let (driver, factory) = ScriptedFactory::up(vec![prepared()]);
     let remote = drive_with(&fixture, driver);
     drive_at(&fixture, &remote, NOW);
     let run = runs(&fixture).pop().expect("a run row exists");
     assert_eq!(run.phase, "prepared", "{run:?}");
     let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
     assert_eq!(detail["op_counts"]["start"], json!(1));
+    assert_eq!(detail["start_admission_refused"], json!(false));
 
     // A peer then occupies the only slot — every later probe reads
-    // busy, yet the recorded start resends rather than defers.
+    // busy, yet the unproven start resends rather than defers.
     seed_slot_holder(&fixture, EXECUTOR, "held-peer", INCARNATION);
     factory.feed(vec![
         started(),
@@ -3085,7 +3086,7 @@ fn a_recorded_start_bypasses_the_slot_probe() {
     let run = runs(&fixture).pop().expect("a run row exists");
     assert_eq!(
         run.phase, "acknowledged",
-        "a spent start bypasses the probe and resends: {run:?}"
+        "an unproven spent start bypasses the probe and resends: {run:?}"
     );
     let result = result_for(&fixture, "verification_argv[0]").unwrap();
     assert!(matches!(result.result, VerificationOutcome::Pass));
@@ -3093,6 +3094,104 @@ fn a_recorded_start_bypasses_the_slot_probe() {
         !result.environment_digest.contains("deferred"),
         "no deferral marker was recorded: {result:?}"
     );
+}
+
+/// A run whose last start was answered with verified slot saturation
+/// admitted no writer, so it re-enters the ordinary slot admission:
+/// a possibly-live peer holding every slot parks it with the
+/// `slot_busy` wait instead of resending past the probe (#696 review).
+#[test]
+fn a_verified_saturated_start_reenters_the_slot_probe() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("saturated-reprobe", argv_set.clone(), vec![]);
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), refused_slot_saturation()]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["start_admission_refused"], json!(true));
+    let sent_before = factory.sent().len();
+
+    // A peer then occupies the only slot: the saturated run must wait
+    // instead of sending its pending start past the probe.
+    seed_slot_holder(&fixture, EXECUTOR, "held-peer", INCARNATION);
+    drive_at(&fixture, &remote, NOW);
+
+    assert_eq!(
+        factory.sent().len(),
+        sent_before,
+        "the saturated run re-enters the probe — nothing resends while the slot is held"
+    );
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["wait_reason"], "slot_busy", "{detail}");
+    let result = result_for(&fixture, "verification_argv[0]").expect("a wait marker row");
+    assert!(
+        result.environment_digest.contains("deferred:slot_busy"),
+        "the wait records the slot_busy deferral marker: {result:?}"
+    );
+}
+
+/// Bounded FIFO fairness (#891, #696): a run whose last start was
+/// answered verified slot saturation re-enters the queue gate, so it
+/// cannot overtake an older prepared waiter on the same endpoint —
+/// the older waiter stays the head and the newer saturated run waits
+/// at position 2 without spending a start send.
+#[test]
+fn a_verified_saturated_start_waits_behind_an_older_waiter() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("saturated-fairness", &[2], argv);
+    for (index, req) in fx.requests.iter().enumerate() {
+        let aid = req.artifact_id.clone();
+        let queue_seq = req.handoff.recorded_seq;
+        fx.store
+            .transact(|tx| {
+                let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+                row.detail = Some(
+                    json!({
+                        "limits": limits(),
+                        "queue_seq": queue_seq,
+                        "queued_unix_seconds": NOW,
+                        "ready_unix_seconds": NOW,
+                        "op_counts": if index == 0 {
+                            json!({"prepare": 1})
+                        } else {
+                            json!({"prepare": 1, "start": 1})
+                        },
+                        "start_admission_refused": index == 1,
+                    })
+                    .to_string(),
+                );
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+    }
+    let (driver, _endpoint) = QueueFactory::new();
+    let remote = queue_remote(driver);
+    drive_multi(&remote, &fx, 1, NOW);
+
+    let run = runs_for(&fx.store, &fx.requests[1].artifact_id)
+        .pop()
+        .expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["wait_reason"], "slot_busy", "{detail}");
+    assert_eq!(
+        detail["queue_position"],
+        json!(2),
+        "the newer saturated run waits behind the older waiter: {detail}"
+    );
+    assert_eq!(
+        detail["op_counts"]["start"],
+        json!(1),
+        "no pending start is resent past the older waiter: {detail}"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
 }
 
 /// The probe's admission bound is the run's mint-time seal, not the

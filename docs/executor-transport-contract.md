@@ -245,7 +245,7 @@ prove the state (corrupt/unreadable binding or run detail) fails closed.
 | --- | --- | --- |
 | `bound` / `prepared` with no recorded start (or a verified `refused:limit_exceeded` scoped to `execution_slots`) | No | Admit when counted holders < `max_concurrent_invocations`; otherwise refuse `refused`/`limit_exceeded`/`limit_scope: "execution_slots"`, keep the request `prepared` with its staged credential and the operation unanswered |
 | `prepared` / `started` with an unreceipted or `unknown` start, or a `live_unknown` durable start intent | Yes | Count as one holder under any incarnation; replay of the same start identity re-runs admission and never spawns a second process |
-| `refused` naming `limit_scope` other than `execution_slots` | No (durable verdict) | Store and replay the receipt verbatim; never strip, supersede, or re-admit |
+| `refused` naming `limit_scope` other than `execution_slots` | Yes, fail closed (durable verdict that cannot prove the start never ran) | Store and replay the receipt verbatim; never strip, supersede, or re-admit; the coordinator probe counts it possibly-live and a dead-incarnation resend fences it as an ambiguous refusal |
 | `refused` other proof (`known_not_started`, `incarnation_mismatch`, `input_invalid`, `capability_missing`, `configuration_mismatch`) | No (writer proven never started) | Report durable never-started verdict; no slot freed by an unproven refusal |
 | `refused:conflicting_replay` (ledger disagreement) | Yes (fail closed until fenced) | Fence as `conflicting_replay`; never settle or re-admit |
 | `started` / `stopping` without a bound stop receipt | Yes | Hold the slot until a `stopped` receipt bound to the recorded incarnation proves the writer gone |
