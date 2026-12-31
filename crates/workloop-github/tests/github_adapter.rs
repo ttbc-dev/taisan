@@ -7315,6 +7315,144 @@ fn own_verdict_publication_inline_comments_are_not_ingested_as_review_findings()
     );
 }
 
+/// #904 shadow-review round on `d874a66c99ff`: a reply on taisan's own
+/// verdict-publication review thread is independent review evidence even
+/// when that own review is the only review on the current head — the poll
+/// records it instead of taking the own-artifact early return.
+#[test]
+fn own_verdict_publication_reply_alone_is_ingested_as_review_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let mut cfg = config();
+    cfg.host.actors.push(RoleBinding {
+        role: ActorRole::Review,
+        actor: reviewer(),
+        credential_ref: CredentialRef::trusted("cred-review"),
+    });
+    let mut adapter = Adapter::new(InMemoryGitHub::new());
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "self-reply-ingest");
+    let eid = store
+        .transact(|tx| {
+            Ok(tx
+                .executions_for_work(&work_id)?
+                .into_iter()
+                .max_by_key(|e| e.ordinal)
+                .map(|e| e.id))
+        })
+        .unwrap()
+        .unwrap();
+    let target = DiffTarget {
+        change: change.clone(),
+        head: head.clone(),
+        base: None,
+        target_revision: None,
+    };
+    adapter
+        .ingest(
+            &store,
+            &cfg,
+            obs(
+                &work_id,
+                &eid,
+                None,
+                NOW + 1,
+                ObservationFact::Review {
+                    target: target.clone(),
+                    source: "review-agent".into(),
+                    source_revision: Some("rv-genuine".into()),
+                    completeness: Completeness::Complete,
+                    occurrences: vec![OccurrenceInput {
+                        source_key: "f-1".into(),
+                        content_digest: None,
+                        severity: Some("bug".into()),
+                        position: Some("src/a.rs:1".into()),
+                        thread_id: None,
+                        summary: Some("real finding".into()),
+                        disposition: None,
+                    }],
+                },
+            ),
+            NOW + 1,
+        )
+        .unwrap();
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap()
+        .remove(0);
+    let own_comment_body = publication.inline_comments[0].body.clone();
+
+    // The only review on the head is taisan's own publication review,
+    // carrying its top-level inline comment and a human reply on that
+    // thread.
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "review-agent",
+        &publication.body,
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "src/a.rs",
+        1,
+        &own_comment_body,
+    );
+    adapter.client_mut().seed_review_reply_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "src/a.rs",
+        1,
+        "human reply on own artifact",
+    );
+
+    adapter
+        .refresh_change(&store, &cfg, &change, NOW + 10)
+        .unwrap();
+    let recorded = observations(&store, &work_id);
+    assert!(
+        !recorded.iter().any(|o| matches!(
+            &o.fact,
+            ObservationFact::Review {
+                source_revision: Some(id),
+                ..
+            } if id == "rv-publication"
+        )),
+        "taisan's own verdict review is never a review fact"
+    );
+    let stream = recorded
+        .iter()
+        .find_map(|o| match &o.fact {
+            ObservationFact::Review {
+                target,
+                completeness: Completeness::Complete,
+                occurrences,
+                source,
+                ..
+            } if target.head.object == head.object && source == "github.reviews" => {
+                Some(occurrences)
+            }
+            _ => None,
+        })
+        .expect("reply-only review fact on the current head");
+    assert!(
+        stream
+            .iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some("human reply on own artifact")),
+        "a reply on an own verdict review thread is ingested as review evidence"
+    );
+    assert!(
+        !stream
+            .iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some(own_comment_body.as_str())),
+        "the own verdict inline comment stays excluded"
+    );
+}
+
 #[test]
 fn an_empty_review_stream_seals_a_complete_round_and_passes_the_review_lane() {
     let store = SqliteStore::in_memory(1).unwrap();

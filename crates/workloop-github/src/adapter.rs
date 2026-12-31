@@ -3711,6 +3711,32 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 })
                 .collect::<Vec<_>>()
         });
+        // Replies on taisan's own verdict-publication review threads are
+        // independent review evidence too. Their heads need a review fact
+        // even when no non-artifact review exists on that head.
+        let reply_heads = match &findings {
+            Ok(findings) => {
+                let mut heads: Vec<String> = findings
+                    .iter()
+                    .filter(|finding| {
+                        finding.is_reply && own_verdict_review_ids.contains(&finding.review_id)
+                    })
+                    .map(|finding| finding.commit_sha.clone())
+                    .collect();
+                heads.sort();
+                heads.dedup();
+                heads
+            }
+            Err(_) => Vec::new(),
+        };
+        let reply_heads_without_independent_review: Vec<String> = reply_heads
+            .into_iter()
+            .filter(|head| {
+                !reviews.iter().any(|review| {
+                    !is_verdict_publication_artifact(review) && review.commit_sha == *head
+                })
+            })
+            .collect();
         let has_independent_review = reviews
             .iter()
             .any(|review| !is_verdict_publication_artifact(review));
@@ -3756,21 +3782,54 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                         .map_err(|detail| StoreError::Internal { detail })?
                 }
             };
+            // Replies left on an own verdict-publication review at a
+            // prior head still need their own review fact on that head.
+            for reply_head in reply_heads_without_independent_review
+                .iter()
+                .filter(|reply_head| **reply_head != head.object)
+            {
+                let reply_commit =
+                    CommitRevision::new(change.repository.clone(), reply_head.clone())
+                        .map_err(|detail| StoreError::Internal { detail })?;
+                let occurrences = match &findings {
+                    Ok(findings) => review_occurrences(&reviews, findings, reply_head),
+                    Err(_) => Vec::new(),
+                };
+                self.record_stream_review_fact(
+                    store,
+                    config,
+                    change,
+                    work_id,
+                    execution_id,
+                    reply_commit,
+                    target_revision.clone(),
+                    Completeness::Complete,
+                    occurrences,
+                    epoch,
+                    dedup_by_content,
+                    now_unix_seconds,
+                )?;
+            }
             // A verdict-publication review this Work itself posted on
             // this head is the artifact itself, not an independent
             // empty stream: never record a complete-empty round for
             // that head (it would re-ingest the artifact as a clean
             // review and could supersede its own inconclusive/findings
-            // verdict). When the own reviews sit only on prior heads,
-            // this head still gets its empty-stream fact. A verdict
-            // publication recorded for a *different* Work on this head
-            // (a terminal Work's obligation beside a re-adopted Work)
-            // is still excluded from independent review evidence, but
-            // it never suppresses this Work's complete-empty stream
-            // round.
-            if reviews.iter().any(|review| {
-                is_own_verdict_publication(review) && review.commit_sha == head.object
-            }) {
+            // verdict). A preserved reply on that own review is
+            // independent evidence, so it keeps the round. When the own
+            // reviews sit only on prior heads, this head still gets its
+            // empty-stream fact. A verdict publication recorded for a
+            // *different* Work on this head (a terminal Work's
+            // obligation beside a re-adopted Work) is still excluded
+            // from independent review evidence, but it never suppresses
+            // this Work's complete-empty stream round.
+            let current_head_has_reply =
+                reply_heads_without_independent_review.contains(&head.object);
+            if !current_head_has_reply
+                && reviews.iter().any(|review| {
+                    is_own_verdict_publication(review) && review.commit_sha == head.object
+                })
+            {
                 return Ok(());
             }
             let (completeness, occurrences) = match &findings {
@@ -3788,50 +3847,20 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                     vec![],
                 ),
             };
-            // The head joins the identity: the empty stream observed
-            // at a superseded head is different evidence from the
-            // empty stream at the current one, and an identical re-read
-            // still deduplicates.
-            let token = review_fact_token(&completeness, &occurrences);
-            let exec_label = execution_id
-                .as_ref()
-                .map(|id| id.0.clone())
-                .unwrap_or_else(|| "none".into());
-            let observation = Observation {
-                delivery: Some(DeliveryId {
-                    scope: DeliveryScope::Host {
-                        host: change.repository.host.clone(),
-                    },
-                    source: "github.poll".into(),
-                    event_id: format!(
-                        "review-empty:{}:{exec_label}:{change}@{}#{token}#{epoch}",
-                        work_id.0.as_str(),
-                        head.object
-                    ),
-                }),
-                subject_work_id: Some(work_id.clone()),
-                subject_execution_id: execution_id.clone(),
-                fact: ObservationFact::Review {
-                    target: DiffTarget {
-                        change: change.clone(),
-                        head,
-                        base: None,
-                        target_revision: target_revision.clone(),
-                    },
-                    // No reviewer: the stream itself is the
-                    // source of this fact.
-                    source: "github.reviews".into(),
-                    source_revision: None,
-                    completeness,
-                    occurrences,
-                },
-                observed_unix_seconds: now_unix_seconds,
-            };
-            if dedup_by_content {
-                self.poll_ingest(store, config, observation, now_unix_seconds)?;
-            } else {
-                self.ingest(store, config, observation, now_unix_seconds)?;
-            }
+            self.record_stream_review_fact(
+                store,
+                config,
+                change,
+                work_id,
+                execution_id,
+                head,
+                target_revision.clone(),
+                completeness,
+                occurrences,
+                epoch,
+                dedup_by_content,
+                now_unix_seconds,
+            )?;
             return Ok(());
         }
         for review in &reviews {
@@ -3909,7 +3938,99 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 self.ingest(store, config, observation, now_unix_seconds)?;
             }
         }
+        // Replies on an own verdict-publication review whose head has no
+        // independent review fact still become review evidence on that
+        // head.
+        for reply_head in &reply_heads_without_independent_review {
+            let reply_commit = CommitRevision::new(change.repository.clone(), reply_head.clone())
+                .map_err(|detail| StoreError::Internal { detail })?;
+            let occurrences = match &findings {
+                Ok(findings) => review_occurrences(&reviews, findings, reply_head),
+                Err(_) => Vec::new(),
+            };
+            self.record_stream_review_fact(
+                store,
+                config,
+                change,
+                work_id,
+                execution_id,
+                reply_commit,
+                target_revision.clone(),
+                Completeness::Complete,
+                occurrences,
+                epoch,
+                dedup_by_content,
+                now_unix_seconds,
+            )?;
+        }
         Ok(())
+    }
+
+    /// Record one stream-level review fact (`github.reviews`, no
+    /// reviewer): the complete-empty round for a head with no
+    /// independent review, or the reply-only evidence preserved from
+    /// an own verdict-publication review thread (#904).
+    #[allow(clippy::too_many_arguments)]
+    fn record_stream_review_fact(
+        &mut self,
+        store: &impl Store,
+        config: &WorkloopConfig,
+        change: &ChangeRequestRef,
+        work_id: &WorkId,
+        execution_id: &Option<ExecutionId>,
+        head: CommitRevision,
+        target_revision: Option<CommitRevision>,
+        completeness: Completeness,
+        occurrences: Vec<OccurrenceInput>,
+        epoch: &str,
+        dedup_by_content: bool,
+        now_unix_seconds: i64,
+    ) -> Result<(), StoreError> {
+        // The head joins the identity: the empty stream observed at a
+        // superseded head is different evidence from the empty stream
+        // at the current one, and an identical re-read still
+        // deduplicates.
+        let token = review_fact_token(&completeness, &occurrences);
+        let exec_label = execution_id
+            .as_ref()
+            .map(|id| id.0.clone())
+            .unwrap_or_else(|| "none".into());
+        let observation = Observation {
+            delivery: Some(DeliveryId {
+                scope: DeliveryScope::Host {
+                    host: change.repository.host.clone(),
+                },
+                source: "github.poll".into(),
+                event_id: format!(
+                    "review-empty:{}:{exec_label}:{change}@{}#{token}#{epoch}",
+                    work_id.0.as_str(),
+                    head.object
+                ),
+            }),
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: execution_id.clone(),
+            fact: ObservationFact::Review {
+                target: DiffTarget {
+                    change: change.clone(),
+                    head,
+                    base: None,
+                    target_revision,
+                },
+                // No reviewer: the stream itself is the source of this
+                // fact.
+                source: "github.reviews".into(),
+                source_revision: None,
+                completeness,
+                occurrences,
+            },
+            observed_unix_seconds: now_unix_seconds,
+        };
+        if dedup_by_content {
+            self.poll_ingest(store, config, observation, now_unix_seconds)
+        } else {
+            self.ingest(store, config, observation, now_unix_seconds)?;
+            Ok(())
+        }
     }
 
     /// Resolve every `unknown` intent against GitHub, keyed by action
