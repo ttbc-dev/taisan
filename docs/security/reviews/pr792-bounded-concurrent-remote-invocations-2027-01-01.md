@@ -113,6 +113,12 @@ classification, verification pending-start replay, and normative docs).
   an ambiguous durable refusal (fail closed on unreadable ops). Covered by
   `an_ambiguous_stored_start_refusal_holds_the_endpoint_slot`.
 
+- **Finding (shadow review on `459b088d`, security, blocker):**
+  `stored_ambiguous_start_verdict` converted an unreadable operation
+  ledger into "no prior start" and let `op_start` re-run admission over a
+  possibly-live writer. **Disposition: fixed** — an unreadable ledger now
+  answers `unknown`/`unavailable` fail-closed, matching the occupancy
+  helper's rule (follow-up PR #933).
 - **Finding (shadow review on `7c7e2cda`, security, blocker ×2):** (a) a
   fresh start operation id for a prepared request whose prior start carries
   an ambiguous durable refusal re-ran admission and could spawn, contradicting

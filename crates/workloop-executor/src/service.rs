@@ -1877,7 +1877,20 @@ impl ExecutorService {
     /// the executor cannot prove the start outcome, so no fresh start
     /// ever dispatches over it.
     fn stored_ambiguous_start_verdict(&self, request_id: &str) -> Option<serde_json::Value> {
-        let ops = self.state.operations_for(request_id).ok()?;
+        // An unreadable operation ledger cannot prove the prior
+        // start's outcome — fail closed to `unknown` rather than
+        // re-running admission over a possibly-live writer (contract
+        // §4.1: unreadable ops refuse).
+        let ops = match self.state.operations_for(request_id) {
+            Ok(ops) => ops,
+            Err(e) => {
+                return Some(json!({
+                    "status": "unknown",
+                    "reason": "unavailable",
+                    "diagnostic": format!("operation ledger unreadable: {e}"),
+                }));
+            }
+        };
         let last = ops
             .iter()
             .filter(|o| o.operation_kind == OperationKind::Start.as_str())
