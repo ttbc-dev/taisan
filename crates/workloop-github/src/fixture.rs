@@ -24,6 +24,7 @@ use workloop_core::observation::{
     BranchState, Completeness, DeliveryId, DeliveryScope, HostActionStatus, IssueState,
     NormalizedEffectFact, Observation, ObservationFact, ReadRevision, ReadSubject, RefRelation,
 };
+use workloop_core::publication::{InlineReviewComment, review_comments_digest};
 use workloop_core::store::{
     Effect, HostAction, HostActionIntent, OutboxHoldKind, Store, StoreError,
 };
@@ -382,6 +383,9 @@ pub struct ReviewRecord {
     /// The body the remote stored — what a fresh read of the review
     /// returns for the receipt's digest.
     pub body: String,
+    /// The inline review comments attached to the same review POST
+    /// (#904), in recorded order.
+    pub inline_comments: Vec<InlineReviewComment>,
     /// The object id the review was posted against: a review is bound
     /// to the revision it reviewed, so the remote can distinguish a
     /// review on an older head from the effect a later intent bound.
@@ -1191,6 +1195,7 @@ impl FixtureGithub {
                 review_id: review_id.to_string(),
                 actor: actor.clone(),
                 body: String::new(),
+                inline_comments: Vec::new(),
                 head,
             });
         self.bump(&ReadSubject::Review {
@@ -1216,6 +1221,7 @@ impl FixtureGithub {
                 review_id: review_id.to_string(),
                 actor: actor.clone(),
                 body: body.to_string(),
+                inline_comments: Vec::new(),
                 head: head.to_string(),
             });
         self.bump(&ReadSubject::Review {
@@ -2307,18 +2313,30 @@ impl FixtureGithub {
                     },
                 }
             }
-            HostAction::PublishReviewFeedback { change, head, body } => {
+            HostAction::PublishReviewFeedback {
+                change,
+                head,
+                body,
+                inline_comments,
+            } => {
                 // A review is bound to the revision it was posted
-                // against: a body-identical review on an older head is
-                // not this intent's effect — only a record the remote
-                // binds to the intent's own head can settle it.
+                // against, and its inline comments are part of the
+                // payload identity (#904): only a record with the same
+                // body, head, and inline comments can settle the intent.
                 let candidates: Vec<&ReviewRecord> = self
                     .reviews
                     .get(change.change_request.as_str())
                     .map(|records| {
                         records
                             .iter()
-                            .filter(|r| &r.body == body && r.head == head.object)
+                            .filter(|r| {
+                                &r.body == body
+                                    && r.head == head.object
+                                    && workloop_core::publication::inline_comments_match(
+                                        &r.inline_comments,
+                                        inline_comments,
+                                    )
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -2339,6 +2357,14 @@ impl FixtureGithub {
                                     review_id: review.review_id.clone(),
                                     head: reviewed,
                                     body_digest,
+                                    comments_digest: if inline_comments.is_empty()
+                                        && review.inline_comments.is_empty()
+                                    {
+                                        None
+                                    } else {
+                                        Some(review_comments_digest(&review.inline_comments))
+                                    },
+                                    comments_degraded: false,
                                 }),
                             },
                             Err(_) => ObservedEffect::Indeterminate {
@@ -4557,7 +4583,12 @@ impl FixtureGithub {
                     )?;
                 }
             }
-            HostAction::PublishReviewFeedback { change, head, body } => {
+            HostAction::PublishReviewFeedback {
+                change,
+                head,
+                body,
+                inline_comments,
+            } => {
                 let actual = self.changes.get(change.change_request.as_str()).cloned();
                 if actual.as_deref() != Some(head.object.as_str()) {
                     self.emit(
@@ -4582,6 +4613,7 @@ impl FixtureGithub {
                         review_id: review_id.clone(),
                         actor: authenticated.clone(),
                         body: body.clone(),
+                        inline_comments: inline_comments.clone(),
                         // The head guard above already established
                         // `actual == head.object`: the remote binds the
                         // review to the revision it was posted against.
@@ -4625,6 +4657,12 @@ impl FixtureGithub {
                             review_id: posted.review_id.clone(),
                             head: head.clone(),
                             body_digest,
+                            comments_digest: if posted.inline_comments.is_empty() {
+                                None
+                            } else {
+                                Some(review_comments_digest(&posted.inline_comments))
+                            },
+                            comments_degraded: false,
                         }],
                     )),
                     now,

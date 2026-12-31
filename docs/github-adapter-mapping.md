@@ -28,7 +28,7 @@ partial receipts before it may advertise the operation.
 | `open_change_request { source_branch, target_branch, title, body }` | `POST /repos/{owner}/{repo}/pulls` | `ChangeOpened { change, head, source_branch, target_branch }` — `change` binds the repository-scoped stable PR identity (node/database ID), not the display number; `head` is the exact source revision opened | Validation refusal → `failed`; timeout after the request may have landed → `unknown`, reconciled by listing PRs for the recorded head revision under the original binding and matching the intent's target/title/body payload — a pull's head follows its source branch, so a foreign change can reach the recorded revision, and with no recorded push the intent stays `unknown`, never adopted from the branch alone |
 | `update_change_request { change, expected_head, … }` | `PATCH /repos/{owner}/{repo}/pulls/{n}` after an immediate head re-read (`GET …/pulls/{n}`) | `MetadataUpdated { change, head, fields_digest }` | Head moved since `expected_head` → abort before writing, `failed` receipt, and a fresh `ChangeHead` observation; the write never lands at a stale target |
 | `post_comment { change, expected_head, marker, body }` | `POST /repos/{owner}/{repo}/issues/{n}/comments` after an immediate head re-read | `CommentPosted { change, comment_id, actor, marker, body_digest, target }` — the host's stable comment ID and the authenticated actor | Same head guard as `update_change_request`; a comment is never adopted onto a different head |
-| `publish_review_feedback { change, head, body }` | `POST /repos/{owner}/{repo}/pulls/{n}/reviews` with `commit_id` bound to the recorded `head` and `event: COMMENT`, after an immediate head re-read | `ReviewPublished { change, review_id, head, body_digest }` — the host's stable review ID and a digest of the stored body | Head moved → abort before writing, `failed` receipt, fresh `ChangeHead`; a returned review bound to a different `commit_id`, a response body differing from the recorded payload, or a missing/unattributable host-reported author → `unknown` (a foreign author records `reviewer_actor_mismatch`); lost response → `unknown`, reconciled by the reviews listing filtered to the recorded body on the bound head — a body-identical review on another head, or two matching reviews, never settles the intent |
+| `publish_review_feedback { change, head, body, inline_comments }` | `POST /repos/{owner}/{repo}/pulls/{n}/reviews` with `commit_id` bound to the recorded `head` and `event: COMMENT` (plus the optional `comments` array of inline review comments at `path`/`line`/`side: RIGHT`), after an immediate head re-read | `ReviewPublished { change, review_id, head, body_digest, comments_digest, comments_degraded }` — the host's stable review ID, a digest of the stored body, and a digest of the inline comments actually observed on the remote review (via the findings surface `review_id` + `path`/`line`/`body`) | Head moved → abort before writing, `failed` receipt, fresh `ChangeHead`; a returned review bound to a different `commit_id`, a response body differing from the recorded payload, an observed inline-comment set differing from the payload (missing/extra/mutated), or a missing/unattributable host-reported author → `unknown` (a foreign author records `reviewer_actor_mismatch`); a definite refusal of the inline-anchor POST degrades once to a body-only review carrying the deterministic folded body (`comments_degraded: true`, no inline comments); lost response → `unknown`, never retried blindly — reconciled by the reviews listing matching the normal or degraded body on the bound head, observing the review's actual inline comments, and rejecting comment mismatches; a body-identical review on another head, or two matching reviews, never settles the intent |
 | `reply_to_thread { change, thread_id, marker, body }` | GraphQL `addPullRequestReviewThreadReply` — the posted body carries the marker as an HTML-comment envelope, exactly like `post_comment` | `ReplyPosted { change, thread_id, marker, reply_id, body_digest }` — the host's stable comment node ID | An absent thread or one belonging to another change → definite `failed` refusal (the pre-write ownership read fetches no comment page, so a long thread still accepts a reply); a write response whose stored body lacks the marker envelope or differs from the recorded payload, or whose host-reported author is missing/unattributable → `unknown` (a foreign author records `reviewer_actor_mismatch`); lost response → `unknown`, reconciled by the `node(id:)` thread read scanning for the marked reply — a marker with a different stored body or multiple marked replies stays `unknown`; a comment listing that would exceed the first page is indeterminate for a possibly-attempted effect, never a partial prefix |
 | `resolve_thread { change, thread_id, head }` | GraphQL `resolveReviewThread`, after the same comment-free thread-ownership check and an immediate head re-read | `ThreadResolved { change, thread_id, target, observed, relation }` — the resolved bit and observed head read back after the write | Head moved → abort before writing, `failed` receipt, fresh `ChangeHead`; a read-back that cannot confirm `resolved` or whose host-reported `resolvedBy` is missing/unattributable → `unknown` (a foreign resolver records `reviewer_actor_mismatch`; the state read does not depend on a complete comment page); lost response → `unknown`, reconciled by the thread read plus observed-head relation |
 | `mark_ready { change, expected_head }` | GraphQL `markPullRequestReadyForReview` on the pull's node id, after an immediate head re-read | `ReadyObserved { change, head, observed, relation }` — the post-write draft bit and head a fresh read observes | Head moved → abort before writing, `failed` receipt, fresh `ChangeHead`; an unreported draft bit or missing/unattributable host-reported ready actor is indeterminate, never a guessed state (a foreign ready actor records `reviewer_actor_mismatch`); already non-draft (including a newly opened pull — `POST /pulls` omits `draft`) settles `applied` from the reconcile read with no second write; lost response → `unknown`, reconciled by the pull's draft bit |
@@ -43,23 +43,34 @@ opaque to the transport, which appends the intent's marker as a trailing
 strips exactly that tail before comparing the stored body). A
 review-verdict publication is delivered through
 `publish_review_feedback` (`pulls/{n}/reviews`, `commit_id` bound to the
-verdict head, `event: COMMENT`) under the configured review role actor,
-not through `post_comment`: its body is the hermes shadow-review summary
-format (state/verdict/reconciled/snapshot lines) with advisory
-`<!-- shadow-review {...} -->` markers, while its durable obligation
+verdict head, `event: COMMENT`, optional inline `comments` array on the
+same POST) under the configured review role actor, not through
+`post_comment`: its body is the hermes shadow-review summary format
+(state/verdict/reconciled/snapshot lines) plus the folded
+`Findings without a resolvable inline anchor:` section with advisory
+`<!-- shadow-review {...} -->` markers, while anchored findings ride
+the review's `comments` array as one inline review comment each at
+their safe `path:line` on the RIGHT side (#904). Its durable obligation
 marker `wl-review-verdict-<publication_id>` stays on the ledger row and
-is never appended to the review body. The review reconcile path matches
-the exact recorded body on the bound head and verifies the host-reported
-author equals the bound review actor (a foreign author records
-`reviewer_actor_mismatch`; multiple matches stay indeterminate), and
-the applied receipt's body digest must match the recorded body. The
-review-state poll skips a remote review that matches a recorded
-publication obligation's exact body, bound head, and review actor: it
-is taisan's own verdict artifact, not independent review evidence. When
-only own prior-head publication reviews remain, the poll still records
-the complete-empty stream fact for the current head; an own review on
-the poll head itself records nothing. See
-[review-publication](review-publication.md) §3.
+is never appended to the review body or comment. The review reconcile
+path matches the exact recorded body on the bound head and verifies the
+host-reported author equals the bound review actor (a foreign author
+records `reviewer_actor_mismatch`; multiple matches stay indeterminate),
+and the applied receipt's body digest and inline comments digest must
+match the recorded payload and the inline comments actually observed on
+the remote review. A definite refusal of the inline-anchor POST retries
+once body-only with the inline findings folded into the deterministic
+degraded body (`comments_degraded: true`); reconcile matches either the
+normal or degraded body and requires the observed comments to match
+(normal: exact payload; degraded: empty). The review-state poll skips a
+remote review that matches a recorded publication obligation's exact
+body or deterministic degraded body, bound head, and review actor
+(taisan's own verdict artifact, not independent review evidence) and
+filters that review id's inline comments out of the polled findings
+set. When only own prior-head publication reviews
+remain, the poll still records the complete-empty stream fact for the
+current head; an own review on the poll head itself records nothing.
+See [review-publication](review-publication.md) §3.
 
 The upserted review status comment (`HostAction::UpsertComment`,
 #334/#902, minted under the review role actor for #926) uses the
@@ -214,7 +225,7 @@ cannot weaken them into a comment or a review submission (HC-CAP-03).
 
 | Contract capability | Contract set | GitHub surface | Missing executable element | Status |
 | --- | --- | --- | --- | --- |
-| `inline_comment` | optional extension | `POST …/pulls/{n}/comments` at a validated diff position | `HostAction` variant and `HostCapability` name | Not in vocabulary — position validation against an immutable diff snapshot belongs to the adapter that implements it |
+| `inline_comment` | optional extension | `POST …/pulls/{n}/comments` at a validated diff position | `HostAction` variant and `HostCapability` name | Not in vocabulary — position validation against an immutable diff snapshot belongs to the adapter that implements it; review-verdict findings ride `publish_review_feedback`'s inline `comments` array instead (#904) |
 | `approve` | optional extension | `POST …/pulls/{n}/reviews` event `APPROVE` | `HostAction` variant and `HostCapability` name | Not in vocabulary — requires independently observable evidence and actor-eligibility proof |
 | `request_changes` | optional extension | `POST …/pulls/{n}/reviews` event `REQUEST_CHANGES` | `HostAction` variant and `HostCapability` name | Not in vocabulary — host-native decision, not ordinary criticism |
 

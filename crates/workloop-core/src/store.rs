@@ -606,11 +606,16 @@ pub enum HostAction {
         marker: String,
         body: String,
     },
-    /// Publish review feedback bound to the head it examined.
+    /// Publish review feedback bound to the head it examined. Inline
+    /// comments ride the same review POST as the summary body (#904);
+    /// the field is omitted on the wire when empty so pre-#904 intents
+    /// and payload digests keep their original shape.
     PublishReviewFeedback {
         change: ChangeRequestRef,
         head: CommitRevision,
         body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inline_comments: Vec<crate::publication::InlineReviewComment>,
     },
     /// Post one marked reply on the identified thread, preserving its
     /// exact thread identity. The persisted tag is the contract

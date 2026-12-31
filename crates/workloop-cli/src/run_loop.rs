@@ -7848,6 +7848,7 @@ mod tests {
             change_id: &ChangeRequestId,
             head: &str,
             body: &str,
+            _comments: &[workloop_core::publication::InlineReviewComment],
         ) -> Result<RemoteReview, ApiError> {
             let fault = self.take_fault("publish_review");
             let lost = match &fault {
@@ -9700,6 +9701,9 @@ mod tests {
             finding_id: id.into(),
             review_id: "rv-1".into(),
             commit_sha: "head-1".into(),
+            path: None,
+            line: None,
+            is_reply: false,
             body: format!("body-{id}"),
         };
         let mut fake = FakeGitHub::new();
