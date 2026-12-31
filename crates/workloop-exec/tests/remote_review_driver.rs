@@ -183,6 +183,7 @@ fn bound_endpoint() -> BoundEndpoint {
         coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
         allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
         limits: limits(),
+        max_concurrent_invocations: 1,
     }
 }
 

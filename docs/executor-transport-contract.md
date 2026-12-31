@@ -202,12 +202,23 @@ The executor also keeps one start slot keyed by installation, request, and
 Invocation. A second start ID for that Invocation returns the recorded start
 state or a conflict. It never creates another process. Start and stop intents
 serialize on that slot. Once stop intent is durable, a delayed start is
-refused. A `start` answer `refused`/`limit_exceeded` is the single exception
-to receipt durability: it is transient slot backpressure, not the operation's
-verdict, so neither side stores it — the operation stays recorded-but-
+refused.
+
+Separately, the endpoint admits a bounded pool of execution slots sized by
+its configured `max_concurrent_invocations` (absent: 1): the count of request
+records holding a live state — `started`, or `live_unknown` holding only
+durable start intent — across every incarnation. A start arriving while the
+pool is full is refused `limit_exceeded` with `limit_scope` naming the bound
+— `execution_slots`. That answer is the single exception to receipt
+durability: it is transient slot backpressure, not the operation's verdict,
+so neither side stores it — the operation stays recorded-but-
 unanswered, the request stays `prepared` with its staged credential, and a
 replay of the identical command re-runs admission (a `prepared` record proves
-the start effect never ran, since start intent commits before spawn). A
+the start effect never ran, since start intent commits before spawn). A busy
+answer from a build predating `limit_scope` carries no member and classifies
+the same way; a `refused`/`limit_exceeded` carrying any other `limit_scope`
+is a different bound's verdict and stores as the operation's answer like any
+other refused verdict. A
 coordinator row sealed before this rule may still hold the busy answer, and a
 resend of such a command strips the stored receipt durably before the wire
 send, so the operation reads unanswered through the re-admission window. But a
@@ -222,6 +233,40 @@ retains operation receipts and acknowledgement tombstones as durable metadata
 for the lifetime of their installation records. It retains WIP and body data
 until durable collection acknowledgement and the executor retention policy
 permit cleanup.
+
+### 4.1 Execution-slot admission decision table (#696)
+
+The occupancy column is the coordinator probe's fail-closed reading over
+recorded state; the endpoint's own admission derives occupancy from its
+durable request-record state across every incarnation — a strict
+refinement in the same fail-closed direction (the two readings are named
+per row where they differ). A read that cannot prove the state
+(corrupt/unreadable binding, run detail, or ops) fails closed on both
+sides.
+
+| Durable Invocation / start state | Occupies an execution slot | Next admission decision |
+| --- | --- | --- |
+| `bound` / `prepared` with no recorded start (or a verified `refused:limit_exceeded` scoped to `execution_slots`) | No | Admit when counted holders < `max_concurrent_invocations`; otherwise refuse `refused`/`limit_exceeded`/`limit_scope: "execution_slots"`, keep the request `prepared` with its staged credential and the operation unanswered |
+| `unknown` start, or a `live_unknown` durable start intent | Yes | Count as one holder under any incarnation; replay of the same start identity returns the recorded state and never spawns a second process |
+| `prepared` with an unreceipted start operation (recorded-but-unanswered) | Coordinator probe: yes (conservative). Endpoint admission: no — start intent commits before spawn, so no process can exist | The coordinator defers the mint; the endpoint re-runs admission on the replay (the transient saturation shape) and answers the slot-scoped `limit_exceeded` while the pool stays full |
+| `refused` naming `limit_scope` other than `execution_slots` | Yes, fail closed (durable verdict that cannot prove the start never ran) | Store and replay the receipt verbatim; never strip, supersede, or re-admit; the coordinator probe counts it possibly-live and a dead-incarnation resend fences it as an ambiguous refusal |
+| `refused` other proof (`known_not_started`, `incarnation_mismatch`, `input_invalid`, `capability_missing`, `configuration_mismatch`) | No (writer proven never started) | Report durable never-started verdict; no slot freed by an unproven refusal |
+| `refused:conflicting_replay` (ledger disagreement) | Yes (fail closed until fenced) | Fence as `conflicting_replay`; never settle or re-admit |
+| `started` / `stopping` without a bound stop receipt | Yes | Hold the slot until a `stopped` receipt bound to the recorded incarnation proves the writer gone |
+| Proven stop (`stopped` receipt bound to the incarnation, or `never_started` proof) | No | Free exactly that holder's slot; leave sibling Invocations untouched |
+| Corrupt / unreadable state or detail | Fail closed (busy/refuse) | No start admitted over an unproven writer |
+
+Fault cases derived from the table and their covering tests:
+
+| Fault case | Covering contract tests |
+| --- | --- |
+| Unknown launch outcome (`live_unknown`) still counts | `an_unproven_start_holds_its_slot_under_the_bound`, `a_second_start_after_an_unknown_outcome_stays_unknown` (endpoint contract) |
+| Restart with a live or unproven Invocation | `a_restart_counts_the_prior_incarnations_live_record`, `a_live_record_bound_to_a_dead_incarnation_releases_the_slot_at_expiry` |
+| Duplicate/replayed start, at-most-once spawn | `identical_replay_returns_the_stored_receipt_bytes`, `a_delayed_start_after_stop_intent_is_refused_not_replayed`, `a_foreign_scope_refusal_replays_its_sealed_verdict`, `concurrent_starts_cannot_exceed_the_configured_limit` |
+| Slot reuse after proven stop | `a_proven_stop_frees_one_slot_under_the_bound`, `a_proven_stop_advances_the_record_and_frees_the_slot` |
+| Saturation wait, expiry/cancellation while waiting, replay across restart | `a_saturated_bounded_endpoint_still_defers_the_queued_request`, `a_saturated_bounded_endpoint_parks_the_verify_run`, `a_pending_start_replays_verbatim`, `a_recorded_start_bypasses_the_slot_probe`, `prepared_spent_start_deadline_reconciles_and_fences_while_holding_slot`, `a_deadline_with_a_spent_start_reconciles_stop_without_release` |
+| Mixed-version scope-less busy answer and foreign scope | `ensure_started_replays_a_foreign_scope_refusal_verbatim`, `ensure_started_replays_an_unreceipted_start`, `a_dead_incarnation_pending_start_foreign_scope_refusal_fences` |
+| Per-Invocation isolation and cleanup under overlapping launches | `two_invocations_share_the_endpoint_under_a_configured_limit`, `a_worker_and_a_verify_run_share_the_slot_pool`, `overlapping_invocations_keep_isolated_resources_and_cleanup` |
 
 Read-only observation requests also carry durable operation IDs. Replaying an
 observation ID returns its recorded observation. A later observation uses a
@@ -847,7 +892,7 @@ unresolved effects satisfy their existing release guards.
 The endpoint runs a settlement sweep on boot and periodically (#758): a
 request record whose `bound_incarnation_id` differs from the serving
 incarnation is re-evaluated for custody, because a dead-incarnation residue
-can otherwise hold the single execution slot without expiry. The sweep
+can otherwise hold an execution slot without expiry. The sweep
 settles only provable shapes to a durable `stopped` proof the coordinator's
 terminal path adopts: a `prepared` record is provably never-started (start
 intent commits before spawn, so none ever ran, and the binding can never

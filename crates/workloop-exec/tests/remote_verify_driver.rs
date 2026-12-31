@@ -383,6 +383,7 @@ fn bound_endpoint(endpoint_id: &str) -> BoundEndpoint {
         coordinator_credential_ref: "env:COORDINATOR_CRED".into(),
         allowed_protocols: vec![EXECUTOR_PROTOCOL_V1.into()],
         limits: limits(),
+        max_concurrent_invocations: 1,
     }
 }
 
@@ -413,6 +414,120 @@ fn drive_with_endpoint(
         scratch_root: fixture.root.join("io"),
         profile_id: FIXTURE_ISOLATION_PROFILE_ID.into(),
     }
+}
+
+/// The same drive on an endpoint whose sealed
+/// `max_concurrent_invocations` bound is `limit` — the descriptor the
+/// slot probe counts holders against (#696).
+fn drive_with_bounded_endpoint(
+    fixture: &Fixture,
+    driver: Arc<ProtocolDriver>,
+    endpoint_id: &str,
+    limit: u32,
+) -> RemoteVerifyDrive {
+    let mut remote = drive_with_endpoint(fixture, driver, endpoint_id);
+    remote.endpoint.max_concurrent_invocations = limit;
+    remote
+}
+
+/// A possibly-live peer on `endpoint_id`: an executor binding whose
+/// recorded start was answered `started` under its bound incarnation —
+/// the durable shape the slot probe counts one holder for (#696). The
+/// holder keeps its own request row plus a `Done` Invocation so no
+/// dispatch pass ever re-drives it.
+fn seed_slot_holder(fixture: &Fixture, endpoint_id: &str, request_id: &str, incarnation: &str) {
+    let fields = ExecutorBindingFields {
+        installation_id: "install-a".into(),
+        endpoint_id: endpoint_id.into(),
+        endpoint_identity_digest: "e".repeat(64),
+        bound_incarnation_id: incarnation.into(),
+        protocol_version: EXECUTOR_PROTOCOL_V1.into(),
+        capabilities_digest: "c".repeat(64),
+        launch_config_digest: "d".repeat(64),
+        request_id: request_id.to_string(),
+        invocation_id: format!("inv-{request_id}"),
+        request_digest: "f".repeat(64),
+        deadline_unix_ms: (NOW + 3600) * 1000,
+        limits: limits(),
+    };
+    let start = ExecutorCommandV1::new(
+        ExecutorIdentity {
+            installation_id: fields.installation_id.clone(),
+            endpoint_id: fields.endpoint_id.clone(),
+            endpoint_identity_digest: fields.endpoint_identity_digest.clone(),
+            bound_incarnation_id: fields.bound_incarnation_id.clone(),
+            request_id: fields.request_id.clone(),
+            invocation_id: fields.invocation_id.clone(),
+            request_digest: fields.request_digest.clone(),
+        },
+        format!("{request_id}:start:1"),
+        OperationKind::Start,
+        json!({}),
+    )
+    .unwrap();
+    let receipt = ExecutorReceiptV1::new(
+        ExecutorIdentity {
+            installation_id: start.installation_id.clone(),
+            endpoint_id: start.endpoint_id.clone(),
+            endpoint_identity_digest: start.endpoint_identity_digest.clone(),
+            bound_incarnation_id: start.bound_incarnation_id.clone(),
+            request_id: start.request_id.clone(),
+            invocation_id: start.invocation_id.clone(),
+            request_digest: start.request_digest.clone(),
+        },
+        incarnation,
+        start.operation_id.clone(),
+        start.operation_kind,
+        start.payload_digest.clone(),
+        start.command_digest.clone(),
+        json!({
+            "status": "started",
+            "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+        }),
+    )
+    .unwrap();
+    fixture
+        .store
+        .transact(|tx| {
+            tx.apply(&Effect::InsertRequest {
+                request: InvocationRequest {
+                    resume_note: None,
+                    placement: None,
+                    request_id: request_id.to_string(),
+                    work_id: fixture.handoff.work_id.clone(),
+                    execution_id: fixture.handoff.execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: json!({}),
+                    adapter_binding: None,
+                },
+            })?;
+            tx.apply(&Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId(format!("inv-{request_id}")),
+                    request_id: request_id.to_string(),
+                    execution_id: fixture.handoff.execution_id.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            })?;
+            tx.apply(&Effect::InsertExecutorBinding {
+                binding: ExecutorBinding::new(fields).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorCommand {
+                operation: ExecutorOperation::new(&start).unwrap(),
+            })?;
+            tx.apply(&Effect::RecordExecutorReceipt {
+                request_id: request_id.to_string(),
+                operation_id: start.operation_id.clone(),
+                receipt_body: receipt.to_canonical_bytes().unwrap(),
+            })
+        })
+        .unwrap();
 }
 
 fn recorded(fixture: &Fixture) -> HashMap<String, VerificationResult> {
@@ -613,6 +728,16 @@ fn started() -> Value {
     json!({
         "status": "started",
         "process": {"evidence_ref": "ev-1", "identity_digest": "f".repeat(64)}
+    })
+}
+
+/// The endpoint's execution-slot saturation answer — transient
+/// backpressure the drive waits out, never a terminal verdict (#696).
+fn refused_slot_saturation() -> Value {
+    json!({
+        "status": "refused",
+        "reason": "limit_exceeded",
+        "limit_scope": "execution_slots"
     })
 }
 
@@ -1112,11 +1237,14 @@ fn settled_requirements_are_never_re_driven() {
 
 // ---------------------------------------------------------------------
 // INV-003 — a transport fault mid-drive leaves the run resumable:
-// the next pass mints a fresh operation id, never a conflicting replay.
+// the start leg resends the pending attempt's recorded bytes verbatim
+// (a fresh ordinal would orphan the recorded op on the endpoint's
+// ledger — `unreceipted_op`'s rule, #696 review); the other kinds
+// mint a fresh operation id, never a conflicting replay.
 // ---------------------------------------------------------------------
 
 #[test]
-fn a_faulted_send_resumes_under_a_fresh_operation_id() {
+fn a_faulted_start_resends_the_pending_attempt_verbatim() {
     let argv_set = vec![vec!["make".to_string(), "check".to_string()]];
     let fixture = fixture("replay", argv_set.clone(), vec![]);
     let aid = &fixture.handoff.artifact_id;
@@ -1128,8 +1256,9 @@ fn a_faulted_send_resumes_under_a_fresh_operation_id() {
     let run = runs(&fixture).pop().unwrap();
     assert_eq!(run.phase, "prepared");
 
-    // Pass 2: the same run resumes — the start re-mints under a fresh
-    // operation id, then the drive completes.
+    // Pass 2: the same run resumes — the pending start resends its
+    // recorded bytes verbatim under the same operation id, then the
+    // drive completes.
     let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
     factory.feed(vec![
         started(),
@@ -1149,14 +1278,15 @@ fn a_faulted_send_resumes_under_a_fresh_operation_id() {
     assert_eq!(
         starts.len(),
         2,
-        "the faulted start never reached the wire's answer"
+        "the faulted start's resend reaches the wire"
     );
     assert_eq!(starts[0].operation_id, format!("{verification_id}:start:1"));
-    assert_eq!(starts[1].operation_id, format!("{verification_id}:start:2"));
     assert_eq!(
-        starts[0].request_digest, starts[1].request_digest,
-        "the request content is byte-identical across the re-minted op id"
+        starts[1].operation_id, starts[0].operation_id,
+        "the pending attempt replays verbatim — the endpoint's replay \
+         fence re-runs admission on the one recorded op"
     );
+    assert_eq!(starts[0].command_digest, starts[1].command_digest);
     assert!(matches!(
         result_for(&fixture, "verification_argv[0]").unwrap().result,
         VerificationOutcome::Pass
@@ -2845,6 +2975,438 @@ fn a_prepared_run_past_the_staging_bound_still_waits_on_the_slot() {
     );
     let result = result_for(&fixture, "verification_argv[0]").unwrap();
     assert!(matches!(result.result, VerificationOutcome::Pass));
+}
+
+/// Bounded concurrent invocations (#696): the slot probe the drive
+/// runs before minting a start counts possibly-live holders against
+/// the bound endpoint's sealed `max_concurrent_invocations` — one
+/// possibly-live worker peer holding one of two slots leaves the run's
+/// own slot free, and the drive completes instead of recording a
+/// `slot_busy` deferral.
+#[test]
+fn a_verify_run_shares_the_bounded_slot_with_a_worker_peer() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("shared-slot", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    // One possibly-live worker peer already holds a slot on the same
+    // endpoint under the bound incarnation.
+    seed_slot_holder(&fixture, EXECUTOR, "held-peer", INCARNATION);
+    let (driver, _factory) = ScriptedFactory::up(vec![
+        prepared(),
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    let remote = drive_with_bounded_endpoint(&fixture, driver, EXECUTOR, 2);
+
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "one free slot under the bound admits the run's start: {run:?}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Pass));
+    assert!(
+        !result.environment_digest.contains("deferred"),
+        "no deferral marker was recorded: {result:?}"
+    );
+}
+
+/// The same probe still parks the run once every slot the bound
+/// admits is held: two possibly-live worker peers saturate a
+/// `max_concurrent_invocations = 2` endpoint, and the run keeps its
+/// recoverable `slot_busy` wait under the verify deadline (#696).
+#[test]
+fn a_saturated_bounded_endpoint_parks_the_verify_run() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("sat-slot", argv_set.clone(), vec![]);
+    for holder in ["held-a", "held-b"] {
+        seed_slot_holder(&fixture, EXECUTOR, holder, INCARNATION);
+    }
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared()]);
+    let remote = drive_with_bounded_endpoint(&fixture, driver, EXECUTOR, 2);
+
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "prepared",
+        "the saturated endpoint parks the run at the start mint: {run:?}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").expect("a marker row");
+    assert_eq!(result.result, VerificationOutcome::Inconclusive);
+    assert!(
+        result.environment_digest.contains("deferred:slot_busy"),
+        "the wait records the slot_busy deferral marker: {result:?}"
+    );
+}
+
+/// The probe gates only a genuinely unproven start: once a start is
+/// recorded and its answer never landed (a faulted send may have
+/// spawned), the endpoint record may sit `live_unknown`, which every
+/// peer's probe already counts as a held slot, so waiting on the probe
+/// would wait on itself. The pending start replays verbatim and the
+/// wire's fresh verdict is what resolves the record (the same
+/// recorded-start bypass the worker dispatch path takes, #756). A
+/// saturated single-slot endpoint must not park such a run.
+#[test]
+fn a_recorded_start_bypasses_the_slot_probe() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("spent-start-bypass", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    // First pass: prepare lands, the start send faults — the run stays
+    // `prepared` with one start op spent and no verified answer.
+    let (driver, factory) = ScriptedFactory::up(vec![prepared()]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["op_counts"]["start"], json!(1));
+    assert_eq!(detail["start_admission_refused"], json!(false));
+
+    // A peer then occupies the only slot — every later probe reads
+    // busy, yet the unproven start resends rather than defers.
+    seed_slot_holder(&fixture, EXECUTOR, "held-peer", INCARNATION);
+    factory.feed(vec![
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "an unproven spent start bypasses the probe and resends: {run:?}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Pass));
+    assert!(
+        !result.environment_digest.contains("deferred"),
+        "no deferral marker was recorded: {result:?}"
+    );
+}
+
+/// A run whose last start was answered with verified slot saturation
+/// admitted no writer, so it re-enters the ordinary slot admission:
+/// a possibly-live peer holding every slot parks it with the
+/// `slot_busy` wait instead of resending past the probe (#696 review).
+#[test]
+fn a_verified_saturated_start_reenters_the_slot_probe() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("saturated-reprobe", argv_set.clone(), vec![]);
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), refused_slot_saturation()]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["start_admission_refused"], json!(true));
+    let sent_before = factory.sent().len();
+
+    // A peer then occupies the only slot: the saturated run must wait
+    // instead of sending its pending start past the probe.
+    seed_slot_holder(&fixture, EXECUTOR, "held-peer", INCARNATION);
+    drive_at(&fixture, &remote, NOW);
+
+    assert_eq!(
+        factory.sent().len(),
+        sent_before,
+        "the saturated run re-enters the probe — nothing resends while the slot is held"
+    );
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["wait_reason"], "slot_busy", "{detail}");
+    let result = result_for(&fixture, "verification_argv[0]").expect("a wait marker row");
+    assert!(
+        result.environment_digest.contains("deferred:slot_busy"),
+        "the wait records the slot_busy deferral marker: {result:?}"
+    );
+}
+
+/// Bounded FIFO fairness (#891, #696): a run whose last start was
+/// answered verified slot saturation re-enters the queue gate, so it
+/// cannot overtake an older prepared waiter on the same endpoint —
+/// the older waiter stays the head and the newer saturated run waits
+/// at position 2 without spending a start send.
+#[test]
+fn a_verified_saturated_start_waits_behind_an_older_waiter() {
+    let argv = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fx = multi_fixture("saturated-fairness", &[2], argv);
+    for (index, req) in fx.requests.iter().enumerate() {
+        let aid = req.artifact_id.clone();
+        let queue_seq = req.handoff.recorded_seq;
+        fx.store
+            .transact(|tx| {
+                let mut row = run_row(&aid, EXECUTOR, INCARNATION, "prepared");
+                row.detail = Some(
+                    json!({
+                        "limits": limits(),
+                        "queue_seq": queue_seq,
+                        "queued_unix_seconds": NOW,
+                        "ready_unix_seconds": NOW,
+                        "op_counts": if index == 0 {
+                            json!({"prepare": 1})
+                        } else {
+                            json!({"prepare": 1, "start": 1})
+                        },
+                        "start_admission_refused": index == 1,
+                    })
+                    .to_string(),
+                );
+                row.updated_seq = tx.alloc_seq()?;
+                tx.apply(&Effect::UpsertVerificationRun {
+                    run: row,
+                    expected_seq: 0,
+                })
+            })
+            .unwrap();
+    }
+    let (driver, _endpoint) = QueueFactory::new();
+    let remote = queue_remote(driver);
+    drive_multi(&remote, &fx, 1, NOW);
+
+    let run = runs_for(&fx.store, &fx.requests[1].artifact_id)
+        .pop()
+        .expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["wait_reason"], "slot_busy", "{detail}");
+    assert_eq!(
+        detail["queue_position"],
+        json!(2),
+        "the newer saturated run waits behind the older waiter: {detail}"
+    );
+    assert_eq!(
+        detail["op_counts"]["start"],
+        json!(1),
+        "no pending start is resent past the older waiter: {detail}"
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// The probe's admission bound is the run's mint-time seal, not the
+/// drive's live descriptor: a run minted under bound 2 keeps probing
+/// under 2 after a config reload narrows the descriptor to 1 — the
+/// sealed-binding rule `limits` already follows (#670, #696).
+#[test]
+fn a_resumed_run_probes_under_its_sealed_bound() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("sealed-slot-bound", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    // The run mints under a bound-2 descriptor and parks `prepared`.
+    let (driver, factory) = ScriptedFactory::up(vec![prepared()]);
+    let remote = drive_with_bounded_endpoint(&fixture, driver.clone(), EXECUTOR, 2);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["max_concurrent_invocations"],
+        json!(2),
+        "the bound seals on the run row at mint"
+    );
+
+    // A config reload narrows the live descriptor to bound 1 and a
+    // peer occupies one slot — the live bound would defer, the sealed
+    // bound admits.
+    let remote = drive_with_bounded_endpoint(&fixture, driver, EXECUTOR, 1);
+    seed_slot_holder(&fixture, EXECUTOR, "held-peer", INCARNATION);
+    factory.feed(vec![
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "the mint-time sealed bound admits over the reloaded live bound: {run:?}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").unwrap();
+    assert!(matches!(result.result, VerificationOutcome::Pass));
+    assert!(
+        !result.environment_digest.contains("deferred"),
+        "no deferral marker was recorded: {result:?}"
+    );
+}
+
+/// A start refusal that cannot prove the start never ran — here a
+/// foreign-scope `limit_exceeded` — is possibly-live under contract
+/// §4.1: the verify drive never terminal-refuses and releases the slot
+/// on it, instead transitioning to observation-driven reconciliation
+/// while holding the slot fail-closed until a bound stop proof lands.
+#[test]
+fn a_foreign_scope_start_refusal_holds_the_slot_fail_closed() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("foreign-scope-start", argv_set.clone(), vec![]);
+    let foreign = json!({
+        "status": "refused",
+        "reason": "limit_exceeded",
+        "limit_scope": "verify_task_bytes"
+    });
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared(), foreign]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "started",
+        "an ambiguous start refusal reconciles by observation, never terminal-refuses: {run:?}"
+    );
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the possibly-live run holds its endpoint slot fail-closed: {run:?}"
+    );
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["wait_reason"], "start_outcome_unproven",
+        "the run records the unproven-start wait class: {detail}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]");
+    assert!(
+        result
+            .as_ref()
+            .is_none_or(|r| r.result != VerificationOutcome::Fail),
+        "no terminal refusal evidence lands over a possibly-live writer: {result:?}"
+    );
+}
+
+/// A pending start attempt resends byte-for-byte — the same operation
+/// id and command digest every pass — so the endpoint replays
+/// admission on the one recorded operation instead of accumulating an
+/// unanswered op record per saturated pass (`unreceipted_op`'s
+/// verbatim-replay rule, #696 review).
+#[test]
+fn a_pending_start_replays_verbatim() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("pending-start-replay", argv_set.clone(), vec![]);
+    let aid = &fixture.handoff.artifact_id;
+    let verification_id = format!("verify/{aid}");
+    let evidence = verify_result(&verification_id, aid, &fixture.produced, &argv_set, "pass");
+    // First pass: prepare lands, the start meets slot saturation —
+    // the run stays `prepared` with one start op spent and its
+    // canonical bytes sealed on the run row.
+    let (driver, factory) = ScriptedFactory::up(vec![prepared(), refused_slot_saturation()]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["op_counts"]["start"], json!(1));
+    assert!(
+        detail["pending_start_command_body"].is_string(),
+        "the pending start's verbatim bytes seal on the run row: {detail}"
+    );
+
+    // Two more saturated passes: every start the wire sees is the
+    // identical command — one operation id, one command digest — and
+    // no fresh ordinal mints.
+    for _ in 0..2 {
+        factory.feed(vec![refused_slot_saturation()]);
+        drive_at(&fixture, &remote, NOW);
+    }
+    let sent = factory.sent();
+    let starts: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Start)
+        .collect();
+    assert_eq!(
+        starts.len(),
+        3,
+        "one minted start plus two verbatim resends"
+    );
+    for resend in &starts[1..] {
+        assert_eq!(resend.operation_id, starts[0].operation_id);
+        assert_eq!(resend.command_digest, starts[0].command_digest);
+    }
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["op_counts"]["start"],
+        json!(1),
+        "no fresh ordinal mints while the attempt is pending: {detail}"
+    );
+    assert_eq!(
+        detail["wait_reason"], "slot_busy",
+        "the pending replay's saturation answer still records the wait: {detail}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]").expect("a wait marker row");
+    assert!(
+        result.environment_digest.contains("deferred:slot_busy"),
+        "a pending attempt waiting on slot saturation still records the \
+         slot_busy deferral marker: {result:?}"
+    );
+
+    // The pass the slot frees, the same verbatim command admits.
+    factory.feed(vec![
+        started(),
+        stopped(INCARNATION),
+        collected("col-x", &evidence),
+        acknowledged(),
+    ]);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "acknowledged",
+        "the replayed start admits once the slot frees: {run:?}"
+    );
+    let sent = factory.sent();
+    let starts: Vec<&ExecutorCommandV1> = sent
+        .iter()
+        .filter(|c| c.operation_kind == OperationKind::Start)
+        .collect();
+    assert_eq!(starts.len(), 4, "the freeing pass resends, never mints");
+    assert_eq!(starts[3].operation_id, starts[0].operation_id);
+}
+
+/// A pending start resend that faults after a verified saturation
+/// answer may still have reached the endpoint's admission (a lost
+/// answer can mask a spawn), so the transient `start_admission_refused`
+/// flag clears durably before the wire send: the run fails closed as a
+/// possibly-live start holding its slot, never classified as a
+/// verified never-started backpressure wait (#696 review).
+#[test]
+fn a_faulted_pending_start_resend_holds_the_slot_fail_closed() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("pending-start-fault", argv_set.clone(), vec![]);
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared(), refused_slot_saturation()]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["start_admission_refused"], json!(true));
+
+    // The next pass replays the sealed start bytes; the wire faults.
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["start_admission_refused"],
+        json!(false),
+        "the transient flag clears before the resend so a fault fails closed: {detail}"
+    );
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "a faulted resend may have spawned — the run holds its slot fail-closed"
+    );
 }
 
 /// #738 (review): the staging bound is the leg spend itself — an

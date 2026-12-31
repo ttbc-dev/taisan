@@ -2005,8 +2005,8 @@ fn verification_queue_view(
     as_of: i64,
 ) -> Result<(Vec<VerificationQueueEntry>, VerificationMetrics), StoreError> {
     use crate::capacity::{
-        remote_slot_busy, run_holds_execution_slot, verification_run_metrics,
-        verification_subject_orphan_reason,
+        remote_slot_busy, run_holds_execution_slot, run_max_concurrent_invocations,
+        verification_run_metrics, verification_subject_orphan_reason,
     };
     type QueueKey = (i64, String);
     type EndpointWaiters = std::collections::BTreeMap<String, Vec<(String, QueueKey)>>;
@@ -2099,7 +2099,12 @@ fn verification_queue_view(
             // with the slot it waits on (#891). A prepared run the
             // fail-closed predicate itself holds as possibly live
             // (corrupt/absent detail) is a slot holder, not a waiter.
-            if remote_slot_busy(tx, &run.endpoint_id, &run.verification_id) {
+            if remote_slot_busy(
+                tx,
+                &run.endpoint_id,
+                &run.verification_id,
+                run_max_concurrent_invocations(run),
+            ) {
                 "normal_slot_wait"
             } else {
                 "queued"

@@ -179,24 +179,40 @@ pub(crate) use workloop_core::capacity::{
     terminal_receipt, transient_admission_refusal, writer_state,
 };
 
-/// Whether the bound endpoint's single execution slot may still be
+/// Whether the bound endpoint's execution slots may all still be
 /// occupied — the store-scoped convenience wrapper around
 /// `workloop_core::capacity::remote_slot_busy`, which the admission
-/// transaction runs over its own `ReadView` (#324). `excluding` names
-/// the caller's own request or verification id so a drive checking
+/// transaction runs over its own `ReadView` (#324). `limit` is the
+/// caller's bound `max_concurrent_invocations` — the mint-time seal
+/// the slot probe counts against (#696). `excluding` names the
+/// caller's own request or verification id so a drive checking
 /// mid-lifecycle never fences itself.
 pub(crate) fn remote_slot_busy(
     store: &impl Store,
     endpoint_id: &str,
     excluding: &str,
+    limit: u32,
 ) -> Result<bool, StoreError> {
     store.transact(|tx| {
         Ok(workloop_core::capacity::remote_slot_busy(
             tx,
             endpoint_id,
             excluding,
+            limit,
         ))
     })
+}
+
+/// Whether a `refused` start-leg receipt is the endpoint's
+/// execution-slot saturation answer (#696) — transient backpressure
+/// the dispatch and verify paths wait out, never a terminal verdict.
+/// The classification lives in `workloop_core::executor` so every
+/// ledger layer applies the identical rule: `limit_scope` naming
+/// `execution_slots`, or the absent member a pre-#696 endpoint
+/// minted, is transient; a foreign scope names a different bound and
+/// stays terminal.
+pub(crate) fn receipt_is_slot_saturation(receipt: &ExecutorReceiptV1) -> bool {
+    workloop_core::executor::receipt_is_slot_saturation(receipt)
 }
 
 /// What one reconcile pass did for each bound request.
@@ -1153,11 +1169,17 @@ fn reconcile_one_inner(
                             report,
                         );
                     }
-                    // A transient busy answer — unreachable under a
-                    // dead incarnation, which never runs admission —
-                    // is never a verdict: the row stays unanswered for
-                    // the next pass's resend.
-                    (Some("refused"), Some("limit_exceeded")) => {
+                    // A slot-scoped transient busy answer —
+                    // unreachable under a dead incarnation, which
+                    // never runs admission — is never a verdict: the
+                    // row stays unanswered for the next pass's
+                    // resend. A `limit_exceeded` naming any other
+                    // bound is a durable verdict that cannot prove
+                    // the start never ran — it fences with every
+                    // other ambiguous refusal below (contract §4).
+                    (Some("refused"), Some("limit_exceeded"))
+                        if receipt_is_slot_saturation(&receipt) =>
+                    {
                         report.awaiting_dispatch.push(request_id.clone());
                         return reset_cursor(store, &request_id, &prior);
                     }
