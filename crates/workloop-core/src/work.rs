@@ -9258,6 +9258,10 @@ fn assess(
                 .action_intents()?
                 .into_iter()
                 .find(|i| i.action_id == *action_id);
+            // `is_advisory_review_effect` is marker-aware: a
+            // `shadow-review-head` upsert stays advisory even on the
+            // legacy Publication-role fallback (#928), so a failed head
+            // signal warns here instead of pausing the lane.
             let advisory = intent.as_ref().is_some_and(is_advisory_review_effect);
             let verdict_post = intent
                 .as_ref()

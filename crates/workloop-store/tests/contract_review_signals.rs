@@ -4432,6 +4432,63 @@ fn legacy_failed_head_signal_records_advisory_warning_without_pause() {
 }
 
 #[test]
+fn legacy_failed_head_signal_stale_refusal_does_not_pause() {
+    let store = store();
+    let mut legacy = config();
+    legacy.host.actors = vec![RoleBinding {
+        role: ActorRole::Publication,
+        actor: publisher(),
+        credential_ref: CredentialRef::trusted("cred-publication"),
+    }];
+    let (work, execution) = submit_with(&store, &legacy, "sig-head-legacy-stale");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+    let rows = signals(&store, &work);
+    let head = signal_for(&rows, &format!("head:armed:{}", arm.arm_id));
+    let head_action = head.action_id.clone().expect("head vehicle minted");
+    assert_eq!(
+        intent(&store, &head_action).role,
+        ActorRole::Publication,
+        "legacy binding mints the head signal under Publication fallback"
+    );
+
+    let from = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    if from != ExecutionState::Waiting {
+        set_execution_state(&store, &execution, from, ExecutionState::Waiting);
+    }
+    fail_delivery_as(
+        &store,
+        &work,
+        &head_action,
+        publisher(),
+        "expected head moved",
+    );
+    let decisions = store.transact(|tx| tx.recovery_decisions(&work)).unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.classification == "review_side_effect_warning"),
+        "legacy head refusal takes the advisory warning path: {decisions:?}"
+    );
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d.classification.contains("refused")),
+        "legacy head refusal never pauses as a required lane effect: {decisions:?}"
+    );
+    let state = store
+        .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+        .unwrap();
+    assert_ne!(
+        state,
+        ExecutionState::Paused,
+        "advisory head refusal never pauses the lane"
+    );
+}
+
+#[test]
 fn failed_advisory_head_signal_does_not_hold_the_terminal_settle() {
     let store = store();
     let mut cfg = config();
