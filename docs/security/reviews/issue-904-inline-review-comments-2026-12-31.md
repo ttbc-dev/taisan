@@ -28,7 +28,11 @@ A `findings` verdict publication now splits its findings at commit time by safe 
 
 ## Findings and dispositions
 
-- None at initial self-review. Automated review findings, if any, are closed in this PR (and recorded in its threads / this section) before merge.
+- **FIND-001 (pi manifest review, medium) — inline-anchor refusal can block the whole verdict review and the manifest did not record the delivery-availability risk/unknown.** Resolved: added the delivery-availability risk and live-unknown note to the manifest, documented the no-degraded-retry behavior in `docs/review-publication.md` §6, and added `publish_review_anchor_refusal_is_a_definite_failed_receipt_and_never_settles_the_publication` proving a refused inline-anchor review POST is a definite `failed` receipt and leaves the obligation pending (never delivered).
+- **FIND-002 (pi manifest review, medium) — INV-002 had no risk/affected-path/test trace in the manifest.** Resolved: added the INV-002 affected path, risk entry, and explicit invariant tags on its regression tests.
+- **FIND-003 (pi manifest review, low) — `tests.changed` omitted three source files with test-literal updates (`work.rs`, `signal.rs`, `run_loop.rs`).** Resolved: added them to the manifest test index.
+- **Pi "要文脈" (false positive checked) — whether `is_verdict_publication_artifact` excludes a foreign review sharing body/head with a publication.** Verified: `matches_publication` requires the review author to equal the posting Work's frozen review-role actor on both `true` and `false` branches; the bool only narrows to the current Work, so a foreign review with the same body/head is neither skipped nor its inline comments filtered.
+- **Pi "要文脈" (accepted limitation) — reconcile-path `comments_digest` is recomputed from the intent payload rather than read from the remote review.** The review POST is a single atomic host call; the reviews listing has no inline comments surface, so body + `commit_id` + author identity bind the landed review and the digest binds the recorded intent payload for the receipt effect match. This is documented in `docs/github-adapter-mapping.md` and called out here as a residual trust assumption on the host's atomic review create.
 
 ## Residual notes
 
