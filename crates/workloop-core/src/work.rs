@@ -9229,13 +9229,16 @@ fn assess(
         // check finishing) must not re-record the still-failing set and
         // increment the equivalent-failure streak.
         ObservationFact::Check { conclusion, .. } => {
-            if conclusion == &CheckConclusion::Failure {
+            if matches!(
+                conclusion,
+                CheckConclusion::Failure | CheckConclusion::Success
+            ) {
                 assess_check_failure(tx, &execution, obs, now_unix_seconds)?;
-                persist_bound_deferral_on_check_failure(tx, obs, &execution, now_unix_seconds)?;
-                Ok(())
-            } else {
-                Ok(())
             }
+            if conclusion == &CheckConclusion::Failure {
+                persist_bound_deferral_on_check_failure(tx, obs, &execution, now_unix_seconds)?;
+            }
+            Ok(())
         }
         ObservationFact::Mergeability { .. } => {
             assess_mergeability(tx, config, &execution, obs, now_unix_seconds)
@@ -11106,6 +11109,7 @@ fn legacy_key_partition_count(candidates: &[String], joined: &str) -> usize {
 
 const EQUIVALENT_FAILURE_COUNTED_MARKER: &str = "[equivalent-failure-observation-counted-v1]";
 const EQUIVALENT_FAILURE_DEFERRED_MARKER: &str = "[equivalent-failure-observation-deferred-v1]";
+const EQUIVALENT_FAILURE_UNKNOWN_MARKER: &str = "[equivalent-failure-observation-unknown-v1]";
 
 /// Persist a deferred invariant-violation decision when a current-head
 /// required-check failure arrives while known repairable bound-verification
@@ -11188,15 +11192,18 @@ fn persist_bound_deferral_on_check_failure(
         })
         .collect();
     let results = tx.verification_results(&artifact.artifact_id)?;
-    let Some(failure_signature) =
-        bound_verification_failure_signature(&negative_items, &negative_result_ids, &results)
-    else {
+    if bound_verification_failure_signature(&negative_items, &negative_result_ids, &results)
+        .is_none()
+    {
         return Ok(());
-    };
-    let _ = failure_signature;
+    }
     let failing: BTreeSet<String> = results
         .iter()
-        .filter(|r| negative_result_ids.contains(r.id.as_str()))
+        .filter(|r| {
+            negative_result_ids.contains(r.id.as_str())
+                && r.result == VerificationOutcome::Fail
+                && !is_bound_marker(&r.environment_digest)
+        })
         .map(|r| r.requirement.clone())
         .collect();
     let failing: Vec<String> = failing.into_iter().collect();
@@ -11281,11 +11288,17 @@ fn assess_check_failure(
         head,
         check_id,
         producer,
-        conclusion: CheckConclusion::Failure,
+        conclusion,
     } = &obs.fact
     else {
         return Ok(());
     };
+    if !matches!(
+        conclusion,
+        CheckConclusion::Failure | CheckConclusion::Success
+    ) {
+        return Ok(());
+    }
     let work = tx
         .work(&execution.work_id)?
         .ok_or_else(|| StoreError::Internal {
@@ -11303,6 +11316,7 @@ fn assess_check_failure(
         return Ok(());
     }
     let observations = tx.observations_for_work(&work.id)?;
+    let conclusion_obs = conclusion;
     let Some(current) = observations.iter().rposition(|o| {
         matches!(
             &o.fact,
@@ -11316,7 +11330,7 @@ fn assess_check_failure(
                 && h == head
                 && id == check_id
                 && p == producer
-                && conclusion == &CheckConclusion::Failure
+                && conclusion == conclusion_obs
         ) && o.subject_work_id == obs.subject_work_id
             && o.subject_execution_id == obs.subject_execution_id
             && o.observed_unix_seconds == obs.observed_unix_seconds
@@ -11325,6 +11339,7 @@ fn assess_check_failure(
     };
     let current_key = (obs.observed_unix_seconds, current);
     let mut prior_latest: Option<(i64, usize, &CheckConclusion, &HostActorRef)> = None;
+    let mut prior_decisive_on_head = false;
     for (index, o) in observations[..current].iter().enumerate() {
         if let ObservationFact::Check {
             change: c,
@@ -11335,11 +11350,18 @@ fn assess_check_failure(
             ..
         } = &o.fact
             && c == change
+            && h == head
             && id == check_id
         {
             let key = (o.observed_unix_seconds, index);
-            if h == head && key > current_key {
+            if key > current_key {
                 return Ok(());
+            }
+            if matches!(
+                conclusion,
+                CheckConclusion::Failure | CheckConclusion::Success
+            ) {
+                prior_decisive_on_head = true;
             }
             if prior_latest.is_none_or(|(t, i, _, _)| (t, i) < key) {
                 prior_latest = Some((key.0, key.1, conclusion, p));
@@ -11388,30 +11410,25 @@ fn assess_check_failure(
             }
         }
     }
-    let mut usage = tx
-        .work_usage(&work.id)?
-        .unwrap_or_else(|| WorkUsage::new(&work.id));
-    let stored_required_key = usage.equivalent_signature.as_deref().filter(|key| {
-        !is_bound_verification_signature_key(key)
-            && (key.starts_with("checks:") || key.starts_with("checks-json:"))
-    });
+    // Wait until every required check has a decisive conclusion on the
+    // current head; a partial set must not be equated with a previously
+    // recorded full set while sibling checks are still in flight.
+    if spec
+        .payload
+        .required_checks
+        .iter()
+        .any(|required| !latest.contains_key(required.as_str()))
+    {
+        return Ok(());
+    }
     let mut failing: Vec<String> = spec
         .payload
         .required_checks
         .iter()
-        .filter(|required| match latest.get(required.as_str()) {
-            Some((_, _, conclusion)) => conclusion == &CheckConclusion::Failure,
-            None => stored_required_key.is_some_and(|key| {
-                required_check_in_stored_signature(
-                    key,
-                    required,
-                    &spec.payload.required_checks,
-                    &observations,
-                    current,
-                    change,
-                    &target.head,
-                )
-            }),
+        .filter(|required| {
+            latest
+                .get(required.as_str())
+                .is_some_and(|(_, _, conclusion)| conclusion == &CheckConclusion::Failure)
         })
         .cloned()
         .collect();
@@ -11420,6 +11437,12 @@ fn assess_check_failure(
     if failing.is_empty() {
         return Ok(());
     }
+    if conclusion_obs == &CheckConclusion::Success && prior_decisive_on_head {
+        return Ok(());
+    }
+    let mut usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
     let signature = FailureSignature::required_checks(failing.iter().cloned())
         .expect("a non-empty failing set is a valid signature");
     let signature_key = signature.canonical_key();
@@ -11469,7 +11492,8 @@ fn assess_check_failure(
         .delivery
         .as_ref()
         .is_some_and(|delivery| delivery.source == "github.webhook");
-    let duplicate_reread = !webhook_event
+    let duplicate_reread = conclusion_obs == &CheckConclusion::Failure
+        && !webhook_event
         && usage.equivalent_signature.as_deref() == Some(signature_key.as_str())
         && earlier_required_failure_on_head
         && prior_latest.is_some_and(|(_, _, conclusion, prior_producer)| {
@@ -14076,11 +14100,17 @@ fn mechanical_lane_settle(
             // decision signature.
             const COUNTED_MARKER: &str = EQUIVALENT_FAILURE_COUNTED_MARKER;
             const DEFERRED_MARKER: &str = EQUIVALENT_FAILURE_DEFERRED_MARKER;
+            const UNKNOWN_MARKER: &str = EQUIVALENT_FAILURE_UNKNOWN_MARKER;
             let has_counted_decision = decisions.iter().any(|decision| {
                 decision.signature.as_deref() == Some(evidence_signature.as_str())
                     && (decision.classification == "equivalent_failure"
                         || (decision.classification == "invariant_violation"
                             && decision.detail.contains(COUNTED_MARKER)))
+            });
+            let has_unknown_decision = decisions.iter().any(|decision| {
+                decision.signature.as_deref() == Some(evidence_signature.as_str())
+                    && decision.classification == "invariant_violation"
+                    && decision.detail.contains(UNKNOWN_MARKER)
             });
             let deferred_detail = decisions
                 .iter()
@@ -14094,7 +14124,8 @@ fn mechanical_lane_settle(
             let deferred_was_counted = has_deferred_decision
                 && failure_key.as_deref().is_some()
                 && usage.equivalent_signature.as_deref() == failure_key.as_deref();
-            let already_counted = has_counted_decision || deferred_was_counted;
+            let already_counted =
+                has_counted_decision || deferred_was_counted || has_unknown_decision;
             let standing_required_streak =
                 usage.equivalent_signature.as_deref().is_some_and(|key| {
                     !is_bound_verification_signature_key(key)
@@ -14107,6 +14138,12 @@ fn mechanical_lane_settle(
             let driven_by_newer_check_failure = standing_required_streak
                 && check_failure_ingest
                 && latest_observation_is_required_check_failure;
+            if identity_unknown && driven_by_newer_check_failure {
+                // Older unknown-identity bound evidence must not overwrite a
+                // newer required-check streak or replace its repair
+                // continuation with an unknown-identity operator hold.
+                return Ok(MechanicalSettle::Hold);
+            }
             let deferred_now = !identity_unknown
                 && standing_required_streak
                 && (has_deferred_decision || driven_by_newer_check_failure);
@@ -14163,12 +14200,13 @@ fn mechanical_lane_settle(
                 // (`docs/evidence-gates.md`): hold for classification or
                 // human action instead of arming the next Fix. The
                 // recovery decision signature is still deduped on replay.
-                let record_decision = !has_deferred_decision && !has_counted_decision;
+                let record_decision =
+                    !has_unknown_decision && !has_deferred_decision && !has_counted_decision;
                 let pause_detail = deferred_detail.clone().unwrap_or_else(|| {
                     format!(
                         "{detail} — failure identity is unknown (unclassifiable \
                          verification diagnostics); automatic fix requeue withheld \
-                         pending classification or operator action {detail_marker}"
+                         pending classification or operator action {UNKNOWN_MARKER}"
                     )
                 });
                 pause_for_repair_continuation(

@@ -453,6 +453,18 @@ fn unknown_failure_identity_does_not_increment_or_authorize_automatic_fix() {
         unknown_decision.prerequisites,
         vec![RepairPrerequisite::OperatorDecision]
     );
+    assert!(
+        !unknown_decision
+            .detail
+            .contains("[equivalent-failure-observation-counted-v1]"),
+        "unknown identity is not marked as counted: {unknown_decision:?}"
+    );
+    assert!(
+        unknown_decision
+            .detail
+            .contains("[equivalent-failure-observation-unknown-v1]"),
+        "unknown identity carries its own processed marker: {unknown_decision:?}"
+    );
     let scan = consume_due_recovery_intents(&rig.store, &cfg, &mut || NOW, None, None, 16).unwrap();
     assert_eq!(
         scan.requeued, 0,
@@ -773,6 +785,16 @@ fn passing_check_does_not_clear_bound_failure_streak_until_required_check_turns_
         Some(signature.as_str())
     );
 
+    // A sibling required check must have a decisive conclusion before
+    // the failing set can be evaluated on this head.
+    post_check("sec", rig.head.clone(), CheckConclusion::Success);
+    let after_sec = usage(&rig);
+    assert_eq!(after_sec.equivalent_failure_streak, 1);
+    assert_eq!(
+        after_sec.equivalent_signature.as_deref(),
+        Some(signature.as_str())
+    );
+
     // A required check actually turning from failing resets the
     // required-check streak.
     post_check("ci", rig.head.clone(), CheckConclusion::Failure);
@@ -971,22 +993,19 @@ fn required_check_failure_counts_only_new_failed_validation() {
 
     post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 10);
     let first = usage(&rig);
-    assert_eq!(first.equivalent_failure_streak, 1);
     assert_eq!(
-        first.equivalent_signature.as_deref(),
-        Some("checks:ci:failure")
+        first.equivalent_failure_streak, 0,
+        "partial required-check set is not recorded before siblings conclude"
     );
+    assert!(first.equivalent_signature.is_none());
 
     // A duplicate failure conclusion for the same check/head is not a
     // new failed validation, even within the same observed second.
     post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 12);
     post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 12);
     let duplicate = usage(&rig);
-    assert_eq!(duplicate.equivalent_failure_streak, 1);
-    assert_eq!(
-        duplicate.equivalent_signature.as_deref(),
-        Some("checks:ci:failure")
-    );
+    assert_eq!(duplicate.equivalent_failure_streak, 0);
+    assert!(duplicate.equivalent_signature.is_none());
 
     // A non-required check failure does not re-record the required set.
     post(
@@ -995,14 +1014,14 @@ fn required_check_failure_counts_only_new_failed_validation() {
         CheckConclusion::Failure,
         NOW + 14,
     );
-    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 0);
 
     // A failure on a stale head is ignored.
     let stale_head = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
     post("ci", stale_head, CheckConclusion::Failure, NOW + 16);
-    assert_eq!(usage(&rig).equivalent_failure_streak, 1);
+    assert_eq!(usage(&rig).equivalent_failure_streak, 0);
 
-    // A new required-check failure changes the failing set.
+    // A new required-check failure completes the failing set.
     post("sec", rig.head.clone(), CheckConclusion::Failure, NOW + 18);
     let expanded = usage(&rig);
     assert_eq!(expanded.equivalent_failure_streak, 1);
@@ -1263,6 +1282,12 @@ fn overflow_required_check_reset_uses_exact_membership() {
         )
         .unwrap();
     };
+    post(
+        "check-17",
+        rig.head.clone(),
+        CheckConclusion::Success,
+        NOW + 8,
+    );
     for (index, name) in names[..17].iter().enumerate() {
         post(
             name,
@@ -1282,8 +1307,6 @@ fn overflow_required_check_reset_uses_exact_membership() {
         "{overflow_signature}"
     );
 
-    let prior_head = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
-    post("check-17", prior_head, CheckConclusion::Failure, NOW + 5);
     post(
         "check-17",
         rig.head.clone(),
@@ -1420,8 +1443,8 @@ fn multi_check_failures_accumulate_across_fix_revisions() {
     post("ci", fix_head.clone(), CheckConclusion::Failure, NOW + 30);
     let mid = usage(&rig);
     assert_eq!(
-        mid.equivalent_failure_streak, 2,
-        "the first failing check on the fix revision continues the same set"
+        mid.equivalent_failure_streak, 1,
+        "a partial fix-revision set waits for the sibling check to conclude"
     );
     assert_eq!(
         mid.equivalent_signature.as_deref(),
@@ -1431,7 +1454,7 @@ fn multi_check_failures_accumulate_across_fix_revisions() {
     let end = usage(&rig);
     assert_eq!(
         end.equivalent_failure_streak, 2,
-        "the sibling report of the same unchanged set is a duplicate"
+        "the completed identical set on the fix revision continues the streak"
     );
     assert_eq!(
         end.equivalent_signature.as_deref(),
@@ -1708,7 +1731,7 @@ fn ambiguous_legacy_required_checks_key_does_not_migrate() {
     cfg.policy.equivalent_failure_limit = 3;
     cfg.required_checks = vec!["a+b".into(), "c".into(), "a".into(), "b+c".into()];
     let rig = assess_rig_full("ic-914-legacy-ambiguous", ic_argv("[]"), true, &cfg, items);
-    let post = |check_id: &str, actor: &str, at: i64| {
+    let post = |check_id: &str, actor: &str, conclusion: CheckConclusion, at: i64| {
         handle_observation(
             &rig.store,
             &cfg,
@@ -1724,7 +1747,7 @@ fn ambiguous_legacy_required_checks_key_does_not_migrate() {
                         host: host(),
                         actor: HostActorId::trusted(actor),
                     },
-                    conclusion: CheckConclusion::Failure,
+                    conclusion,
                 },
                 observed_unix_seconds: at,
             },
@@ -1732,8 +1755,10 @@ fn ambiguous_legacy_required_checks_key_does_not_migrate() {
         )
         .unwrap();
     };
-    post("a", "a-agent", NOW + 10);
-    post("b+c", "bc-agent", NOW + 12);
+    post("a+b", "ab-agent", CheckConclusion::Success, NOW + 8);
+    post("c", "c-agent", CheckConclusion::Success, NOW + 9);
+    post("a", "a-agent", CheckConclusion::Failure, NOW + 10);
+    post("b+c", "bc-agent", CheckConclusion::Failure, NOW + 12);
     rig.store
         .transact(|tx| {
             let mut u = tx.work_usage(&rig.work_id)?.unwrap();
@@ -1742,7 +1767,7 @@ fn ambiguous_legacy_required_checks_key_does_not_migrate() {
             tx.apply(&Effect::UpdateWorkUsage { usage: u })
         })
         .unwrap();
-    post("a", "a-agent-2", NOW + 20);
+    post("a", "a-agent-2", CheckConclusion::Failure, NOW + 20);
     let after = usage(&rig);
     assert_eq!(
         after.equivalent_failure_streak, 1,
@@ -1822,4 +1847,161 @@ fn non_required_and_stale_check_failures_do_not_persist_bound_deferral() {
         decisions.is_empty(),
         "stale/non-required checks must not persist deferred decisions: {decisions:?}"
     );
+}
+
+fn two_check_required_rig(tag: &str) -> (WorkloopConfig, AssessRig) {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into(), "sec".into()];
+    let rig = assess_rig_full(tag, ic_argv("[]"), true, &cfg, items);
+    (cfg, rig)
+}
+
+#[test]
+fn new_head_first_failing_check_does_not_inherit_prior_head_sibling_membership() {
+    for (order, tag) in [
+        ("ci_then_sec_pass", "ic-914-order-a"),
+        ("sec_pass_then_ci", "ic-914-order-b"),
+    ] {
+        let (cfg, rig) = two_check_required_rig(tag);
+        let post = |check_id: &str, head: CommitRevision, conclusion: CheckConclusion, at: i64| {
+            handle_observation(
+                &rig.store,
+                &cfg,
+                &Observation {
+                    delivery: None,
+                    subject_work_id: Some(rig.work_id.clone()),
+                    subject_execution_id: Some(rig.execution_id.clone()),
+                    fact: ObservationFact::Check {
+                        change: rig.change.clone(),
+                        head,
+                        check_id: check_id.into(),
+                        producer: cfg.host.actors[0].actor.clone(),
+                        conclusion,
+                    },
+                    observed_unix_seconds: at,
+                },
+                at,
+            )
+            .unwrap();
+        };
+        post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 10);
+        post("sec", rig.head.clone(), CheckConclusion::Failure, NOW + 12);
+        let first = usage(&rig);
+        assert_eq!(first.equivalent_failure_streak, 1);
+        assert_eq!(
+            first.equivalent_signature.as_deref(),
+            Some("checks-json:[\"ci\",\"sec\"]")
+        );
+        let fix_head = CommitRevision::new(repo(), "1".repeat(40)).unwrap();
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::ChangeHead {
+                    change: rig.change.clone(),
+                    head: fix_head.clone(),
+                },
+                observed_unix_seconds: NOW + 20,
+            },
+            NOW + 20,
+        )
+        .unwrap();
+        if order == "ci_then_sec_pass" {
+            post("ci", fix_head.clone(), CheckConclusion::Failure, NOW + 30);
+            post("sec", fix_head, CheckConclusion::Success, NOW + 32);
+        } else {
+            post("sec", fix_head.clone(), CheckConclusion::Success, NOW + 30);
+            post("ci", fix_head, CheckConclusion::Failure, NOW + 32);
+        }
+        let after = usage(&rig);
+        assert_eq!(
+            after.equivalent_failure_streak, 1,
+            "order {order}: sibling pass must not inherit prior-head membership: {:?}",
+            after.equivalent_signature
+        );
+        assert_eq!(
+            after.equivalent_signature.as_deref(),
+            Some("checks:ci:failure")
+        );
+        assert!(
+            equivalent_failure_decisions(&rig).is_empty(),
+            "order {order}: no premature equivalent_failure hold"
+        );
+    }
+}
+
+#[test]
+fn older_unknown_bound_evidence_does_not_reset_newer_required_check_streak() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into()];
+    let rig = assess_rig_full("ic-914-older-unknown", ic_argv("[]"), true, &cfg, items);
+    writer_exited(&rig.store, &rig.work_id, &rig.execution_id);
+    seed_bound_failure(
+        &rig,
+        "vr-older-unknown",
+        &rig.artifact_id,
+        &rig.produced,
+        TAP_SUMMARY_ONLY,
+    );
+    let post = |actor: &str, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head: rig.head.clone(),
+                    check_id: "ci".into(),
+                    producer: HostActorRef {
+                        host: host(),
+                        actor: HostActorId::trusted(actor),
+                    },
+                    conclusion: CheckConclusion::Failure,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+    post("ci-agent", NOW + 5);
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_signature.as_deref(),
+        Some("checks:ci:failure"),
+        "older unknown bound evidence must not erase newer required streak"
+    );
+    assert_eq!(after.equivalent_failure_streak, 1);
+    assert!(
+        invariant_violation_decisions(&rig)
+            .iter()
+            .all(|d| !d.detail.contains("failure identity is unknown")),
+        "older unknown bound evidence must not replace check repair continuation with unknown hold"
+    );
+    post("ci-agent-2", NOW + 10);
+    let later = usage(&rig);
+    assert_eq!(later.equivalent_failure_streak, 2);
+    assert_eq!(
+        later.equivalent_signature.as_deref(),
+        Some("checks:ci:failure")
+    );
+    assert_eq!(equivalent_failure_decisions(&rig).len(), 1);
 }

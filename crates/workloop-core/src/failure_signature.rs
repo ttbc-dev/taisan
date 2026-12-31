@@ -196,7 +196,7 @@ pub fn resets_equivalent_failure(basis: crate::domain::MaterialProgressBasis) ->
 }
 
 fn sorted_unique(values: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut values: Vec<String> = values.into_iter().collect();
+    let mut values: Vec<String> = values.into_iter().filter(|v| !v.is_empty()).collect();
     values.sort_unstable();
     values.dedup();
     values
