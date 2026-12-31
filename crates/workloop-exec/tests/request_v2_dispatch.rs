@@ -11445,7 +11445,10 @@ fn seed_verification_row(
                     produced: produced.into(),
                     environment_digest: env.into(),
                     result,
-                    output: "seeded".into(),
+                    // A stable failure identity so mechanical-settle fixtures
+                    // stay on the known-signature path (#914 identity-unknown
+                    // diagnostics hold for operator action instead).
+                    output: "not ok 1 - seeded failure\n# fail 1\n".into(),
                     recorded_seq: seq,
                 },
             })
@@ -12105,6 +12108,9 @@ fn mechanical_negative_rig(tag: &str, with_code_review: bool) -> (WorkloopConfig
 
 #[path = "request_v2_dispatch/issue_915_assessment.rs"]
 mod issue_915_assessment;
+
+#[path = "request_v2_dispatch/issue_914_equivalent_failure.rs"]
+mod issue_914_equivalent_failure;
 
 #[path = "request_v2_dispatch/issue_915_direction.rs"]
 mod issue_915_direction;

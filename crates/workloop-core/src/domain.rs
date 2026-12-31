@@ -493,8 +493,10 @@ pub enum FailureClass {
     /// fix Invocations under `recovery.max_fix_invocations`.
     Repair,
     /// The same normalized failure signature recurring — bounded under
-    /// `recovery.equivalent_failure_limit` (classifier key: stage,
-    /// stable check id, error category, normalized diagnostics).
+    /// `recovery.equivalent_failure_limit` (requirement identity +
+    /// stable failure kind + sorted deduplicated normalized failure
+    /// identity set, shared across required checks and bound
+    /// verification; #914).
     EquivalentFailure,
     /// No material progress inside the window — `Attention` only under
     /// `recovery.no_progress_seconds`, never a stop or a retry.
@@ -607,8 +609,15 @@ pub struct WorkUsage {
     /// before the field existed — those decode to 0.
     #[serde(default)]
     pub advisory_transport_retries_used: u32,
-    /// Consecutive equivalent failed validations. A material-progress
-    /// event resets the streak; it never returns spent attempts.
+    /// Consecutive equivalent failed validations across validation
+    /// paths (required checks and bound verification). A passing
+    /// validation resets only the streak recorded by the same path: a
+    /// required check turning passing clears a required-checks streak
+    /// whose failing set names that check, and a bound verification
+    /// resolving all-positive clears a bound-verification streak.
+    /// Accepting a new produced artifact does not reset either (#914),
+    /// so the same failure keeps accumulating across fix revisions. It
+    /// never returns spent attempts.
     pub equivalent_failure_streak: u32,
     /// The normalized signature of the last counted failure.
     pub equivalent_signature: Option<String>,

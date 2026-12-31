@@ -7,6 +7,7 @@ pub mod credential;
 pub mod describe_budget;
 pub mod domain;
 pub mod executor;
+pub mod failure_signature;
 pub mod identity;
 pub(crate) mod invariant_evidence;
 pub mod lifecycle_evidence;
