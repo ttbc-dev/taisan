@@ -1063,6 +1063,77 @@ fn a_status_vehicle_without_a_review_actor_is_not_minted_or_reissued() {
 }
 
 #[test]
+fn a_legacy_status_obligation_without_a_review_actor_reissues_through_publication_upsert() {
+    let store = store();
+    let mut cfg = config();
+    cfg.host.actors.retain(|b| b.role != ActorRole::Review);
+    let (work, _) = submit_with(&store, &cfg, "sig-legacy-status-no-review");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1")).clone();
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert!(status.action_id.is_none());
+    let legacy_action = format!("act-legacy-status-{}", status.signal_id);
+    store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: legacy_action.clone(),
+                    work_id: work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::UpsertComment {
+                        change: status.change.clone(),
+                        expected_head: status.head.clone(),
+                        marker: status.marker.clone(),
+                        body: status.body.clone(),
+                    },
+                    payload_digest: "legacy-status".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "legacy status transport failure".into(),
+                    },
+                    authenticated_actor: Some(publisher()),
+                    effects: vec![],
+                    created_seq,
+                },
+            })?;
+            let mut row = status.clone();
+            row.action_id = Some(legacy_action.clone());
+            row.attempts = 1;
+            tx.apply(&Effect::UpsertReviewSignal {
+                signal: row,
+                expected_seq: status.recorded_seq,
+            })
+        })
+        .unwrap();
+
+    let report = service(&store, Some(&work));
+    assert_eq!(report.reissued, 1, "{report:?}");
+
+    let rows = signals(&store, &work);
+    let reissued = settled_status_for(&rows, &rev("head-1"));
+    let vehicle = reissued
+        .action_id
+        .clone()
+        .expect("legacy status obligation reissued");
+    assert_ne!(vehicle, legacy_action);
+    assert_eq!(reissued.attempts, 2);
+    assert_eq!(reissued.body, status.body, "stored status body unchanged");
+    let intent = intent(&store, &vehicle);
+    assert_eq!(intent.role, ActorRole::Publication);
+    assert_eq!(intent.actor, publisher());
+    assert!(matches!(
+        &intent.action,
+        HostAction::UpsertComment { marker, .. } if marker == "shadow-status"
+    ));
+}
+
+#[test]
 fn an_accepted_cancel_commits_the_resolution_obligation() {
     let store = store();
     let (work, execution) = submit(&store, "sig-res");

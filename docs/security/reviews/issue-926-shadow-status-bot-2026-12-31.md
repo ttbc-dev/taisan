@@ -69,8 +69,16 @@ the footer's 12-character snapshot digest (`shadow_status.rs:148-162,298-514`).
   `service_one` records `vehicle_unavailable` without inserting any
   `UpsertComment` intent (`signal.rs:1182`). `settle_blocking_signals`
   counts a pending row only while its artifact's own role actor is bound
-  (`signal.rs:989`). Pinned by
-  `contract_review_signals.rs::a_status_vehicle_without_a_review_actor_is_not_minted_or_reissued`,
+  (`signal.rs:989`). A pre-#926 pending/failed status obligation whose
+  frozen binding has no review actor is recognized by its recorded
+  publication-role `UpsertComment` intent or pre-#926
+  `vehicle_unavailable` decision (`signal.rs::legacy_status_obligation`)
+  and keeps its original publication-role upsert reissue channel, the
+  #903 legacy-migration pattern; a new obligation carries neither
+  marker and never falls back. Pinned by
+  `contract_review_signals.rs::a_status_vehicle_without_a_review_actor_is_not_minted_or_reissued`
+  and
+  `contract_review_signals.rs::a_legacy_status_obligation_without_a_review_actor_reissues_through_publication_upsert`,
   `contract_review_signals.rs::status_pending_signal_holds_terminal_settle_only_when_its_role_actor_is_bound`,
   and `fixture_adapter.rs::publication_actor_shadow_status_comment_is_not_adopted_by_review_actor_upsert`
   (seeded publication-actor marker comment stays untouched beside the new
@@ -119,9 +127,12 @@ No security finding was raised in this self-review. Residual/out-of-scope
 items:
 
 - An existing publication-actor shadow-status comment on a live PR is not
-  migrated or deleted; it remains historical while the review-actor upsert
-  creates/paches its own marker comment (recorded in the manifest
-  `out_of_scope` and `unknowns`).
+  migrated or deleted: the marker match is author-scoped so a foreign
+  actor's comment is never adopted or edited; the review-actor upsert
+  creates its own marker comment and `docs/review-signals.md` documents
+  the old comment as historical (operator cleanup). The fixture test
+  `publication_actor_shadow_status_comment_is_not_adopted_by_review_actor_upsert`
+  pins the non-adoption and unchanged old body.
 - Live production PR verification of the posted author is owner-controlled
   and was not run from this worktree.
 

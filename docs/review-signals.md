@@ -65,16 +65,20 @@ review-role posting aligned for #926 on 2026-12-31)
   (#334/#902) for the status artifact under the review role (#926) —
   find the marker comment, patch it when the body differs, create it
   when absent.
-- **Upserted status comment** — one issue comment per change request,
-  located and patched by the hermes `<!-- shadow-status -->` marker
-  (transport marker `shadow-status`) under the review role actor
-  (#926); each delivered status artifact rewrites its body to the
-  newest lifecycle state and the latest verdict's shadow-status
-  readout. The per-(head, state) signal
+- **Upserted status comment** — one issue comment per change request
+  and posting actor, located and patched by the hermes
+  `<!-- shadow-status -->` marker (transport marker `shadow-status`)
+  under the review role actor (#926); each delivered status artifact
+  rewrites its body to the newest lifecycle state and the latest
+  verdict's shadow-status readout. The per-(head, state) signal
   comments and resolution comments remain in history untouched —
   superseded heads are never edited away. Comments posted before #902
   under the legacy `wl-review-status-<change-key>` marker are
-  historical and are not adopted by the new marker.
+  historical and are not adopted by the new marker. A publication-actor
+  `<!-- shadow-status -->` comment from before #926 is historical in
+  the same way: the review-actor upsert never adopts or edits a foreign
+  actor's marker comment, so an operator may remove the old comment;
+  the review actor's comment is the active one after migration.
 
 ## 2. What commits an obligation
 
@@ -146,7 +150,13 @@ only head/verdict/snapshot fields, not run/work lines).
   credential slot (#926, the review bot identity, so the comment is
   authored by that role rather than the publication role). A binding
   with no review actor mints no status vehicle and never falls back to
-  the publication actor. The apply path reads
+  the publication actor. A pre-#926 pending/failed status obligation
+  whose frozen binding has no review actor is the upgrade exception
+  (same shape as #903's legacy verdict channel): it is identified by
+  its recorded publication-role `UpsertComment` intent or pre-#926
+  `vehicle_unavailable` decision and reissues through its original
+  publication-role upsert channel so the upgrade does not strand it.
+  The apply path reads
   `find_comment(marker, author = intent.actor)` — the marker is
   public, so the match binds the posting actor: a foreign comment
   carrying the same marker is never adopted and never patched, only

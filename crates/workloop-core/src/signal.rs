@@ -424,19 +424,70 @@ fn upsert_signal(
     })
 }
 
+/// Whether a status signal obligation predates the #926 review-actor
+/// migration and so may keep its original publication-role upsert
+/// channel when its frozen binding has no review actor. The legacy
+/// evidence is the same shape #903 used for verdict publications: a
+/// recorded publication-role `UpsertComment` intent for this
+/// obligation (still linked by `action_id` or by a minted/reissued
+/// decision reason), or a pre-#926 `vehicle_unavailable` decision
+/// naming the publication actor / `comment_create`. New obligations
+/// minted under #926 never carry either signal and never fall back.
+fn legacy_status_obligation(tx: &dyn ReadView, signal: &ReviewSignal) -> Result<bool, StoreError> {
+    if !is_status_artifact(&signal.artifact) {
+        return Ok(false);
+    }
+    if tx
+        .signal_decisions(&signal.signal_id)?
+        .iter()
+        .any(|decision| {
+            decision.reason.as_deref().is_some_and(|reason| {
+                reason.contains("publication actor") || reason.contains("comment_create")
+            })
+        })
+    {
+        return Ok(true);
+    }
+    Ok(tx.action_intents()?.iter().any(|intent| {
+        intent.work_id == signal.work_id
+            && intent.role == ActorRole::Publication
+            && matches!(
+                &intent.action,
+                HostAction::UpsertComment { change, marker, .. }
+                    if marker == &signal.marker && change == &signal.change
+            )
+    }))
+}
+
 /// The role whose bound actor and credential deliver one signal
 /// artifact. The upserted shadow-status comment posts under the review
 /// role's bound actor (#926 — the review App identity), never the
 /// publication actor; append-only lifecycle and resolution comments
-/// keep the publication role. No actor for that role means no vehicle
-/// for this obligation (never a fallback to the other role's actor).
-fn signal_vehicle_role(work: &Work, signal: &ReviewSignal) -> Option<ActorRole> {
-    let role = if is_status_artifact(&signal.artifact) {
-        ActorRole::Review
-    } else {
-        ActorRole::Publication
-    };
-    work.binding.actor_for(role).map(|_| role)
+/// keep the publication role. A pre-#926 status obligation whose
+/// frozen binding has no review actor keeps its original
+/// publication-role upsert channel so the upgrade does not strand it;
+/// a new status obligation with no review actor mints no vehicle and
+/// never falls back.
+fn signal_vehicle_role(
+    tx: &dyn ReadView,
+    work: &Work,
+    signal: &ReviewSignal,
+) -> Result<Option<ActorRole>, StoreError> {
+    if is_status_artifact(&signal.artifact) {
+        if work.binding.actor_for(ActorRole::Review).is_some() {
+            return Ok(Some(ActorRole::Review));
+        }
+        if legacy_status_obligation(tx, signal)?
+            && work.binding.actor_for(ActorRole::Publication).is_some()
+        {
+            return Ok(Some(ActorRole::Publication));
+        }
+        return Ok(None);
+    }
+    Ok(work
+        .binding
+        .actor_for(ActorRole::Publication)
+        .map(|_| ActorRole::Publication))
 }
 
 fn vehicle_unavailable_reason(signal: &ReviewSignal) -> &'static str {
@@ -461,7 +512,7 @@ fn mint_vehicle(
     signal: &ReviewSignal,
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
-    let Some(role) = signal_vehicle_role(work, signal) else {
+    let Some(role) = signal_vehicle_role(tx, work, signal)? else {
         return Ok(None);
     };
     let action = if is_status_artifact(&signal.artifact) {
@@ -980,16 +1031,18 @@ pub(crate) fn settle_blocking_signals(
     if !mintable {
         return Ok(vec![]);
     }
-    Ok(tx
-        .pending_signals()?
-        .into_iter()
-        .filter(|s| {
-            s.work_id == work.id
-                && s.attempts < work.policy.max_review_publication_attempts
-                && signal_vehicle_role(work, s).is_some()
-        })
-        .map(|s| s.signal_id)
-        .collect())
+    let mut blocking = Vec::new();
+    for signal in tx.pending_signals()? {
+        if signal.work_id != work.id
+            || signal.attempts >= work.policy.max_review_publication_attempts
+        {
+            continue;
+        }
+        if signal_vehicle_role(tx, work, &signal)?.is_some() {
+            blocking.push(signal.signal_id);
+        }
+    }
+    Ok(blocking)
 }
 
 /// One bounded pass over the pending-signal ledger — the
