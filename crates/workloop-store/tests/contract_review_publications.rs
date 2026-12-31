@@ -306,6 +306,16 @@ fn deliver_comment(
     marker: &str,
     body: &str,
 ) {
+    let actor = store
+        .transact(|tx| {
+            Ok(tx
+                .action_intents()?
+                .into_iter()
+                .find(|i| i.action_id == action_id)
+                .map(|i| i.actor))
+        })
+        .unwrap()
+        .expect("signal intent exists");
     let body_digest = sha256_hex(
         "comment-v1",
         &canonical_json(&serde_json::json!({ "body": body })),
@@ -315,12 +325,12 @@ fn deliver_comment(
         work_id,
         ObservationFact::HostActionResult {
             action_id: action_id.into(),
-            authenticated_actor: Some(publisher()),
+            authenticated_actor: Some(actor.clone()),
             status: HostActionStatus::Applied,
             effects: vec![NormalizedEffectFact::CommentPosted {
                 change: change.clone(),
                 comment_id: "c-1".into(),
-                actor: publisher(),
+                actor,
                 marker: marker.into(),
                 body_digest,
                 target: Some(DiffTarget {

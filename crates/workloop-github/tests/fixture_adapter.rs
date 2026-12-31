@@ -2249,6 +2249,47 @@ fn a_sealed_verdicts_obligation_delivers_as_a_pr_review_through_the_fixture_outb
         reviews[0].head, "head-1",
         "the review binds the examined head"
     );
+    // #926: the upserted shadow-status comment posts under the review
+    // App identity with the hermes-aligned body; the lifecycle signal
+    // comment keeps the publication actor.
+    let comments = gh.comment_read(&change());
+    let status = comments
+        .iter()
+        .find(|c| c.body.starts_with("<!-- shadow-status -->"))
+        .expect("the shadow-status comment was posted");
+    assert_eq!(
+        status.author,
+        reviewer().actor.as_str(),
+        "the review App identity authors the shadow-status comment"
+    );
+    assert!(
+        status
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
+        "{}",
+        status.body
+    );
+    assert!(
+        status
+            .body
+            .contains("Reconciled: 0 posted · 0 still-open · 0 verified-fixed · 0 kept-open · 0 already-reported"),
+        "{}",
+        status.body
+    );
+    assert!(
+        !status.body.contains("inconclusive withheld"),
+        "{}",
+        status.body
+    );
+    let lifecycle = comments
+        .iter()
+        .find(|c| c.body.starts_with("review settled on head"))
+        .expect("the settled lifecycle comment was posted");
+    assert_eq!(
+        lifecycle.author,
+        publisher().actor.as_str(),
+        "lifecycle signal comments stay on the publication actor"
+    );
     let signals = store.transact(|tx| tx.signals_for_work(&work_id)).unwrap();
     assert_eq!(signals.len(), 2);
     for signal in &signals {
@@ -2258,6 +2299,66 @@ fn a_sealed_verdicts_obligation_delivers_as_a_pr_review_through_the_fixture_outb
             "the signal obligation delivered: {signal:?}"
         );
     }
+}
+
+/// #926 — switching the shadow-status actor from publication to
+/// review never adopts or patches a pre-existing publication-actor
+/// `<!-- shadow-status -->` comment: the posted comment stays
+/// untouched and the review-actor upsert creates its own marker
+/// comment.
+#[test]
+fn publication_actor_shadow_status_comment_is_not_adopted_by_review_actor_upsert() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "pub-e2e-status-actor");
+    authorize(
+        &store,
+        &[HostCapability::CommentWrite, HostCapability::ReviewFeedback],
+    );
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "head-1");
+    let old_body = "<!-- shadow-status -->\nold publication-actor status";
+    gh.seed_comment(
+        &change(),
+        "c-old-status",
+        &publisher(),
+        "shadow-status",
+        old_body,
+    );
+
+    seal_pass_verdict(&store, &config(), &work_id, "head-1");
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+
+    let comments = gh.comment_read(&change());
+    let old = comments
+        .iter()
+        .find(|c| c.comment_id == "c-old-status")
+        .expect("old publication-actor comment remains");
+    assert_eq!(
+        old.body, old_body,
+        "foreign-actor marker comment is untouched"
+    );
+    assert_eq!(old.author, publisher().actor.as_str());
+    let status: Vec<_> = comments
+        .iter()
+        .filter(|c| c.body.starts_with("<!-- shadow-status -->"))
+        .collect();
+    assert_eq!(
+        status.len(),
+        2,
+        "the review-actor upsert creates its own comment beside the old one: {comments:?}"
+    );
+    let fresh = status
+        .iter()
+        .find(|c| c.comment_id != "c-old-status")
+        .expect("review-actor status comment");
+    assert_eq!(fresh.author, reviewer().actor.as_str());
+    assert!(
+        fresh
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
+        "{}",
+        fresh.body
+    );
 }
 
 /// #904 — a findings verdict posts anchored findings as inline PR
