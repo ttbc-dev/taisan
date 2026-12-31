@@ -1437,14 +1437,15 @@ pub trait ReadView {
     /// Observations whose fact carries this change-request identity in
     /// any recorded change slot — `$.change` (`change_head`, `check`,
     /// `merge_check`, `change_merged`, `change_closed`),
-    /// `$.target.change` (`mergeability`, `review`, `assessment`), or
-    /// `$.subject.change` (a `host_read` of a change-scoped subject) —
-    /// in durable order. The read narrows by `(repository,
-    /// change_request)`; the serialized host spelling is deliberately
-    /// not part of the key — rows written before host-instance
-    /// unification carry raw endpoint spellings — so callers keep the
-    /// parsed-fact comparison. The default filters the full log;
-    /// stores index the slot instead (#733).
+    /// `$.target.change` (`mergeability`, `review`, `assessment`),
+    /// `$.subject.change` (a `host_read` of a change-scoped subject),
+    /// or an applied `HostActionResult`'s normalized effect `change`
+    /// (an opened-change receipt) — in durable order. The read narrows
+    /// by `(repository, change_request)`; the serialized host spelling
+    /// is deliberately not part of the key — rows written before
+    /// host-instance unification carry raw endpoint spellings — so
+    /// callers keep the parsed-fact comparison. The default filters the
+    /// full log; stores index the slots instead (#733).
     fn observations_for_change(
         &self,
         change: &ChangeRequestRef,
@@ -1452,7 +1453,7 @@ pub trait ReadView {
         Ok(self
             .all_observations()?
             .into_iter()
-            .filter(|o| o.fact.change() == Some(change))
+            .filter(|o| o.fact.carries_change(change))
             .collect())
     }
 

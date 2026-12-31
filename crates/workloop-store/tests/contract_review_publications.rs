@@ -456,22 +456,18 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     assert_eq!(row.run_id, execution.0);
     let visible = visible_body(&row.body);
     assert!(
-        visible.contains(
-            "✅ clean — reviewed `head-1`, no findings, nothing to converge\n\
-             verdict `aaaaaaaaaaaa`"
-                .split("`aaaaaaaaaaaa`")
-                .next()
-                .unwrap()
-        ),
+        visible
+            .contains("✅ clean — reviewed `head-1`, no findings, all threads resolved\nverdict `"),
         "{}",
         row.body
     );
     assert!(
         visible.contains("verdict `")
             && visible.contains("on `head-1` — no findings.")
-            && visible.contains("reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld")
-            && visible.contains("snapshot `review-snapshot-")
-            && visible.contains("· snapshot_sha256 `"),
+            && visible.contains("reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported.")
+            && visible.contains("snapshot `live-local-repo-pr-1` · snapshot_sha256 `")
+            && !visible.contains("inconclusive withheld")
+            && !visible.contains("withheld from inline output"),
         "{}",
         row.body
     );
@@ -490,7 +486,7 @@ fn a_sealed_pass_verdict_commits_the_obligation_and_mints_its_vehicle() {
     }
     assert_eq!(row.verdict_sha256.len(), 64);
     assert_eq!(row.snapshot_sha256.len(), 64);
-    assert!(row.snapshot_id.starts_with("review-snapshot-"));
+    assert_eq!(row.snapshot_id, "live-local-repo-pr-1");
     assert!(row.category_counts.is_empty());
     assert_eq!(
         row.reconciled_counts,
@@ -633,8 +629,10 @@ fn a_sealed_findings_verdict_lists_the_bounded_finding_content() {
         row.body
     );
     assert!(visible.contains(
-        "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld"
+        "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported."
     ));
+    assert!(!visible.contains("inconclusive withheld"));
+    assert!(!visible.contains("withheld from inline output"));
     assert!(visible.contains(&format!(
         "snapshot `{}` · snapshot_sha256 `{}`",
         row.snapshot_id,
@@ -1975,7 +1973,7 @@ fn publication_metadata_is_recorded_and_survives_reissue_unchanged() {
     assert_eq!(row.snapshot_sha256.len(), 64);
     assert!(row.verdict_sha256.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(row.snapshot_sha256.chars().all(|c| c.is_ascii_hexdigit()));
-    assert!(row.snapshot_id.starts_with("review-snapshot-"));
+    assert_eq!(row.snapshot_id, "live-local-repo-pr-1");
     assert_eq!(
         row.category_counts,
         vec![
@@ -2002,10 +2000,15 @@ fn publication_metadata_is_recorded_and_survives_reissue_unchanged() {
         "verdict `{}` on `head-1` — 🔴 bug×2  🔵 docs×1.",
         &row.verdict_sha256[..12]
     )));
+    assert!(visible.contains("reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported."));
     assert!(visible.contains("1 inconclusive candidate(s) withheld from inline output."));
-    assert!(visible.contains(
-        "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 1 inconclusive withheld"
-    ));
+    assert!(!visible.contains("· 1 inconclusive withheld"));
+    assert!(
+        visible.find("reconciled: 0 still-open").unwrap()
+            < visible
+                .find("1 inconclusive candidate(s) withheld from inline output.")
+                .unwrap()
+    );
     assert!(visible.contains(&format!(
         "snapshot `{}` · snapshot_sha256 `{}`",
         row.snapshot_id,
@@ -2023,6 +2026,204 @@ fn publication_metadata_is_recorded_and_survives_reissue_unchanged() {
     assert_eq!(reissued.category_counts, row.category_counts);
     assert_eq!(reissued.reconciled_counts, row.reconciled_counts);
     assert!(reissued.action_id.is_some());
+}
+
+/// #927 shadow review: the publication seam resolves the live snapshot
+/// identity's display number from the change's durable record when the
+/// target only names the change identity. An adopted-binding or
+/// poll-observed target can omit the presentation number; every verdict
+/// for the change must still render the hermes live PR identity with
+/// the recorded number instead of the opaque change-request id.
+#[test]
+fn publication_snapshot_identity_resolves_display_number_from_recorded_evidence() {
+    let store = store();
+    let (work, _execution) = submit(&store, "pub-display-number");
+    grant_publication_capabilities(&store);
+
+    let numbered = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(7),
+    };
+    emit(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: numbered,
+            head: rev("head-1"),
+        },
+    );
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: DiffTarget {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-1"),
+                    display_number: None,
+                },
+                head: rev("head-1"),
+                base: None,
+                target_revision: None,
+            },
+            source: reviewer().actor.as_str().into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![],
+        },
+    );
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation per verdict")
+    };
+    assert_eq!(row.verdict, PublicationVerdict::Pass);
+    assert_eq!(row.snapshot_id, "live-local-repo-pr-7");
+    assert_eq!(row.change.display_number, Some(7));
+    let visible = visible_body(&row.body);
+    assert!(
+        visible.contains("snapshot `live-local-repo-pr-7` · snapshot_sha256 `"),
+        "{}",
+        row.body
+    );
+
+    // A non-pass verdict path resolves the same identity from the same
+    // durable evidence: the findings obligation's target also omits
+    // the display number and must still render the PR number.
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: DiffTarget {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-1"),
+                    display_number: None,
+                },
+                head: rev("head-2"),
+                base: None,
+                target_revision: None,
+            },
+            source: reviewer().actor.as_str().into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![OccurrenceInput {
+                source_key: "f-1".into(),
+                content_digest: None,
+                severity: Some("bug".into()),
+                position: None,
+                thread_id: None,
+                summary: Some("bug".into()),
+                disposition: None,
+            }],
+        },
+    );
+    let rows = publications(&store, &work);
+    let findings_row = rows
+        .iter()
+        .find(|row| row.verdict == PublicationVerdict::Findings)
+        .expect("findings obligation committed");
+    assert_eq!(findings_row.snapshot_id, "live-local-repo-pr-7");
+    assert_eq!(findings_row.change.display_number, Some(7));
+    assert!(
+        visible_body(&findings_row.body)
+            .contains("snapshot `live-local-repo-pr-7` · snapshot_sha256 `"),
+        "{}",
+        findings_row.body
+    );
+}
+
+/// #927 shadow review follow-up: an applied open-change receipt records
+/// the PR display number inside its `ChangeOpened` effect, not a
+/// top-level change slot. The publication seam must resolve that
+/// receipt evidence too — otherwise a target that omits the display
+/// number renders the opaque change-request id even though the durable
+/// opened-change receipt names the PR.
+#[test]
+fn publication_snapshot_identity_resolves_display_number_from_applied_open_receipt() {
+    let store = store();
+    let (work, _execution) = submit(&store, "pub-display-number-open-receipt");
+    grant_publication_capabilities(&store);
+
+    let numbered = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(9),
+    };
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: "act-open".into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ChangeOpened {
+                change: numbered,
+                head: rev("head-1"),
+                source_branch: "work/pub-display-number-open-receipt".into(),
+                target_branch: "main".into(),
+            }],
+        },
+    );
+    // A non-applied receipt naming a different number is attempt
+    // evidence only and must never win display-number resolution.
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: "act-open-failed".into(),
+            authenticated_actor: Some(publisher()),
+            status: HostActionStatus::Failed {
+                reason: "host refused the open".into(),
+            },
+            effects: vec![NormalizedEffectFact::ChangeOpened {
+                change: ChangeRequestRef {
+                    display_number: Some(99),
+                    ..ChangeRequestRef {
+                        repository: repo(),
+                        change_request: ChangeRequestId::trusted("cr-1"),
+                        display_number: None,
+                    }
+                },
+                head: rev("head-1"),
+                source_branch: "work/pub-display-number-open-receipt".into(),
+                target_branch: "main".into(),
+            }],
+        },
+    );
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: DiffTarget {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-1"),
+                    display_number: None,
+                },
+                head: rev("head-1"),
+                base: None,
+                target_revision: None,
+            },
+            source: reviewer().actor.as_str().into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![],
+        },
+    );
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation per verdict")
+    };
+    assert_eq!(row.verdict, PublicationVerdict::Pass);
+    assert_eq!(row.snapshot_id, "live-local-repo-pr-9");
+    assert_eq!(row.change.display_number, Some(9));
+    let visible = visible_body(&row.body);
+    assert!(
+        visible.contains("snapshot `live-local-repo-pr-9` · snapshot_sha256 `"),
+        "{}",
+        row.body
+    );
 }
 
 #[test]
