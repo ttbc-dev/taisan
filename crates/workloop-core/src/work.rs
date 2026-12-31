@@ -1190,6 +1190,29 @@ pub fn current_target(
     } else {
         &timeline_observations
     };
+    // An adopted binding's change reference omits the presentation
+    // display number (`change_bindings` stores no display number), while
+    // the change's recorded observations carry it (an arm's head claim,
+    // or an applied opened-change receipt). Resolve it from that same
+    // evidence here so every DiffTarget consumer — including the review
+    // snapshot's hermes live identity — sees the PR number rather than
+    // falling back to the opaque change-request id (#927).
+    let change = if adopted && change.display_number.is_none() {
+        ChangeRequestRef {
+            display_number: observations
+                .iter()
+                .rev()
+                .flat_map(|observation| observation.fact.changes())
+                .filter(|recorded| {
+                    recorded.repository == change.repository
+                        && recorded.change_request == change.change_request
+                })
+                .find_map(|recorded| recorded.display_number),
+            ..change
+        }
+    } else {
+        change
+    };
     // The latest ChangeHead for that change, ordered by observed time
     // with insertion order breaking ties. For adopted Work — which
     // owns no lane observations — fall back to the newest armed arm's

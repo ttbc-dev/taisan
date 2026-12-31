@@ -2226,6 +2226,67 @@ fn publication_snapshot_identity_resolves_display_number_from_applied_open_recei
     );
 }
 
+/// #927 shadow review follow-up: a review-arm-adopted Work binds its
+/// change through a `change_bindings` row that stores no display
+/// number, while the change's change-scoped observations record the
+/// arm's head claim with the PR number. `current_target` must resolve
+/// that presentation identity so every DiffTarget consumer — including
+/// the review snapshot's hermes live id — sees `live-...-pr-<n>`
+/// instead of the opaque change-request id.
+#[test]
+fn current_target_resolves_display_number_for_adopted_review_binding() {
+    use workloop_core::arm::{ArmOutcome, ArmRequest, ArmSource, arm_review};
+    let store = store();
+    let numbered = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(7),
+    };
+    let outcome = arm_review(
+        &store,
+        &config(),
+        &ArmRequest {
+            change: numbered,
+            event_head: rev("head-1"),
+            source: ArmSource::Webhook,
+            author: None,
+            delivery: None,
+            emitted_at_unix_seconds: Some(NOW - 400),
+            source_branch: Some("contributor/feature".into()),
+            target_branch: Some("main".into()),
+            base: Some(rev("base-0")),
+            target_revision: Some(rev("main-tip")),
+        },
+        NOW,
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, ArmOutcome::Armed { .. }),
+        "the unowned change must adopt and arm: {outcome:?}"
+    );
+    let arm = store
+        .transact(|tx| {
+            Ok(tx
+                .arms_for_change(&repo(), "cr-1")?
+                .into_iter()
+                .last()
+                .expect("arm row exists"))
+        })
+        .unwrap();
+    let bound = arm
+        .bound_work_id
+        .expect("the adopted binding records a work");
+    let work = store.transact(|tx| tx.work(&bound)).unwrap().unwrap();
+    assert_eq!(work.provenance, WorkProvenance::Adopted);
+    let target = store
+        .transact(|tx| workloop_core::work::current_target(tx, &bound))
+        .unwrap()
+        .expect("the adopted work has a diff target");
+    assert_eq!(target.change.display_number, Some(7));
+    assert_eq!(target.change.change_request.as_str(), "cr-1");
+    assert_eq!(target.head, rev("head-1"));
+}
+
 #[test]
 fn a_v43_publication_row_upgrades_with_default_metadata() {
     let unique = format!(
