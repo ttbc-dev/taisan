@@ -10478,24 +10478,56 @@ fn effect_matches(intent: &HostActionIntent, effects: &[NormalizedEffectFact]) -
                 && target.as_ref().is_none_or(|t| &t.head == expected_head)
         }
         (
-            HostAction::PublishReviewFeedback { change, head, body },
+            HostAction::PublishReviewFeedback {
+                change,
+                head,
+                body,
+                inline_comments,
+            },
             NormalizedEffectFact::ReviewPublished {
                 change: reviewed,
                 head: reviewed_head,
                 body_digest,
+                comments_digest,
+                comments_degraded,
                 ..
             },
         ) => {
-            // The recorded body is the review's identity: a receipt
-            // carrying the right change/head but a different stored
-            // body never matches the intent.
-            reviewed == change
-                && reviewed_head == head
-                && *body_digest
-                    == sha256_hex(
-                        "review-v1",
-                        &canonical_json(&serde_json::json!({ "body": body })),
-                    )
+            // The recorded body is the review's identity and the
+            // inline comments digest binds the attached comments (#904):
+            // a receipt carrying the right change/head but a different
+            // stored body or attached inline payload never matches. A
+            // degraded body-only receipt binds the deterministic
+            // folded body and no inline comments.
+            let normal_body_digest = sha256_hex(
+                "review-v1",
+                &canonical_json(&serde_json::json!({ "body": body })),
+            );
+            let degraded_body = crate::publication::degraded_review_body(body, inline_comments);
+            let degraded_body_digest = sha256_hex(
+                "review-v1",
+                &canonical_json(&serde_json::json!({ "body": degraded_body })),
+            );
+            let expected_comments_digest =
+                crate::publication::review_comments_digest(inline_comments);
+            let empty_comments_digest = crate::publication::review_comments_digest(&[]);
+            let receipt_matches = if *comments_degraded {
+                !inline_comments.is_empty()
+                    && *body_digest == degraded_body_digest
+                    && comments_digest
+                        .as_deref()
+                        .is_none_or(|digest| digest == empty_comments_digest)
+            } else {
+                *body_digest == normal_body_digest
+                    && match comments_digest {
+                        Some(digest) if inline_comments.is_empty() => {
+                            *digest == empty_comments_digest
+                        }
+                        Some(digest) => *digest == expected_comments_digest,
+                        None => inline_comments.is_empty(),
+                    }
+            };
+            reviewed == change && reviewed_head == head && receipt_matches
         }
         (
             HostAction::ReplyToThread {
@@ -21167,6 +21199,7 @@ mod lifecycle_tests {
                     change: change.clone(),
                     head: head.clone(),
                     body: "v".into(),
+                    inline_comments: Vec::new(),
                 },
                 false,
             ),

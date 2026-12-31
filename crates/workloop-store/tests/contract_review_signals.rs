@@ -555,6 +555,8 @@ fn deliver_review(
                 review_id: "rv-1".into(),
                 head: head.clone(),
                 body_digest,
+                comments_digest: None,
+                comments_degraded: false,
             }],
         },
     );

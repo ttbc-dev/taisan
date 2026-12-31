@@ -73,6 +73,81 @@ pub struct ReconciledCounts {
     pub inconclusive_withheld: u32,
 }
 
+/// One inline PR review comment attached to a head-bound review
+/// publication (#904): the validated safe repository path, the positive
+/// line on the review's RIGHT side, and the rendered hermes finding body
+/// (advisory header, category/claim/evidence, shadow-review marker).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineReviewComment {
+    pub path: String,
+    pub line: u64,
+    pub body: String,
+}
+
+/// Canonical order-independent view of inline comments: the host's
+/// findings listing order is not part of the payload identity, so
+/// comparison and digest normalize by `(path, line, body)`.
+fn inline_comment_sort_key(comment: &InlineReviewComment) -> (&str, u64, &str) {
+    (comment.path.as_str(), comment.line, comment.body.as_str())
+}
+
+/// Whether two inline-comment sets carry the same entries regardless of
+/// host listing order.
+pub fn inline_comments_match(left: &[InlineReviewComment], right: &[InlineReviewComment]) -> bool {
+    let mut left: Vec<_> = left.iter().map(inline_comment_sort_key).collect();
+    let mut right: Vec<_> = right.iter().map(inline_comment_sort_key).collect();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
+}
+
+/// Digest of the inline comments attached to one review feedback
+/// intent — the receipt-side identity that binds the stored review's
+/// inline comments to the immutable action payload. Order-normalized so
+/// a host listing in a different order still yields the same digest.
+pub fn review_comments_digest(comments: &[InlineReviewComment]) -> String {
+    let mut sorted: Vec<&InlineReviewComment> = comments.iter().collect();
+    sorted.sort_unstable_by_key(|comment| inline_comment_sort_key(comment));
+    sha256_hex(
+        "review-comments-v1",
+        &canonical_json(&serde_json::json!(sorted)),
+    )
+}
+
+/// Heading for inline findings folded into the summary body after the
+/// host refuses the inline-anchor review POST (#904).
+const SHADOW_DEGRADED_HEADING: &str =
+    "Findings not posted inline (host rejected the inline anchors):";
+
+/// The deterministic body-only review body used when the host refuses
+/// the inline-anchor review POST: the recorded summary body with the
+/// inline finding entries folded in before the snapshot line (or
+/// appended when the body has no snapshot line). Reconcile and the
+/// own-review poll exclusion recompute this same body from the recorded
+/// payload, so a degraded post is identifiable without a transport
+/// marker.
+pub fn degraded_review_body(body: &str, inline_comments: &[InlineReviewComment]) -> String {
+    if inline_comments.is_empty() {
+        return body.to_string();
+    }
+    let mut section = format!("\n\n{SHADOW_DEGRADED_HEADING}");
+    for comment in inline_comments {
+        let entry = comment
+            .body
+            .strip_prefix(SHADOW_REVIEW_HEADER)
+            .map(str::trim_start)
+            .unwrap_or(&comment.body);
+        section.push_str("\n\n");
+        section.push_str(entry);
+    }
+    if let Some(index) = body.rfind("\n\nsnapshot ") {
+        let (before, after) = body.split_at(index);
+        format!("{before}{section}{after}")
+    } else {
+        format!("{body}{section}")
+    }
+}
+
 /// Delivery state of one obligation. `pending` is the only open
 /// state: a `delivered` artifact landed and a `superseded` row can
 /// never land — both terminal.
@@ -135,8 +210,15 @@ pub struct ReviewPublication {
     /// obligation, kept on the ledger/query surface; the PR review
     /// body omits it and reconciles by exact body, head, and author.
     pub marker: String,
-    /// The exact artifact body the vehicle posts.
+    /// The exact summary artifact body the vehicle posts (inline
+    /// anchored findings are carried by `inline_comments`, never
+    /// duplicated here).
     pub body: String,
+    /// Anchored findings posted as inline PR review comments on the
+    /// same head-bound review (#904), rendered and bounded at commit
+    /// time.
+    #[serde(default)]
+    pub inline_comments: Vec<InlineReviewComment>,
     /// The current delivery vehicle's action id; `None` between
     /// vehicles.
     pub action_id: Option<String>,
@@ -222,6 +304,10 @@ fn publication_id(
 /// The advisory heading shared with the hermes shadow-review format.
 pub(crate) const SHADOW_REVIEW_HEADER: &str =
     "🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).";
+
+/// The documented summary-body section for findings that cannot carry
+/// a resolvable inline anchor (#904), matching the hermes shape.
+const SHADOW_UNANCHORED_HEADING: &str = "Findings without a resolvable inline anchor:";
 
 /// Bounds on the findings block the artifact carries (#845): at most
 /// 20 findings listed, each rendered field truncated to 200 chars, and
@@ -543,7 +629,10 @@ fn shadow_content_sha256(claim: &str, evidence: &str) -> String {
 /// category marker, bold category + claim, evidence line, and the
 /// per-finding `<!-- shadow-review {...} -->` marker carrying the
 /// hermes finding payload (`finding_key`, `category`, `head_sha`,
-/// `path`/`line` when anchored, `claim`, `content_sha256`).
+/// `path`/`line` when anchored, `claim`, `content_sha256`). The
+/// returned string carries no leading blank line so it can be placed
+/// either in an inline review comment (with the advisory header) or in
+/// the summary's unanchored-findings section.
 fn render_finding_entry(
     publication: &ReviewPublication,
     finding: &FindingOccurrence,
@@ -581,38 +670,89 @@ fn render_finding_entry(
         serde_json::Value::String(shadow_content_sha256(&summary, &position)),
     );
     let marker = shadow_review_marker(&serde_json::Value::Object(payload));
-    format!("\n\n{icon} **{category}** — {summary}\n\nevidence: {position}\n\n{marker}")
+    format!("{icon} **{category}** — {summary}\n\nevidence: {position}\n\n{marker}")
 }
 
 fn omission_note(omitted: usize) -> String {
     format!("\n… and {omitted} more finding(s) (see taisan store)")
 }
 
-/// The bounded findings block for a `findings` verdict: one shadow-review
-/// entry per occurrence in recorded order, deterministically truncated
-/// to the count/char/byte bounds, with an explicit note naming how many
-/// findings the body omits. `None` when there is nothing to list.
-fn findings_block(
+/// The safe inline-anchor target for a finding: a resolvable `path:line`
+/// whose path fits the marker-field bound. An over-long path cannot be
+/// emitted as a marker anchor and is therefore folded into the summary
+/// body as unanchored rather than truncated into a fabricated anchor.
+fn inline_anchor_for(finding: &FindingOccurrence) -> Option<(String, u64)> {
+    let (path, line) = anchor_from_position(finding.position.as_deref())?;
+    (marker_escaped_field_len(&path) <= MAX_MARKER_FIELD_BYTES).then_some((path, line))
+}
+
+/// The split rendering of a `findings` verdict's occurrences (#904):
+/// anchored findings become inline PR review comments; unanchored (or
+/// over-budget) findings fold into a bounded summary-body section.
+struct RenderedFindings {
+    inline_comments: Vec<InlineReviewComment>,
+    summary_block: Option<String>,
+}
+
+impl RenderedFindings {
+    fn default_empty() -> Self {
+        Self {
+            inline_comments: Vec::new(),
+            summary_block: None,
+        }
+    }
+}
+
+/// Render findings into inline review comments and the summary's
+/// unanchored section under one shared count/char/byte bound (#845):
+/// at most 20 findings are rendered, each visible field is bounded to
+/// 200 chars, each marker field to 200 emitted bytes, and the combined
+/// rendered findings payload (inline comment bodies plus the summary
+/// section) is capped at 4000 bytes with an explicit omitted-count note.
+/// A non-empty findings list always renders its first finding.
+fn render_findings(
     publication: &ReviewPublication,
     findings: &[FindingOccurrence],
-) -> Option<String> {
+) -> RenderedFindings {
     if findings.is_empty() {
-        return None;
+        return RenderedFindings::default_empty();
     }
     let total = findings.len();
-    let mut block = String::new();
-    let mut listed = 0usize;
+    let heading_prefix_len = format!("\n\n{SHADOW_UNANCHORED_HEADING}").len();
+    let mut rendered_bytes = 0usize;
+    let mut rendered_count = 0usize;
+    let mut inline_comments: Vec<InlineReviewComment> = Vec::new();
+    let mut unanchored: Vec<String> = Vec::new();
     for finding in findings.iter().take(MAX_LISTED_FINDINGS) {
-        // Reserve the note for every finding still omitted if this
-        // entry lands, so the cap holds for the final block including
-        // the note line.
-        let remaining_if_listed = total - (listed + 1);
-        let note_len = if remaining_if_listed > 0 {
-            omission_note(remaining_if_listed).len()
+        let remaining_if_listed = total - (rendered_count + 1);
+        // Reserve the worst-case omitted note (including the extra
+        // leading newline used when it stands alone without an
+        // unanchored section) so the cap holds for the final payload.
+        let note_reserve = if remaining_if_listed > 0 {
+            omission_note(remaining_if_listed).len() + 1
         } else {
             0
         };
-        let entry = if listed == 0 {
+        let anchor = inline_anchor_for(finding);
+        let first_unanchored = unanchored.is_empty();
+        let candidate = |cap: usize| -> (String, usize) {
+            let entry = render_finding_entry(publication, finding, cap);
+            if anchor.is_some() {
+                let body = format!("{SHADOW_REVIEW_HEADER}\n\n{entry}");
+                let cost = body.len();
+                (body, cost)
+            } else {
+                let cost = entry.len()
+                    + 2
+                    + if first_unanchored {
+                        heading_prefix_len
+                    } else {
+                        0
+                    };
+                (entry, cost)
+            }
+        };
+        let rendered = if rendered_count == 0 {
             // A non-empty findings list must never collapse to only an
             // omission note: shrink the first entry's marker fields
             // deterministically until it fits, even if untrusted fields
@@ -620,37 +760,70 @@ fn findings_block(
             FIRST_ENTRY_MARKER_FIELD_CAPS
                 .iter()
                 .find_map(|&cap| {
-                    let entry = render_finding_entry(publication, finding, cap);
-                    (block.len() + entry.len() + note_len <= MAX_FINDINGS_BLOCK_BYTES)
-                        .then_some(entry)
+                    let (rendered, cost) = candidate(cap);
+                    (rendered_bytes + cost + note_reserve <= MAX_FINDINGS_BLOCK_BYTES)
+                        .then_some((rendered, cost))
                 })
                 .unwrap_or_else(|| {
                     let cap = *FIRST_ENTRY_MARKER_FIELD_CAPS
                         .last()
                         .expect("caps non-empty");
-                    render_finding_entry(publication, finding, cap)
+                    candidate(cap)
                 })
         } else {
-            render_finding_entry(publication, finding, MAX_MARKER_FIELD_BYTES)
+            let (rendered, cost) = candidate(MAX_MARKER_FIELD_BYTES);
+            if rendered_bytes + cost + note_reserve > MAX_FINDINGS_BLOCK_BYTES {
+                break;
+            }
+            (rendered, cost)
         };
-        if block.len() + entry.len() + note_len > MAX_FINDINGS_BLOCK_BYTES {
+        let (rendered, cost) = rendered;
+        if rendered_bytes + cost + note_reserve > MAX_FINDINGS_BLOCK_BYTES && rendered_count > 0 {
             break;
         }
-        block.push_str(&entry);
-        listed += 1;
+        if let Some((path, line)) = anchor {
+            inline_comments.push(InlineReviewComment {
+                path,
+                line,
+                body: rendered,
+            });
+        } else {
+            unanchored.push(rendered);
+        }
+        rendered_bytes += cost;
+        rendered_count += 1;
     }
-    debug_assert!(total == 0 || listed > 0, "first finding entry must fit");
-    let omitted = total - listed;
+    debug_assert!(
+        total == 0 || rendered_count > 0,
+        "first finding entry must fit"
+    );
+    let omitted = total - rendered_count;
+    let mut summary_block = String::new();
+    if !unanchored.is_empty() {
+        summary_block.push_str(&format!("\n\n{SHADOW_UNANCHORED_HEADING}"));
+        for entry in &unanchored {
+            summary_block.push_str("\n\n");
+            summary_block.push_str(entry);
+        }
+    }
     if omitted > 0 {
         let note = omission_note(omitted);
-        // The loop's per-entry reservation is the exact note length for
-        // the final listed count (remaining_if_listed == total - listed
-        // on the last accepted entry). Keep the listed findings
-        // unconditionally: never discard them to make room for the note.
-        debug_assert!(block.len() + note.len() <= MAX_FINDINGS_BLOCK_BYTES);
-        block.push_str(&note);
+        if summary_block.is_empty() {
+            summary_block.push_str("\n\n");
+            summary_block.push_str(note.trim_start_matches('\n'));
+        } else {
+            summary_block.push_str(&note);
+        }
     }
-    Some(block)
+    debug_assert!(
+        summary_block.len() + inline_comments.iter().map(|c| c.body.len()).sum::<usize>()
+            <= MAX_FINDINGS_BLOCK_BYTES,
+        "combined rendered findings must stay within the byte bound"
+    );
+    RenderedFindings {
+        inline_comments,
+        summary_block: (!summary_block.is_empty()).then_some(summary_block),
+    }
 }
 
 /// Bound for the category-counts segment of the summary verdict line:
@@ -845,7 +1018,10 @@ fn summary_counts_text(publication: &ReviewPublication) -> String {
 /// verbatim and reconciles it by exact body, bound head, and reviewer
 /// author, so the body carries only the advisory shadow-review
 /// markers.
-fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
+fn artifact_render(
+    publication: &ReviewPublication,
+    findings: &[FindingOccurrence],
+) -> (String, Vec<InlineReviewComment>) {
     let state_line = summary_state_line(publication);
     let verdict_line = format!(
         "verdict `{}` on `{}` — {}.",
@@ -888,16 +1064,28 @@ fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]
     }
     body.push('\n');
     body.push_str(&reconciled_line);
-    if publication.verdict == PublicationVerdict::Findings
-        && let Some(block) = findings_block(publication, findings)
-    {
+    let rendered = if publication.verdict == PublicationVerdict::Findings {
+        render_findings(publication, findings)
+    } else {
+        RenderedFindings::default_empty()
+    };
+    if let Some(block) = rendered.summary_block {
         body.push_str(&block);
     }
     body.push_str(&format!(
         "\n\n{snapshot_line}\n\n{}",
         verdict_marker(publication)
     ));
-    body
+    (body, rendered.inline_comments)
+}
+
+/// The artifact summary body the vehicle posts (#900/#901/#904). The
+/// inline anchored findings are rendered separately into the vehicle's
+/// `inline_comments`; the body carries only the summary lines and the
+/// unanchored-findings section.
+#[cfg(test)]
+fn artifact_body(publication: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
+    artifact_render(publication, findings).0
 }
 
 fn record_decision(
@@ -987,6 +1175,7 @@ fn mint_vehicle(
                 change: publication.change.clone(),
                 head: publication.head.clone(),
                 body: publication.body.clone(),
+                inline_comments: publication.inline_comments.clone(),
             },
             execution,
         );
@@ -1234,6 +1423,7 @@ pub(crate) fn commit_publication(
         round_id: round_id.map(str::to_string),
         marker: marker_for(&publication_id),
         body: String::new(),
+        inline_comments: Vec::new(),
         action_id: None,
         state: PublicationState::Pending,
         attempts: 0,
@@ -1241,7 +1431,9 @@ pub(crate) fn commit_publication(
         recorded_seq: 0,
         delivered_seq: None,
     };
-    publication.body = artifact_body(&publication, findings);
+    let (body, inline_comments) = artifact_render(&publication, findings);
+    publication.body = body;
+    publication.inline_comments = inline_comments;
     upsert_publication(tx, &mut publication, 0)?;
     record_decision(tx, &publication_id, "committed", None)?;
     // #334 (docs/review-signals.md §2): the terminal verdict settling
@@ -1783,6 +1975,7 @@ mod tests {
             round_id: Some("round-1".into()),
             marker: "wl-review-verdict-pub-test".into(),
             body: String::new(),
+            inline_comments: Vec::new(),
             action_id: None,
             state: PublicationState::Pending,
             attempts: 0,
@@ -1822,6 +2015,42 @@ mod tests {
             .collect()
     }
 
+    /// Render the summary body and inline comments together: the
+    /// summary body followed by every inline comment body.
+    fn rendered_text(p: &ReviewPublication, findings: &[FindingOccurrence]) -> String {
+        let (body, inline) = artifact_render(p, findings);
+        let mut out = body;
+        for comment in inline {
+            out.push_str("\n\n");
+            out.push_str(&comment.body);
+        }
+        out
+    }
+
+    /// Every per-finding marker across the inline comments and the
+    /// summary's unanchored section.
+    fn rendered_markers(
+        p: &ReviewPublication,
+        findings: &[FindingOccurrence],
+    ) -> Vec<serde_json::Value> {
+        let (body, inline) = artifact_render(p, findings);
+        let mut markers = Vec::new();
+        for comment in &inline {
+            markers.extend(finding_markers(&comment.body));
+        }
+        markers.extend(finding_markers(&body));
+        markers
+    }
+
+    fn combined_findings_len(rendered: &RenderedFindings) -> usize {
+        rendered
+            .inline_comments
+            .iter()
+            .map(|comment| comment.body.len())
+            .sum::<usize>()
+            + rendered.summary_block.as_ref().map_or(0, String::len)
+    }
+
     /// Raw JSON-string content bytes for one field in an emitted marker line.
     fn raw_marker_field<'a>(marker_line: &'a str, field: &str) -> &'a str {
         let needle = format!("\"{field}\":\"");
@@ -1853,23 +2082,41 @@ mod tests {
             occurrence(None, Some("src/c.rs:3"), None),
         ];
         let p = recorded(publication(PublicationVerdict::Findings, 3), &findings);
-        let body = artifact_body(&p, &findings);
+        let (body, inline) = artifact_render(&p, &findings);
         assert!(body.starts_with(SHADOW_REVIEW_HEADER));
         assert!(body.contains(
             "verdict `aaaaaaaaaaaa` on `head-1` — 🔴 bug×1  🔵 style×1  🔍 unspecified×1."
         ));
-        let visible = visible_body(&body);
-        let high = visible
-            .find("🔴 **bug** — first issue\n\nevidence: src/a.rs:10")
-            .unwrap();
-        let low = visible
+        // Anchored findings become inline review comments at path:line;
+        // the unanchored one folds into the summary body's documented
+        // section. Both preserve recorded order within their surface.
+        assert_eq!(inline.len(), 2);
+        assert_eq!(inline[0].path, "src/a.rs");
+        assert_eq!(inline[0].line, 10);
+        assert!(
+            inline[0]
+                .body
+                .contains("🔴 **bug** — first issue\n\nevidence: src/a.rs:10")
+        );
+        assert!(inline[0].body.starts_with(SHADOW_REVIEW_HEADER));
+        assert_eq!(inline[1].path, "src/c.rs");
+        assert_eq!(inline[1].line, 3);
+        assert!(
+            inline[1]
+                .body
+                .contains("🔍 **unspecified** — (no summary)\n\nevidence: src/c.rs:3")
+        );
+        let visible_summary = visible_body(&body);
+        assert!(visible_summary.contains("Findings without a resolvable inline anchor:"));
+        let low = visible_summary
             .find("🔵 **style** — second issue\n\nevidence: (no position)")
             .unwrap();
-        let unspecified = visible
-            .find("🔍 **unspecified** — (no summary)\n\nevidence: src/c.rs:3")
-            .unwrap();
-        assert!(high < low && low < unspecified);
-        let markers = finding_markers(&body);
+        assert!(!visible_summary.contains("first issue"));
+        assert!(!visible_summary.contains("(no summary)"));
+        assert!(low > 0);
+        let mut markers = finding_markers(&inline[0].body);
+        markers.extend(finding_markers(&body));
+        markers.extend(finding_markers(&inline[1].body));
         assert_eq!(markers.len(), 3);
         let verdict_marker = shadow_markers(&body).into_iter().last().unwrap();
         assert!(verdict_marker.get("finding_key").is_none());
@@ -1917,7 +2164,7 @@ mod tests {
         let long = "x".repeat(500);
         let findings = vec![occurrence(Some("bug"), Some("p"), Some(&long))];
         let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
-        let body = artifact_body(&p, &findings);
+        let body = rendered_text(&p, &findings);
         let visible = visible_body(&body);
         let line = visible
             .lines()
@@ -1942,20 +2189,18 @@ mod tests {
             })
             .collect();
         let p = recorded(p, &findings);
-        let body = artifact_body(&p, &findings);
-        let visible = visible_body(&body);
-        let listed = visible.matches("🔵 **docs** — issue ").count();
+        let (body, inline) = artifact_render(&p, &findings);
+        let rendered = render_findings(&p, &findings);
+        let markers = rendered_markers(&p, &findings);
+        let listed = markers.len();
         assert!(listed > 0 && listed <= MAX_LISTED_FINDINGS);
-        let markers = finding_markers(&body);
-        assert_eq!(markers.len(), listed);
-        let expected_note = format!("\n… and {} more finding(s) (see taisan store)", 25 - listed);
-        let before_snapshot = body
-            .split("\n\nsnapshot `")
-            .next()
-            .expect("snapshot line follows findings");
-        assert!(before_snapshot.ends_with(&expected_note), "{body}");
-        assert!(visible.contains("file:0"));
-        assert!(!visible.contains(&format!("file:{listed}")));
+        assert_eq!(inline.len() + finding_markers(&body).len(), listed);
+        let expected_note = format!("… and {} more finding(s) (see taisan store)", 25 - listed);
+        assert!(body.contains(&expected_note), "{body}");
+        // The combined findings payload stays within the byte bound.
+        assert!(combined_findings_len(&rendered) <= MAX_FINDINGS_BLOCK_BYTES);
+        assert!(rendered_text(&p, &findings).contains("file:0"));
+        assert!(!rendered_text(&p, &findings).contains(&format!("file:{listed}")));
     }
 
     #[test]
@@ -1968,26 +2213,26 @@ mod tests {
             .map(|_| occurrence(Some(&huge_severity), Some(&huge_position), Some(&multibyte)))
             .collect();
         let p = recorded(p, &findings);
-        let body = artifact_body(&p, &findings);
-        let block = findings_block(&p, &findings).expect("findings block");
-        assert!(block.len() <= MAX_FINDINGS_BLOCK_BYTES);
-        assert_eq!(body, artifact_body(&p, &findings));
-        let visible = visible_body(&body);
+        let (body, _inline) = artifact_render(&p, &findings);
+        let rendered = render_findings(&p, &findings);
+        assert!(combined_findings_len(&rendered) <= MAX_FINDINGS_BLOCK_BYTES);
+        let combined = rendered_text(&p, &findings);
+        assert_eq!(body, artifact_render(&p, &findings).0);
+        let visible = visible_body(&combined);
         // Every rendered field is truncated to 200 chars including the
         // ellipsis, and a multibyte summary is never split.
         assert!(visible.contains(&format!("**{}…**", "S".repeat(199))));
         assert!(visible.contains(&format!("evidence: {}…", "P".repeat(199))));
         assert!(visible.contains(&format!("— {}…", "あ".repeat(199))));
-        assert!(!body.contains(&"S".repeat(201)));
-        assert!(!body.contains(&"P".repeat(201)));
-        assert!(!body.contains(&"あ".repeat(201)));
+        assert!(!combined.contains(&"S".repeat(201)));
+        assert!(!combined.contains(&"P".repeat(201)));
+        assert!(!combined.contains(&"あ".repeat(201)));
         // The byte cap omitted findings: the note names the exact
         // number of findings not listed.
-        let listed = finding_markers(&body).len();
+        let listed = rendered_markers(&p, &findings).len();
         assert!(listed < 20 && listed > 0, "the byte cap must omit findings");
-        let expected_note = format!("\n… and {} more finding(s) (see taisan store)", 20 - listed);
-        let before_snapshot = body.split("\n\nsnapshot `").next().unwrap();
-        assert!(before_snapshot.ends_with(&expected_note), "{body}");
+        let expected_note = format!("… and {} more finding(s) (see taisan store)", 20 - listed);
+        assert!(body.contains(&expected_note), "{body}");
     }
 
     #[test]
@@ -2003,16 +2248,14 @@ mod tests {
                 .map(|_| occurrence(Some(&big), Some(&big), Some(&big)))
                 .collect();
             let p = recorded(p, &findings);
-            let body = artifact_body(&p, &findings);
-            let block = findings_block(&p, &findings).expect("findings block");
-            let listed = shadow_markers(&block).len();
+            let rendered = render_findings(&p, &findings);
+            let block = rendered.summary_block.clone().expect("findings block");
+            let listed = finding_markers(&block).len();
             assert_eq!(listed, 2, "listed findings must never be discarded");
-            assert!(block.len() <= MAX_FINDINGS_BLOCK_BYTES);
+            assert!(combined_findings_len(&rendered) <= MAX_FINDINGS_BLOCK_BYTES);
             let expected_note =
-                format!("\n… and {expected_omitted} more finding(s) (see taisan store)");
-            assert!(block.ends_with(&expected_note), "{block}");
-            let before_snapshot = body.split("\n\nsnapshot `").next().unwrap();
-            assert!(before_snapshot.ends_with(&expected_note), "{body}");
+                format!("… and {expected_omitted} more finding(s) (see taisan store)");
+            assert!(block.contains(&expected_note), "{block}");
         }
     }
 
@@ -2064,22 +2307,20 @@ mod tests {
                 Some(&anchored),
                 Some(&expanding),
             )];
-            let block = findings_block(&p, &findings).expect("findings block");
-            assert!(
-                block.len() <= MAX_FINDINGS_BLOCK_BYTES,
-                "{} bytes for expanding field",
-                block.len()
-            );
-            let markers = shadow_markers(&block);
-            assert_eq!(markers.len(), 1, "first finding suppressed: {block}");
-            assert!(!block.contains("more finding(s)"), "{block}");
+            let rendered = render_findings(&p, &findings);
+            assert!(combined_findings_len(&rendered) <= MAX_FINDINGS_BLOCK_BYTES);
+            let text = rendered_text(&p, &findings);
+            let markers = finding_markers(&text);
+            assert_eq!(markers.len(), 1, "first finding suppressed: {text}");
+            assert!(!text.contains("more finding(s)"), "{text}");
+            assert_eq!(rendered.inline_comments.len(), 0);
             assert!(
                 markers[0].get("path").is_none(),
-                "overlong path must drop: {block}"
+                "overlong path must drop: {text}"
             );
             assert!(
                 markers[0].get("line").is_none(),
-                "overlong path must drop line: {block}"
+                "overlong path must drop line: {text}"
             );
             for field in ["category", "claim"] {
                 let value = markers[0][field].as_str().expect("string marker field");
@@ -2115,20 +2356,18 @@ mod tests {
                     Some(&format!("issue {i}")),
                 )
             }));
-            let block = findings_block(&p, &findings).expect("findings block");
-            assert!(
-                block.len() <= MAX_FINDINGS_BLOCK_BYTES,
-                "{} bytes for expanding field",
-                block.len()
-            );
-            let listed = shadow_markers(&block).len();
-            assert!(listed >= 1, "first finding suppressed: {block}");
-            assert!(listed < total, "expected omission note: {block}");
+            let rendered = render_findings(&p, &findings);
+            assert!(combined_findings_len(&rendered) <= MAX_FINDINGS_BLOCK_BYTES);
+            let body = artifact_render(&p, &findings).0;
+            let markers = rendered_markers(&p, &findings);
+            let listed = markers.len();
+            assert!(listed >= 1, "first finding suppressed");
+            assert!(listed < total, "expected omission note");
             let expected_note = format!(
-                "\n… and {} more finding(s) (see taisan store)",
+                "… and {} more finding(s) (see taisan store)",
                 total - listed
             );
-            assert!(block.ends_with(&expected_note), "{block}");
+            assert!(body.contains(&expected_note), "{body}");
         }
     }
 
@@ -2137,11 +2376,14 @@ mod tests {
         let p = publication(PublicationVerdict::Findings, 1);
         let long = "@\"\\-&<".repeat(200);
         let findings = vec![occurrence(Some(&long), Some("src/a.rs:12"), Some(&long))];
-        let block = findings_block(&p, &findings).expect("findings block");
-        let marker_line = block
+        let (body, inline) = artifact_render(&p, &findings);
+        assert_eq!(inline.len(), 1, "anchored finding must be inline");
+        let marker_line = inline[0]
+            .body
             .lines()
             .find(|line| line.starts_with("<!-- shadow-review "))
             .expect("finding marker");
+        assert!(finding_markers(&body).is_empty());
         for field in ["category", "claim", "path"] {
             let raw = raw_marker_field(marker_line, field);
             assert!(
@@ -2182,7 +2424,14 @@ mod tests {
             occurrence(Some("bug"), Some("src/../a.rs:1"), Some("dot dot")),
         ];
         let p = recorded(publication(PublicationVerdict::Findings, 9), &findings);
-        let markers = finding_markers(&artifact_body(&p, &findings));
+        let (body, inline) = artifact_render(&p, &findings);
+        assert_eq!(inline.len(), 1);
+        assert_eq!(
+            (inline[0].path.as_str(), inline[0].line),
+            ("src/issue_901_agent.rs", 12)
+        );
+        let mut markers = finding_markers(&inline[0].body);
+        markers.extend(finding_markers(&body));
         assert_eq!(markers.len(), 9);
         assert_eq!(markers[0]["path"], "src/issue_901_agent.rs");
         assert_eq!(markers[0]["line"], 12);
@@ -2217,7 +2466,13 @@ mod tests {
             occurrence(Some("bug"), Some(&exact_path), Some("exact path")),
         ];
         let p = recorded(p, &findings);
-        let markers = finding_markers(&artifact_body(&p, &findings));
+        let (body, inline) = artifact_render(&p, &findings);
+        assert_eq!(inline.len(), 1, "only the exact safe anchor is inline");
+        let expected_path = format!("{}.rs", "b".repeat(150));
+        assert_eq!(inline[0].path, expected_path);
+        assert_eq!(inline[0].line, 9);
+        let mut markers = finding_markers(&body);
+        markers.extend(finding_markers(&inline[0].body));
         assert_eq!(markers.len(), 3);
         for marker in &markers[..2] {
             assert!(
@@ -2229,7 +2484,6 @@ mod tests {
                 "line must drop with path: {marker}"
             );
         }
-        let expected_path = format!("{}.rs", "b".repeat(150));
         assert_eq!(markers[2]["path"], expected_path.as_str());
         assert_eq!(markers[2]["line"], 9);
         for marker in &markers {
@@ -2266,20 +2520,20 @@ mod tests {
                     Some(&format!("issue {i}")),
                 )
             }));
-            let block = findings_block(&p, &findings).expect("findings block");
+            let rendered = render_findings(&p, &findings);
             assert!(
-                block.len() <= MAX_FINDINGS_BLOCK_BYTES,
-                "{} bytes for expanding visible/identity field",
-                block.len()
+                combined_findings_len(&rendered) <= MAX_FINDINGS_BLOCK_BYTES,
+                "expanding visible/identity field exceeded the bound"
             );
-            let listed = shadow_markers(&block).len();
-            assert!(listed >= 1, "first finding suppressed: {block}");
-            assert!(listed < total, "expected omission note: {block}");
+            let body = artifact_render(&p, &findings).0;
+            let listed = rendered_markers(&p, &findings).len();
+            assert!(listed >= 1, "first finding suppressed");
+            assert!(listed < total, "expected omission note");
             let expected_note = format!(
-                "\n… and {} more finding(s) (see taisan store)",
+                "… and {} more finding(s) (see taisan store)",
                 total - listed
             );
-            assert!(block.ends_with(&expected_note), "{block}");
+            assert!(body.contains(&expected_note), "{body}");
         }
     }
 
@@ -2445,7 +2699,7 @@ mod tests {
             occurrence(Some("X"), Some("b.rs:2"), Some("upper severity")),
         ];
         let p = recorded(p, &findings);
-        let body = artifact_body(&p, &findings);
+        let body = rendered_text(&p, &findings);
         let visible = visible_body(&body);
         // The shadow-review shape uses bold text, never a `- [ ]`
         // wrapper, so no severity shape can compose a GFM task-list
@@ -2459,7 +2713,7 @@ mod tests {
         for severity in ["x] foo", "x]", "x] ", "X] foo"] {
             let p = publication(PublicationVerdict::Findings, 1);
             let findings = vec![occurrence(Some(severity), Some("a.rs:1"), Some("s"))];
-            let body = artifact_body(&p, &findings);
+            let body = rendered_text(&p, &findings);
             let visible = visible_body(&body);
             assert!(!visible.contains("[x]"), "{visible}");
             assert!(!visible.contains("[X]"), "{visible}");
@@ -2467,7 +2721,7 @@ mod tests {
         }
         let p = publication(PublicationVerdict::Findings, 1);
         let findings = vec![occurrence(Some("x] foo"), Some("a.rs:1"), Some("s"))];
-        let body = artifact_body(&p, &findings);
+        let body = rendered_text(&p, &findings);
         assert!(visible_body(&body).contains("🔍 **x\\] foo** — s\n\nevidence: a.rs:1"));
     }
 
@@ -2483,7 +2737,7 @@ mod tests {
             occurrence(Some("bug"), Some("a.rs:1"), Some("real finding")),
         ];
         let p = recorded(p, &findings);
-        let body = artifact_body(&p, &findings);
+        let body = rendered_text(&p, &findings);
         let visible = visible_body(&body);
         // No wrapper close bracket is adjacent to a colon, so no
         // finding line can parse as a GFM link reference definition
@@ -2502,7 +2756,7 @@ mod tests {
         let p = publication(PublicationVerdict::Findings, 1);
         let findings = vec![occurrence(Some("bug"), Some("end]"), Some("x]: y"))];
         let p = recorded(p, &findings);
-        let body = artifact_body(&p, &findings);
+        let body = rendered_text(&p, &findings);
         let visible = visible_body(&body);
         assert!(
             visible.contains("🔴 **bug** — x\\]: y\n\nevidence: end\\]"),
@@ -2641,7 +2895,7 @@ mod tests {
                 ..ReconciledCounts::default()
             }
         );
-        let body = artifact_body(&p, &findings);
+        let (body, inline) = artifact_render(&p, &findings);
         let visible = visible_body(&body);
         let state = visible
             .find("🔍 3 finding(s) posted — converge loop running")
@@ -2657,26 +2911,36 @@ mod tests {
                 "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 1 inconclusive withheld",
             )
             .expect("reconciled line");
-        let finding = visible
-            .find("🔴 **bug** — first bug")
-            .expect("finding entry");
         let snapshot = visible
             .find("snapshot `review-snapshot-bbbbbbbbbbbb` · snapshot_sha256 `bbbbbbbbbbbbbbbb`")
             .expect("snapshot line");
         assert!(state < verdict);
         assert!(verdict < withheld);
         assert!(withheld < reconciled);
-        assert!(reconciled < finding);
-        assert!(finding < snapshot);
+        assert!(reconciled < snapshot);
+        // All three findings are anchored inline comments and are not
+        // duplicated in the summary body.
+        assert_eq!(inline.len(), 3);
+        assert!(inline[0].body.contains("🔴 **bug** — first bug"));
+        assert!(inline[1].body.contains("🔵 **docs** — docs gap"));
+        assert!(inline[2].body.contains("🔴 **bug** — third"));
+        assert!(!visible.contains("first bug"));
+        assert!(!visible.contains("docs gap"));
+        assert!(!visible.contains("Findings without a resolvable inline anchor:"));
         let markers = shadow_markers(&body);
-        assert_eq!(markers.len(), 4, "three findings + one verdict marker");
+        assert_eq!(
+            markers.len(),
+            1,
+            "summary body carries only the verdict marker"
+        );
+        assert_eq!(finding_markers(&body).len(), 0);
         let verdict_marker = markers.last().unwrap();
         assert_eq!(verdict_marker["verdict_sha256"], "a".repeat(64));
         assert_eq!(verdict_marker["snapshot_sha256"], "b".repeat(64));
-        assert_eq!(finding_markers(&body).len(), 3);
+        assert_eq!(rendered_markers(&p, &findings).len(), 3);
         // The withheld optional line precedes the snapshot line and the
         // reconciled line names all six counts in the documented order.
-        assert_eq!(body, artifact_body(&p, &findings));
+        assert_eq!((body, inline), artifact_render(&p, &findings));
     }
 
     #[test]
@@ -2730,7 +2994,8 @@ mod tests {
             })
             .collect();
         let p = recorded(publication(PublicationVerdict::Findings, 10), &findings);
-        let body = artifact_body(&p, &findings);
+        let combined = rendered_text(&p, &findings);
+        let body = artifact_render(&p, &findings).0;
         let verdict_line = body
             .lines()
             .find(|line| line.starts_with("verdict `"))
@@ -2738,13 +3003,13 @@ mod tests {
         assert!(!verdict_line.contains("<!--"), "{verdict_line}");
         assert!(!verdict_line.contains("://"), "{verdict_line}");
         assert!(!verdict_line.contains("@victim"), "{verdict_line}");
-        // Only the body's own shadow-review markers remain: one per
-        // listed finding plus the final verdict marker.
-        let markers = shadow_markers(&body);
-        assert_eq!(markers.len(), finding_markers(&body).len() + 1);
+        // Only the shadow-review markers remain: one per rendered
+        // finding plus the final verdict marker.
+        let markers = shadow_markers(&combined);
+        assert_eq!(markers.len(), finding_markers(&combined).len() + 1);
         assert!(
-            body.matches("<!--").count() == markers.len(),
-            "category text forged a marker: {body}"
+            combined.matches("<!--").count() == markers.len(),
+            "category text forged a marker: {combined}"
         );
     }
 
@@ -2757,7 +3022,7 @@ mod tests {
             occurrence(Some("style"), Some("src/c.rs:0"), Some("zero line")),
         ];
         let p = recorded(publication(PublicationVerdict::Findings, 4), &findings);
-        let markers = finding_markers(&artifact_body(&p, &findings));
+        let markers = rendered_markers(&p, &findings);
         assert_eq!(markers.len(), 4);
         let anchored_keys: Vec<&str> = markers[0]
             .as_object()
@@ -2863,7 +3128,7 @@ mod tests {
         ] {
             let findings = vec![occurrence(Some(category), Some("a.rs:1"), Some("claim"))];
             let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
-            let body = artifact_body(&p, &findings);
+            let body = rendered_text(&p, &findings);
             let visible = visible_body(&body);
             assert!(
                 visible.contains(&format!(
@@ -2886,8 +3151,9 @@ mod tests {
             Some("first issue"),
         )];
         let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
-        let body = artifact_body(&p, &findings);
-        let markers = finding_markers(&body);
+        let (body, inline) = artifact_render(&p, &findings);
+        assert_eq!(inline.len(), 1);
+        let markers = finding_markers(&inline[0].body);
         assert_eq!(markers.len(), 1);
         // sha256('{"claim":"first issue","evidence":["src/a.rs:10"]}')
         // — the worker repo's review-post display-content digest over the
@@ -2896,7 +3162,7 @@ mod tests {
             markers[0]["content_sha256"],
             "197d025abbc31aa28775fb75250ae928f9e510eadea23f289745d50d9983eadf"
         );
-        assert_eq!(body, artifact_body(&p, &findings));
+        assert_eq!(body, artifact_render(&p, &findings).0);
         // The digest hashes the displayed values as plain canonical JSON,
         // never the marker's unicode-escaped JSON (where `-` becomes
         // `\u002d` and `<`/`>` become entities in the displayed text).
@@ -2906,7 +3172,7 @@ mod tests {
             Some("safe <tag> - claim"),
         )];
         let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
-        let markers = finding_markers(&artifact_body(&p, &findings));
+        let markers = rendered_markers(&p, &findings);
         assert_eq!(markers.len(), 1);
         assert_eq!(
             markers[0]["content_sha256"],
@@ -2941,8 +3207,8 @@ mod tests {
         let quotes = "\"".repeat(250);
         let findings = vec![occurrence(Some("bug"), Some("src/a.rs:10"), Some(&quotes))];
         let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
-        let body = artifact_body(&p, &findings);
-        let markers = finding_markers(&body);
+        let body = rendered_text(&p, &findings);
+        let markers = rendered_markers(&p, &findings);
         assert_eq!(markers.len(), 1);
         let visible = visible_body(&body);
         let displayed_claim = visible
@@ -2977,6 +3243,184 @@ mod tests {
     }
 
     #[test]
+    fn anchored_findings_render_as_inline_comments_and_unanchored_fold_into_summary() {
+        let findings = vec![
+            occurrence(Some("bug"), Some("src/a.rs:10"), Some("inline bug")),
+            occurrence(Some("style"), None, Some("folded style")),
+            occurrence(Some("docs"), Some("docs/b.md:3"), Some("inline docs")),
+        ];
+        let p = recorded(publication(PublicationVerdict::Findings, 3), &findings);
+        let (body, inline) = artifact_render(&p, &findings);
+        assert_eq!(inline.len(), 2);
+        assert_eq!((inline[0].path.as_str(), inline[0].line), ("src/a.rs", 10));
+        assert_eq!((inline[1].path.as_str(), inline[1].line), ("docs/b.md", 3));
+        for comment in &inline {
+            assert!(comment.body.starts_with(SHADOW_REVIEW_HEADER));
+            let markers = finding_markers(&comment.body);
+            assert_eq!(markers.len(), 1);
+            assert_eq!(markers[0]["path"], comment.path.as_str());
+            assert_eq!(markers[0]["line"], comment.line);
+        }
+        assert!(inline[0].body.contains("🔴 **bug** — inline bug"));
+        assert!(inline[1].body.contains("🔵 **docs** — inline docs"));
+        let visible = visible_body(&body);
+        assert!(visible.contains(SHADOW_UNANCHORED_HEADING));
+        assert!(visible.contains("🔵 **style** — folded style"));
+        assert!(visible.contains("evidence: (no position)"));
+        // The summary never duplicates an inline finding.
+        assert!(!visible.contains("inline bug"));
+        assert!(!visible.contains("inline docs"));
+        assert!(!body.contains("inline bug"));
+        assert!(!body.contains("inline docs"));
+        let body_findings = finding_markers(&body);
+        assert_eq!(body_findings.len(), 1);
+        assert_eq!(body_findings[0]["claim"], "folded style");
+        assert!(body_findings[0].get("path").is_none());
+        // Only the verdict marker remains for the summary's own marker.
+        let summary_markers = shadow_markers(&body);
+        assert_eq!(summary_markers.len(), 2);
+        assert!(summary_markers.last().unwrap().get("finding_key").is_none());
+    }
+
+    #[test]
+    fn inline_and_folded_findings_preserve_bounds_and_sanitization() {
+        // Anchored injection stays inside an inline comment and is
+        // sanitized there; an unsafe/overlong anchor folds into the
+        // summary instead of becoming a fabricated inline path.
+        let adversarial = "@victim https://evil.example <br> **bold** #123 GH-45";
+        let long_path = format!("{}.rs:42", "a".repeat(300));
+        let findings = vec![
+            occurrence(Some("bug"), Some("src/a.rs:12"), Some(adversarial)),
+            occurrence(
+                Some("security"),
+                Some("evil<b>@victim:12"),
+                Some("unsafe anchor"),
+            ),
+            occurrence(Some("docs"), Some(&long_path), Some("overlong anchor")),
+        ];
+        let p = recorded(publication(PublicationVerdict::Findings, 3), &findings);
+        let (body, inline) = artifact_render(&p, &findings);
+        assert_eq!(inline.len(), 1, "only the safe anchor is inline");
+        assert_eq!(inline[0].path, "src/a.rs");
+        assert_eq!(inline[0].line, 12);
+        assert!(inline[0].body.contains("&lt;br&gt;"));
+        assert!(!inline[0].body.contains("://"));
+        assert!(!inline[0].body.contains("@victim"));
+        assert!(!inline[0].body.contains("#123"));
+        assert!(!inline[0].body.contains("GH-45"));
+        assert!(inline[0].body.contains("@\u{200B}victim"));
+        let visible = visible_body(&body);
+        assert!(visible.contains("Findings without a resolvable inline anchor:"));
+        assert!(visible.contains("🔴 **security** — unsafe anchor"));
+        assert!(visible.contains("evidence: evil&lt;b&gt;@\u{200B}victim:12"));
+        assert!(visible.contains("overlong anchor"));
+        assert!(
+            finding_markers(&body)
+                .iter()
+                .all(|m| m.get("path").is_none())
+        );
+
+        // Expanding fields across 25 findings keep the count, per-field
+        // and combined 4000-byte bounds on both surfaces.
+        let huge = "&".repeat(500);
+        let mut many = vec![occurrence(Some(&huge), Some("src/a.rs:1"), Some(&huge))];
+        many.extend((1..25).map(|i| {
+            occurrence(
+                Some(&huge),
+                Some(&format!("src/file_{i}.rs:{}", i + 1)),
+                Some(&huge),
+            )
+        }));
+        let p = recorded(publication(PublicationVerdict::Findings, 25), &many);
+        let rendered = render_findings(&p, &many);
+        assert!(combined_findings_len(&rendered) <= MAX_FINDINGS_BLOCK_BYTES);
+        let listed = rendered.inline_comments.len()
+            + rendered
+                .summary_block
+                .as_ref()
+                .map_or(0, |block| finding_markers(block).len());
+        assert!(listed > 0 && listed <= MAX_LISTED_FINDINGS);
+        assert!(listed < 25, "the byte cap must omit findings");
+        let body = artifact_render(&p, &many).0;
+        assert!(body.contains(&format!(
+            "… and {} more finding(s) (see taisan store)",
+            25 - listed
+        )));
+        for comment in &rendered.inline_comments {
+            assert!(!comment.body.contains(&"&".repeat(201)));
+            for field in ["category", "claim"] {
+                let marker_line = comment
+                    .body
+                    .lines()
+                    .find(|line| line.starts_with("<!-- shadow-review "))
+                    .unwrap();
+                let raw = raw_marker_field(marker_line, field);
+                assert!(raw.len() <= MAX_MARKER_FIELD_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn inline_comment_digest_and_match_are_order_insensitive() {
+        let a = InlineReviewComment {
+            path: "src/a.rs".into(),
+            line: 10,
+            body: "first".into(),
+        };
+        let b = InlineReviewComment {
+            path: "src/b.rs".into(),
+            line: 20,
+            body: "second".into(),
+        };
+        assert_eq!(
+            review_comments_digest(&[a.clone(), b.clone()]),
+            review_comments_digest(&[b.clone(), a.clone()])
+        );
+        assert!(inline_comments_match(
+            &[a.clone(), b.clone()],
+            &[b.clone(), a.clone()]
+        ));
+        let mutated = InlineReviewComment {
+            body: "mutated".into(),
+            ..a.clone()
+        };
+        assert!(!inline_comments_match(std::slice::from_ref(&a), &[mutated]));
+        assert_ne!(review_comments_digest(&[a]), review_comments_digest(&[b]));
+    }
+
+    #[test]
+    fn degraded_review_body_folds_inline_findings_before_snapshot_deterministically() {
+        let findings = vec![
+            occurrence(Some("bug"), Some("src/a.rs:10"), Some("inline bug")),
+            occurrence(Some("docs"), Some("docs/b.md:3"), Some("inline docs")),
+            occurrence(Some("style"), None, Some("folded style")),
+        ];
+        let p = recorded(publication(PublicationVerdict::Findings, 3), &findings);
+        let (body, inline) = artifact_render(&p, &findings);
+        assert_eq!(inline.len(), 2);
+        let degraded = degraded_review_body(&body, &inline);
+        assert!(degraded.contains(SHADOW_DEGRADED_HEADING));
+        assert!(degraded.contains("🔴 **bug** — inline bug"));
+        assert!(degraded.contains("🔵 **docs** — inline docs"));
+        // The advisory heading appears only once (the summary's own top
+        // heading); folded inline entries strip their per-comment header.
+        assert_eq!(degraded.matches(SHADOW_REVIEW_HEADER).count(), 1);
+        assert!(degraded.contains("folded style"));
+        // The degraded section lands before the snapshot line and the
+        // verdict marker stays last.
+        let section = degraded.find(SHADOW_DEGRADED_HEADING).unwrap();
+        let snapshot = degraded.find("\n\nsnapshot `").unwrap();
+        assert!(section < snapshot);
+        assert!(degraded.ends_with(&body[body.find("\n\nsnapshot `").unwrap()..]));
+        assert_eq!(degraded_review_body(&body, &inline), degraded);
+        assert!(
+            degraded_review_body("plain body", &inline)
+                .starts_with("plain body\n\nFindings not posted inline")
+        );
+        assert_eq!(degraded_review_body(&body, &[]), body);
+    }
+
+    #[test]
     fn the_dedup_marker_stays_the_review_verdict_identity() {
         assert_eq!(
             marker_for("pub-test"),
@@ -2985,12 +3429,16 @@ mod tests {
         );
         let findings = vec![occurrence(Some("high"), Some("a.rs:1"), Some("finding"))];
         let p = recorded(publication(PublicationVerdict::Findings, 1), &findings);
-        let body = artifact_body(&p, &findings);
-        // The body carries only shadow-review markers (finding +
-        // verdict-level); the wl-review-verdict-* marker stays on the
-        // ledger row and is never embedded in the review body.
+        let (body, inline) = artifact_render(&p, &findings);
+        // The summary body carries only the verdict-level marker and the
+        // inline comment carries the finding marker; the
+        // wl-review-verdict-* marker stays on the ledger row and is never
+        // embedded in either surface.
         assert!(!body.contains("wl-review-verdict-"));
-        assert_eq!(body.matches("<!-- shadow-review ").count(), 2);
-        assert_eq!(finding_markers(&body).len(), 1);
+        assert!(!inline[0].body.contains("wl-review-verdict-"));
+        assert_eq!(inline.len(), 1);
+        assert_eq!(body.matches("<!-- shadow-review ").count(), 1);
+        assert_eq!(inline[0].body.matches("<!-- shadow-review ").count(), 1);
+        assert_eq!(rendered_markers(&p, &findings).len(), 1);
     }
 }

@@ -10,8 +10,8 @@
 //! with `SQLITE_BUSY`/`SQLITE_BUSY_SNAPSHOT` when a writer or a newer commit
 //! intervened rather than waiting on the lock.
 //!
-//! `PRAGMA user_version` is the format gate: `46` is the current format
-//! (see `FORMAT_VERSION`). A file stamped `1` through `45`
+//! `PRAGMA user_version` is the format gate: `47` is the current format
+//! (see `FORMAT_VERSION`). A file stamped `1` through `46`
 //! must carry the complete recognized schema of its version and
 //! upgrades additively at open; a stamped file whose schema is foreign
 //! or incomplete, an unversioned database with user tables (a slice-0
@@ -176,8 +176,11 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// `45` adds `work_usage.advisory_transport_retries_used`, the separate
 /// cumulative account for advisory/review-delivery host-effect failures
 /// so they never exhaust the publication transport retry bound (#911).
+/// `46` adds `works.terminal_intent` and `works.terminal_intent_seq`
+/// (#910). `47` adds `review_publications.inline_comments`, the rendered
+/// inline PR review comments for anchored verdict findings (#904).
 /// Older files upgrade additively at open.
-pub(crate) const FORMAT_VERSION: i64 = 46;
+pub(crate) const FORMAT_VERSION: i64 = 47;
 
 /// The tables `SCHEMA` installs. A file stamped `user_version=1` must
 /// hold all of them before any mutating pragma runs — the version stamp
@@ -1792,6 +1795,24 @@ impl SqliteStore {
                  WHERE terminal_intent='cancelled' AND terminal_intent_seq IS NULL",
             )
             .map_err(internal)?;
+            // v46 → v47: the rendered inline review comments attached to
+            // a review-verdict publication (#904). Rows written before
+            // the column existed carry no inline comments; their summary
+            // body already listed every finding and stays untouched.
+            let has_inline_comments: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_publications') \
+                     WHERE name='inline_comments')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !has_inline_comments {
+                tx.execute_batch(
+                    "ALTER TABLE review_publications ADD COLUMN inline_comments TEXT NOT NULL DEFAULT '[]'",
+                )
+                .map_err(internal)?;
+            }
             let has_placement_binding: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('invocation_requests') \
@@ -3460,7 +3481,8 @@ fn arm_decision_from_row(row: &rusqlite::Row<'_>) -> Result<ArmDecision, rusqlit
 const PUB_COLS: &str = "publication_id, work_id, repository, change_request, \
     \"change\", head, verdict, findings_count, run_id, round_id, marker, body, \
     action_id, state, attempts, last_failure, recorded_seq, delivered_seq, \
-    verdict_sha256, snapshot_id, snapshot_sha256, category_counts, reconciled_counts";
+    verdict_sha256, snapshot_id, snapshot_sha256, category_counts, reconciled_counts, \
+    inline_comments";
 
 fn publication_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewPublication, rusqlite::Error> {
     Ok(ReviewPublication {
@@ -3480,6 +3502,7 @@ fn publication_from_row(row: &rusqlite::Row<'_>) -> Result<ReviewPublication, ru
         round_id: row.get(9)?,
         marker: row.get(10)?,
         body: row.get(11)?,
+        inline_comments: de_row(&row.get::<_, String>(23)?)?,
         action_id: row.get(12)?,
         state: match row.get::<_, String>(13)?.as_str() {
             "delivered" => PublicationState::Delivered,
@@ -3534,9 +3557,9 @@ fn upsert_review_publication(
              findings_count, run_id, round_id, marker, body, action_id, \
              state, attempts, last_failure, recorded_seq, delivered_seq, \
              verdict_sha256, snapshot_id, snapshot_sha256, category_counts, \
-             reconciled_counts) \
+             reconciled_counts, inline_comments) \
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,\
-             ?16,?17,?18,?19,?20,?21,?22,?23)",
+             ?16,?17,?18,?19,?20,?21,?22,?23,?24)",
             params![
                 publication.publication_id,
                 publication.work_id.0,
@@ -3561,6 +3584,7 @@ fn upsert_review_publication(
                 publication.snapshot_sha256,
                 json(&publication.category_counts)?,
                 json(&publication.reconciled_counts)?,
+                json(&publication.inline_comments)?,
             ],
         )?;
         return Ok(());
@@ -3572,8 +3596,8 @@ fn upsert_review_publication(
          action_id=?13, state=?14, attempts=?15, last_failure=?16, \
          recorded_seq=?17, delivered_seq=?18, verdict_sha256=?19, \
          snapshot_id=?20, snapshot_sha256=?21, category_counts=?22, \
-         reconciled_counts=?23 \
-         WHERE publication_id=?1 AND recorded_seq=?24",
+         reconciled_counts=?23, inline_comments=?24 \
+         WHERE publication_id=?1 AND recorded_seq=?25",
         params![
             publication.publication_id,
             publication.work_id.0,
@@ -3598,6 +3622,7 @@ fn upsert_review_publication(
             publication.snapshot_sha256,
             json(&publication.category_counts)?,
             json(&publication.reconciled_counts)?,
+            json(&publication.inline_comments)?,
             expected_seq,
         ],
     )?;

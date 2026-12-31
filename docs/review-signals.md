@@ -416,12 +416,13 @@ class. `review_signal_decisions` is the append-only audit log
 - **No new remote surface.** Signals are issue comments; the status
   artifact edits a comment in place. No checks, labels, or review
   bodies.
-- **Posting identity, PR review channel, inline comments (follow-ups).**
-  Verdicts post as PR reviews under the review App and inline findings
-  under #903/#904; the head comment mints under the bound Review actor,
-  while the status comment's move to the review bot identity is tracked
-  in #926. The hermes watcher accepting the taisan actor/marker remains
-  a hermes-setup cross-repo operator alignment.
+- **Posting identity, PR review channel, inline comments.**
+  Verdict publications moved to PR reviews under the review role (#903)
+  and anchored findings to inline review comments on the same review
+  (#904); the head comment mints under the bound Review actor, while the
+  status comment's move to the review bot identity is tracked in #926.
+  The hermes watcher accepting the taisan actor/marker remains a
+  hermes-setup cross-repo follow-up.
 - **No same-count status refresh.** A same-head re-seal whose verdict
   and `findings_count` are unchanged keeps the existing verdict
   publication and stored status body (the same-count limitation in
