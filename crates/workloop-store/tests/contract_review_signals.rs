@@ -524,6 +524,7 @@ fn deliver_review(
                 head: head.clone(),
                 body_digest,
                 comments_digest: None,
+                comments_degraded: false,
             }],
         },
     );

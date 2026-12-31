@@ -320,15 +320,18 @@ vehicle still carries the trailing
 embedded marker substring elsewhere in another comment's body;
 `logical_comment_body` strips exactly that tail to compare the stored
 body. The GitHub reconcile path
-matches the recorded body on the bound head and then binds the
-host-reported review author: a review is adopted as this row's own only
-when body, `commit_id`, and author all match the obligation's recorded
-artifact and bound review actor, and the receipt's `body_digest` equals
-the recorded body digest with the `comments_digest` matching the
-intent's recorded inline comments (a receipt with the right change/head
-but a different body or different attached inline comments never
-matches the intent; inline comments are attached atomically to the same
-review POST). A foreign-authored review
+matches the recorded body (normal or degraded body-only) on the bound
+head and then binds the host-reported review author: a review is
+adopted as this row's own only when body, `commit_id`, and author all
+match the obligation's recorded artifact or its deterministic degraded
+body and bound review actor, and the receipt's `body_digest` equals the
+matched body digest with `comments_digest` derived from the inline
+comments actually observed on the remote review (via the findings
+surface's `review_id` + `path`/`line`/`body`) — never recomputed from
+the intent. A review whose observed inline comments differ from the
+payload (missing, extra, or mutated) stays indeterminate and never
+settles `applied`; a degraded body must carry no inline comments. A
+foreign-authored review
 with the same body/head never settles `applied` (the durable ingest
 records `reviewer_actor_mismatch`), multiple matching reviews stay
 indeterminate and authorize no second write, and a body-identical
@@ -425,6 +428,22 @@ rate.
 
 Pending obligations minted before #903 keep whatever vehicle their row already names: a legacy `PostComment` vehicle still pending or `unknown` settles through its own receipt (`applied` → `delivered`, absent reconcile → `failed`), and only a failed or dead legacy vehicle is reissued — through the review channel when the frozen binding names a review actor, and through its original publication-role `PostComment` channel when that binding has no review actor, so the upgrade never strands it. A legacy `unknown` vehicle reconciles before any reissue, so an upgrade cannot post both a legacy comment and a review for one obligation.
 
+**Degraded body-only fallback.** When the host refuses the inline-comment
+review POST (a definite refusal, not an unknown/lost response), the
+adapter retries once with `comments: []` and a deterministic degraded
+body: the recorded summary body with the inline finding entries folded
+in before the snapshot line under
+`Findings not posted inline (host rejected the inline anchors):`
+(`publication::degraded_review_body`). The applied receipt carries
+`comments_degraded: true`, the digest of that degraded body, and no
+inline comments digest. Reconcile identifies either the normal body or
+the degraded body (recomputed from the payload), observes the remote
+review's actual inline comments, and the own-review poll exclusion
+matches both bodies so a degraded self-review is never ingested as
+independent evidence. Only a definite refusal triggers the fallback; an
+unknown response stays outstanding and reconciles rather than risking a
+duplicate post.
+
 ## 4. Receipts, retry, supersede, exhaustion
 
 - `applied` → `delivered` (`delivered_seq` recorded). A late `applied`
@@ -476,9 +495,15 @@ change names its cause.
   re-commit. Anchored findings ride the same `PublishReviewFeedback`
   review POST as its `comments` array rather than adding a second
   delivery contract or a `post_inline_comment` action; `PostComment`
-  remains the signal-lane comment vehicle. A host refusal of an inline
-  anchor fails the whole review vehicle (bounded retry/exhaustion), with
-  no body-only degraded retry in this change.
+  remains the signal-lane comment vehicle. A definite host refusal of
+  the inline-anchor review POST (for example a `path:line` outside the
+  reviewed diff) degrades once to a body-only review whose body folds
+  the intended inline entries under `Findings not posted inline (host
+  rejected the inline anchors):` before the snapshot line; a lost
+  `unknown` response is never retried blindly. If the degraded retry is
+  also refused, the vehicle fails and follows the bounded reissue /
+  exhaustion path. Anchor diff-membership is still validated by the
+  host, not locally against a snapshot.
 - **No cross-round verified-fixed reconciliation.** Prior inline
   threads are not auto-resolved or re-labeled; each verdict is a fresh
   head-bound review, and GitHub's own outdated marking handles moved

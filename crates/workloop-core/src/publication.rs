@@ -84,14 +84,68 @@ pub struct InlineReviewComment {
     pub body: String,
 }
 
+/// Canonical order-independent view of inline comments: the host's
+/// findings listing order is not part of the payload identity, so
+/// comparison and digest normalize by `(path, line, body)`.
+fn inline_comment_sort_key(comment: &InlineReviewComment) -> (&str, u64, &str) {
+    (comment.path.as_str(), comment.line, comment.body.as_str())
+}
+
+/// Whether two inline-comment sets carry the same entries regardless of
+/// host listing order.
+pub fn inline_comments_match(left: &[InlineReviewComment], right: &[InlineReviewComment]) -> bool {
+    let mut left: Vec<_> = left.iter().map(inline_comment_sort_key).collect();
+    let mut right: Vec<_> = right.iter().map(inline_comment_sort_key).collect();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
+}
+
 /// Digest of the inline comments attached to one review feedback
 /// intent — the receipt-side identity that binds the stored review's
-/// inline comments to the immutable action payload.
+/// inline comments to the immutable action payload. Order-normalized so
+/// a host listing in a different order still yields the same digest.
 pub fn review_comments_digest(comments: &[InlineReviewComment]) -> String {
+    let mut sorted: Vec<&InlineReviewComment> = comments.iter().collect();
+    sorted.sort_unstable_by_key(|comment| inline_comment_sort_key(comment));
     sha256_hex(
         "review-comments-v1",
-        &canonical_json(&serde_json::json!(comments)),
+        &canonical_json(&serde_json::json!(sorted)),
     )
+}
+
+/// Heading for inline findings folded into the summary body after the
+/// host refuses the inline-anchor review POST (#904).
+const SHADOW_DEGRADED_HEADING: &str =
+    "Findings not posted inline (host rejected the inline anchors):";
+
+/// The deterministic body-only review body used when the host refuses
+/// the inline-anchor review POST: the recorded summary body with the
+/// inline finding entries folded in before the snapshot line (or
+/// appended when the body has no snapshot line). Reconcile and the
+/// own-review poll exclusion recompute this same body from the recorded
+/// payload, so a degraded post is identifiable without a transport
+/// marker.
+pub fn degraded_review_body(body: &str, inline_comments: &[InlineReviewComment]) -> String {
+    if inline_comments.is_empty() {
+        return body.to_string();
+    }
+    let mut section = format!("\n\n{SHADOW_DEGRADED_HEADING}");
+    for comment in inline_comments {
+        let entry = comment
+            .body
+            .strip_prefix(SHADOW_REVIEW_HEADER)
+            .map(str::trim_start)
+            .unwrap_or(&comment.body);
+        section.push_str("\n\n");
+        section.push_str(entry);
+    }
+    if let Some(index) = body.rfind("\n\nsnapshot ") {
+        let (before, after) = body.split_at(index);
+        format!("{before}{section}{after}")
+    } else {
+        format!("{body}{section}")
+    }
 }
 
 /// Delivery state of one obligation. `pending` is the only open
@@ -3276,6 +3330,66 @@ mod tests {
                 assert!(raw.len() <= MAX_MARKER_FIELD_BYTES);
             }
         }
+    }
+
+    #[test]
+    fn inline_comment_digest_and_match_are_order_insensitive() {
+        let a = InlineReviewComment {
+            path: "src/a.rs".into(),
+            line: 10,
+            body: "first".into(),
+        };
+        let b = InlineReviewComment {
+            path: "src/b.rs".into(),
+            line: 20,
+            body: "second".into(),
+        };
+        assert_eq!(
+            review_comments_digest(&[a.clone(), b.clone()]),
+            review_comments_digest(&[b.clone(), a.clone()])
+        );
+        assert!(inline_comments_match(
+            &[a.clone(), b.clone()],
+            &[b.clone(), a.clone()]
+        ));
+        let mutated = InlineReviewComment {
+            body: "mutated".into(),
+            ..a.clone()
+        };
+        assert!(!inline_comments_match(std::slice::from_ref(&a), &[mutated]));
+        assert_ne!(review_comments_digest(&[a]), review_comments_digest(&[b]));
+    }
+
+    #[test]
+    fn degraded_review_body_folds_inline_findings_before_snapshot_deterministically() {
+        let findings = vec![
+            occurrence(Some("bug"), Some("src/a.rs:10"), Some("inline bug")),
+            occurrence(Some("docs"), Some("docs/b.md:3"), Some("inline docs")),
+            occurrence(Some("style"), None, Some("folded style")),
+        ];
+        let p = recorded(publication(PublicationVerdict::Findings, 3), &findings);
+        let (body, inline) = artifact_render(&p, &findings);
+        assert_eq!(inline.len(), 2);
+        let degraded = degraded_review_body(&body, &inline);
+        assert!(degraded.contains(SHADOW_DEGRADED_HEADING));
+        assert!(degraded.contains("🔴 **bug** — inline bug"));
+        assert!(degraded.contains("🔵 **docs** — inline docs"));
+        // The advisory heading appears only once (the summary's own top
+        // heading); folded inline entries strip their per-comment header.
+        assert_eq!(degraded.matches(SHADOW_REVIEW_HEADER).count(), 1);
+        assert!(degraded.contains("folded style"));
+        // The degraded section lands before the snapshot line and the
+        // verdict marker stays last.
+        let section = degraded.find(SHADOW_DEGRADED_HEADING).unwrap();
+        let snapshot = degraded.find("\n\nsnapshot `").unwrap();
+        assert!(section < snapshot);
+        assert!(degraded.ends_with(&body[body.find("\n\nsnapshot `").unwrap()..]));
+        assert_eq!(degraded_review_body(&body, &inline), degraded);
+        assert!(
+            degraded_review_body("plain body", &inline)
+                .starts_with("plain body\n\nFindings not posted inline")
+        );
+        assert_eq!(degraded_review_body(&body, &[]), body);
     }
 
     #[test]

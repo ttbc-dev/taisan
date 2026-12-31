@@ -284,6 +284,14 @@ pub struct RemoteReviewFinding {
     pub review_id: String,
     /// The exact revision the finding's review examined.
     pub commit_sha: String,
+    /// The inline anchor path when the host reports one (#904) — used
+    /// to observe the inline comment payload a review actually carries.
+    pub path: Option<String>,
+    /// The inline anchor line when the host reports one (#904).
+    pub line: Option<u64>,
+    /// Whether this comment is a reply on an existing review thread
+    /// (`in_reply_to_id` present) rather than a top-level finding (#904).
+    pub is_reply: bool,
     /// The finding text — the content the occurrence digest covers.
     pub body: String,
 }

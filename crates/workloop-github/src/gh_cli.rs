@@ -2292,6 +2292,17 @@ impl GitHubApi for GhCliApi {
                                 .map(str::to_string)
                         })
                         .unwrap_or_default(),
+                    path: comment
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    line: comment
+                        .get("line")
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| comment.get("original_line").and_then(|v| v.as_u64())),
+                    is_reply: comment
+                        .get("in_reply_to_id")
+                        .is_some_and(|value| !value.is_null()),
                     body: comment
                         .get("body")
                         .and_then(|v| v.as_str())

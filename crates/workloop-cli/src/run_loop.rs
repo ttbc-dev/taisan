@@ -9701,6 +9701,9 @@ mod tests {
             finding_id: id.into(),
             review_id: "rv-1".into(),
             commit_sha: "head-1".into(),
+            path: None,
+            line: None,
+            is_reply: false,
             body: format!("body-{id}"),
         };
         let mut fake = FakeGitHub::new();

@@ -467,6 +467,7 @@ fn denied_review_stays_explicit_and_never_satisfies_the_stage() {
                     head: rev("head-1"),
                     body_digest: "d".into(),
                     comments_digest: None,
+                    comments_degraded: false,
                 }],
             },
             observed_unix_seconds: NOW + 1,

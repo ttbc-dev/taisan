@@ -2353,12 +2353,12 @@ fn a_findings_verdict_posts_anchored_findings_as_inline_review_comments() {
     assert_eq!(reviews[0].actor, reviewer());
 }
 
-/// #904 — a host refusal of an inline anchor fails the whole review
-/// vehicle as a definite failed receipt and never settles the
-/// obligation delivered (context for the documented no-degraded-retry
-/// limitation).
+/// #904 — the fixture host's forced review failure produces a definite
+/// failed receipt and keeps the obligation pending for bounded reissue
+/// (the real adapter's inline-anchor refusal degrades once instead;
+/// covered by `github_adapter`).
 #[test]
-fn publish_review_anchor_refusal_is_a_definite_failed_receipt_and_never_settles_the_publication() {
+fn a_fixture_forced_review_failure_keeps_the_publication_pending_for_reissue() {
     let store = SqliteStore::in_memory(1).unwrap();
     let (work_id, _eid) = submit(&store, "pub-e2e-inline-refused");
     authorize(

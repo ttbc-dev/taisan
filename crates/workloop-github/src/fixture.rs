@@ -2332,7 +2332,10 @@ impl FixtureGithub {
                             .filter(|r| {
                                 &r.body == body
                                     && r.head == head.object
-                                    && &r.inline_comments == inline_comments
+                                    && workloop_core::publication::inline_comments_match(
+                                        &r.inline_comments,
+                                        inline_comments,
+                                    )
                             })
                             .collect()
                     })
@@ -2361,6 +2364,7 @@ impl FixtureGithub {
                                     } else {
                                         Some(review_comments_digest(&review.inline_comments))
                                     },
+                                    comments_degraded: false,
                                 }),
                             },
                             Err(_) => ObservedEffect::Indeterminate {
@@ -4658,6 +4662,7 @@ impl FixtureGithub {
                             } else {
                                 Some(review_comments_digest(&posted.inline_comments))
                             },
+                            comments_degraded: false,
                         }],
                     )),
                     now,

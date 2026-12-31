@@ -2935,6 +2935,690 @@ fn review_feedback_aborts_when_the_head_moved() {
     );
 }
 
+/// #904 shadow-verdict round: a refused inline-anchor review POST
+/// degrades once to a body-only review whose body folds the intended
+/// inline finding entries; a degraded review observed from the listing
+/// settles the receipt as degraded too.
+#[test]
+fn a_refused_inline_anchor_degrades_to_one_body_only_review_and_settles_delivered() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) =
+        push_and_open(&mut adapter, &store, &cfg, "review-inline-degrade");
+    adapter.client_mut().set_viewer("review-agent");
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change.clone(),
+            head: head.clone(),
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    adapter.client_mut().refuse_next(
+        "publish_review",
+        "Validation Failed: line must be part of the diff",
+    );
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(intent_status(&store, &action_id), HostActionStatus::Applied);
+    let reviews = adapter
+        .client_mut()
+        .reviews(&repo(), &change.change_request)
+        .unwrap();
+    assert_eq!(reviews.len(), 1, "one body-only degraded review posts");
+    let degraded = workloop_core::publication::degraded_review_body(
+        "summary body",
+        std::slice::from_ref(&comment),
+    );
+    assert_eq!(reviews[0].body, degraded);
+    assert!(
+        reviews[0]
+            .body
+            .contains("Findings not posted inline (host rejected the inline anchors):")
+    );
+    assert!(reviews[0].body.contains("finding body"));
+    assert_eq!(
+        adapter
+            .client()
+            .stored_review_comments(&reviews[0].review_id),
+        Some(&[][..]),
+        "the degraded retry attaches no inline comments"
+    );
+    match &intent_status_effects(&store, &action_id)[..] {
+        [
+            NormalizedEffectFact::ReviewPublished {
+                body_digest,
+                comments_digest,
+                comments_degraded,
+                ..
+            },
+        ] => {
+            assert!(*comments_degraded);
+            assert_eq!(*comments_digest, None);
+            let expected = sha256_hex(
+                "review-v1",
+                &canonical_json(&serde_json::json!({ "body": degraded })),
+            );
+            assert_eq!(*body_digest, expected);
+        }
+        other => panic!("degraded review receipt missing ReviewPublished: {other:?}"),
+    }
+    assert_eq!(
+        adapter
+            .client()
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with("publish_review_feedback:"))
+            .count(),
+        1,
+        "the refused first call had no effect; only the degraded retry wrote"
+    );
+
+    // The degraded body is also identifiable from the listing: a lost
+    // response reconciles applied with comments_degraded=true and no
+    // second write.
+    let (work2, change2, head2) = push_and_open(&mut adapter, &store, &cfg, "review-degraded-list");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change2.change_request.as_str(),
+        "rv-degraded",
+        &head2.object,
+        "review-agent",
+        &degraded,
+    );
+    let writes_before = adapter.client().writes().len();
+    let reconcile_id = insert_intent_as(
+        &store,
+        &work2,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change2,
+            head: head2,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    adapter.apply_outbox(&store, &cfg, NOW + 10).unwrap();
+    assert_eq!(
+        intent_status(&store, &reconcile_id),
+        HostActionStatus::Applied
+    );
+    assert_eq!(adapter.client().writes().len(), writes_before);
+    assert!(matches!(
+        &intent_status_effects(&store, &reconcile_id)[..],
+        [NormalizedEffectFact::ReviewPublished {
+            comments_degraded: true,
+            ..
+        }]
+    ));
+}
+
+/// #904 shadow-verdict round: the receipt's comments digest is derived
+/// from the inline comments actually observed on the remote review —
+/// never recomputed from the intent payload. A body/head/author match
+/// whose observed comments are missing or different never settles.
+#[test]
+fn review_receipt_comments_digest_observes_remote_inline_comments_and_rejects_mismatch() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let expected_digest =
+        workloop_core::publication::review_comments_digest(std::slice::from_ref(&comment));
+
+    // Post-write path: the adapter reads the posted review's findings back
+    // and binds the observed digest.
+    let (work_id, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-observed-post");
+    adapter.client_mut().set_viewer("review-agent");
+    let post_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change.clone(),
+            head: head.clone(),
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(intent_status(&store, &post_id), HostActionStatus::Applied);
+    match &intent_status_effects(&store, &post_id)[..] {
+        [
+            NormalizedEffectFact::ReviewPublished {
+                comments_digest,
+                comments_degraded,
+                ..
+            },
+        ] => {
+            assert!(!*comments_degraded);
+            assert_eq!(comments_digest.as_deref(), Some(expected_digest.as_str()));
+        }
+        other => panic!("observed review receipt missing ReviewPublished: {other:?}"),
+    }
+
+    // Lost-response reconcile path observes the same comments and binds
+    // the same digest.
+    let (work2, change2, head2) = push_and_open(&mut adapter, &store, &cfg, "review-observed-lost");
+    adapter.client_mut().set_viewer("review-agent");
+    let lost_id = insert_intent_as(
+        &store,
+        &work2,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change2,
+            head: head2,
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    adapter.client_mut().lose_response("publish_review");
+    adapter.apply_outbox(&store, &cfg, NOW + 10).unwrap();
+    assert!(matches!(
+        intent_status(&store, &lost_id),
+        HostActionStatus::Unknown { .. }
+    ));
+    let resolved = adapter
+        .reconcile_outstanding(&store, &cfg, NOW + 20)
+        .unwrap();
+    assert_eq!(resolved, vec![lost_id.clone()]);
+    match &intent_status_effects(&store, &lost_id)[..] {
+        [
+            NormalizedEffectFact::ReviewPublished {
+                comments_digest,
+                comments_degraded,
+                ..
+            },
+        ] => {
+            assert!(!*comments_degraded);
+            assert_eq!(comments_digest.as_deref(), Some(expected_digest.as_str()));
+        }
+        other => panic!("reconciled review receipt missing ReviewPublished: {other:?}"),
+    }
+
+    // A same-actor, same-body, bound-head review whose observed inline
+    // comments are missing never settles the intent and authorizes no
+    // second write.
+    let (work3, change3, head3) = push_and_open(&mut adapter, &store, &cfg, "review-observed-miss");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change3.change_request.as_str(),
+        "rv-no-comments",
+        &head3.object,
+        "review-agent",
+        "summary body",
+    );
+    let mismatch_id = insert_intent_as(
+        &store,
+        &work3,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change: change3,
+            head: head3,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW + 30).unwrap();
+    assert_eq!(
+        intent_status(&store, &mismatch_id),
+        HostActionStatus::Pending,
+        "a body-identical review with missing inline comments never settles"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "an indeterminate comment observation authorizes no blind second write"
+    );
+}
+
+/// #904 shadow-verdict review round: when the degraded body-only retry
+/// is also refused, the vehicle settles a definite `failed` receipt
+/// with both refusal reasons — never `unknown`, never a second write.
+#[test]
+fn a_refused_degraded_retry_fails_with_combined_reason_and_never_settles() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) =
+        push_and_open(&mut adapter, &store, &cfg, "review-degrade-refused");
+    adapter.client_mut().set_viewer("review-agent");
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let change_id = change.change_request.as_str().to_string();
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    adapter.client_mut().refuse_next(
+        "publish_review",
+        "Validation Failed: line must be part of the diff",
+    );
+    adapter.client_mut().fail_after(
+        "publish_review",
+        1,
+        ApiError::Refused {
+            reason: "second refusal".into(),
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Failed {
+            reason: "Validation Failed: line must be part of the diff; degraded body-only retry refused: second refusal".into()
+        },
+        "a second definite refusal is Failed, never Unknown"
+    );
+    assert_eq!(adapter.client().writes().len(), writes_before);
+    assert!(
+        adapter
+            .client_mut()
+            .reviews(&repo(), &ChangeRequestId::trusted(&change_id))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// #904 shadow-verdict review round: observed inline comments that are
+/// mutated or carry an extra entry never settle either the reconcile or
+/// post-write path.
+#[test]
+fn review_receipt_rejects_mutated_and_extra_observed_inline_comments() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+
+    // Reconcile: same review id carries a mutated body at the anchor.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-observed-mutated");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-mutated",
+        &head.object,
+        "review-agent",
+        "summary body",
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-mutated",
+        &head.object,
+        "src/a.rs",
+        12,
+        "mutated body",
+    );
+    let mutated_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &mutated_id),
+        HostActionStatus::Pending
+    );
+    assert_eq!(adapter.client().writes().len(), writes_before);
+
+    // Reconcile: the review carries the expected comment plus an extra one.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-observed-extra");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-extra",
+        &head.object,
+        "review-agent",
+        "summary body",
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-extra",
+        &head.object,
+        "src/a.rs",
+        12,
+        "finding body",
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-extra",
+        &head.object,
+        "src/b.rs",
+        20,
+        "extra body",
+    );
+    let extra_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        },
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW + 10).unwrap();
+    assert_eq!(intent_status(&store, &extra_id), HostActionStatus::Pending);
+    assert_eq!(adapter.client().writes().len(), writes_before);
+
+    // Post-write: the review POST succeeds but the host stores a mutated
+    // observed comment — the receipt stays Unknown, not Applied.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-observed-tamper");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter
+        .client_mut()
+        .tamper_next_published_review_comments(vec![
+            workloop_core::publication::InlineReviewComment {
+                path: "src/a.rs".into(),
+                line: 12,
+                body: "mutated body".into(),
+            },
+        ]);
+    let tamper_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    adapter.apply_outbox(&store, &cfg, NOW + 20).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &tamper_id),
+            HostActionStatus::Unknown { .. }
+        ),
+        "a post-write observed-comment mismatch stays Unknown"
+    );
+    assert_eq!(
+        adapter
+            .client()
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with("publish_review_feedback:"))
+            .count(),
+        1,
+        "only the tamper path published one review POST"
+    );
+}
+
+/// #904 shadow-verdict round 2: a head move between the refused inline
+/// POST and the degraded body-only retry aborts the retry with the
+/// fresh ChangeHead instead of posting on the superseded revision.
+#[test]
+fn a_degraded_retry_aborts_when_head_moves_after_inline_refusal() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work_id, change, head) =
+        push_and_open(&mut adapter, &store, &cfg, "review-degrade-headmove");
+    adapter.client_mut().set_viewer("review-agent");
+    let change_id = change.change_request.as_str().to_string();
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let action_id = insert_intent_as(
+        &store,
+        &work_id,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment],
+        },
+    );
+    adapter.client_mut().refuse_next(
+        "publish_review",
+        "Validation Failed: line must be part of the diff",
+    );
+    adapter
+        .client_mut()
+        .move_head_after_next_publish_refusal("head-2");
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert_eq!(
+        intent_status(&store, &action_id),
+        HostActionStatus::Failed {
+            reason: "expected head moved".into()
+        },
+        "the degraded retry re-reads the head and aborts when it moved"
+    );
+    assert_eq!(
+        adapter.client().writes().len(),
+        writes_before,
+        "no degraded retry write lands on the moved head"
+    );
+    assert!(
+        adapter
+            .client_mut()
+            .reviews(&repo(), &ChangeRequestId::trusted(&change_id))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(observations(&store, &work_id).iter().any(|o| matches!(
+        &o.fact,
+        ObservationFact::ChangeHead { change: seen, head }
+            if seen.change_request.as_str() == change_id && head.object == "head-2"
+    )));
+}
+
+/// #904 shadow-verdict round 2: the observed-comment read itself is
+/// fail-closed; replies on the review thread do not count as extra
+/// observed comments; a degraded review carrying a stray inline comment
+/// never settles.
+#[test]
+fn review_receipt_observed_read_failure_and_stray_degraded_comment_never_settle() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let comment = workloop_core::publication::InlineReviewComment {
+        path: "src/a.rs".into(),
+        line: 12,
+        body: "finding body".into(),
+    };
+    let inline_intent =
+        |change: ChangeRequestRef, head: CommitRevision| HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: vec![comment.clone()],
+        };
+
+    // Post-write findings read refused: the review POST landed, but the
+    // receipt stays Unknown because the observed comments are unproven.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "observed-read-refused");
+    adapter.client_mut().set_viewer("review-agent");
+    let refused_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        inline_intent(change, head),
+    );
+    adapter
+        .client_mut()
+        .refuse_next("review_findings", "FORBIDDEN");
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &refused_id),
+            HostActionStatus::Unknown { .. }
+        ),
+        "a refused observed-comments read keeps the receipt Unknown"
+    );
+    assert_eq!(adapter.client().writes().len(), writes_before + 1);
+
+    // Post-write findings read lost/unknown: same fail-closed result.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "observed-read-lost");
+    adapter.client_mut().set_viewer("review-agent");
+    let lost_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        inline_intent(change, head),
+    );
+    adapter.client_mut().lose_response("review_findings");
+    adapter.apply_outbox(&store, &cfg, NOW + 10).unwrap();
+    assert!(
+        matches!(
+            intent_status(&store, &lost_id),
+            HostActionStatus::Unknown { .. }
+        ),
+        "an unknown observed-comments read keeps the receipt Unknown"
+    );
+
+    // A human reply on the review thread is not an extra observed
+    // comment: reconcile still adopts the review with the expected one.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "observed-thread-reply");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-reply",
+        &head.object,
+        "review-agent",
+        "summary body",
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-reply",
+        &head.object,
+        "src/a.rs",
+        12,
+        "finding body",
+    );
+    adapter.client_mut().seed_review_reply_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-reply",
+        &head.object,
+        "src/a.rs",
+        12,
+        "reply from reviewer",
+    );
+    let reply_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        inline_intent(change, head),
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW + 20).unwrap();
+    assert_eq!(intent_status(&store, &reply_id), HostActionStatus::Applied);
+    assert_eq!(adapter.client().writes().len(), writes_before);
+
+    // A degraded body carrying a stray inline comment is not a degraded
+    // delivery: reconcile stays indeterminate and issues no second write.
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "degraded-stray");
+    adapter.client_mut().set_viewer("review-agent");
+    let degraded = workloop_core::publication::degraded_review_body(
+        "summary body",
+        std::slice::from_ref(&comment),
+    );
+    adapter.client_mut().seed_review_with_body(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-stray",
+        &head.object,
+        "review-agent",
+        &degraded,
+    );
+    adapter.client_mut().seed_review_finding_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-stray",
+        &head.object,
+        "src/a.rs",
+        12,
+        "finding body",
+    );
+    let stray_id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        inline_intent(change, head),
+    );
+    let writes_before = adapter.client().writes().len();
+    adapter.apply_outbox(&store, &cfg, NOW + 30).unwrap();
+    assert_eq!(intent_status(&store, &stray_id), HostActionStatus::Pending);
+    assert_eq!(adapter.client().writes().len(), writes_before);
+}
+
 /// The lost-response reconcile for review feedback: `publish_review`
 /// landed but its response died — the intent stays `unknown` until
 /// the listing read finds the review bound to the recorded head and

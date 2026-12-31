@@ -288,6 +288,7 @@ fn deliver_review(
                 head: head.clone(),
                 body_digest,
                 comments_digest: None,
+                comments_degraded: false,
             }],
         },
     );
@@ -853,6 +854,7 @@ fn an_applied_review_receipt_with_a_different_body_digest_is_not_delivery() {
                 head: row.head.clone(),
                 body_digest: wrong_digest,
                 comments_digest: None,
+                comments_degraded: false,
             }],
         },
     );
@@ -1831,6 +1833,7 @@ fn inline_comments_persist_round_trip_and_reissue_verbatim() {
                 head: reissued.head.clone(),
                 body_digest: body_digest.clone(),
                 comments_digest: Some(wrong_comments),
+                comments_degraded: false,
             }],
         },
     );
@@ -1857,6 +1860,61 @@ fn inline_comments_persist_round_trip_and_reissue_verbatim() {
                 head: reissued.head.clone(),
                 body_digest,
                 comments_digest: Some(right_comments),
+                comments_degraded: false,
+            }],
+        },
+    );
+    let delivered = publications(&store, &work).remove(0);
+    assert_eq!(delivered.state, PublicationState::Delivered);
+}
+
+#[test]
+fn a_degraded_body_only_review_receipt_settles_the_obligation() {
+    let store = store();
+    let (work, _) = submit(&store, "pub-904-degraded");
+    grant_publication_capabilities(&store);
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: target("head-1"),
+            source: reviewer().actor.as_str().into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![OccurrenceInput {
+                source_key: "f-1".into(),
+                content_digest: None,
+                severity: Some("bug".into()),
+                position: Some("crates/a.rs:12".into()),
+                thread_id: None,
+                summary: Some("anchored finding".into()),
+                disposition: None,
+            }],
+        },
+    );
+    let row = publications(&store, &work).remove(0);
+    assert_eq!(row.inline_comments.len(), 1);
+    let action_id = row.action_id.clone().expect("commit-time vehicle");
+    let degraded =
+        workloop_core::publication::degraded_review_body(&row.body, &row.inline_comments);
+    let body_digest = sha256_hex(
+        "review-v1",
+        &canonical_json(&serde_json::json!({ "body": degraded })),
+    );
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id,
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Applied,
+            effects: vec![NormalizedEffectFact::ReviewPublished {
+                change: row.change.clone(),
+                review_id: "rv-degraded".into(),
+                head: row.head.clone(),
+                body_digest,
+                comments_digest: None,
+                comments_degraded: true,
             }],
         },
     );

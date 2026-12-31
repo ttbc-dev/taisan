@@ -3682,7 +3682,12 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 posted_actor.as_deref() == Some(review.author.as_str())
                     && (!own_work_only || &publication.work_id == work_id)
                     && publication.head.object == review.commit_sha
-                    && publication.body == review.body
+                    && (publication.body == review.body
+                        || (!publication.inline_comments.is_empty()
+                            && workloop_core::publication::degraded_review_body(
+                                &publication.body,
+                                &publication.inline_comments,
+                            ) == review.body))
             })
         };
         let is_verdict_publication_artifact =
@@ -4729,69 +4734,136 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 head,
                 body,
                 inline_comments,
-            } => match self
-                .client
-                .reviews(&intent.repository, &change.change_request)
-            {
-                Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
-                Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
-                    reason: "review listing failed".into(),
-                }),
-                // A review is bound to the revision it was posted
-                // against: a body-identical review on another head is
-                // not this intent's effect — only a record the remote
-                // binds to the intent's own head can settle it.
-                Ok(reviews) => {
-                    let candidates: Vec<&RemoteReview> = reviews
-                        .iter()
-                        .filter(|review| review.body == *body && review.commit_sha == head.object)
-                        .collect();
-                    match candidates.as_slice() {
-                        [] => Ok(RemoteEffect::Absent {
-                            reason: "reconciled: no review carries the recorded body on the \
-                                     bound head"
-                                .into(),
-                        }),
-                        [review] => {
-                            // Bind the host-reported author: an effect
-                            // the host attributes to somebody else (or
-                            // cannot attribute) must never settle this
-                            // intent — the receipt carries the observed
-                            // actor so the durable ingest records the
-                            // #321 `reviewer_actor_mismatch` class.
-                            let Some(actor) = self.observed_actor(&review.author) else {
-                                return Ok(RemoteEffect::Indeterminate {
-                                    reason: "the review's author is not attributable".into(),
-                                });
-                            };
-                            let body_digest = sha256_hex(
-                                "review-v1",
-                                &canonical_json(&serde_json::json!({
-                                    "body": review.body,
-                                })),
-                            );
-                            Ok(RemoteEffect::Present {
-                                actor: Some(actor),
-                                fact: Box::new(NormalizedEffectFact::ReviewPublished {
-                                    change: change.clone(),
-                                    review_id: review.review_id.clone(),
-                                    head: head.clone(),
-                                    body_digest,
-                                    comments_digest: Some(
-                                        workloop_core::publication::review_comments_digest(
-                                            inline_comments,
-                                        ),
-                                    ),
-                                }),
+            } => {
+                let degraded_body =
+                    workloop_core::publication::degraded_review_body(body, inline_comments);
+                match self
+                    .client
+                    .reviews(&intent.repository, &change.change_request)
+                {
+                    Err(ApiError::Refused { reason }) => Ok(RemoteEffect::Refused { reason }),
+                    Err(ApiError::Unknown { .. }) => Ok(RemoteEffect::Indeterminate {
+                        reason: "review listing failed".into(),
+                    }),
+                    // A review is bound to the revision it was posted
+                    // against: a body-identical review on another head is
+                    // not this intent's effect — only a record the remote
+                    // binds to the intent's own head can settle it.
+                    Ok(reviews) => {
+                        let candidates: Vec<(&RemoteReview, bool)> = reviews
+                            .iter()
+                            .filter_map(|review| {
+                                if review.commit_sha != head.object {
+                                    return None;
+                                }
+                                if review.body == *body {
+                                    Some((review, false))
+                                } else if !inline_comments.is_empty()
+                                    && review.body == degraded_body
+                                {
+                                    Some((review, true))
+                                } else {
+                                    None
+                                }
                             })
+                            .collect();
+                        match candidates.as_slice() {
+                            [] => Ok(RemoteEffect::Absent {
+                                reason: "reconciled: no review carries the recorded body on the \
+                                         bound head"
+                                    .into(),
+                            }),
+                            [(review, degraded)] => {
+                                // Bind the host-reported author: an effect
+                                // the host attributes to somebody else (or
+                                // cannot attribute) must never settle this
+                                // intent — the receipt carries the observed
+                                // actor so the durable ingest records the
+                                // #321 `reviewer_actor_mismatch` class.
+                                let Some(actor) = self.observed_actor(&review.author) else {
+                                    return Ok(RemoteEffect::Indeterminate {
+                                        reason: "the review's author is not attributable".into(),
+                                    });
+                                };
+                                // Observe the inline comments the remote review
+                                // actually carries — never assume the intent's
+                                // payload landed. A lost or refused findings read
+                                // stays indeterminate; a body-identical review
+                                // with missing/mutated/extra comments never settles.
+                                let findings = match self
+                                    .client
+                                    .review_findings(&intent.repository, &change.change_request)
+                                {
+                                    Ok(findings) => findings,
+                                    Err(ApiError::Refused { reason }) => {
+                                        return Ok(RemoteEffect::Indeterminate {
+                                            reason: format!(
+                                                "review findings read refused: {reason}"
+                                            ),
+                                        });
+                                    }
+                                    Err(ApiError::Unknown { reason, .. }) => {
+                                        return Ok(RemoteEffect::Indeterminate {
+                                            reason: format!(
+                                                "review findings read failed: {reason}"
+                                            ),
+                                        });
+                                    }
+                                };
+                                let observed = observed_review_comments(
+                                    &findings,
+                                    &review.review_id,
+                                    &head.object,
+                                );
+                                let comments_match = if *degraded {
+                                    observed.is_empty()
+                                } else {
+                                    workloop_core::publication::inline_comments_match(
+                                        &observed,
+                                        inline_comments,
+                                    )
+                                };
+                                if !comments_match {
+                                    return Ok(RemoteEffect::Indeterminate {
+                                        reason: "the review's observed inline comments do not \
+                                                 match the recorded payload"
+                                            .into(),
+                                    });
+                                }
+                                let body_digest = sha256_hex(
+                                    "review-v1",
+                                    &canonical_json(&serde_json::json!({
+                                        "body": review.body,
+                                    })),
+                                );
+                                let comments_digest = if observed.is_empty() {
+                                    None
+                                } else {
+                                    Some(workloop_core::publication::review_comments_digest(
+                                        &observed,
+                                    ))
+                                };
+                                Ok(RemoteEffect::Present {
+                                    actor: Some(actor),
+                                    fact: Box::new(NormalizedEffectFact::ReviewPublished {
+                                        change: change.clone(),
+                                        review_id: review.review_id.clone(),
+                                        head: head.clone(),
+                                        body_digest,
+                                        comments_digest,
+                                        comments_degraded: *degraded,
+                                    }),
+                                })
+                            }
+                            _ => Ok(RemoteEffect::Indeterminate {
+                                reason:
+                                    "multiple reviews carry the recorded body on the bound head"
+                                        .into(),
+                            }),
                         }
-                        _ => Ok(RemoteEffect::Indeterminate {
-                            reason: "multiple reviews carry the recorded body on the bound head"
-                                .into(),
-                        }),
                     }
                 }
-            },
+            }
             HostAction::ReplyToThread {
                 change,
                 thread_id,
@@ -6109,13 +6181,108 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                 {
                     return Ok(AttemptOutcome::Attempted);
                 }
-                match self.client.publish_review(
+                let degraded_body =
+                    workloop_core::publication::degraded_review_body(body, inline_comments);
+                let mut degraded = false;
+                let published = match self.client.publish_review(
                     &intent.repository,
                     &change.change_request,
                     &head.object,
                     body,
                     inline_comments,
                 ) {
+                    Ok(review) => Ok(review),
+                    // The host refused the inline anchors (for example a
+                    // line outside the reviewed diff): the refused call had
+                    // no effect, so degrade once to a body-only review whose
+                    // body folds the intended inline entries. A lost response
+                    // is never retried blindly — only a definite refusal.
+                    Err(ApiError::Refused { reason }) if !inline_comments.is_empty() => {
+                        // The refused first call consumed a round trip:
+                        // re-read the head before the degraded retry so a
+                        // move across that window still aborts rather than
+                        // landing on a superseded revision.
+                        let fresh = match self
+                            .client
+                            .read_pull(&intent.repository, &change.change_request)
+                        {
+                            Ok(pull) => pull,
+                            Err(ApiError::Refused { reason }) => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id.clone(),
+                                        HostActionStatus::Failed { reason },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                                return Ok(AttemptOutcome::Attempted);
+                            }
+                            Err(ApiError::Unknown { .. }) => return Ok(AttemptOutcome::Attempted),
+                        };
+                        if fresh.head_sha != head.object {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(result(
+                                    intent.action_id.clone(),
+                                    HostActionStatus::Failed {
+                                        reason: "expected head moved".into(),
+                                    },
+                                    vec![],
+                                )),
+                                now,
+                            )?;
+                            let observed = CommitRevision::new(
+                                intent.repository.clone(),
+                                fresh.head_sha.clone(),
+                            )
+                            .map_err(|detail| StoreError::Internal { detail })?;
+                            self.ingest(
+                                store,
+                                config,
+                                obs(ObservationFact::ChangeHead {
+                                    change: change.clone(),
+                                    head: observed,
+                                }),
+                                now,
+                            )?;
+                            return Ok(AttemptOutcome::Attempted);
+                        }
+                        if gate_intent_write(store, &work_id, &intent.action_id, true)?
+                            == IntentWriteGate::Resolve
+                        {
+                            return Ok(AttemptOutcome::Attempted);
+                        }
+                        degraded = true;
+                        match self.client.publish_review(
+                            &intent.repository,
+                            &change.change_request,
+                            &head.object,
+                            &degraded_body,
+                            &[],
+                        ) {
+                            Ok(review) => Ok(review),
+                            Err(ApiError::Refused {
+                                reason: retry_reason,
+                            }) => Err(ApiError::Refused {
+                                reason: format!(
+                                    "{reason}; degraded body-only retry refused: {retry_reason}"
+                                ),
+                            }),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                let expected_body = if degraded {
+                    degraded_body.as_str()
+                } else {
+                    body.as_str()
+                };
+                match published {
                     Ok(review) if review.commit_sha != head.object => {
                         // The host bound the review to a different
                         // revision than the guarded head — the effect
@@ -6134,7 +6301,7 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             now,
                         )?;
                     }
-                    Ok(review) if review.body != *body => {
+                    Ok(review) if review.body != expected_body => {
                         // A normalized, mutated or missing response
                         // body is not this intent's recorded payload —
                         // never settle `applied` from it.
@@ -6168,18 +6335,101 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             )?;
                             return Ok(AttemptOutcome::Attempted);
                         };
+                        // Observe the inline comments the posted review
+                        // actually carries; a review whose comments differ
+                        // from the payload is an unbound partial effect, never
+                        // `applied`.
+                        let observed = if inline_comments.is_empty() && !degraded {
+                            Vec::new()
+                        } else {
+                            match self
+                                .client
+                                .review_findings(&intent.repository, &change.change_request)
+                            {
+                                Ok(findings) => observed_review_comments(
+                                    &findings,
+                                    &review.review_id,
+                                    &head.object,
+                                ),
+                                Err(ApiError::Refused { reason }) => {
+                                    self.ingest(
+                                        store,
+                                        config,
+                                        obs(result(
+                                            intent.action_id,
+                                            HostActionStatus::Unknown {
+                                                reason: format!(
+                                                    "review posted but inline comments read was refused: {reason}"
+                                                ),
+                                            },
+                                            vec![],
+                                        )),
+                                        now,
+                                    )?;
+                                    return Ok(AttemptOutcome::Attempted);
+                                }
+                                Err(ApiError::Unknown { reason, .. }) => {
+                                    self.ingest(
+                                        store,
+                                        config,
+                                        obs(result(
+                                            intent.action_id,
+                                            HostActionStatus::Unknown {
+                                                reason: format!(
+                                                    "review posted but inline comments read failed: {reason}"
+                                                ),
+                                            },
+                                            vec![],
+                                        )),
+                                        now,
+                                    )?;
+                                    return Ok(AttemptOutcome::Attempted);
+                                }
+                            }
+                        };
+                        let comments_match = if degraded {
+                            observed.is_empty()
+                        } else {
+                            workloop_core::publication::inline_comments_match(
+                                &observed,
+                                inline_comments,
+                            )
+                        };
+                        if !comments_match {
+                            self.ingest(
+                                store,
+                                config,
+                                obs(result(
+                                    intent.action_id,
+                                    HostActionStatus::Unknown {
+                                        reason: "the posted review's observed inline comments do not match the recorded payload"
+                                            .into(),
+                                    },
+                                    vec![],
+                                )),
+                                now,
+                            )?;
+                            return Ok(AttemptOutcome::Attempted);
+                        }
                         self.applied.push(format!(
                             "publish_review_feedback:{}:{}",
                             intent.repository, change.change_request
                         ));
-                        // The digest covers the stored body verified
-                        // against the recorded payload.
+                        // The digest covers the stored body and the inline
+                        // comments observed on the remote review.
                         let body_digest = sha256_hex(
                             "review-v1",
                             &canonical_json(&serde_json::json!({
                                 "body": review.body,
                             })),
                         );
+                        let comments_digest = if observed.is_empty() {
+                            None
+                        } else {
+                            Some(workloop_core::publication::review_comments_digest(
+                                &observed,
+                            ))
+                        };
                         self.ingest(
                             store,
                             config,
@@ -6192,11 +6442,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                                     review_id: review.review_id,
                                     head: head.clone(),
                                     body_digest,
-                                    comments_digest: Some(
-                                        workloop_core::publication::review_comments_digest(
-                                            inline_comments,
-                                        ),
-                                    ),
+                                    comments_digest,
+                                    comments_degraded: degraded,
                                 }],
                             )),
                             now,
@@ -6809,6 +7056,28 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         }
         Ok(AttemptOutcome::Attempted)
     }
+}
+
+/// The inline comments a remote review actually carries, ordered as the
+/// host reports them (#904): observed through the findings surface so a
+/// receipt's `comments_digest` binds the landed payload, never a
+/// recomputation from the intent.
+fn observed_review_comments(
+    findings: &[RemoteReviewFinding],
+    review_id: &str,
+    head_object: &str,
+) -> Vec<workloop_core::publication::InlineReviewComment> {
+    findings
+        .iter()
+        .filter(|finding| {
+            !finding.is_reply && finding.review_id == review_id && finding.commit_sha == head_object
+        })
+        .map(|finding| workloop_core::publication::InlineReviewComment {
+            path: finding.path.clone().unwrap_or_default(),
+            line: finding.line.unwrap_or(0),
+            body: finding.body.clone(),
+        })
+        .collect()
 }
 
 /// The occurrence set one target's review facts carry: every review
