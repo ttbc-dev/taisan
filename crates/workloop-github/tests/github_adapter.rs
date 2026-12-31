@@ -3257,6 +3257,57 @@ fn a_refused_degraded_retry_fails_with_combined_reason_and_never_settles() {
     );
 }
 
+/// #904 shadow-verdict review on af0d2e2cd3: post-write verification
+/// observes the posted review's inline comments even when the intent's
+/// payload is empty, so a review that actually carries inline comments
+/// never settles `applied` with `comments_digest: None`.
+#[test]
+fn empty_payload_review_receipt_observes_extra_remote_inline_comments() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let cfg = config();
+    let mut gh = InMemoryGitHub::new();
+    gh.set_host_instance("test-host");
+    let mut adapter = Adapter::new(gh);
+    let (work, change, head) = push_and_open(&mut adapter, &store, &cfg, "review-empty-extra");
+    adapter.client_mut().set_viewer("review-agent");
+    adapter
+        .client_mut()
+        .tamper_next_published_review_comments(vec![
+            workloop_core::publication::InlineReviewComment {
+                path: "src/a.rs".into(),
+                line: 12,
+                body: "unexpected inline comment".into(),
+            },
+        ]);
+    let id = insert_intent_as(
+        &store,
+        &work,
+        ActorRole::Review,
+        &reviewer(),
+        HostAction::PublishReviewFeedback {
+            change,
+            head,
+            body: "summary body".into(),
+            inline_comments: Vec::new(),
+        },
+    );
+    adapter.apply_outbox(&store, &cfg, NOW).unwrap();
+    assert!(
+        matches!(intent_status(&store, &id), HostActionStatus::Unknown { .. }),
+        "an empty-payload intent whose posted review carries inline comments stays Unknown"
+    );
+    assert_eq!(
+        adapter
+            .client()
+            .writes()
+            .iter()
+            .filter(|w| w.starts_with("publish_review_feedback:"))
+            .count(),
+        1,
+        "only the single review POST happened"
+    );
+}
+
 /// #904 shadow-verdict review round: observed inline comments that are
 /// mutated or carry an extra entry never settle either the reconcile or
 /// post-write path.
@@ -7196,6 +7247,15 @@ fn own_verdict_publication_inline_comments_are_not_ingested_as_review_findings()
         &head.object,
         &own_comment_body,
     );
+    adapter.client_mut().seed_review_reply_at(
+        &repo(),
+        change.change_request.as_str(),
+        "rv-publication",
+        &head.object,
+        "src/a.rs",
+        1,
+        "human reply on own artifact",
+    );
     adapter.client_mut().seed_review_with_body(
         &repo(),
         change.change_request.as_str(),
@@ -7247,6 +7307,11 @@ fn own_verdict_publication_inline_comments_are_not_ingested_as_review_findings()
         real.iter()
             .any(|occurrence| occurrence.summary.as_deref() == Some("real independent finding")),
         "an independent review's findings are still ingested"
+    );
+    assert!(
+        real.iter()
+            .any(|occurrence| occurrence.summary.as_deref() == Some("human reply on own artifact")),
+        "replies attached to taisan's own review remain independent review evidence"
     );
 }
 

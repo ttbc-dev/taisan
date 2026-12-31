@@ -3693,9 +3693,11 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let is_verdict_publication_artifact =
             |review: &RemoteReview| matches_publication(review, false);
         let is_own_verdict_publication = |review: &RemoteReview| matches_publication(review, true);
-        // Inline comments attached to taisan's own verdict-publication
-        // review are part of that artifact too (#904): never ingest them
-        // as independent review findings on the poll head.
+        // Top-level inline comments attached to taisan's own
+        // verdict-publication review are part of that artifact too
+        // (#904): never ingest them as independent review findings on
+        // the poll head. Replies on those threads are not part of the
+        // posted artifact — they remain independent review evidence.
         let own_verdict_review_ids: HashSet<String> = reviews
             .iter()
             .filter(|review| is_verdict_publication_artifact(review))
@@ -3704,7 +3706,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let findings = findings.map(|findings| {
             findings
                 .into_iter()
-                .filter(|finding| !own_verdict_review_ids.contains(&finding.review_id))
+                .filter(|finding| {
+                    finding.is_reply || !own_verdict_review_ids.contains(&finding.review_id)
+                })
                 .collect::<Vec<_>>()
         });
         let has_independent_review = reviews
@@ -6336,55 +6340,50 @@ impl<C: GitHubApi> GitHubAdapter<C> {
                             return Ok(AttemptOutcome::Attempted);
                         };
                         // Observe the inline comments the posted review
-                        // actually carries; a review whose comments differ
-                        // from the payload is an unbound partial effect, never
-                        // `applied`.
-                        let observed = if inline_comments.is_empty() && !degraded {
-                            Vec::new()
-                        } else {
-                            match self
-                                .client
-                                .review_findings(&intent.repository, &change.change_request)
-                            {
-                                Ok(findings) => observed_review_comments(
-                                    &findings,
-                                    &review.review_id,
-                                    &head.object,
-                                ),
-                                Err(ApiError::Refused { reason }) => {
-                                    self.ingest(
-                                        store,
-                                        config,
-                                        obs(result(
-                                            intent.action_id,
-                                            HostActionStatus::Unknown {
-                                                reason: format!(
-                                                    "review posted but inline comments read was refused: {reason}"
-                                                ),
-                                            },
-                                            vec![],
-                                        )),
-                                        now,
-                                    )?;
-                                    return Ok(AttemptOutcome::Attempted);
-                                }
-                                Err(ApiError::Unknown { reason, .. }) => {
-                                    self.ingest(
-                                        store,
-                                        config,
-                                        obs(result(
-                                            intent.action_id,
-                                            HostActionStatus::Unknown {
-                                                reason: format!(
-                                                    "review posted but inline comments read failed: {reason}"
-                                                ),
-                                            },
-                                            vec![],
-                                        )),
-                                        now,
-                                    )?;
-                                    return Ok(AttemptOutcome::Attempted);
-                                }
+                        // actually carries — including an empty-payload
+                        // intent, where any observed comment is an unbound
+                        // partial effect. A review whose comments differ from
+                        // the payload is never `applied`.
+                        let observed = match self
+                            .client
+                            .review_findings(&intent.repository, &change.change_request)
+                        {
+                            Ok(findings) => {
+                                observed_review_comments(&findings, &review.review_id, &head.object)
+                            }
+                            Err(ApiError::Refused { reason }) => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Unknown {
+                                            reason: format!(
+                                                "review posted but inline comments read was refused: {reason}"
+                                            ),
+                                        },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                                return Ok(AttemptOutcome::Attempted);
+                            }
+                            Err(ApiError::Unknown { reason, .. }) => {
+                                self.ingest(
+                                    store,
+                                    config,
+                                    obs(result(
+                                        intent.action_id,
+                                        HostActionStatus::Unknown {
+                                            reason: format!(
+                                                "review posted but inline comments read failed: {reason}"
+                                            ),
+                                        },
+                                        vec![],
+                                    )),
+                                    now,
+                                )?;
+                                return Ok(AttemptOutcome::Attempted);
                             }
                         };
                         let comments_match = if degraded {
