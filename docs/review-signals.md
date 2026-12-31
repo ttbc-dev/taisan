@@ -330,9 +330,12 @@ signal row so retries and reissues reuse identical bytes:
 - Delivery uses `UpsertComment` with marker `shadow-review-head` under
   the configured Review actor when one is bound (else the legacy
   publication actor). Because a Review-role comment is an advisory
-  review-lane effect, a pending or failed head signal never holds
-  terminal settlement (the settlement-blocking signal set excludes
-  `head:*`); the bounded service pass still retries it while a live
+  review-lane effect, a pending, failed, or unknown head signal never
+  holds terminal settlement: the settlement-blocking signal set excludes
+  `head:*` and `settlement_blocking_actions` excludes advisory
+  review-lane intents (`is_advisory_review_effect`, #320), so neither
+  the obligation row nor its host-action intent defers the terminal
+  outcome; the bounded service pass still retries it while a live
   Execution can carry the vehicle. On a duplicate-verdict resettle,
   the `status:*` and `head:*` classes are checked and re-settled
   independently, so a `status:head` refresh leaving one class inert
@@ -480,7 +483,9 @@ Contract cases the tests pin:
   `head:settled:<publication_id>:<n>` head episode;
 - a duplicate same-head verdict re-settles the head comment even when
   only the head class was left in-progress (status already left it),
-  and a failed advisory head vehicle never defers terminal settlement;
+  and a pending, failed, or unknown advisory head signal/action intent
+  never defers terminal settlement (`failed_advisory_head_signal_does_not_hold_the_terminal_settle`,
+  `advisory_head_intents_are_not_settlement_blocking_actions`);
 - the shadow-review-head body renders the hermes shape for
   in_progress/reviewed (0 and N findings)/error, escapes and bounds
   untrusted fields, mints its upsert vehicle under the Review actor

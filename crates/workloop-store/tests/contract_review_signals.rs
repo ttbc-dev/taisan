@@ -4191,6 +4191,63 @@ fn resettle_head_signal_when_status_already_left_in_progress() {
 }
 
 #[test]
+fn advisory_head_intents_are_not_settlement_blocking_actions() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-head-advisory-blocking");
+    grant_comment_write(&store);
+    let arm = arm(&store, &work, "head-1");
+
+    let rows = signals(&store, &work);
+    let head = signal_for(&rows, &format!("head:armed:{}", arm.arm_id));
+    let head_action = head.action_id.clone().expect("head vehicle minted");
+    let lifecycle_action = signal_for(&rows, "armed")
+        .action_id
+        .clone()
+        .expect("required lifecycle vehicle minted");
+
+    // While the head intent is Pending under a live writable Execution,
+    // it must not enter the settlement-blocking action set; the
+    // publication-role lifecycle action still does.
+    let blocking = store
+        .transact(|tx| workloop_core::projection::settlement_blocking_actions(tx, &work))
+        .unwrap();
+    assert!(
+        !blocking.contains(&head_action),
+        "pending advisory head intent must not block settlement: {blocking:?}"
+    );
+    assert!(
+        blocking.contains(&lifecycle_action),
+        "required publication-role intent still blocks settlement: {blocking:?}"
+    );
+
+    // An unknown advisory head write may have landed at the host and
+    // stays reconcilable, but it never defers the terminal settle.
+    emit(
+        &store,
+        &work,
+        ObservationFact::HostActionResult {
+            action_id: head_action.clone(),
+            authenticated_actor: Some(reviewer()),
+            status: HostActionStatus::Unknown {
+                reason: "transport lost".into(),
+            },
+            effects: vec![],
+        },
+    );
+    let blocking = store
+        .transact(|tx| workloop_core::projection::settlement_blocking_actions(tx, &work))
+        .unwrap();
+    assert!(
+        !blocking.contains(&head_action),
+        "unknown advisory head intent must not block settlement: {blocking:?}"
+    );
+    assert!(
+        blocking.contains(&lifecycle_action),
+        "required publication-role intent still blocks settlement: {blocking:?}"
+    );
+}
+
+#[test]
 fn failed_advisory_head_signal_does_not_hold_the_terminal_settle() {
     let store = store();
     let mut cfg = config();
