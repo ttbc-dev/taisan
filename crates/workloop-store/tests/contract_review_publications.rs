@@ -1774,6 +1774,111 @@ fn publication_metadata_is_recorded_and_survives_reissue_unchanged() {
     assert!(reissued.action_id.is_some());
 }
 
+/// #927 shadow review: the publication seam resolves the live snapshot
+/// identity's display number from the change's durable record when the
+/// target only names the change identity. An adopted-binding or
+/// poll-observed target can omit the presentation number; every verdict
+/// for the change must still render the hermes live PR identity with
+/// the recorded number instead of the opaque change-request id.
+#[test]
+fn publication_snapshot_identity_resolves_display_number_from_recorded_evidence() {
+    let store = store();
+    let (work, _execution) = submit(&store, "pub-display-number");
+    grant_publication_capabilities(&store);
+
+    let numbered = ChangeRequestRef {
+        repository: repo(),
+        change_request: ChangeRequestId::trusted("cr-1"),
+        display_number: Some(7),
+    };
+    emit(
+        &store,
+        &work,
+        ObservationFact::ChangeHead {
+            change: numbered,
+            head: rev("head-1"),
+        },
+    );
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: DiffTarget {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-1"),
+                    display_number: None,
+                },
+                head: rev("head-1"),
+                base: None,
+                target_revision: None,
+            },
+            source: reviewer().actor.as_str().into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![],
+        },
+    );
+
+    let [row] = &publications(&store, &work)[..] else {
+        panic!("one obligation per verdict")
+    };
+    assert_eq!(row.verdict, PublicationVerdict::Pass);
+    assert_eq!(row.snapshot_id, "live-local-repo-pr-7");
+    assert_eq!(row.change.display_number, Some(7));
+    let visible = visible_body(&row.body);
+    assert!(
+        visible.contains("snapshot `live-local-repo-pr-7` · snapshot_sha256 `"),
+        "{}",
+        row.body
+    );
+
+    // A non-pass verdict path resolves the same identity from the same
+    // durable evidence: the findings obligation's target also omits
+    // the display number and must still render the PR number.
+    emit(
+        &store,
+        &work,
+        ObservationFact::Review {
+            target: DiffTarget {
+                change: ChangeRequestRef {
+                    repository: repo(),
+                    change_request: ChangeRequestId::trusted("cr-1"),
+                    display_number: None,
+                },
+                head: rev("head-2"),
+                base: None,
+                target_revision: None,
+            },
+            source: reviewer().actor.as_str().into(),
+            source_revision: None,
+            completeness: Completeness::Complete,
+            occurrences: vec![OccurrenceInput {
+                source_key: "f-1".into(),
+                content_digest: None,
+                severity: Some("bug".into()),
+                position: None,
+                thread_id: None,
+                summary: Some("bug".into()),
+                disposition: None,
+            }],
+        },
+    );
+    let rows = publications(&store, &work);
+    let findings_row = rows
+        .iter()
+        .find(|row| row.verdict == PublicationVerdict::Findings)
+        .expect("findings obligation committed");
+    assert_eq!(findings_row.snapshot_id, "live-local-repo-pr-7");
+    assert_eq!(findings_row.change.display_number, Some(7));
+    assert!(
+        visible_body(&findings_row.body)
+            .contains("snapshot `live-local-repo-pr-7` · snapshot_sha256 `"),
+        "{}",
+        findings_row.body
+    );
+}
+
 #[test]
 fn a_v43_publication_row_upgrades_with_default_metadata() {
     let unique = format!(

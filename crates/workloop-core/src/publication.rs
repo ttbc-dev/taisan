@@ -717,11 +717,37 @@ fn review_snapshot_live_id(target: &DiffTarget) -> String {
     format!("live-{repository}-pr-{change}")
 }
 
+/// The presentation display number durably recorded for a change, if
+/// any. `DiffTarget` producers may omit it (the adopted
+/// `change_bindings` row stores no display number), while the change's
+/// recorded observations (an arm's head claim, an opened-change
+/// receipt) do; the publication identity resolves the number from that
+/// evidence without changing any target serialization or digest
+/// (#927).
+fn recorded_display_number(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Option<u64>, StoreError> {
+    Ok(tx
+        .observations_for_change(change)?
+        .iter()
+        .rev()
+        .filter_map(|observation| observation.fact.change())
+        .filter(|recorded| {
+            recorded.repository == change.repository
+                && recorded.change_request == change.change_request
+        })
+        .find_map(|recorded| recorded.display_number))
+}
+
 /// Digest of the reviewed diff-target snapshot and its hermes live
-/// display identity (#927). The digest covers every field of the exact
-/// target so a base or target-revision move is a different snapshot,
-/// not the same one; the visible id names the live PR snapshot slot,
-/// matching the hermes shadow-review summary.
+/// display identity (#927). The digest covers the change identity
+/// (`repository`, `change_request` — presentation-only
+/// `display_number` is excluded), the head, the base, and the
+/// target-branch revision, so head/base/target motion is a different
+/// snapshot while the same diff identity keeps one digest (#927); the
+/// visible id names the live PR snapshot slot, matching the hermes
+/// shadow-review summary.
 fn review_snapshot(target: &DiffTarget) -> (String, String) {
     let material = canonical_json(&serde_json::json!({
         "change": {
@@ -1217,7 +1243,17 @@ pub(crate) fn commit_publication(
         };
         supersede(tx, stale, reason)?;
     }
-    let (snapshot_id, snapshot_sha256) = review_snapshot(target);
+    // A resolved target may omit the change's presentation metadata
+    // (the adopted `change_bindings` row carries no display number).
+    // Resolve it from the change's durable record so every verdict for
+    // the PR — pass, findings, or inconclusive — renders the same
+    // hermes live snapshot identity (#927).
+    let mut resolved_target = target.clone();
+    if resolved_target.change.display_number.is_none() {
+        resolved_target.change.display_number =
+            recorded_display_number(tx, &resolved_target.change)?;
+    }
+    let (snapshot_id, snapshot_sha256) = review_snapshot(&resolved_target);
     let verdict_sha256 = review_verdict_sha256(&snapshot_sha256, verdict, findings_count, findings);
     let category_counts = if verdict == PublicationVerdict::Findings {
         category_counts_for(findings, findings_count)
@@ -1230,7 +1266,7 @@ pub(crate) fn commit_publication(
         work_id: work.id.clone(),
         repository: target.change.repository.clone(),
         change_request,
-        change: target.change.clone(),
+        change: resolved_target.change.clone(),
         head: target.head.clone(),
         verdict,
         findings_count,
@@ -2747,6 +2783,48 @@ mod tests {
         assert_eq!(
             review_snapshot(&fallback).0,
             "live-owner-r-e-p-o-pr-cr-99-x"
+        );
+        // The hermes live form keeps dots and letter case in the
+        // repository id, and the code-span renderer preserves both.
+        let dotted_repo = RepositoryRef::new(
+            HostInstanceId::trusted("github.com"),
+            RepositoryId::trusted("Owner/My.Repo"),
+        );
+        let dotted = DiffTarget {
+            change: ChangeRequestRef {
+                repository: dotted_repo.clone(),
+                change_request: ChangeRequestId::trusted("PR_1"),
+                display_number: Some(12),
+            },
+            head: CommitRevision::new(dotted_repo, "head-1").unwrap(),
+            base: None,
+            target_revision: None,
+        };
+        let (dotted_id, _) = review_snapshot(&dotted);
+        assert_eq!(dotted_id, "live-Owner-My.Repo-pr-12");
+        let mut p = publication(PublicationVerdict::Pass, 0);
+        p.snapshot_id = dotted_id;
+        let body = artifact_body(&p, &[]);
+        assert!(
+            body.contains("snapshot `live-Owner-My.Repo-pr-12` · snapshot_sha256 `"),
+            "the rendered snapshot line keeps dots and letter case: {body}"
+        );
+        // The digest binds identity (repository + change_request), not
+        // the presentation-only display number: the same change/head
+        // with the number omitted hashes identically while the visible
+        // id falls back to the opaque spelling.
+        let unnumbered = DiffTarget {
+            change: ChangeRequestRef {
+                display_number: None,
+                ..target.change.clone()
+            },
+            ..target.clone()
+        };
+        let (unnumbered_id, unnumbered_digest) = review_snapshot(&unnumbered);
+        assert_eq!(unnumbered_digest, digest);
+        assert_eq!(
+            unnumbered_id,
+            "live-shimpeiws-hermes-setup-pr-PR-kwDOignored"
         );
     }
 

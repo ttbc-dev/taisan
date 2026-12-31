@@ -220,13 +220,21 @@ snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
 - The **snapshot line** prints
   ``snapshot `<snapshot_id>` · snapshot_sha256 `<snapshot_sha16>` ``.
   `snapshot_sha256` is `sha256("review-snapshot-v1", canonical_json(target))`
-  over the exact `DiffTarget` (`change`, `head`, `base`,
-  `target_revision`). `snapshot_id` is the hermes live-snapshot
+  over the exact `DiffTarget` (`head`, `base`, `target_revision`, and
+  the change identity `repository` + `change_request`; the
+  presentation-only `display_number` is excluded so the digest never
+  moves with metadata resolution). `snapshot_id` is the hermes live-snapshot
   identity `live-<owner>-<repo>-pr-<n>` (#927): the repository id
   (`owner/name` on GitHub) has every character outside `[A-Za-z0-9.-]`
   replaced by `-`, matching hermes `snapshotIdForLive`, and `<n>` is the
-  change request's recorded `display_number`; a change request with no
-  display number falls back to its sanitized opaque change-request id.
+  change request's durably recorded `display_number` — resolved from
+  the change's recorded evidence when a target reference omits it (an
+  adopted `change_bindings` row carries no display number, while the
+  change's observations do), and resolved at the publication seam so
+  every verdict for the same change renders one identity regardless of
+  which target producer supplied it; only a change with no recorded
+  display number anywhere falls back to its sanitized opaque
+  change-request id.
   Taisan chooses this hermes user-visible identity over the former
   `review-snapshot-<snapshot_sha12>` spelling because the snapshot line
   is read by the same hermes shadow-verdict consumers; the immutable
