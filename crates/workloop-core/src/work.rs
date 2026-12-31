@@ -10459,7 +10459,7 @@ fn is_deterministic_refusal(reason: &str) -> bool {
 /// observations per head (which also resolves legacy `checks:a+b` keys
 /// and bounded overflow markers); the bounded key parser is the fallback
 /// when no recorded failing set matches.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn required_check_in_stored_signature(
     key: &str,
     check_id: &str,
@@ -10469,46 +10469,63 @@ fn required_check_in_stored_signature(
     change: &ChangeRequestRef,
     current_head: &CommitRevision,
 ) -> bool {
-    let mut heads: Vec<&CommitRevision> = vec![current_head];
-    for o in &observations[..current] {
-        if let ObservationFact::Check {
-            change: c, head, ..
-        } = &o.fact
-            && c == change
-            && !heads.contains(&head)
-        {
-            heads.push(head);
-        }
-    }
-    for head in heads {
-        let mut latest: BTreeMap<&str, (i64, usize, CheckConclusion)> = BTreeMap::new();
-        for (index, o) in observations[..current].iter().enumerate() {
-            if let ObservationFact::Check {
+    let mut timeline: Vec<(i64, usize, &Observation)> = observations[..current]
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            matches!(
+                &o.fact,
+                ObservationFact::Check { change: c, .. }
+                    | ObservationFact::ChangeHead { change: c, .. }
+                    if c == change
+            )
+        })
+        .map(|(index, o)| (o.observed_unix_seconds, index, o))
+        .collect();
+    timeline.sort_by_key(|(time, index, _)| (*time, *index));
+    let mut active_head: Option<&CommitRevision> = None;
+    let mut head_maps: Vec<(
+        &CommitRevision,
+        BTreeMap<&str, (i64, usize, CheckConclusion)>,
+    )> = vec![(current_head, BTreeMap::new())];
+    for (_, index, o) in timeline {
+        match &o.fact {
+            ObservationFact::ChangeHead { change: c, head } if c == change => {
+                active_head = Some(head);
+            }
+            ObservationFact::Check {
                 change: c,
-                head: h,
+                head,
                 check_id: id,
                 conclusion,
                 ..
-            } = &o.fact
-                && c == change
-                && h == head
-                && (h == current_head || conclusion == &CheckConclusion::Failure)
+            } if c == change
+                && (active_head.is_none() || active_head == Some(head))
                 && matches!(
                     conclusion,
                     CheckConclusion::Failure | CheckConclusion::Success
-                )
+                ) =>
             {
-                let replace = latest
+                let map = if let Some((_, map)) = head_maps.iter_mut().find(|(h, _)| *h == head) {
+                    map
+                } else {
+                    head_maps.push((head, BTreeMap::new()));
+                    &mut head_maps.last_mut().expect("just pushed").1
+                };
+                let replace = map
                     .get(id.as_str())
                     .is_none_or(|(t, i, _)| (*t, *i) < (o.observed_unix_seconds, index));
                 if replace {
-                    latest.insert(
+                    map.insert(
                         id.as_str(),
                         (o.observed_unix_seconds, index, conclusion.clone()),
                     );
                 }
             }
+            _ => {}
         }
+    }
+    for (_, latest) in head_maps {
         let mut failing: Vec<String> = required_checks
             .iter()
             .filter(|id| {
@@ -13769,12 +13786,19 @@ fn mechanical_lane_settle(
             // signature itself stays separate from the recovery
             // decision signature.
             const COUNTED_MARKER: &str = "[equivalent-failure-observation-counted-v1]";
-            let already_counted = decisions.iter().any(|decision| {
+            const DEFERRED_MARKER: &str = "[equivalent-failure-observation-deferred-v1]";
+            let has_counted_decision = decisions.iter().any(|decision| {
                 decision.signature.as_deref() == Some(evidence_signature.as_str())
                     && (decision.classification == "equivalent_failure"
                         || (decision.classification == "invariant_violation"
                             && decision.detail.contains(COUNTED_MARKER)))
             });
+            let has_deferred_decision = decisions.iter().any(|decision| {
+                decision.signature.as_deref() == Some(evidence_signature.as_str())
+                    && decision.classification == "invariant_violation"
+                    && decision.detail.contains(DEFERRED_MARKER)
+            });
+            let already_counted = has_counted_decision;
             let failure_signature = bound_verification_failure_signature(
                 &negative_items,
                 &negative_result_ids,
@@ -13836,6 +13860,12 @@ fn mechanical_lane_settle(
                     usage: usage.clone(),
                 })?;
             }
+            let counted_now = has_counted_decision || !driven_by_newer_check_failure;
+            let detail_marker = if counted_now {
+                COUNTED_MARKER
+            } else {
+                DEFERRED_MARKER
+            };
             // The limit decision belongs to this observation's failure
             // signature, never to another validation path that may have
             // since moved the shared usage row while this evidence was
@@ -13873,6 +13903,11 @@ fn mechanical_lane_settle(
                 // (`docs/evidence-gates.md`): hold for classification or
                 // human action instead of arming the next Fix. The
                 // recovery decision signature is still deduped on replay.
+                let record_decision = if counted_now {
+                    !has_counted_decision
+                } else {
+                    !has_deferred_decision && !already_recorded
+                };
                 pause_for_repair_continuation(
                     tx,
                     &execution,
@@ -13880,14 +13915,13 @@ fn mechanical_lane_settle(
                     &format!(
                         "{detail} — failure identity is unknown (unclassifiable \
                          verification diagnostics); automatic fix requeue withheld \
-                         pending classification or operator action \
-                         [equivalent-failure-observation-counted-v1]"
+                         pending classification or operator action {detail_marker}"
                     ),
                     vec![RepairPrerequisite::OperatorDecision],
                     Some(RepairContinuation {
                         role: None,
                         decision_signature: Some(evidence_signature),
-                        record_decision: !already_recorded || !already_counted,
+                        record_decision,
                         preserve_waiting: false,
                     }),
                     now_unix_seconds,
@@ -13908,6 +13942,11 @@ fn mechanical_lane_settle(
                 // both publish and completion gates closed on this
                 // evidence, and a newer produced artifact drives the next
                 // evidence state.
+                let record_decision = if counted_now {
+                    !has_counted_decision
+                } else {
+                    !has_deferred_decision && !already_recorded
+                };
                 pause_for_repair_continuation(
                     tx,
                     &execution,
@@ -13915,15 +13954,14 @@ fn mechanical_lane_settle(
                     &format!(
                         "{detail} — automatic fix requeue authorized: artifact \
                          {}, failed verification results [{evidence}]; bound \
-                         recovery.max_fix_invocations \
-                         [equivalent-failure-observation-counted-v1]",
+                         recovery.max_fix_invocations {detail_marker}",
                         artifact.artifact_id,
                     ),
                     vec![RepairPrerequisite::AutomaticRequeue],
                     Some(RepairContinuation {
                         role: Some(InvocationRole::Fix),
                         decision_signature: Some(evidence_signature),
-                        record_decision: !already_recorded || !already_counted,
+                        record_decision,
                         preserve_waiting: false,
                     }),
                     now_unix_seconds,
