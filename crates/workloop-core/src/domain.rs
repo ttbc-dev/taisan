@@ -493,8 +493,10 @@ pub enum FailureClass {
     /// fix Invocations under `recovery.max_fix_invocations`.
     Repair,
     /// The same normalized failure signature recurring — bounded under
-    /// `recovery.equivalent_failure_limit` (classifier key: stage,
-    /// stable check id, error category, normalized diagnostics).
+    /// `recovery.equivalent_failure_limit` (requirement identity +
+    /// stable failure kind + sorted deduplicated normalized failure
+    /// identity set, shared across required checks and bound
+    /// verification; #914).
     EquivalentFailure,
     /// No material progress inside the window — `Attention` only under
     /// `recovery.no_progress_seconds`, never a stop or a retry.

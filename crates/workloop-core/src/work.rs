@@ -10459,6 +10459,7 @@ fn is_deterministic_refusal(reason: &str) -> bool {
 /// observations per head (which also resolves legacy `checks:a+b` keys
 /// and bounded overflow markers); the bounded key parser is the fallback
 /// when no recorded failing set matches.
+#[allow(clippy::too_many_arguments)]
 fn required_check_in_stored_signature(
     key: &str,
     check_id: &str,
@@ -10466,8 +10467,9 @@ fn required_check_in_stored_signature(
     observations: &[Observation],
     current: usize,
     change: &ChangeRequestRef,
+    current_head: &CommitRevision,
 ) -> bool {
-    let mut heads: Vec<&CommitRevision> = Vec::new();
+    let mut heads: Vec<&CommitRevision> = vec![current_head];
     for o in &observations[..current] {
         if let ObservationFact::Check {
             change: c, head, ..
@@ -10490,6 +10492,7 @@ fn required_check_in_stored_signature(
             } = &o.fact
                 && c == change
                 && h == head
+                && (h == current_head || conclusion == &CheckConclusion::Failure)
                 && matches!(
                     conclusion,
                     CheckConclusion::Failure | CheckConclusion::Success
@@ -10626,10 +10629,17 @@ fn check_success_resets_equivalent_failure(
                 // already exists; a delayed older Success cannot clear it.
                 return Ok(false);
             }
-            if matches!(
-                conclusion,
-                CheckConclusion::Failure | CheckConclusion::Success
-            ) && prior_decisive.is_none_or(|(t, i, _)| (t, i) < key)
+            let decisive_on_this_head = h == head
+                && matches!(
+                    conclusion,
+                    CheckConclusion::Failure | CheckConclusion::Success
+                );
+            // Stale Success observations from superseded heads are
+            // ignored; earlier-head Failure still proves the check was
+            // failing before it turned passing on the current head.
+            let earlier_head_failure = h != head && conclusion == &CheckConclusion::Failure;
+            if (decisive_on_this_head || earlier_head_failure)
+                && prior_decisive.is_none_or(|(t, i, _)| (t, i) < key)
             {
                 prior_decisive = Some((key.0, key.1, conclusion));
             }
@@ -10648,6 +10658,7 @@ fn check_success_resets_equivalent_failure(
         &observations,
         current,
         change,
+        head,
     ))
 }
 
@@ -11166,6 +11177,7 @@ fn assess_check_failure(
                     &observations,
                     current,
                     change,
+                    &target.head,
                 )
             }),
         })
