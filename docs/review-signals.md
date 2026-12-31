@@ -312,10 +312,14 @@ signal row so retries and reissues reuse identical bytes:
   operational history, the `shadow-status` comment stays the
   human-facing readout, and this comment is the hermes-compatible
   automation signal. They coexist; no existing marker/body changes.
-- A bare `head:settled` tag (no publication id) resolves the newest
-  non-superseded verdict publication for the head rather than falling
-  through to `in_progress`; a missing/unavailable verdict renders
-  `error`.
+- A settled head artifact always displays the newest non-superseded
+  verdict publication for its exact head (never another head's verdict
+  and never regressing to an older keyed publication when a newer
+  same-head verdict exists); a keyed `head:settled:<publication_id>`
+  tag keys the episode/dedup, while a bare `head:settled` tag resolves
+  the same newest same-head verdict rather than falling through to
+  `in_progress`. A head with no live verdict publication of its own
+  renders `error`.
 - Counts come from the durable verdict publication row, never from
   currently-open findings, so a later judgment never rewrites a
   `reviewed` head signal. Taisan emits no hermes `skipped` state: its

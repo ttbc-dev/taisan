@@ -417,24 +417,18 @@ const INCONCLUSIVE_HEAD_REASON: &str =
     "inconclusive verdict — no completed review verdict covers this head";
 
 /// Which transition/verdict source a `head:*` artifact tag names.
-enum HeadSignalSource<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadSignalSource {
     InProgress,
-    /// The settled publication id when the tag carries one; a bare
-    /// `head:settled` reads the newest publication for the head.
-    Settled(Option<&'a str>),
+    /// A `head:settled` or `head:settled:<publication_id>[:<n>]` tag;
+    /// the body always displays the newest same-head verdict.
+    Settled,
     Unknown,
 }
 
-fn head_signal_source(artifact: &str) -> HeadSignalSource<'_> {
-    if let Some(rest) = artifact.strip_prefix("head:settled:") {
-        let publication_id = rest.split(':').next().unwrap_or_default();
-        if publication_id.is_empty() {
-            HeadSignalSource::Settled(None)
-        } else {
-            HeadSignalSource::Settled(Some(publication_id))
-        }
-    } else if artifact == "head:settled" {
-        HeadSignalSource::Settled(None)
+fn head_signal_source(artifact: &str) -> HeadSignalSource {
+    if artifact == "head:settled" || artifact.starts_with("head:settled:") {
+        HeadSignalSource::Settled
     } else if artifact == "head:armed"
         || artifact.starts_with("head:armed:")
         || artifact == "head:running"
@@ -446,22 +440,19 @@ fn head_signal_source(artifact: &str) -> HeadSignalSource<'_> {
     }
 }
 
-/// Resolve the durable publication a `head:*` artifact renders from:
-/// a keyed settled tag selects its exact publication, a bare
-/// `head:settled` selects the newest verdict publication for the head,
-/// and non-settled/unknown tags resolve none.
-fn head_publication_for_artifact<'a>(
-    artifact: &str,
+/// The newest non-superseded verdict publication for this exact head.
+/// The head signal never borrows another head's verdict: a head with no
+/// live verdict publication of its own renders `error`, and a duplicate
+/// older same-head verdict resettle keeps displaying the newest
+/// same-head verdict (matching the shadow-status readout) instead of
+/// regressing to an older keyed publication.
+fn latest_head_publication<'a>(
     publications: &'a [ReviewPublication],
     head: &CommitRevision,
 ) -> Option<&'a ReviewPublication> {
-    match head_signal_source(artifact) {
-        HeadSignalSource::Settled(Some(publication_id)) => publications
-            .iter()
-            .find(|publication| publication.publication_id == publication_id),
-        HeadSignalSource::Settled(None) => newest_verdict_publication(publications, head),
-        HeadSignalSource::InProgress | HeadSignalSource::Unknown => None,
-    }
+    publications.iter().rev().find(|publication| {
+        publication.state != PublicationState::Superseded && publication.head == *head
+    })
 }
 
 /// Map a durable verdict publication to the hermes head-signal state:
@@ -505,15 +496,12 @@ fn shadow_review_head_body(
 ) -> Result<String, StoreError> {
     let (state, findings, reason) = match head_signal_source(artifact) {
         HeadSignalSource::InProgress => (HeadSignalState::InProgress, None, None),
-        HeadSignalSource::Settled(_) | HeadSignalSource::Unknown => {
+        HeadSignalSource::Settled => {
             let publications =
                 tx.publications_for_change(&change.repository, change.change_request.as_str())?;
-            head_outcome_from_publication(head_publication_for_artifact(
-                artifact,
-                &publications,
-                head,
-            ))
+            head_outcome_from_publication(latest_head_publication(&publications, head))
         }
+        HeadSignalSource::Unknown => head_outcome_from_publication(None),
     };
     Ok(render_head_signal(&HeadSignalView {
         sha: head.object.clone(),
@@ -1448,14 +1436,14 @@ mod tests {
         // Artifact tag classification: settled tags never fall through to
         // in_progress; a bare head:settled still resolves from the latest
         // verdict for the head.
-        assert!(matches!(
+        assert_eq!(
             head_signal_source("head:settled:pub-1:2"),
-            HeadSignalSource::Settled(Some("pub-1"))
-        ));
-        assert!(matches!(
+            HeadSignalSource::Settled
+        );
+        assert_eq!(
             head_signal_source("head:settled"),
-            HeadSignalSource::Settled(None)
-        ));
+            HeadSignalSource::Settled
+        );
         assert!(matches!(
             head_signal_source("head:armed:arm-1"),
             HeadSignalSource::InProgress
@@ -1491,28 +1479,77 @@ mod tests {
         );
         findings.findings_count = 1;
         let publications = vec![pass, findings];
-        assert!(matches!(
+        assert_eq!(
             head_signal_source("head:settled"),
-            HeadSignalSource::Settled(None)
-        ));
-        let selected = head_publication_for_artifact("head:settled", &publications, &head_a)
-            .expect("bare head:settled resolves the latest verdict publication");
+            HeadSignalSource::Settled
+        );
+        let selected = latest_head_publication(&publications, &head_a)
+            .expect("bare head:settled resolves the latest same-head verdict publication");
         assert_eq!(selected.publication_id, "pub-findings");
         let (state, count, reason) = head_outcome_from_publication(Some(selected));
         assert_eq!(state, HeadSignalState::Reviewed);
         assert_eq!(count, Some(1));
         assert_eq!(reason, None);
+        // A different head's verdict is never borrowed for this head.
+        let other_head = head("head-b");
+        assert!(
+            latest_head_publication(&publications, &other_head).is_none(),
+            "head-b has no verdict publication of its own"
+        );
+        let (state, _, reason) =
+            head_outcome_from_publication(latest_head_publication(&publications, &other_head));
+        assert_eq!(state, HeadSignalState::Error);
+        assert_eq!(reason.as_deref(), Some("review verdict unavailable"));
         // An unknown head tag never resolves to an in_progress readout.
         assert!(matches!(
             head_signal_source("head:other"),
             HeadSignalSource::Unknown
         ));
-        let (state, _, _) = head_outcome_from_publication(head_publication_for_artifact(
-            "head:other",
-            &publications,
-            &head_a,
-        ));
+        let (state, _, _) = head_outcome_from_publication(None);
         assert_eq!(state, HeadSignalState::Error);
+    }
+
+    #[test]
+    fn resettled_head_signal_uses_newest_same_head_verdict() {
+        let head_a = head("head-a");
+        let mut older = publication(
+            "pub-older",
+            "head-a",
+            PublicationState::Delivered,
+            PublicationVerdict::Findings,
+            Some("round-1"),
+            1,
+        );
+        older.findings_count = 2;
+        let mut newer = publication(
+            "pub-newer",
+            "head-a",
+            PublicationState::Pending,
+            PublicationVerdict::Findings,
+            Some("round-2"),
+            2,
+        );
+        newer.findings_count = 1;
+        // A later head's verdict must not displace the newest same-head
+        // verdict for this head.
+        let later_head = publication(
+            "pub-later-head",
+            "head-b",
+            PublicationState::Pending,
+            PublicationVerdict::Pass,
+            Some("round-3"),
+            3,
+        );
+        let publications = vec![older, newer, later_head];
+        // A duplicate older same-head verdict episode resolves the newest
+        // same-head verdict (1 finding), not the older keyed publication (2).
+        let selected =
+            latest_head_publication(&publications, &head_a).expect("same-head publication exists");
+        assert_eq!(selected.publication_id, "pub-newer");
+        let (state, count, reason) = head_outcome_from_publication(Some(selected));
+        assert_eq!(state, HeadSignalState::Reviewed);
+        assert_eq!(count, Some(1));
+        assert_eq!(reason, None);
     }
 
     #[test]
