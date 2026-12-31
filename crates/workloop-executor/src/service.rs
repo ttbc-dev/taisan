@@ -1675,7 +1675,11 @@ impl ExecutorService {
         // many. Occupancy counts `started` and `live_unknown` (the
         // durable start intent — a spawn may already exist) across
         // every incarnation: a dead incarnation's live record still
-        // holds its slot.
+        // holds its slot. A `prepared` record whose stored start
+        // receipt is an ambiguous durable refusal (a foreign-scope
+        // `limit_exceeded` — contract §4.1's fail-closed rows) counts
+        // too: the coordinator probe reads it possibly-live, so the
+        // endpoint never admits a fresh start over it.
         // `limit_exceeded` is transient backpressure, not a terminal
         // answer: the staged credential stays (the record remains
         // `prepared`, so its retention bound is unchanged) and the
@@ -1687,7 +1691,12 @@ impl ExecutorService {
             Ok(requests) => {
                 let occupied = requests
                     .iter()
-                    .filter(|r| r.request_id != record.request_id && r.is_live())
+                    .filter(|r| r.request_id != record.request_id)
+                    .filter(|r| {
+                        r.is_live()
+                            || (r.state == "prepared"
+                                && self.ambiguous_start_refusal_holds_slot(&r.request_id))
+                    })
                     .count() as u64;
                 if occupied >= u64::from(self.config.max_concurrent_invocations) {
                     return json!({
@@ -1813,6 +1822,34 @@ impl ExecutorService {
                 })
             }
         }
+    }
+
+    /// Whether a `prepared` request's stored start receipt is an
+    /// ambiguous durable refusal (contract §4.1's fail-closed rows): a
+    /// foreign-scope `limit_exceeded` verdict occupies an execution
+    /// slot like a possibly-live writer — the coordinator's probe
+    /// counts it and a fresh start id must never re-admit over it.
+    /// Saturation answers are stored by no current build (and are
+    /// transient anyway) and never-started proofs release the slot; a
+    /// readable-ops failure answers fail-closed occupied.
+    fn ambiguous_start_refusal_holds_slot(&self, request_id: &str) -> bool {
+        let Ok(ops) = self.state.operations_for(request_id) else {
+            return true;
+        };
+        ops.iter()
+            .filter(|o| o.operation_kind == OperationKind::Start.as_str())
+            .filter_map(|o| o.receipt_body_b64.as_ref())
+            .filter_map(|b| {
+                crate::auth::base64_nopad_decode(b)
+                    .ok()
+                    .and_then(|bytes| ExecutorReceiptV1::parse(&bytes).ok())
+            })
+            .next_back()
+            .map(|receipt| {
+                !workloop_core::executor::receipt_is_slot_saturation(&receipt)
+                    && !workloop_core::capacity::receipt_proves_never_started(&receipt)
+            })
+            .unwrap_or(false)
     }
 
     // -----------------------------------------------------------------

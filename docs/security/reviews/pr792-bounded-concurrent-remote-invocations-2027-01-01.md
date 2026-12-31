@@ -102,6 +102,17 @@ classification, verification pending-start replay, and normative docs).
   fail-closed until a bound stop proof or fence. Covered by
   `a_foreign_scope_start_refusal_holds_the_slot_fail_closed`.
 
+- **Finding (shadow review on `41af2d72`, security, blocker):** the
+  endpoint's execution-slot occupancy counted only `started`/`live_unknown`
+  records, so a `prepared` record whose stored start receipt is an
+  ambiguous durable refusal (a foreign-scope `limit_exceeded` verdict,
+  contract §4.1's fail-closed rows) was not counted and a peer start could
+  be admitted over it while the coordinator probe held the slot.
+  **Disposition: fixed in the same change.** The endpoint occupancy scan
+  now also counts a `prepared` record whose latest stored start receipt is
+  an ambiguous durable refusal (fail closed on unreadable ops). Covered by
+  `an_ambiguous_stored_start_refusal_holds_the_endpoint_slot`.
+
 ## Verdict
 
 The change widens endpoint concurrency only through an

@@ -2743,6 +2743,72 @@ fn a_foreign_scope_refusal_replays_its_sealed_verdict() {
     assert_eq!(fx.port.spawn_calls(), 0);
 }
 
+/// A `prepared` record whose stored start receipt is an ambiguous
+/// durable refusal — a foreign-scope `limit_exceeded` verdict (contract
+/// §4.1's fail-closed rows) — occupies an execution slot: the
+/// coordinator probe counts it possibly-live, so the endpoint refuses a
+/// peer start with the slot-scoped saturation answer instead of
+/// admitting over it (#696 review).
+#[test]
+fn an_ambiguous_stored_start_refusal_holds_the_endpoint_slot() {
+    let fx = fixture("ambiguous-refusal-slot");
+    let deadline = now_seconds() + 3600;
+    let _ = prepare(&fx.service, "op-prepare", deadline);
+    let command = ExecutorCommandV1::new(
+        identity(&fx.service),
+        "op-start",
+        OperationKind::Start,
+        json!({
+            "prepared_id": format!("prep-{}", &request_digest()[..16]),
+            "launch_config_digest": launch_config_digest_of(&launch_config(deadline)),
+        }),
+    )
+    .expect("command");
+    let verdict = ExecutorReceiptV1::new(
+        identity(&fx.service),
+        fx.service.incarnation().to_string(),
+        command.operation_id.clone(),
+        command.operation_kind,
+        command.payload_digest.clone(),
+        command.command_digest.clone(),
+        json!({
+            "status": "refused",
+            "reason": "limit_exceeded",
+            "limit_scope": "verify_task_bytes"
+        }),
+    )
+    .expect("verdict");
+    fx.state
+        .put_operation(
+            &command.request_id,
+            &OpRecord {
+                operation_id: command.operation_id.clone(),
+                operation_kind: command.operation_kind.as_str().into(),
+                command_body_b64: workloop_executor::auth::base64_nopad_encode(
+                    &command.to_canonical_bytes().expect("command bytes"),
+                ),
+                command_digest: command.command_digest.clone(),
+                receipt_body_b64: Some(workloop_executor::auth::base64_nopad_encode(
+                    &verdict.to_canonical_bytes().expect("verdict bytes"),
+                )),
+                receipt_digest: Some(verdict.receipt_digest.clone()),
+            },
+        )
+        .expect("seed the recorded verdict");
+
+    // A peer's start meets the occupied slot — the record is durable
+    // and possibly-live, so admission refuses rather than spawning a
+    // second Invocation over it.
+    let peer = peer_identity(&fx.service, "e-9:inv:9", "inv-42", b"peer-one");
+    let _ = prepare_peer(&fx.service, &peer, "op-prepare-2", deadline);
+    fx.port.push_plan(SpawnPlan::Resident);
+    let receipt = start_peer(&fx.service, &peer, b"peer-one", "op-start-2", deadline);
+    assert_eq!(receipt.result["status"], "refused");
+    assert_eq!(receipt.result["reason"], "limit_exceeded");
+    assert_eq!(receipt.result["limit_scope"], "execution_slots");
+    assert_eq!(fx.port.spawn_calls(), 0);
+}
+
 /// Concurrent arrivals cannot exceed the configured bound (#696):
 /// admission (occupancy scan plus the `live_unknown` commit) is
 /// serialized on the service lock, so racing starts admit at most
