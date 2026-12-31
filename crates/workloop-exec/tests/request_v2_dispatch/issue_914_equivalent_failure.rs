@@ -1566,3 +1566,260 @@ fn older_bound_failure_deferred_at_check_ingest_is_not_counted_on_later_sweep() 
         "the single decision records the deferred state: {decisions:?}"
     );
 }
+
+#[test]
+fn legacy_required_checks_keys_migrate_and_continue_streak() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 3;
+    cfg.required_checks = vec!["ci".into(), "lint".into()];
+    let rig = assess_rig_full("ic-914-legacy-multi", ic_argv("[]"), true, &cfg, items);
+    let post = |check_id: &str, actor: &str, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head: rig.head.clone(),
+                    check_id: check_id.into(),
+                    producer: HostActorRef {
+                        host: host(),
+                        actor: HostActorId::trusted(actor),
+                    },
+                    conclusion: CheckConclusion::Failure,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+    post("ci", "ci-agent", NOW + 10);
+    post("lint", "lint-agent", NOW + 12);
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 1;
+            u.equivalent_signature = Some("checks:ci+lint:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    post("ci", "ci-agent-2", NOW + 20);
+    let after = usage(&rig);
+    assert_eq!(after.equivalent_failure_streak, 2);
+    assert_eq!(
+        after.equivalent_signature.as_deref(),
+        Some("checks-json:[\"ci\",\"lint\"]")
+    );
+    // A duplicate re-read on a legacy row migrates the key without
+    // incrementing the streak.
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 2;
+            u.equivalent_signature = Some("checks:ci+lint:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    post("ci", "ci-agent-2", NOW + 22);
+    let after_dup = usage(&rig);
+    assert_eq!(after_dup.equivalent_failure_streak, 2);
+    assert_eq!(
+        after_dup.equivalent_signature.as_deref(),
+        Some("checks-json:[\"ci\",\"lint\"]")
+    );
+}
+
+#[test]
+fn legacy_single_plus_key_migrates_and_continues_streak() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 3;
+    cfg.required_checks = vec!["a+b".into()];
+    let rig = assess_rig_full(
+        "ic-914-legacy-plus-migrate",
+        ic_argv("[]"),
+        true,
+        &cfg,
+        items,
+    );
+    let post = |actor: &str, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head: rig.head.clone(),
+                    check_id: "a+b".into(),
+                    producer: HostActorRef {
+                        host: host(),
+                        actor: HostActorId::trusted(actor),
+                    },
+                    conclusion: CheckConclusion::Failure,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+    post("agent-1", NOW + 10);
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 1;
+            u.equivalent_signature = Some("checks:a+b:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    post("agent-2", NOW + 20);
+    let after = usage(&rig);
+    assert_eq!(after.equivalent_failure_streak, 2);
+    assert_eq!(
+        after.equivalent_signature.as_deref(),
+        Some("checks-json:[\"a+b\"]")
+    );
+}
+
+#[test]
+fn ambiguous_legacy_required_checks_key_does_not_migrate() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 3;
+    cfg.required_checks = vec!["a+b".into(), "c".into(), "a".into(), "b+c".into()];
+    let rig = assess_rig_full("ic-914-legacy-ambiguous", ic_argv("[]"), true, &cfg, items);
+    let post = |check_id: &str, actor: &str, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head: rig.head.clone(),
+                    check_id: check_id.into(),
+                    producer: HostActorRef {
+                        host: host(),
+                        actor: HostActorId::trusted(actor),
+                    },
+                    conclusion: CheckConclusion::Failure,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+    post("a", "a-agent", NOW + 10);
+    post("b+c", "bc-agent", NOW + 12);
+    rig.store
+        .transact(|tx| {
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 1;
+            u.equivalent_signature = Some("checks:a+b+c:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })
+        })
+        .unwrap();
+    post("a", "a-agent-2", NOW + 20);
+    let after = usage(&rig);
+    assert_eq!(
+        after.equivalent_failure_streak, 1,
+        "ambiguous legacy key must not continue a different failing set's streak"
+    );
+    assert_eq!(
+        after.equivalent_signature.as_deref(),
+        Some("checks-json:[\"a\",\"b+c\"]")
+    );
+}
+
+#[test]
+fn non_required_and_stale_check_failures_do_not_persist_bound_deferral() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into()];
+    let rig = assess_rig_full("ic-914-deferral-guards", ic_argv("[]"), true, &cfg, items);
+    seed_bound_failure(
+        &rig,
+        "vr-deferral-guards",
+        &rig.artifact_id,
+        &rig.produced,
+        TAP_ONE_FAILURE,
+    );
+    rig.store
+        .transact(|tx| {
+            let mut e = tx.execution(&rig.execution_id)?.unwrap();
+            let expected = e.state.clone();
+            e.state = ExecutionState::Paused;
+            e.waiting_reason = None;
+            e.pause_reason = None;
+            e.repair_prerequisites.clear();
+            e.next_role = None;
+            e.desired_action = None;
+            e.paused_since_unix_seconds = None;
+            let mut u = tx.work_usage(&rig.work_id)?.unwrap();
+            u.equivalent_failure_streak = 1;
+            u.equivalent_signature = Some("checks:ci:failure".into());
+            tx.apply(&Effect::UpdateWorkUsage { usage: u })?;
+            tx.apply(&Effect::UpdateExecution {
+                execution: e,
+                expected_state: expected,
+            })
+        })
+        .unwrap();
+    let post = |check_id: &str, head: CommitRevision, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head,
+                    check_id: check_id.into(),
+                    producer: cfg.host.actors[0].actor.clone(),
+                    conclusion: CheckConclusion::Failure,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+    post("probe", rig.head.clone(), NOW + 10);
+    let stale_head = CommitRevision::new(repo(), "0".repeat(40)).unwrap();
+    post("ci", stale_head, NOW + 12);
+    let decisions = invariant_violation_decisions(&rig);
+    assert!(
+        decisions.is_empty(),
+        "stale/non-required checks must not persist deferred decisions: {decisions:?}"
+    );
+}
