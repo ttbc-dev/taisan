@@ -220,7 +220,7 @@ fn publication_id(
 }
 
 /// The advisory heading shared with the hermes shadow-review format.
-const SHADOW_REVIEW_HEADER: &str =
+pub(crate) const SHADOW_REVIEW_HEADER: &str =
     "🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).";
 
 /// Bounds on the findings block the artifact carries (#845): at most
@@ -1022,12 +1022,13 @@ fn latest_live_execution(tx: &dyn ReadView, work: &Work) -> Result<Option<Execut
         .max_by_key(|e| e.ordinal))
 }
 
-/// Re-settle the shadow-status comment for an already-committed
-/// verdict publication when a later same-head review attempt moved the
-/// comment to a per-attempt in-progress status (`status:armed:*` /
-/// `status:running:*`). Mints no publication row decision or vehicle;
-/// only a fresh settled status episode (`status:settled:<pub>:<n>`)
-/// restores the verdict readout.
+/// Re-settle the shadow-status and shadow-review-head comments for an
+/// already-committed verdict publication when a later same-head review
+/// attempt moved them to a per-attempt in-progress state
+/// (`status:armed:*` / `status:running:*`, `head:armed:*` /
+/// `head:running:*`). Mints no publication row decision or vehicle;
+/// only fresh settled episodes (`status:settled:<pub>:<n>` and
+/// `head:settled:<pub>:<n>`) restore the verdict readout.
 pub(crate) fn resettle_status_if_in_progress(
     tx: &mut dyn TxView,
     work: &Work,

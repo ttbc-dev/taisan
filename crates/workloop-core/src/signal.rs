@@ -4,7 +4,9 @@
 //! the transition, so a running or armed review is visible on the PR
 //! itself. One upserted status comment per change request, rendered in
 //! the hermes shadow-status format (#902), tracks the current-head
-//! state; accepted halt/judgment resolution Commands
+//! state; a paired upserted head comment carries the hermes
+//! shadow-review-head signal (#928) for review automation; accepted
+//! halt/judgment resolution Commands
 //! publish a comment carrying the decision and its evidence ref.
 //! The ledger row outlives the outbox intent that is its current
 //! delivery vehicle, the same contract `review_publications` (#312)
@@ -19,7 +21,10 @@ use crate::command::FindingChoice;
 use crate::domain::{EventSequence, Execution, Work, WorkId, canonical_json, sha256_hex};
 use crate::identity::{ActorRole, ChangeRequestRef, CommitRevision, HostCapability, RepositoryRef};
 use crate::observation::HostActionStatus;
-use crate::publication::{PublicationState, ReviewPublication};
+use crate::publication::{PublicationState, PublicationVerdict, ReviewPublication};
+use crate::shadow_review_head::{
+    HeadSignalState, HeadSignalView, SHADOW_REVIEW_HEAD_MARKER, render_head_signal,
+};
 use crate::shadow_status::{
     SHADOW_STATUS_MARKER, ShadowStatusRow, ShadowStatusView, derive_state, render_status,
 };
@@ -103,8 +108,9 @@ pub struct ReviewSignal {
     pub detail: Option<String>,
     /// The idempotency marker the artifact carries. Signal and
     /// resolution artifacts name a per-obligation marker; status
-    /// artifacts carry the hermes `shadow-status` marker that locates
-    /// the one upserted status comment per change request (#902).
+    /// artifacts carry the hermes `shadow-status` marker (#902) and
+    /// head artifacts the hermes `shadow-review-head` marker (#928)
+    /// that locates the one upserted comment per change request.
     pub marker: String,
     /// The exact artifact body the vehicle writes.
     pub body: String,
@@ -165,6 +171,33 @@ fn marker_for(signal_id: &str, artifact: &str) -> String {
 /// supersede on a newer `(head, state)` commit.
 fn is_status_artifact(artifact: &str) -> bool {
     artifact.starts_with("status:")
+}
+
+/// Whether the artifact tag names the upserted per-head hermes
+/// `shadow-review-head` signal comment (#928).
+fn is_head_artifact(artifact: &str) -> bool {
+    artifact.starts_with("head:")
+}
+
+/// Whether the artifact is delivered as an upserted comment (one
+/// comment per marker/actor) rather than an append-only `PostComment`.
+fn is_upsert_artifact(artifact: &str) -> bool {
+    is_status_artifact(artifact) || is_head_artifact(artifact)
+}
+
+/// The actor role a signal vehicle mints under. The per-head
+/// `shadow-review-head` signal rides the configured Review actor when
+/// one is bound (the identity hermes converge trusts); every other
+/// signal artifact keeps the Publication actor, and a legacy binding
+/// with no Review actor falls back to Publication.
+fn signal_role(work: &Work, artifact: &str) -> Option<ActorRole> {
+    if is_head_artifact(artifact) && work.binding.actor_for(ActorRole::Review).is_some() {
+        Some(ActorRole::Review)
+    } else if work.binding.actor_for(ActorRole::Publication).is_some() {
+        Some(ActorRole::Publication)
+    } else {
+        None
+    }
 }
 
 /// Deterministic obligation identity over the unique key: the same
@@ -378,6 +411,57 @@ fn shadow_status_body(
     }))
 }
 
+/// Render the one upserted hermes `shadow-review-head` artifact body
+/// (#928). Armed/running transitions render `in_progress`; a settled
+/// transition looks up its durable verdict publication and renders
+/// `reviewed` with the recorded finding count, or `error` for an
+/// inconclusive verdict. The body is stored on the signal row at commit
+/// time so retries reuse identical bytes.
+fn shadow_review_head_body(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+    head: &CommitRevision,
+    artifact: &str,
+    now_unix_seconds: i64,
+) -> Result<String, StoreError> {
+    let (state, findings, reason) = if let Some(rest) = artifact.strip_prefix("head:settled:") {
+        let publication_id = rest.split(':').next().unwrap_or_default();
+        let publication = tx
+            .publications_for_change(&change.repository, change.change_request.as_str())?
+            .into_iter()
+            .find(|publication| publication.publication_id == publication_id);
+        match publication {
+            Some(publication) if publication.verdict == PublicationVerdict::Inconclusive => (
+                HeadSignalState::Error,
+                None,
+                Some(
+                    "inconclusive verdict — no completed review verdict covers this head"
+                        .to_string(),
+                ),
+            ),
+            Some(publication) => (
+                HeadSignalState::Reviewed,
+                Some(publication.findings_count),
+                None,
+            ),
+            None => (
+                HeadSignalState::Error,
+                None,
+                Some("review verdict unavailable".to_string()),
+            ),
+        }
+    } else {
+        (HeadSignalState::InProgress, None, None)
+    };
+    Ok(render_head_signal(&HeadSignalView {
+        sha: head.object.clone(),
+        state,
+        findings,
+        reason,
+        at_unix_seconds: now_unix_seconds,
+    }))
+}
+
 fn record_decision(
     tx: &mut dyn TxView,
     signal_id: &str,
@@ -412,22 +496,22 @@ fn upsert_signal(
 }
 
 /// Mint the delivery vehicle — `PostComment` for append-only
-/// artifacts, `UpsertComment` for the status artifact — under the
-/// publication role, head-guarded and carrying the obligation's
-/// marker. Returns the action id, or `None` when the capability
-/// report does not authorize `comment_create` or the binding names no
-/// publication actor — the row stays `pending` vehicle-less and the
-/// service pass re-offers it every pass.
+/// artifacts, `UpsertComment` for the status and head artifacts —
+/// under the artifact's actor role ([`signal_role`]), head-guarded and
+/// carrying the obligation's marker. Returns the action id, or `None`
+/// when the capability report does not authorize `comment_create` or
+/// the binding names no required actor — the row stays `pending`
+/// vehicle-less and the service pass re-offers it every pass.
 fn mint_vehicle(
     tx: &mut dyn TxView,
     work: &Work,
     signal: &ReviewSignal,
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
-    if work.binding.actor_for(ActorRole::Publication).is_none() {
+    let Some(role) = signal_role(work, &signal.artifact) else {
         return Ok(None);
-    }
-    let action = if is_status_artifact(&signal.artifact) {
+    };
+    let action = if is_upsert_artifact(&signal.artifact) {
         HostAction::UpsertComment {
             change: signal.change.clone(),
             expected_head: signal.head.clone(),
@@ -442,7 +526,7 @@ fn mint_vehicle(
             body: signal.body.clone(),
         }
     };
-    crate::work::record_intent(tx, work, ActorRole::Publication, action, execution)
+    crate::work::record_intent(tx, work, role, action, execution)
 }
 
 /// The newest Execution this Work carries when it can still own a
@@ -522,15 +606,19 @@ pub(crate) fn commit_signal(
         if stale.state != SignalStatus::Pending || stale.signal_id == signal_id {
             continue;
         }
+        let same_upsert_class = (is_status_artifact(artifact)
+            && is_status_artifact(&stale.artifact))
+            || (is_head_artifact(artifact) && is_head_artifact(&stale.artifact));
         let reason = if stale.head == *head {
-            if is_status_artifact(artifact) && is_status_artifact(&stale.artifact) {
-                // Same-head status rows supersede on a newer state —
-                // the one upserted comment may only ever show the
-                // latest.
+            if same_upsert_class {
+                // Same-head status rows (or head rows) supersede on a
+                // newer state — the one upserted comment per class may
+                // only ever show the latest.
                 "state_moved"
             } else {
-                // Lifecycle and resolution artifacts are historical:
-                // a newer state on the same head never retires them.
+                // Lifecycle, resolution, and other-class upsert
+                // artifacts are historical: a newer same-head state of
+                // another class never retires them.
                 continue;
             }
         } else if crate::publication::head_moved_past(tx, &stale.change, &stale.head)? {
@@ -554,6 +642,8 @@ pub(crate) fn commit_signal(
         detail,
         marker: if is_status_artifact(artifact) {
             SHADOW_STATUS_MARKER.to_string()
+        } else if is_head_artifact(artifact) {
+            SHADOW_REVIEW_HEAD_MARKER.to_string()
         } else {
             marker_for(&signal_id, artifact)
         },
@@ -567,6 +657,8 @@ pub(crate) fn commit_signal(
     };
     signal.body = if is_status_artifact(artifact) {
         shadow_status_body(tx, change, head, artifact, now_unix_seconds)?
+    } else if is_head_artifact(artifact) {
+        shadow_review_head_body(tx, change, head, artifact, now_unix_seconds)?
     } else {
         artifact_body(&signal)
     };
@@ -605,15 +697,42 @@ pub(crate) fn commit_signal(
     Ok(signal)
 }
 
+/// The settled episode artifact key for one upserted comment class:
+/// the first settlement of a verdict publication uses `<prefix>:<id>`,
+/// later episodes (a duplicate verdict re-settled after a same-head
+/// review attempt moved the comment to in-progress) get `:<n>` so the
+/// `(change, head, artifact)` dedup never replays an earlier row.
+fn settled_episode_artifact(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+    prefix: &str,
+    publication_id: &str,
+) -> Result<String, StoreError> {
+    let base = format!("{prefix}:{publication_id}");
+    let episode_prefix = format!("{base}:");
+    let episodes = tx
+        .signals_for_change(&change.repository, change.change_request.as_str())?
+        .iter()
+        .filter(|signal| signal.artifact == base || signal.artifact.starts_with(&episode_prefix))
+        .count();
+    Ok(if episodes == 0 {
+        base
+    } else {
+        format!("{base}:{}", episodes + 1)
+    })
+}
+
 /// Commit the paired lifecycle artifacts one transition owes — the
-/// append-only `armed`/`running`/`settled` signal comment plus the
-/// upserted `status:<state>` artifact for the same `(change, head)`.
-/// A settled status is keyed by its verdict publication
-/// (`status:settled:<publication_id>`) so a same-head verdict
-/// publication change commits a fresh status obligation that refreshes
-/// the comment (same-count re-seals keep the existing publication).
-/// The two are one logical emission: a caller never commits one
-/// without the other.
+/// append-only `armed`/`running`/`settled` signal comment plus the two
+/// upserted comments for the same `(change, head)`: the hermes
+/// `status:<state>` shadow-status readout (#902) and the hermes
+/// `head:<state>` shadow-review-head signal (#928). A settled status or
+/// head is keyed by its verdict publication
+/// (`status:settled:<publication_id>` / `head:settled:<publication_id>`)
+/// so a same-head verdict publication change commits fresh obligations
+/// that patch the comments in place (same-count re-seals keep the
+/// existing publication). The three are one logical emission: a caller
+/// never commits one without the others.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_lifecycle(
     tx: &mut dyn TxView,
@@ -638,35 +757,21 @@ pub(crate) fn commit_lifecycle(
         execution,
         now_unix_seconds,
     )?;
-    // A settled status displays the verdict publication's content, so
-    // a same-head verdict publication change (e.g. finding growth) keys
-    // its status artifact by the publication id: each distinct verdict
-    // publication commits a fresh `UpsertComment` that patches the one
-    // shadow-status comment in place instead of returning the older
-    // verdict's stored body (same-count re-seals keep the publication).
     let status_artifact = match (state, status_discriminant) {
         (SignalState::Settled, Some(publication_id)) => {
-            // A duplicate verdict publication can re-settle after a later
-            // same-head review attempt moved the comment to in-progress:
-            // each settlement episode gets a distinct suffix so the
-            // `(change, head, artifact)` dedup never replays an earlier
-            // settled row and leaves InProgress behind.
-            let base = format!("status:settled:{publication_id}");
-            let prefix = format!("{base}:");
-            let episodes = tx
-                .signals_for_change(&change.repository, change.change_request.as_str())?
-                .iter()
-                .filter(|signal| signal.artifact == base || signal.artifact.starts_with(&prefix))
-                .count();
-            if episodes == 0 {
-                base
-            } else {
-                format!("{base}:{}", episodes + 1)
-            }
+            settled_episode_artifact(tx, change, "status:settled", publication_id)?
         }
         (SignalState::Armed, Some(arm_id)) => format!("status:armed:{arm_id}"),
         (SignalState::Running, Some(request_id)) => format!("status:running:{request_id}"),
         _ => format!("status:{}", state.as_str()),
+    };
+    let head_artifact = match (state, status_discriminant) {
+        (SignalState::Settled, Some(publication_id)) => {
+            settled_episode_artifact(tx, change, "head:settled", publication_id)?
+        }
+        (SignalState::Armed, Some(arm_id)) => format!("head:armed:{arm_id}"),
+        (SignalState::Running, Some(request_id)) => format!("head:running:{request_id}"),
+        _ => format!("head:{}", state.as_str()),
     };
     commit_signal(
         tx,
@@ -674,6 +779,17 @@ pub(crate) fn commit_lifecycle(
         change,
         head,
         &status_artifact,
+        run_id,
+        detail.clone(),
+        execution,
+        now_unix_seconds,
+    )?;
+    commit_signal(
+        tx,
+        work,
+        change,
+        head,
+        &head_artifact,
         run_id,
         detail,
         execution,
@@ -923,8 +1039,8 @@ pub(crate) fn note_signal_receipt(
 /// that could carry the re-issue and the obligation strands `pending`
 /// forever. An obligation defers exactly while a vehicle could still
 /// deliver — attempts unspent, the Work's latest Execution live and
-/// write-granted, a publication actor bound, `comment_write` reported
-/// usable.
+/// write-granted, an actor bound for the artifact's role,
+/// `comment_write` reported usable.
 pub(crate) fn settle_blocking_signals(
     tx: &dyn ReadView,
     work: &Work,
@@ -934,7 +1050,6 @@ pub(crate) fn settle_blocking_signals(
         .into_iter()
         .max_by_key(|e| e.ordinal)
         .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write)
-        && work.binding.actor_for(ActorRole::Publication).is_some()
         && crate::work::capability_held(
             tx,
             &work.binding.repository.host,
@@ -947,7 +1062,9 @@ pub(crate) fn settle_blocking_signals(
         .pending_signals()?
         .into_iter()
         .filter(|s| {
-            s.work_id == work.id && s.attempts < work.policy.max_review_publication_attempts
+            s.work_id == work.id
+                && s.attempts < work.policy.max_review_publication_attempts
+                && signal_role(work, &s.artifact).is_some()
         })
         .map(|s| s.signal_id)
         .collect())

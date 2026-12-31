@@ -2217,10 +2217,11 @@ fn a_sealed_verdicts_obligation_delivers_as_a_pr_review_through_the_fixture_outb
         gh.applied(),
         &[
             // The settled lifecycle artifact, then the upserted status
-            // comment — the signal obligations mint inside the verdict
-            // commit (#334) — then the verdict publication's own PR
-            // review vehicle (#312/#903).
+            // and shadow-review-head comments — the signal obligations
+            // mint inside the verdict commit (#334/#928) — then the
+            // verdict publication's own PR review vehicle (#312/#903).
             "post_comment:test-host/local-repo:cr-1",
+            "upsert_comment:test-host/local-repo:cr-1",
             "upsert_comment:test-host/local-repo:cr-1",
             "publish_review_feedback:test-host/local-repo:cr-1",
         ]
@@ -2250,7 +2251,7 @@ fn a_sealed_verdicts_obligation_delivers_as_a_pr_review_through_the_fixture_outb
         "the review binds the examined head"
     );
     let signals = store.transact(|tx| tx.signals_for_work(&work_id)).unwrap();
-    assert_eq!(signals.len(), 2);
+    assert_eq!(signals.len(), 3);
     for signal in &signals {
         assert_eq!(
             signal.state,
@@ -2743,6 +2744,120 @@ fn an_upsert_comment_never_adopts_a_foreign_actors_marked_comment() {
         Some("attacker-controlled body"),
         "the foreign comment's body is untouched"
     );
+}
+
+/// #928 — the shadow-review-head signal upserts one review-authored
+/// comment across same-head verdict changes: the first verdict creates
+/// it, a changed verdict on the same head patches the same comment body,
+/// and an identical re-seal writes nothing.
+#[test]
+fn shadow_review_head_upserts_one_comment_across_lifecycle_and_verdicts() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, _eid) = submit(&store, "head-e2e");
+    authorize(
+        &store,
+        &[HostCapability::CommentWrite, HostCapability::ReviewFeedback],
+    );
+    let mut gh = FixtureGithub::new();
+    gh.set_head("cr-1", "head-1");
+
+    seal_pass_verdict(&store, &config(), &work_id, "head-1");
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    let head_comments = |gh: &FixtureGithub| {
+        gh.comment_read(&change())
+            .into_iter()
+            .filter(|comment| comment.body.contains("<!-- shadow-review-head "))
+            .collect::<Vec<_>>()
+    };
+    let first = head_comments(&gh);
+    assert_eq!(first.len(), 1, "one shadow-review-head comment: {first:?}");
+    assert!(
+        first[0]
+            .body
+            .contains("**reviewed**, 0 finding(s) discovered reported.")
+    );
+    assert_eq!(
+        first[0].author,
+        reviewer().actor.as_str(),
+        "the review App identity authors the head signal"
+    );
+    let comment_id = first[0].comment_id.clone();
+
+    // A changed verdict on the same head (finding growth) commits a fresh
+    // head:settled artifact and patches the same comment in place.
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target("head-1"),
+                source: reviewer().actor.as_str().into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![OccurrenceInput {
+                    source_key: "f1".into(),
+                    content_digest: None,
+                    severity: Some("bug".into()),
+                    position: Some("src/a.rs:10".into()),
+                    thread_id: None,
+                    summary: Some("boundary bug".into()),
+                    disposition: None,
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    let second = head_comments(&gh);
+    assert_eq!(second.len(), 1, "the same comment is patched: {second:?}");
+    assert_eq!(second[0].comment_id, comment_id);
+    assert!(
+        second[0]
+            .body
+            .contains("**reviewed**, 1 finding(s) discovered reported."),
+        "{}",
+        second[0].body
+    );
+    assert_eq!(second[0].author, reviewer().actor.as_str());
+
+    // An identical verdict re-seal writes nothing at all.
+    let applied_before = gh.applied().len();
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: None,
+            fact: ObservationFact::Review {
+                target: target("head-1"),
+                source: reviewer().actor.as_str().into(),
+                source_revision: None,
+                completeness: Completeness::Complete,
+                occurrences: vec![OccurrenceInput {
+                    source_key: "f1".into(),
+                    content_digest: None,
+                    severity: Some("bug".into()),
+                    position: Some("src/a.rs:10".into()),
+                    thread_id: None,
+                    summary: Some("boundary bug".into()),
+                    disposition: None,
+                }],
+            },
+            observed_unix_seconds: NOW,
+        },
+        NOW,
+    )
+    .unwrap();
+    gh.apply_outbox(&store, &config(), NOW).unwrap();
+    assert_eq!(gh.applied().len(), applied_before);
+    assert_eq!(head_comments(&gh).len(), 1);
+    assert_eq!(head_comments(&gh)[0].body, second[0].body);
 }
 
 fn posted_comment_id(store: &SqliteStore, action_id: &str) -> String {

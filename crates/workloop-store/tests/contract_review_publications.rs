@@ -308,17 +308,22 @@ fn deliver_comment(
         "comment-v1",
         &canonical_json(&serde_json::json!({ "body": body })),
     );
+    let actor = if marker == "shadow-review-head" {
+        reviewer()
+    } else {
+        publisher()
+    };
     emit(
         store,
         work_id,
         ObservationFact::HostActionResult {
             action_id: action_id.into(),
-            authenticated_actor: Some(publisher()),
+            authenticated_actor: Some(actor.clone()),
             status: HostActionStatus::Applied,
             effects: vec![NormalizedEffectFact::CommentPosted {
                 change: change.clone(),
                 comment_id: "c-1".into(),
-                actor: publisher(),
+                actor,
                 marker: marker.into(),
                 body_digest,
                 target: Some(DiffTarget {
