@@ -17084,6 +17084,227 @@ fn moved_target_stale_findings_pause_does_not_preempt_review_failure() {
     );
 }
 
+/// #927 shadow review: an inconclusive publication committed by the
+/// review-failure park path renders the hermes live PR identity when
+/// the change's durable record carries the display number even though
+/// the resolved open-change target itself omitted it.
+#[test]
+fn inconclusive_publication_resolves_display_number_from_recorded_evidence() {
+    let store = SqliteStore::in_memory(1).unwrap();
+    let (work_id, e1) = accepted_with_execution(
+        &handle_command(&store, &config(), &submit("inc-display-number"), NOW).unwrap(),
+    );
+    let unnumbered = ChangeRequestRef {
+        repository: repo(),
+        change_request: change().change_request.clone(),
+        display_number: None,
+    };
+    let numbered = ChangeRequestRef {
+        display_number: Some(7),
+        ..unnumbered.clone()
+    };
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: "act-open".into(),
+                    work_id: work_id.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::OpenChangeRequest {
+                        source_branch: format!("work/{}", work_id.0),
+                        target_branch: "main".into(),
+                        title: "seed".into(),
+                        body: String::new(),
+                    },
+                    payload_digest: "test".into(),
+                    status: HostActionStatus::Applied,
+                    authenticated_actor: None,
+                    effects: vec![],
+                    created_seq: 0,
+                },
+            },
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::HostActionResult {
+                        action_id: "act-open".into(),
+                        authenticated_actor: Some(publisher()),
+                        status: HostActionStatus::Applied,
+                        effects: vec![NormalizedEffectFact::ChangeOpened {
+                            change: unnumbered,
+                            head: rev("h1"),
+                            source_branch: format!("work/{}", work_id.0),
+                            target_branch: "main".into(),
+                        }],
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            },
+            Effect::InsertObservation {
+                observation: Observation {
+                    delivery: None,
+                    subject_work_id: Some(work_id.clone()),
+                    subject_execution_id: None,
+                    fact: ObservationFact::ChangeHead {
+                        change: numbered.clone(),
+                        head: rev("h1"),
+                    },
+                    observed_unix_seconds: NOW,
+                },
+            },
+        ],
+    );
+    emit_branch_state(&store, &work_id, "r1", NOW + 1);
+    seal_review_for_target(
+        &store,
+        &config(),
+        &work_id,
+        &DiffTarget {
+            change: numbered.clone(),
+            head: rev("h1"),
+            base: None,
+            target_revision: Some(rev("r1")),
+        },
+        &["f1"],
+    );
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: format!("{}:inv:0", e1.0),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: format!("{}:inv:0", e1.0),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("coding-inc".into()),
+                    request_id: format!("{}:inv:0", e1.0),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Coding,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    force_state(&store, &e1, ExecutionState::Waiting);
+    emit_branch_state(&store, &work_id, "r2", NOW + 2);
+    force_state(&store, &e1, ExecutionState::Waiting);
+
+    let request_id = "e-1:inv:review-inc";
+    apply_effects(
+        &store,
+        &[
+            Effect::InsertRequest {
+                request: InvocationRequest {
+                    request_id: request_id.into(),
+                    work_id: work_id.clone(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    spec_revision: 1,
+                    payload: serde_json::json!({}),
+                    adapter_binding: None,
+                    placement: None,
+                    resume_note: None,
+                },
+            },
+            Effect::MarkRequestConsumed {
+                request_id: request_id.into(),
+            },
+            Effect::InsertInvocation {
+                invocation: Invocation {
+                    id: InvocationId("review-inc-fail".into()),
+                    request_id: request_id.into(),
+                    execution_id: e1.clone(),
+                    role: InvocationRole::Review,
+                    state: InvocationState::Done,
+                    process_identity: None,
+                    required_artifacts: vec![],
+                    evidence_refs: vec![],
+                    descendants: vec![],
+                },
+            },
+        ],
+    );
+    bind_review_request_body_for_target(
+        &store,
+        &work_id,
+        &e1,
+        request_id,
+        "review-inc-fail",
+        "h1",
+        "r2",
+    );
+    handle_observation(
+        &store,
+        &config(),
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(work_id.clone()),
+            subject_execution_id: Some(e1.clone()),
+            fact: ObservationFact::WorkerReport {
+                violated_ids: vec![],
+                inconclusive_ids: vec![],
+                invocation_id: InvocationId("review-inc-fail".into()),
+                request_id: request_id.into(),
+                classification: ReportClassification::Unavailable,
+                reason_code: Some("missing_required_input".into()),
+                detail: Some("the provider refused the request deterministically".into()),
+                report: None,
+                log: None,
+            },
+            observed_unix_seconds: NOW + 3,
+        },
+        NOW + 3,
+    )
+    .unwrap();
+
+    let publications = store
+        .transact(|tx| tx.publications_for_work(&work_id))
+        .unwrap();
+    let inconclusive = publications
+        .iter()
+        .find(|p| p.verdict == workloop_core::publication::PublicationVerdict::Inconclusive)
+        .expect("the review-failure park commits an inconclusive obligation");
+    assert_eq!(inconclusive.snapshot_id, "live-local-repo-pr-7");
+    assert_eq!(inconclusive.change.display_number, Some(7));
+    assert!(
+        inconclusive
+            .body
+            .contains("snapshot `live-local-repo-pr-7` · snapshot_sha256 `"),
+        "{}",
+        inconclusive.body
+    );
+    let findings = publications
+        .iter()
+        .find(|p| p.verdict == workloop_core::publication::PublicationVerdict::Findings)
+        .expect("the sealed findings round commits an obligation");
+    assert_eq!(
+        inconclusive.snapshot_id, findings.snapshot_id,
+        "the inconclusive and findings publications for the same PR render one snapshot id"
+    );
+}
+
 /// #860 review: a transiently failed Review after a target-branch move
 /// re-enters the review lane instead of wedging behind stale-head
 /// coverage that misclassifies the head as covered.

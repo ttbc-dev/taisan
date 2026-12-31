@@ -1,9 +1,10 @@
 # Review head signals and the upserted status comment
 
 Status: normative design for #334, with the upserted status comment
-rendered in the hermes shadow-status format for #902 and the upserted
-hermes `shadow-review-head` signal added for #928, implemented in
-`crates/workloop-core/src/signal.rs`,
+rendered in the hermes shadow-status format for #902 and posted under
+the review role's bound actor with hermes wording parity for #926, and
+the upserted hermes `shadow-review-head` signal added for #928,
+implemented in `crates/workloop-core/src/signal.rs`,
 `crates/workloop-core/src/shadow_status.rs`, and
 `crates/workloop-core/src/shadow_review_head.rs` (schema v40), stacked
 on the verdict-publication ledger of `docs/review-publication.md`
@@ -18,7 +19,8 @@ bounded retried `HostAction` outbox vehicle exactly like the #312
 completion artifact.
 
 Date: 2026-12-21 (status comment format aligned with the hermes
-shadow-status comment format for #902 on 2026-12-29; shadow-review-head
+shadow-status comment format for #902 on 2026-12-29; wording and
+review-role posting aligned for #926 on 2026-12-31; shadow-review-head
 comment added for #928 on 2026-12-31)
 
 ## 1. Terms
@@ -74,17 +76,20 @@ comment added for #928 on 2026-12-31)
   [review-publication](review-publication.md) §3).
 - **Vehicle** — the outbox intent the obligation currently delivers
   through: `HostAction::PostComment` for signal and resolution
-  artifacts, `HostAction::UpsertComment` (#334/#902/#928) for the
-  status and head artifacts — find the marker comment, patch it when
-  the body differs, create it when absent. Status and head artifacts
-  mint under different actor roles when a Review actor is bound: status
-  keeps the publication role we have today (#926 owns moving it), head
-  mints under the configured Review actor (the identity hermes
-  converge trusts for a head signal), falling back to the publication
-  actor only for legacy bindings with no Review actor.
-- **Upserted status comment** — one issue comment per change request,
-  located and patched by the hermes `<!-- shadow-status -->` marker
-  (transport marker `shadow-status`); each delivered status artifact
+  artifacts under the publication role, `HostAction::UpsertComment`
+  (#334/#902/#928) for the status and head artifacts — find the marker
+  comment, patch it when the body differs, create it when absent. The
+  shadow-status and shadow-review-head comments mint under the
+  configured Review actor (#926/#928): status posts under the review
+  role's bound actor with the pre-#926 publication-role fallback
+  preserved for already-recorded obligations only, while head mints
+  under the Review actor (the identity hermes converge trusts for a
+  head signal) and falls back to the publication actor only for legacy
+  bindings with no Review actor.
+- **Upserted status comment** — one issue comment per change request
+  and posting actor, located and patched by the hermes
+  `<!-- shadow-status -->` marker (transport marker `shadow-status`)
+  under the review role actor (#926); each delivered status artifact
   rewrites its body to the newest lifecycle state and the latest
   verdict's shadow-status readout.
 - **Upserted head comment** — one issue comment per change request,
@@ -97,7 +102,11 @@ comment added for #928 on 2026-12-31)
   comments and resolution comments remain in history untouched —
   superseded heads are never edited away. Comments posted before #902
   under the legacy `wl-review-status-<change-key>` marker are
-  historical and are not adopted by the new marker.
+  historical and are not adopted by the new marker. A publication-actor
+  `<!-- shadow-status -->` comment from before #926 is historical in
+  the same way: the review-actor upsert never adopts or edits a foreign
+  actor's marker comment, so an operator may remove the old comment;
+  the review actor's comment is the active one after migration.
 
 ## 2. What commits an obligation
 
@@ -161,12 +170,26 @@ run/work lines).
 - **Signal artifacts** mint a head-guarded `PostComment` vehicle with
   a per-obligation marker (`wl-review-signal-<signal_id>`,
   `wl-review-resolution-<signal_id>`), the same shape the #312
-  completion artifact carries. The append-only lifecycle signal
-  comments (`review armed|running|settled on head ...`) and resolution
-  comments keep this body and marker shape unchanged (#902).
+  completion artifact carries, under the `publication` role's bound
+  actor and credential slot. The append-only lifecycle signal comments
+  (`review armed|running|settled on head ...`) and resolution comments
+  keep this body and marker shape unchanged (#902).
 - **Status artifacts** mint a head-guarded `UpsertComment` vehicle
   with the `shadow-status` marker — the upsert key that names the one
-  status comment per PR. The apply path reads
+  status comment per PR — under the `review` role's bound actor and
+  credential slot (#926, the review bot identity, so the comment is
+  authored by that role rather than the publication role). A binding
+  with no review actor mints no status vehicle and never falls back to
+  the publication actor. A pre-#926 pending/failed status obligation
+  whose frozen binding has no review actor is the upgrade exception
+  (same shape as #903's legacy verdict channel): it is identified by
+  a publication-role `UpsertComment` intent linked to that obligation
+  (`action_id` or the obligation's minted/reissued decision reason) or
+  a pre-#926 `vehicle_unavailable` decision, and reissues through its
+  original publication-role upsert channel so the upgrade does not
+  strand it. A new obligation on the same legacy Work carries neither
+  link and still never falls back.
+  The apply path reads
   `find_comment(marker, author = intent.actor)` — the marker is
   public, so the match binds the posting actor: a foreign comment
   carrying the same marker is never adopted and never patched, only
@@ -194,13 +217,15 @@ on the signal row so retries and reissues reuse identical bytes:
 **<headline>**
 <explanation>
 
-Next: <next>
-
 | Severity | Finding | Thread |
 |---|---|---|
 | <icon> <severity> | <position> — <summary> | <thread id or —> |
 
-<sub>verdict `<verdict sha12>` · snapshot `<round id>` · latest evidence head `<current sha12>`</sub>
+Reconciled: <posted> posted · <still-open> still-open · <verified-fixed> verified-fixed · <kept-open> kept-open · <already-reported> already-reported[ · <withheld> inconclusive withheld]
+
+Next: <next>
+
+<sub>verdict `<verdict sha12>` · snapshot `<snapshot sha12>` · latest evidence head `<current sha12>`</sub>
 ```
 
 - The first line is the exact `<!-- shadow-status -->` locating
@@ -212,11 +237,16 @@ Next: <next>
 - The header renders the first 12 chars of the current head and the
   commit timestamp (`updated <ts>`); the timestamp is the transition's
   recorded time and does not change on retry.
-- Headline states: `✅ No open findings` (clean), `🔴 N finding(s)
-  open at this head` (open), `🟡 Findings addressed — re-review
-  pending`, `⏳ Review in progress on this head`, `⚪ Review
-  inconclusive on this head — retry on the next dispatch`, and `⚪
-  New head — review not yet dispatched`. State derivation: an
+- Headline states: `✅ No open findings — merge-ready candidate`
+  (clean), `🔴 N finding(s) open at this head` (open), `🟡 Findings
+  addressed — re-review pending`, `⏳ Review in progress on this
+  head`, `⚪ Review inconclusive on this head — retry on the next
+  dispatch`, and `⚪ New head — review not yet dispatched`. The
+  Next lines follow the hermes per-state wording (`nothing to chase —
+  land the PR or keep working; any later finding appears as a fresh
+  thread.` for clean, fresh threads for a pending re-review, and the
+  matching wait/retry/dispatch lines for the other states). State
+  derivation: an
   in-flight (`armed`/`running`) transition dominates — including a
   same-head re-review — and renders `⏳ Review in progress on this
   head`; otherwise an `inconclusive` verdict dominates; a completed
@@ -252,14 +282,22 @@ Next: <next>
   the whole body stays within 60000 chars; omitted rows end with
   `_… N of M open-finding row(s) omitted to fit the comment size
   limit._`.
+- The **Reconciled line** renders only when the status displays a
+  verdict publication: `posted` maps to the publication's
+  `findings_count`, the four reconciliation counters come from the
+  publication's recorded `reconciled_counts`, and
+  `· N inconclusive withheld` is appended only when N > 0 (a zero
+  withheld count is omitted per #926). No reconciliation state is
+  invented when no verdict exists.
 - The footer maps hermes evidence fields onto taisan data: `verdict`
   is the first 12 hex chars of the committed publication's
   `verdict_sha256` (legacy rows without it fall back to the verdict
-  artifact digest), `snapshot` is the publication's `snapshot_id`
-  (legacy rows fall back to the sealed round id), bounded to 200
-  rendered chars, and `latest evidence head` is the current head's
-  first 12 chars. A moved-head status with open rows notes that the
-  rows belong to the older verdict's head.
+  artifact digest), `snapshot` is the first 12 hex chars of the
+  publication's `snapshot_sha256` digest (legacy rows fall back to the
+  `review-snapshot-<sha12>` id's digest part, then the sealed round
+  id), and `latest evidence head` is the current head's first 12
+  chars. A moved-head status with open rows notes that the rows belong
+  to the older verdict's head.
 - If the latest verdict is on a different head than the status
   artifact, the hidden heads marker carries both heads (`current_head`
   is the status head and `verdict_head` the verdict examined head);
@@ -429,12 +467,13 @@ class. `review_signal_decisions` is the append-only audit log
   artifact edits a comment in place. No checks, labels, or review
   bodies.
 - **Posting identity, PR review channel, inline comments.**
-  Verdict publications moved to PR reviews under the review role (#903)
-  and anchored findings to inline review comments on the same review
-  (#904); the head comment mints under the bound Review actor, while the
-  status comment's move to the review bot identity is tracked in #926.
-  The hermes watcher accepting the taisan actor/marker remains a
-  hermes-setup cross-repo follow-up.
+  The shadow-status comment posts under the bound review actor (#926)
+  and the shadow-review-head comment mints under that Review actor
+  (falling back to the publication actor only for legacy bindings with
+  no Review actor, #928); verdict publications moved to PR reviews under
+  the review role (#903) and anchored findings to inline review
+  comments on the same review (#904). The hermes watcher accepting the
+  taisan actor/marker is a hermes-setup cross-repo follow-up.
 - **No same-count status refresh.** A same-head re-seal whose verdict
   and `findings_count` are unchanged keeps the existing verdict
   publication and stored status body (the same-count limitation in
@@ -481,12 +520,15 @@ Contract cases the tests pin:
   bodies carry `decision:`/`evidence:` (field-presence check); the
   `status:*` and `head:*` artifacts render the hermes shapes instead;
 - status artifacts render the hermes shadow-status shape with the
-  two marker lines, header timestamp, headline for every derived
-  state, bounded open-findings table filtered by recorded
-  accept/dismiss decisions, and the verdict/snapshot/latest-evidence
-  footer; untrusted fields stay plain text and the stored body is
-  reused unchanged across retries; lifecycle and resolution signal
-  comments keep their pre-#902 body and markers;
+  two marker lines, header timestamp, headline and Next wording for
+  every derived state, bounded open-findings table filtered by
+  recorded accept/dismiss decisions, the Reconciled line (withheld
+  only when >0), and the verdict/snapshot-digest/latest-evidence
+  footer; the status vehicle mints under the review role actor and
+  never falls back to publication when that role is unbound;
+  untrusted fields stay plain text and the stored body is reused
+  unchanged across retries; lifecycle and resolution signal comments
+  keep their pre-#902 body and markers and the publication actor;
 - an accepted `judge-findings` command commits a
   `status:judgment:<command_id>` refresh whose table closes the judged
   occurrences (keeping `InProgress` while a same-head review is still

@@ -6,8 +6,10 @@ aligned for #900; shadow-review marker payloads and finding entry
 rendering aligned for #901; delivery channel and author identity
 aligned to the PR review surface under the configured review App for
 #903; anchored findings posted as inline PR review comments and
-unanchored findings folded into the summary body for #904), implemented
-in `crates/workloop-core/src/publication.rs` (schema v47). Every terminal review verdict commits a durable publication
+unanchored findings folded into the summary body for #904; summary
+wording and live snapshot identity aligned for #927), implemented in
+`crates/workloop-core/src/publication.rs` (schema v47). Every terminal
+review verdict commits a durable publication
 obligation in the same transaction as the verdict itself; delivery is a
 bounded retried `HostAction`, never an inline best-effort post the
 Execution's termination can lose.
@@ -18,7 +20,10 @@ body aligned to the hermes summary shape for #900 on 2026-12-29;
 finding and verdict shadow-review markers aligned to the worker repo's
 review-post payloads for #901 on 2026-12-29; publication delivery moved
 to PR reviews under the review App identity for #903 on 2026-12-29;
-inline finding comments and summary folding added for #904 on 2026-12-31)
+to PR reviews under the review App identity for #903 on 2026-12-29;
+inline finding comments and summary folding added for #904 on
+2026-12-31; state-line wording, reconciled recap, and live snapshot
+identity aligned to hermes for #927 on 2026-12-31)
 
 ## 1. Terms
 
@@ -93,19 +98,19 @@ casualty of a stale verdict, and an unproven head's vehicle lets its
 ## 3. The artifact and its vehicle
 
 The summary artifact body uses the hermes-setup shadow-review summary
-format (#882/#900/#901) so the review is readable on the review stream
-by the hermes shadow-verdict consumers; anchored findings are posted as
-inline PR review comments attached to the same head-bound review
-(#904):
+format (#882/#900/#901/#927) so the review is readable on the review
+stream by the hermes shadow-verdict consumers; anchored findings are
+posted as inline PR review comments attached to the same head-bound
+review (#904):
 
 ```text
 🤖 **Shadow review** — machine-generated candidate findings (advisory; not a merge gate).
 
-✅ clean — reviewed `<head12>`, no findings, nothing to converge
+✅ clean — reviewed `<head12>`, no findings, all threads resolved
 verdict `<verdict_sha12>` on `<head_sha12>` — 🔴 bug×2  🔵 docs×1.
 ✅ No new findings — every detected candidate was already reported or withheld as inconclusive.
+reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported.
 <n> inconclusive candidate(s) withheld from inline output.
-reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 1 inconclusive withheld
 
 Findings without a resolvable inline anchor:
 
@@ -115,7 +120,7 @@ evidence: <position>
 
 <!-- shadow-review {...} -->
 
-snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
+snapshot `live-<owner>-<repo>-pr-<n>` · snapshot_sha256 `<sha16>`
 
 <!-- shadow-review {"snapshot_sha256":"<full>","verdict_sha256":"<full>"} -->
 ```
@@ -123,11 +128,14 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
 - The heading marks the review artifact as machine-generated candidate
   findings — advisory content, never a merge gate.
 - The **state line** names the verdict class:
-  ``✅ clean — reviewed `<head12>`, no findings, nothing to converge``
+  ``✅ clean — reviewed `<head12>`, no findings, all threads resolved``
   for `pass`; `🔍 <N> finding(s) posted — converge loop running` for
   `findings`; and
   `⚠️ inconclusive verdict — no completed review verdict covers this head`
-  for `inconclusive`.
+  for `inconclusive`. The clean line uses the hermes clean/merge-ready
+  vocabulary; the hermes `closing N resolved thread(s)` variant is not
+  emitted because publication obligations carry no per-verdict
+  thread-resolution leg (#927).
 - The **verdict line** carries the verdict content digest's first 12
   hex characters, the examined head's first 12 characters, and the
   category counts (`<icon> <category>×<count>` joined by two spaces, or
@@ -142,23 +150,28 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
   findings posted) prints the hermes no-new-findings line — vacuously
   true when zero candidates were detected — and a non-zero withheld
   count prints
-  `<n> inconclusive candidate(s) withheld from inline output.`. The
-  partial-coverage and moved-head lines are not rendered: taisan
-  publication obligations exist only for complete sealed verdicts whose
-  target is the head they name, and a moved head retires the obligation
-  `superseded` instead of posting a moved-head narration.
-- The **reconciled line** prints the six recorded counts in the order
+  `<n> inconclusive candidate(s) withheld from inline output.` after
+  the reconciled line; a zero count prints no withheld line at all
+  (#927). The partial-coverage and moved-head lines are not rendered:
+  taisan publication obligations exist only for complete sealed
+  verdicts whose target is the head they name, and a moved head retires
+  the obligation `superseded` instead of posting a moved-head
+  narration.
+- The **reconciled line** prints the five hermes counts in the order
   `still-open · regressed · verified-fixed · kept-open ·
-  already-reported · inconclusive withheld`. Taisan does not run the
-  hermes cross-round finding reconciliation, so the first five counts
-  stay `0` for a fresh verdict; `inconclusive withheld` counts the
-  occurrences the reviewer expressly marked
-  `FindingDecidability::Inconclusive`. Those occurrences still appear in
-  taisan's rendered output (as an inline comment when anchored, or in
-  the unanchored section otherwise), so the withheld count reports the
-  producer's inconclusive claim rather than hiding the entry. These are
-  recorded facts from the obligation, never invented reconciliation
-  state.
+  already-reported` and ends with a period: `reconciled: 0 still-open ·
+  0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported.`
+  Taisan does not run the hermes cross-round finding reconciliation, so
+  these counts stay `0` for a fresh verdict. The separate `inconclusive
+  withheld` count is never appended to the reconciled line: it counts
+  the occurrences the reviewer expressly marked
+  `FindingDecidability::Inconclusive` and renders only as the separate
+  optional line above when non-zero (#927). Those occurrences still
+  appear in taisan's rendered output (as an inline comment when
+  anchored, or in the unanchored section otherwise), so the withheld
+  count reports the producer's inconclusive claim rather than hiding
+  the entry. These are recorded facts from the obligation, never
+  invented reconciliation state.
 - For a `findings` verdict with occurrences, the render splits findings
   by anchor (#845/#882/#901/#904): one entry per finding occurrence in
   the round's recorded order in the hermes finding entry shape
@@ -242,9 +255,32 @@ snapshot `review-snapshot-<sha12>` · snapshot_sha256 `<sha16>`
 - The **snapshot line** prints
   ``snapshot `<snapshot_id>` · snapshot_sha256 `<snapshot_sha16>` ``.
   `snapshot_sha256` is `sha256("review-snapshot-v1", canonical_json(target))`
-  over the exact `DiffTarget` (`change`, `head`, `base`,
-  `target_revision`), and `snapshot_id` is
-  `review-snapshot-<snapshot_sha12>`.
+  over the exact `DiffTarget` (`head`, `base`, `target_revision`, and
+  the change identity `repository` + `change_request`; the
+  presentation-only `display_number` is excluded so the digest never
+  moves with metadata resolution). `snapshot_id` is the hermes live-snapshot
+  identity `live-<owner>-<repo>-pr-<n>` (#927): the repository id
+  (`owner/name` on GitHub) has every character outside `[A-Za-z0-9.-]`
+  replaced by `-`, matching hermes `snapshotIdForLive`, and `<n>` is the
+  change request's durably recorded `display_number` — resolved from
+  the change's recorded evidence when a target reference omits it (an
+  adopted `change_bindings` row carries no display number, while the
+  change's change-scoped observations do: a direct change slot such as
+  a head claim, or an applied `HostActionResult`'s normalized effect
+  such as an opened-change receipt's `ChangeOpened`), and resolved at
+  the publication seam so every verdict for the same change renders
+  one identity regardless of which target producer supplied it; only a
+  change with no recorded display number anywhere falls back to its
+  sanitized opaque change-request id.
+  Taisan chooses this hermes user-visible identity over the former
+  `review-snapshot-<snapshot_sha12>` spelling because the snapshot line
+  is read by the same hermes shadow-verdict consumers; the immutable
+  content identity remains `snapshot_sha256`, which still moves with
+  head, base, or target revision. The displayed id is bounded to 200
+  characters inside its Markdown code span — enough for the longest
+  valid GitHub repository id plus the live affixes and PR number, while
+  still bounding a legacy stored or fallback value (#927). Rows
+  committed before #927 keep their already-rendered body.
 - Every verdict body ends with one verdict-level hidden
   `<!-- shadow-review {...} -->` marker after the snapshot line,
   carrying the hermes verdict payload shape (#901): `verdict_sha256`

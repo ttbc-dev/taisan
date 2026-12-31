@@ -28,7 +28,7 @@ use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
-use workloop_core::signal::{SignalStatus, service_review_signals};
+use workloop_core::signal::{SignalDecision, SignalStatus, service_review_signals};
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
 use workloop_store::sqlite::SqliteStore;
@@ -474,6 +474,7 @@ fn deliver(
     marker: &str,
     body: &str,
 ) {
+    let actor = intent(store, action_id).actor;
     let body_digest = sha256_hex(
         "comment-v1",
         &canonical_json(&serde_json::json!({ "body": body })),
@@ -483,12 +484,12 @@ fn deliver(
         work_id,
         ObservationFact::HostActionResult {
             action_id: action_id.into(),
-            authenticated_actor: Some(publisher()),
+            authenticated_actor: Some(actor.clone()),
             status: HostActionStatus::Applied,
             effects: vec![NormalizedEffectFact::CommentPosted {
                 change: change.clone(),
                 comment_id: "c-1".into(),
-                actor: publisher(),
+                actor,
                 marker: marker.into(),
                 body_digest,
                 target: None,
@@ -564,7 +565,8 @@ fn deliver_review(
 
 /// The adapter's failed receipt for an obligation's vehicle.
 fn fail_delivery(store: &SqliteStore, work_id: &WorkId, action_id: &str, reason: &str) {
-    fail_delivery_as(store, work_id, action_id, publisher(), reason);
+    let actor = intent(store, action_id).actor;
+    fail_delivery_as(store, work_id, action_id, actor, reason);
 }
 
 fn fail_delivery_as(
@@ -588,25 +590,16 @@ fn fail_delivery_as(
     );
 }
 
-/// Fail a signal row's vehicle under the actor its role mints as.
+/// Fail a signal row's vehicle under the actor the recorded intent binds.
 fn fail_signal_delivery(
     store: &SqliteStore,
     work_id: &WorkId,
     row: &workloop_core::signal::ReviewSignal,
     reason: &str,
 ) {
-    let actor = if row.artifact.starts_with("head:") {
-        reviewer()
-    } else {
-        publisher()
-    };
-    fail_delivery_as(
-        store,
-        work_id,
-        row.action_id.as_deref().unwrap(),
-        actor,
-        reason,
-    );
+    let action_id = row.action_id.as_deref().unwrap();
+    let actor = intent(store, action_id).actor;
+    fail_delivery_as(store, work_id, action_id, actor, reason);
 }
 
 fn signals(store: &SqliteStore, work_id: &WorkId) -> Vec<workloop_core::signal::ReviewSignal> {
@@ -1108,7 +1101,9 @@ fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
     let status = settled_status_for(&rows, &rev("head-1"));
     assert_shadow_status_body(status, &rev("head-1"), Some(&rev("head-1")));
     assert!(
-        status.body.contains("**✅ No open findings**"),
+        status
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         status.body
     );
@@ -1120,6 +1115,222 @@ fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
     let head_row = settled_head_for(&rows, &rev("head-1"));
     assert_eq!(head_row.marker, "shadow-review-head");
     assert_head_signal_body(head_row, "reviewed", Some(0), None);
+}
+
+#[test]
+fn status_vehicle_uses_review_role_actor_and_lifecycle_keeps_publication() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-review-actor");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled");
+    let status = settled_status_for(&rows, &rev("head-1"));
+    let settled_intent = intent(&store, settled.action_id.as_deref().unwrap());
+    let status_intent = intent(&store, status.action_id.as_deref().unwrap());
+    assert_eq!(settled_intent.role, ActorRole::Publication);
+    assert_eq!(settled_intent.actor, publisher());
+    assert_eq!(
+        status_intent.role,
+        ActorRole::Review,
+        "the shadow-status upsert posts under the review role binding"
+    );
+    assert_eq!(status_intent.actor, reviewer());
+    assert!(matches!(
+        status_intent.action,
+        HostAction::UpsertComment { .. }
+    ));
+
+    // The rendered status carries the hermes-aligned wording, a
+    // reconciled line for the recorded verdict with no zero withheld
+    // count, and the 12-char snapshot digest in its footer.
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .remove(0);
+    assert!(
+        status
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
+        "{}",
+        status.body
+    );
+    assert!(
+        status.body.contains(
+            "Reconciled: 0 posted · 0 still-open · 0 verified-fixed · 0 kept-open · 0 already-reported"
+        ),
+        "{}",
+        status.body
+    );
+    assert!(
+        !status.body.contains("inconclusive withheld"),
+        "{}",
+        status.body
+    );
+    assert!(
+        status.body.contains(&format!(
+            "snapshot `{}`",
+            &publication.snapshot_sha256[..12]
+        )),
+        "{}",
+        status.body
+    );
+    assert!(
+        status.body.contains(
+            "Next: nothing to chase — land the PR or keep working; any later finding appears as a fresh thread."
+        ),
+        "{}",
+        status.body
+    );
+}
+
+#[test]
+fn a_status_vehicle_without_a_review_actor_is_not_minted_or_reissued() {
+    let store = store();
+    let mut cfg = config();
+    cfg.host.actors.retain(|b| b.role != ActorRole::Review);
+    let (work, _) = submit_with(&store, &cfg, "sig-no-review-actor");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1")).clone();
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert!(
+        status.action_id.is_none(),
+        "no review actor means no status vehicle, never a publication-actor fallback"
+    );
+    assert_eq!(
+        decisions(&store, &status.signal_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+    let intents = store.transact(|tx| tx.action_intents()).unwrap();
+    assert!(
+        !intents.iter().any(|i| matches!(
+            &i.action,
+            HostAction::UpsertComment { marker, .. } if marker == "shadow-status"
+        )),
+        "no shadow-status UpsertComment intent is recorded without a review actor"
+    );
+    assert!(
+        intents.iter().any(|i| {
+            i.role == ActorRole::Publication
+                && matches!(
+                    &i.action,
+                    HostAction::UpsertComment { marker, .. }
+                        if marker == "shadow-review-head"
+                )
+        }),
+        "the legacy Publication fallback still delivers the head signal"
+    );
+
+    let report = service(&store, Some(&work));
+    assert_eq!(report.reissued, 0, "{report:?}");
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1"));
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert!(status.action_id.is_none());
+    assert_eq!(
+        decisions(&store, &status.signal_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+}
+
+#[test]
+fn a_legacy_status_obligation_without_a_review_actor_reissues_through_publication_upsert() {
+    let store = store();
+    let mut cfg = config();
+    cfg.host.actors.retain(|b| b.role != ActorRole::Review);
+    let (work, _) = submit_with(&store, &cfg, "sig-legacy-status-no-review");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1")).clone();
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert!(status.action_id.is_none());
+    let legacy_action = format!("act-legacy-status-{}", status.signal_id);
+    store
+        .transact(|tx| {
+            let created_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertHostActionIntent {
+                intent: HostActionIntent {
+                    action_id: legacy_action.clone(),
+                    work_id: work.clone(),
+                    host: host(),
+                    repository: repo(),
+                    role: ActorRole::Publication,
+                    actor: publisher(),
+                    action: HostAction::UpsertComment {
+                        change: status.change.clone(),
+                        expected_head: status.head.clone(),
+                        marker: status.marker.clone(),
+                        body: status.body.clone(),
+                    },
+                    payload_digest: "legacy-status".into(),
+                    status: HostActionStatus::Failed {
+                        reason: "legacy status transport failure".into(),
+                    },
+                    authenticated_actor: Some(publisher()),
+                    effects: vec![],
+                    created_seq,
+                },
+            })?;
+            let decision_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertSignalDecision {
+                decision: SignalDecision {
+                    signal_id: status.signal_id.clone(),
+                    seq: decision_seq,
+                    decision: "vehicle_minted".into(),
+                    reason: Some(legacy_action.clone()),
+                },
+            })?;
+            let mut row = status.clone();
+            row.action_id = Some(legacy_action.clone());
+            row.attempts = 1;
+            tx.apply(&Effect::UpsertReviewSignal {
+                signal: row,
+                expected_seq: status.recorded_seq,
+            })
+        })
+        .unwrap();
+
+    let report = service(&store, Some(&work));
+    assert_eq!(report.reissued, 1, "{report:?}");
+
+    let rows = signals(&store, &work);
+    let reissued = settled_status_for(&rows, &rev("head-1"));
+    let vehicle = reissued
+        .action_id
+        .clone()
+        .expect("legacy status obligation reissued");
+    assert_ne!(vehicle, legacy_action);
+    assert_eq!(reissued.attempts, 2);
+    assert_eq!(reissued.body, status.body, "stored status body unchanged");
+    let intent = intent(&store, &vehicle);
+    assert_eq!(intent.role, ActorRole::Publication);
+    assert_eq!(intent.actor, publisher());
+    assert!(matches!(
+        &intent.action,
+        HostAction::UpsertComment { marker, .. } if marker == "shadow-status"
+    ));
+
+    // A fresh post-#926 status obligation on the same legacy Work never
+    // reuses the old publication-role intent: it has no linked legacy
+    // action or pre-#926 decision, so it stays vehicle-less.
+    seal_review(&store, &work, "head-2", &[]);
+    let head2_status = settled_status_for(&signals(&store, &work), &rev("head-2")).clone();
+    assert_eq!(head2_status.state, SignalStatus::Pending);
+    assert!(
+        head2_status.action_id.is_none(),
+        "a new obligation on a legacy Work must not fall back to the old publication actor"
+    );
+    let report = service(&store, Some(&work));
+    assert_eq!(report.reissued, 0, "{report:?}");
+    let rows = signals(&store, &work);
+    let head2_status = settled_status_for(&rows, &rev("head-2"));
+    assert!(head2_status.action_id.is_none());
 }
 
 #[test]
@@ -1910,8 +2121,9 @@ fn unbound_role_pending_signal_does_not_hold_the_terminal_settle() {
     let store = store();
     let mut cfg = config();
     cfg.budget.max_invocations = 1;
-    // Review actor bound, Publication actor absent: the head signal has
-    // a deliverable role, the lifecycle/status artifacts do not.
+    // Review actor bound, Publication actor absent: the head and status
+    // signals have a deliverable Review role, the publication-role
+    // lifecycle artifacts do not.
     cfg.host.actors = vec![RoleBinding {
         role: ActorRole::Review,
         actor: reviewer(),
@@ -1951,12 +2163,24 @@ fn unbound_role_pending_signal_does_not_hold_the_terminal_settle() {
         &head.marker,
         &head.body,
     );
+    let status = settled_status_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver(
+        &store,
+        &work,
+        status
+            .action_id
+            .as_deref()
+            .expect("review actor binds the status vehicle after #926"),
+        &status.change,
+        &status.marker,
+        &status.body,
+    );
     let rows = signals(&store, &work);
     assert_eq!(signal_for(&rows, "settled").state, SignalStatus::Pending);
     assert!(signal_for(&rows, "settled").action_id.is_none());
-    assert!(
-        signal_for(&rows, "status:settled").action_id.is_none(),
-        "status row has no Publication actor to mint under"
+    assert_eq!(
+        settled_status_for(&rows, &rev("head-1")).state,
+        SignalStatus::Delivered
     );
 
     let from = store
@@ -2003,6 +2227,129 @@ fn unbound_role_pending_signal_does_not_hold_the_terminal_settle() {
         .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
         .unwrap();
     assert_eq!(execution_state, ExecutionState::Failed);
+}
+
+#[test]
+fn status_pending_signal_holds_terminal_settle_only_when_its_role_actor_is_bound() {
+    // Seal a clean review under a config with or without the review
+    // binding, deliver the publication and lifecycle comments, leave
+    // only the (mintable or vehicle-less) status row pending, then
+    // attempt the terminal settle via Resume.
+    fn settle_decision(remove_review_actor: bool) -> CommandDecision {
+        let store = store();
+        let mut cfg = config();
+        cfg.budget.max_invocations = 1;
+        if remove_review_actor {
+            cfg.host.actors.retain(|b| b.role != ActorRole::Review);
+        }
+        let (work, execution) = submit_with(
+            &store,
+            &cfg,
+            if remove_review_actor {
+                "sig-settle-status-no-review"
+            } else {
+                "sig-settle-status-review"
+            },
+        );
+        store
+            .transact(|tx| {
+                assert!(workloop_core::work::admit_queued(tx, &cfg, &execution, NOW)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        grant_comment_write(&store);
+        seal_review(&store, &work, "head-1", &[]);
+
+        for publication in store
+            .transact(|tx| tx.publications_for_work(&work))
+            .unwrap()
+        {
+            if let Some(action_id) = publication.action_id.as_deref() {
+                deliver_review(
+                    &store,
+                    &work,
+                    action_id,
+                    &publication.change,
+                    &publication.head,
+                    &publication.body,
+                );
+            }
+        }
+        let settled = signal_for(&signals(&store, &work), "settled").clone();
+        deliver(
+            &store,
+            &work,
+            settled.action_id.as_deref().expect("settled vehicle"),
+            &settled.change,
+            &settled.marker,
+            &settled.body,
+        );
+        let rows = signals(&store, &work);
+        let status = settled_status_for(&rows, &rev("head-1"));
+        assert_eq!(status.state, SignalStatus::Pending);
+        if remove_review_actor {
+            assert!(
+                status.action_id.is_none(),
+                "no review actor leaves the status row vehicle-less"
+            );
+        } else {
+            assert!(
+                status.action_id.is_some(),
+                "review actor binds the status vehicle"
+            );
+        }
+
+        let from = store
+            .transact(|tx| Ok(tx.execution(&execution)?.unwrap().state))
+            .unwrap();
+        set_execution_state(&store, &execution, from, ExecutionState::Paused);
+        store
+            .transact(|tx| {
+                tx.apply(&Effect::ReleaseSlot {
+                    execution_id: execution.clone(),
+                })
+            })
+            .unwrap();
+        let version = work_version(&store, &work);
+        handle_command(
+            &store,
+            &cfg,
+            &command(
+                if remove_review_actor {
+                    "sig-settle-status-resume-no-review"
+                } else {
+                    "sig-settle-status-resume-review"
+                },
+                CommandBody::Resume {
+                    override_invariant: None,
+                    rationale: None,
+                    note: None,
+                    work_id: work.clone(),
+                    expected_work_version: version,
+                    execution_id: execution.clone(),
+                },
+            ),
+            NOW,
+        )
+        .unwrap()
+    }
+
+    let bound = settle_decision(false);
+    assert!(
+        matches!(
+            bound,
+            CommandDecision::Rejected {
+                reason: RejectionCode::Ineligible,
+                ..
+            }
+        ),
+        "a deliverable pending status vehicle holds the terminal settle: {bound:?}"
+    );
+    let unbound = settle_decision(true);
+    assert!(
+        matches!(unbound, CommandDecision::Accepted { .. }),
+        "a vehicle-less status row without a review actor must not hold the terminal settle: {unbound:?}"
+    );
 }
 
 #[test]
@@ -2472,7 +2819,9 @@ fn same_head_reverdict_refreshes_the_shadow_status_comment() {
     let rows = signals(&store, &work);
     let clean = settled_status_for(&rows, &rev("head-1")).clone();
     assert!(
-        clean.body.contains("**✅ No open findings**"),
+        clean
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         clean.body
     );
@@ -2698,7 +3047,9 @@ fn accepted_judgment_refreshes_the_shadow_status_comment() {
         .expect("accepted judgment commits a status refresh obligation");
     assert_eq!(refreshed.marker, "shadow-status");
     assert!(
-        refreshed.body.contains("**✅ No open findings**"),
+        refreshed
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         refreshed.body
     );
@@ -2726,7 +3077,7 @@ fn head_move_status_refresh_reaches_the_stale_state() {
     assert!(
         settled_status_for(&signals(&store, &work), &rev("head-1"))
             .body
-            .contains("**✅ No open findings**")
+            .contains("**✅ No open findings — merge-ready candidate**")
     );
 
     observe_head(&store, &work, "head-2");
@@ -3244,7 +3595,9 @@ fn head_revert_prefers_the_reverted_heads_own_verdict() {
         .find(|row| row.artifact == "status:head" && row.head == rev("head-1"))
         .expect("reverting refreshes status:head for head-1");
     assert!(
-        reverted.body.contains("**✅ No open findings**"),
+        reverted
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "head-1's own pass verdict must render, not head-2's findings: {}",
         reverted.body
     );
@@ -3599,7 +3952,9 @@ fn identical_clean_pass_re_review_after_in_progress_resettles_status() {
         .expect("identical clean pass re-settles status");
     assert_eq!(resettled.state, SignalStatus::Pending);
     assert!(
-        resettled.body.contains("**✅ No open findings**"),
+        resettled
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         resettled.body
     );
@@ -3685,7 +4040,9 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
         judgment_status.body
     );
     assert!(
-        !judgment_status.body.contains("**✅ No open findings**"),
+        !judgment_status
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         judgment_status.body
     );
@@ -3706,7 +4063,9 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
         .expect("duplicate verdict settles after judgment-in-progress");
     assert_eq!(settled.state, SignalStatus::Pending);
     assert!(
-        settled.body.contains("**✅ No open findings**"),
+        settled
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         settled.body
     );
@@ -3812,6 +4171,64 @@ fn review_delivery_failures_charge_only_the_advisory_transport_account() {
             .as_deref()
             .is_none_or(|r| !r.contains("transport retry bound reached")),
         "advisory failures never pause the lane on transport_exhausted"
+    );
+}
+
+/// #926: the status vehicle now rides the review role, so a failed
+/// status delivery is an advisory review side effect — it records the
+/// failure and its warning without pausing the publication lane and
+/// charges only the advisory transport account.
+#[test]
+fn failed_status_delivery_under_review_role_is_advisory_and_does_not_pause() {
+    let store = store();
+    let (work, execution) = submit(&store, "adv-status");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1")).clone();
+    let vehicle = status.action_id.clone().expect("status vehicle");
+    let intent = intent(&store, &vehicle);
+    assert_eq!(intent.role, ActorRole::Review);
+
+    fail_delivery(
+        &store,
+        &work,
+        &vehicle,
+        "reconciled: no comment with the marker",
+    );
+
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1"));
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert_eq!(
+        status.last_failure.as_deref(),
+        Some("reconciled: no comment with the marker")
+    );
+    assert!(status.action_id.is_none());
+    let usage = store
+        .transact(|tx| tx.work_usage(&work))
+        .unwrap()
+        .expect("usage row exists");
+    assert_eq!(usage.transport_retries_used, 0);
+    assert_eq!(usage.advisory_transport_retries_used, 1);
+    let warnings = store
+        .transact(|tx| tx.recovery_decisions(&work))
+        .unwrap()
+        .iter()
+        .filter(|d| d.classification == "review_side_effect_warning")
+        .count();
+    assert_eq!(warnings, 1);
+    let execution = store
+        .transact(|tx| tx.execution(&execution))
+        .unwrap()
+        .expect("execution exists");
+    assert_ne!(execution.state, ExecutionState::Paused);
+    assert!(
+        execution
+            .pause_reason
+            .as_deref()
+            .is_none_or(|r| !r.contains("transport retry bound reached")),
+        "a failed advisory status update never pauses the lane: {execution:?}"
     );
 }
 

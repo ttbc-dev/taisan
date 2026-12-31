@@ -59,9 +59,10 @@ pub struct CategoryCount {
 
 /// The reconciliation recap the hermes shadow-review summary shape
 /// carries (#900). Taisan does not run hermes' cross-round finding
-/// reconciliation, so the first five counts stay zero for a fresh
+/// reconciliation, so the five rendered counts stay zero for a fresh
 /// verdict; `inconclusive_withheld` records the occurrences the
-/// producer expressly marked `FindingDecidability::Inconclusive`.
+/// producer expressly marked `FindingDecidability::Inconclusive` and
+/// renders as a separate line only when non-zero (#927).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReconciledCounts {
@@ -191,7 +192,8 @@ pub struct ReviewPublication {
     /// ordered finding content) — the artifact's `verdict \`<sha12>\``
     /// identity and the hidden verdict marker's `verdict_sha256`.
     pub verdict_sha256: String,
-    /// The reviewed diff-target snapshot identity (`review-snapshot-<sha12>`).
+    /// The reviewed change's hermes live-snapshot identity
+    /// (`live-<sanitized repository>-pr-<display number>`).
     pub snapshot_id: String,
     /// Digest of the reviewed diff-target snapshot — the artifact's
     /// `snapshot_sha256` and the hidden verdict marker field.
@@ -831,6 +833,13 @@ fn render_findings(
 /// and this keeps a verdict with many distinct categories bounded too.
 const MAX_COUNTS_SEGMENT_BYTES: usize = 1000;
 
+/// Bound for the displayed snapshot id inside its Markdown code span.
+/// It covers the hermes live form for the longest valid GitHub
+/// repository id (owner 39 + `/` + repo 100) plus the `live-`/`-pr-`
+/// affixes and a PR number, while still bounding a legacy stored or
+/// fallback opaque snapshot id (#927).
+const MAX_SNAPSHOT_ID_CHARS: usize = 200;
+
 /// Sanitize one identifier rendered inside a Markdown code span: keep
 /// the safe identifier alphabet, replace anything else, and bound the
 /// displayed length so an untrusted head/id can neither break the code
@@ -853,9 +862,65 @@ fn code_span_token(value: &str, max_chars: usize) -> String {
     out
 }
 
-/// Digest of the reviewed diff-target snapshot and its deterministic
-/// display identity. Covers every field of the exact target so a base
-/// or target-revision move is a different snapshot, not the same one.
+/// Display identity of the reviewed change in the hermes live-snapshot
+/// form `live-<owner>-<repo>-pr-<n>`: every repository-id character
+/// outside `[A-Za-z0-9.-]` becomes `-` (the hermes `snapshotIdForLive`
+/// rule), and the change request's display number forms the final
+/// segment. A change request with no recorded display number falls
+/// back to its sanitized opaque id so the visible identity stays
+/// deterministic and non-empty.
+fn review_snapshot_live_id(target: &DiffTarget) -> String {
+    let sanitize = |value: &str| -> String {
+        value
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-') {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    let repository = sanitize(target.change.repository.repository.as_str());
+    let change = match target.change.display_number {
+        Some(number) => number.to_string(),
+        None => sanitize(target.change.change_request.as_str()),
+    };
+    format!("live-{repository}-pr-{change}")
+}
+
+/// The presentation display number durably recorded for a change, if
+/// any. `DiffTarget` producers may omit it (the adopted
+/// `change_bindings` row stores no display number), while the change's
+/// recorded observations (an arm's head claim, an applied
+/// opened-change receipt's `ChangeOpened` effect) do; the publication
+/// identity resolves the number from that evidence without changing
+/// any target serialization or digest (#927).
+fn recorded_display_number(
+    tx: &dyn ReadView,
+    change: &ChangeRequestRef,
+) -> Result<Option<u64>, StoreError> {
+    Ok(tx
+        .observations_for_change(change)?
+        .iter()
+        .rev()
+        .flat_map(|observation| observation.fact.changes())
+        .filter(|recorded| {
+            recorded.repository == change.repository
+                && recorded.change_request == change.change_request
+        })
+        .find_map(|recorded| recorded.display_number))
+}
+
+/// Digest of the reviewed diff-target snapshot and its hermes live
+/// display identity (#927). The digest covers the change identity
+/// (`repository`, `change_request` — presentation-only
+/// `display_number` is excluded), the head, the base, and the
+/// target-branch revision, so head/base/target motion is a different
+/// snapshot while the same diff identity keeps one digest (#927); the
+/// visible id names the live PR snapshot slot, matching the hermes
+/// shadow-review summary.
 fn review_snapshot(target: &DiffTarget) -> (String, String) {
     let material = canonical_json(&serde_json::json!({
         "change": {
@@ -867,8 +932,7 @@ fn review_snapshot(target: &DiffTarget) -> (String, String) {
         "target_revision": target.target_revision,
     }));
     let sha256 = sha256_hex("review-snapshot-v1", material.as_slice());
-    let id = format!("review-snapshot-{}", &sha256[..12]);
-    (id, sha256)
+    (review_snapshot_live_id(target), sha256)
 }
 
 /// Deterministic content digest of one terminal verdict: its snapshot
@@ -940,11 +1004,15 @@ fn reconciled_counts_for(findings: &[FindingOccurrence]) -> ReconciledCounts {
     }
 }
 
-/// The hermes summary state line for the verdict class.
+/// The hermes summary state line for the verdict class (#927). A
+/// complete zero-finding verdict renders the hermes clean/merge-ready
+/// line; taisan publication obligations carry no per-verdict thread
+/// resolution leg, so the `closing N resolved thread(s)` variant is
+/// not applicable.
 fn summary_state_line(publication: &ReviewPublication) -> String {
     match publication.verdict {
         PublicationVerdict::Pass => format!(
-            "✅ clean — reviewed `{}`, no findings, nothing to converge",
+            "✅ clean — reviewed `{}`, no findings, all threads resolved",
             code_span_token(&publication.head.object, 12)
         ),
         PublicationVerdict::Findings => format!(
@@ -1005,14 +1073,16 @@ fn summary_counts_text(publication: &ReviewPublication) -> String {
     out
 }
 
-/// The artifact body the vehicle posts (#900/#901): the hermes
+/// The artifact body the vehicle posts (#900/#901/#904/#927): the hermes
 /// shadow-review summary shape — advisory heading, state line, verdict
-/// sha/head/counts line, applicable optional lines, the reconciled
-/// recap, the bounded findings entries for `findings`, the snapshot
-/// line, and the hidden verdict-level `<!-- shadow-review {...} -->`
-/// marker carrying the hermes verdict payload (`verdict_sha256`,
-/// `snapshot_sha256`, plus degraded-body fields when inconclusive).
-/// Every summary value comes from the recorded obligation fields. The
+/// sha/head/counts line, the pass no-new-findings line, the reconciled
+/// recap, the non-zero withheld line, the bounded unanchored-findings
+/// section for `findings`, the snapshot line, and the hidden
+/// verdict-level `<!-- shadow-review {...} -->` marker carrying the
+/// hermes verdict payload (`verdict_sha256`, `snapshot_sha256`, plus
+/// degraded-body fields when inconclusive). Anchored findings become
+/// inline PR review comments instead of summary entries (#904). Every
+/// summary value comes from the recorded obligation fields. The
 /// durable obligation marker (`wl-review-verdict-<publication_id>`)
 /// stays on the ledger row; the review transport posts this body
 /// verbatim and reconciles it by exact body, bound head, and reviewer
@@ -1029,41 +1099,36 @@ fn artifact_render(
         code_span_token(&publication.head.object, 12),
         summary_counts_text(publication)
     );
-    let mut optional = Vec::new();
-    if publication.verdict == PublicationVerdict::Pass {
-        optional.push(
-            "✅ No new findings — every detected candidate was already reported or withheld as inconclusive."
-                .to_string(),
-        );
-    }
-    if publication.reconciled_counts.inconclusive_withheld > 0 {
-        optional.push(format!(
-            "{} inconclusive candidate(s) withheld from inline output.",
-            publication.reconciled_counts.inconclusive_withheld
-        ));
-    }
     let reconciled = publication.reconciled_counts;
     let reconciled_line = format!(
-        "reconciled: {} still-open · {} regressed · {} verified-fixed · {} kept-open · {} already-reported · {} inconclusive withheld",
+        "reconciled: {} still-open · {} regressed · {} verified-fixed · {} kept-open · {} already-reported.",
         reconciled.still_open,
         reconciled.regressed,
         reconciled.verified_fixed,
         reconciled.kept_open,
         reconciled.already_reported,
-        reconciled.inconclusive_withheld,
     );
     let snapshot_line = format!(
         "snapshot `{}` · snapshot_sha256 `{}`",
-        code_span_token(&publication.snapshot_id, 80),
+        code_span_token(&publication.snapshot_id, MAX_SNAPSHOT_ID_CHARS),
         code_span_token(&publication.snapshot_sha256, 16),
     );
     let mut body = format!("{SHADOW_REVIEW_HEADER}\n\n{state_line}\n{verdict_line}");
-    for line in optional {
+    if publication.verdict == PublicationVerdict::Pass {
         body.push('\n');
-        body.push_str(&line);
+        body.push_str(
+            "✅ No new findings — every detected candidate was already reported or withheld as inconclusive.",
+        );
     }
     body.push('\n');
     body.push_str(&reconciled_line);
+    if reconciled.inconclusive_withheld > 0 {
+        body.push('\n');
+        body.push_str(&format!(
+            "{} inconclusive candidate(s) withheld from inline output.",
+            reconciled.inconclusive_withheld
+        ));
+    }
     let rendered = if publication.verdict == PublicationVerdict::Findings {
         render_findings(publication, findings)
     } else {
@@ -1407,7 +1472,17 @@ pub(crate) fn commit_publication(
         };
         supersede(tx, stale, reason)?;
     }
-    let (snapshot_id, snapshot_sha256) = review_snapshot(target);
+    // A resolved target may omit the change's presentation metadata
+    // (the adopted `change_bindings` row carries no display number).
+    // Resolve it from the change's durable record so every verdict for
+    // the PR — pass, findings, or inconclusive — renders the same
+    // hermes live snapshot identity (#927).
+    let mut resolved_target = target.clone();
+    if resolved_target.change.display_number.is_none() {
+        resolved_target.change.display_number =
+            recorded_display_number(tx, &resolved_target.change)?;
+    }
+    let (snapshot_id, snapshot_sha256) = review_snapshot(&resolved_target);
     let verdict_sha256 = review_verdict_sha256(&snapshot_sha256, verdict, findings_count, findings);
     let category_counts = if verdict == PublicationVerdict::Findings {
         category_counts_for(findings, findings_count)
@@ -1420,7 +1495,7 @@ pub(crate) fn commit_publication(
         work_id: work.id.clone(),
         repository: target.change.repository.clone(),
         change_request,
-        change: target.change.clone(),
+        change: resolved_target.change.clone(),
         head: target.head.clone(),
         verdict,
         findings_count,
@@ -1977,7 +2052,7 @@ mod tests {
             verdict,
             findings_count,
             verdict_sha256: "a".repeat(64),
-            snapshot_id: "review-snapshot-bbbbbbbbbbbb".into(),
+            snapshot_id: "live-local-repo-pr-1".into(),
             snapshot_sha256: "b".repeat(64),
             category_counts: Vec::new(),
             reconciled_counts: ReconciledCounts::default(),
@@ -2783,13 +2858,18 @@ mod tests {
         assert!(body.starts_with(SHADOW_REVIEW_HEADER));
         assert!(
             body.contains(
-                "✅ clean — reviewed `head-1`, no findings, nothing to converge\n\
+                "✅ clean — reviewed `head-1`, no findings, all threads resolved\n\
                  verdict `aaaaaaaaaaaa` on `head-1` — no findings.\n\
                  ✅ No new findings — every detected candidate was already reported or withheld as inconclusive.\n\
-                 reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld\n\n\
-                 snapshot `review-snapshot-bbbbbbbbbbbb` · snapshot_sha256 `bbbbbbbbbbbbbbbb`"
+                 reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported.\n\n\
+                 snapshot `live-local-repo-pr-1` · snapshot_sha256 `bbbbbbbbbbbbbbbb`"
             ),
             "{body}"
+        );
+        assert!(
+            !body.contains("inconclusive withheld")
+                && !body.contains("withheld from inline output"),
+            "zero withheld must not render a withheld line: {body}"
         );
         for old_line in [
             "review verdict:",
@@ -2827,8 +2907,13 @@ mod tests {
         assert!(body.contains(
             "⚠️ inconclusive verdict — no completed review verdict covers this head\n\
              verdict `aaaaaaaaaaaa` on `head-1` — no findings.\n\
-             reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 0 inconclusive withheld"
+             reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported."
         ));
+        assert!(
+            !body.contains("inconclusive withheld")
+                && !body.contains("withheld from inline output"),
+            "zero withheld must not render a withheld line: {body}"
+        );
         assert!(
             !body.contains("No new findings"),
             "a non-completed verdict never prints the no-new-findings line: {body}"
@@ -2913,21 +2998,21 @@ mod tests {
         let verdict = visible
             .find("verdict `aaaaaaaaaaaa` on `head-1` — 🔴 bug×2  🔵 docs×1.")
             .expect("verdict line");
+        let reconciled = visible
+            .find(
+                "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported.",
+            )
+            .expect("reconciled line");
         let withheld = visible
             .find("1 inconclusive candidate(s) withheld from inline output.")
             .expect("withheld optional line");
-        let reconciled = visible
-            .find(
-                "reconciled: 0 still-open · 0 regressed · 0 verified-fixed · 0 kept-open · 0 already-reported · 1 inconclusive withheld",
-            )
-            .expect("reconciled line");
         let snapshot = visible
-            .find("snapshot `review-snapshot-bbbbbbbbbbbb` · snapshot_sha256 `bbbbbbbbbbbbbbbb`")
+            .find("snapshot `live-local-repo-pr-1` · snapshot_sha256 `bbbbbbbbbbbbbbbb`")
             .expect("snapshot line");
         assert!(state < verdict);
-        assert!(verdict < withheld);
-        assert!(withheld < reconciled);
-        assert!(reconciled < snapshot);
+        assert!(verdict < reconciled);
+        assert!(reconciled < withheld);
+        assert!(withheld < snapshot);
         // All three findings are anchored inline comments and are not
         // duplicated in the summary body.
         assert_eq!(inline.len(), 3);
@@ -2948,9 +3033,154 @@ mod tests {
         assert_eq!(verdict_marker["verdict_sha256"], "a".repeat(64));
         assert_eq!(verdict_marker["snapshot_sha256"], "b".repeat(64));
         assert_eq!(rendered_markers(&p, &findings).len(), 3);
-        // The withheld optional line precedes the snapshot line and the
-        // reconciled line names all six counts in the documented order.
+        // The withheld optional line follows the reconciled recap and
+        // precedes the snapshot line; the reconciled line names the
+        // five hermes counts in the documented order.
         assert_eq!((body, inline), artifact_render(&p, &findings));
+    }
+
+    #[test]
+    fn snapshot_identity_uses_hermes_live_form_and_keeps_target_digest() {
+        let repo = RepositoryRef::new(
+            HostInstanceId::trusted("github.com"),
+            RepositoryId::trusted("shimpeiws/hermes-setup"),
+        );
+        let change = ChangeRequestRef {
+            repository: repo.clone(),
+            change_request: ChangeRequestId::trusted("PR_kwDOignored"),
+            display_number: Some(879),
+        };
+        let head = CommitRevision::new(repo.clone(), "bfc0830a2ff4").unwrap();
+        let target = DiffTarget {
+            change: change.clone(),
+            head: head.clone(),
+            base: Some(CommitRevision::new(repo.clone(), "base-1").unwrap()),
+            target_revision: None,
+        };
+        let (id, digest) = review_snapshot(&target);
+        assert_eq!(id, "live-shimpeiws-hermes-setup-pr-879");
+        assert_eq!(digest.len(), 64);
+        // A head move changes the content digest but not the live PR
+        // snapshot identity, matching hermes' snapshot_id vs bundle hash.
+        let moved = DiffTarget {
+            head: CommitRevision::new(repo.clone(), "bfc0830a2ff5").unwrap(),
+            ..target.clone()
+        };
+        let (moved_id, moved_digest) = review_snapshot(&moved);
+        assert_eq!(moved_id, id);
+        assert_ne!(moved_digest, digest);
+        // With no display number the sanitized opaque change id stands in.
+        let fallback_repo = RepositoryRef::new(
+            HostInstanceId::trusted("github.com"),
+            RepositoryId::trusted("owner/r_e/p_o"),
+        );
+        let fallback = DiffTarget {
+            change: ChangeRequestRef {
+                repository: fallback_repo.clone(),
+                change_request: ChangeRequestId::trusted("cr:99/x"),
+                display_number: None,
+            },
+            head: CommitRevision::new(fallback_repo, "head-1").unwrap(),
+            base: None,
+            target_revision: None,
+        };
+        assert_eq!(
+            review_snapshot(&fallback).0,
+            "live-owner-r-e-p-o-pr-cr-99-x"
+        );
+        // The hermes live form keeps dots and letter case in the
+        // repository id, and the code-span renderer preserves both.
+        let dotted_repo = RepositoryRef::new(
+            HostInstanceId::trusted("github.com"),
+            RepositoryId::trusted("Owner/My.Repo"),
+        );
+        let dotted = DiffTarget {
+            change: ChangeRequestRef {
+                repository: dotted_repo.clone(),
+                change_request: ChangeRequestId::trusted("PR_1"),
+                display_number: Some(12),
+            },
+            head: CommitRevision::new(dotted_repo, "head-1").unwrap(),
+            base: None,
+            target_revision: None,
+        };
+        let (dotted_id, _) = review_snapshot(&dotted);
+        assert_eq!(dotted_id, "live-Owner-My.Repo-pr-12");
+        let mut p = publication(PublicationVerdict::Pass, 0);
+        p.snapshot_id = dotted_id;
+        let body = artifact_body(&p, &[]);
+        assert!(
+            body.contains("snapshot `live-Owner-My.Repo-pr-12` · snapshot_sha256 `"),
+            "the rendered snapshot line keeps dots and letter case: {body}"
+        );
+        // The digest binds identity (repository + change_request), not
+        // the presentation-only display number: the same change/head
+        // with the number omitted hashes identically while the visible
+        // id falls back to the opaque spelling.
+        let unnumbered = DiffTarget {
+            change: ChangeRequestRef {
+                display_number: None,
+                ..target.change.clone()
+            },
+            ..target.clone()
+        };
+        let (unnumbered_id, unnumbered_digest) = review_snapshot(&unnumbered);
+        assert_eq!(unnumbered_digest, digest);
+        assert_eq!(
+            unnumbered_id,
+            "live-shimpeiws-hermes-setup-pr-PR-kwDOignored"
+        );
+    }
+
+    #[test]
+    fn snapshot_line_sanitizes_and_bounds_legacy_snapshot_id() {
+        let mut p = publication(PublicationVerdict::Pass, 0);
+        p.snapshot_id = format!("review-snapshot-`evil`\n{}", "a".repeat(200));
+        let body = artifact_body(&p, &[]);
+        let snapshot_line = body
+            .lines()
+            .find(|line| line.starts_with("snapshot `"))
+            .expect("snapshot line");
+        let rendered_id = snapshot_line.split('`').nth(1).expect("snapshot code span");
+        assert!(
+            rendered_id.starts_with("review-snapshot-?evil?"),
+            "{snapshot_line}"
+        );
+        assert!(
+            rendered_id.chars().count() <= MAX_SNAPSHOT_ID_CHARS,
+            "{snapshot_line}"
+        );
+        assert!(!rendered_id.contains('\n'), "{snapshot_line}");
+        assert!(!body.contains("`evil`"));
+    }
+
+    #[test]
+    fn snapshot_line_keeps_full_hermes_live_id_for_long_repository() {
+        let owner = "a".repeat(39);
+        let name = "b".repeat(100);
+        let repo = RepositoryRef::new(
+            HostInstanceId::trusted("github.com"),
+            RepositoryId::trusted(format!("{owner}/{name}")),
+        );
+        let change = ChangeRequestRef {
+            repository: repo.clone(),
+            change_request: ChangeRequestId::trusted("PR_kwDOLong"),
+            display_number: Some(123456),
+        };
+        let target = DiffTarget {
+            change,
+            head: CommitRevision::new(repo, "head-1").unwrap(),
+            base: None,
+            target_revision: None,
+        };
+        let (id, _) = review_snapshot(&target);
+        assert_eq!(id, format!("live-{owner}-{name}-pr-123456"));
+        assert!(id.chars().count() <= MAX_SNAPSHOT_ID_CHARS);
+        let mut p = publication(PublicationVerdict::Pass, 0);
+        p.snapshot_id = id.clone();
+        let body = artifact_body(&p, &[]);
+        let expected = format!("snapshot `{id}` · snapshot_sha256 `");
+        assert!(body.contains(&expected), "{body}");
     }
 
     #[test]

@@ -387,10 +387,12 @@ CREATE INDEX IF NOT EXISTS observations_fact_kind
 -- change_request) in whichever slot the fact carries it — `$.change`
 -- (change_head, check, merge_check, change_merged, change_closed),
 -- `$.subject.change` (a host_read of a pr/check/review subject), or
--- `$.target.change` (mergeability, review, assessment). The host half
--- stays out of the key: rows written before host-instance unification
--- carry raw endpoint spellings only the canonicalized Rust comparison
--- can match (#733).
+-- `$.target.change` (mergeability, review, assessment). An applied
+-- host_action_result carries it inside `$.effects[].change` instead
+-- and is matched through observations_fact_kind (json_each cannot be
+-- an expression-index key). The host half stays out of the key: rows
+-- written before host-instance unification carry raw endpoint
+-- spellings only the canonicalized Rust comparison can match (#733).
 CREATE INDEX IF NOT EXISTS observations_change
     ON observations (
         COALESCE(
