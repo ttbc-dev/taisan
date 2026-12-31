@@ -1254,16 +1254,26 @@ pub(crate) fn resettle_status_if_in_progress(
                 && signal.head == target.head
         })
         .is_some_and(crate::signal::status_signal_shows_in_progress);
-    let head_in_progress = signals
-        .iter()
-        .rev()
-        .find(|signal| {
-            signal.artifact.starts_with("head:")
-                && signal.state != crate::signal::SignalStatus::Superseded
-                && signal.head == target.head
-        })
-        .is_some_and(crate::signal::head_signal_shows_in_progress);
-    if !status_in_progress && !head_in_progress {
+    // The shadow-review-head comment is one upserted comment per change,
+    // shared across heads: inspect the newest non-superseded head-class row
+    // for the whole change rather than only the target head's rows. A
+    // comment left in-progress by another head's delivered signal (for
+    // example after a revert whose ChangeHead refresh only emits
+    // `status:head`) or rendering another head must still be restored to
+    // this verdict. A target head the recorded evidence already moved past
+    // can never deliver a resettle vehicle.
+    let head_needs_resettle = !head_moved_past(tx, &target.change, &target.head)?
+        && signals
+            .iter()
+            .rev()
+            .find(|signal| {
+                signal.artifact.starts_with("head:")
+                    && signal.state != crate::signal::SignalStatus::Superseded
+            })
+            .is_some_and(|signal| {
+                crate::signal::head_signal_shows_in_progress(signal) || signal.head != target.head
+            });
+    if !status_in_progress && !head_needs_resettle {
         return Ok(());
     }
     let settle_run_id =
@@ -1288,7 +1298,7 @@ pub(crate) fn resettle_status_if_in_progress(
             now_unix_seconds,
         )?;
     }
-    if head_in_progress {
+    if head_needs_resettle {
         crate::signal::commit_settled_head_episode(
             tx,
             work,

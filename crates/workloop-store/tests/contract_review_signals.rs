@@ -4193,6 +4193,78 @@ fn resettle_head_signal_when_status_already_left_in_progress() {
 }
 
 #[test]
+fn duplicate_verdict_resettles_head_comment_left_in_progress_by_another_head() {
+    let store = store();
+    let (work, _execution) = submit(&store, "sig-head-resettle-cross-head");
+    grant_comment_write(&store);
+    observe_head(&store, &work, "head-1");
+    seal_review(&store, &work, "head-1", &[]);
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("head-1 publication");
+    let settled = settled_head_for(&signals(&store, &work), &rev("head-1")).clone();
+    deliver_head(
+        &store,
+        &work,
+        settled.action_id.as_deref().unwrap(),
+        &settled.change,
+        &settled.marker,
+        &settled.body,
+    );
+
+    // A different head's review attempt delivers its in-progress head
+    // signal to the one shared shadow-review-head comment.
+    observe_head(&store, &work, "head-2");
+    let arm_two = arm(&store, &work, "head-2");
+    let rows = signals(&store, &work);
+    let head_armed = signal_for(&rows, &format!("head:armed:{}", arm_two.arm_id)).clone();
+    assert_head_signal_body(&head_armed, "in_progress", None, None);
+    deliver_head(
+        &store,
+        &work,
+        head_armed.action_id.as_deref().unwrap(),
+        &head_armed.change,
+        &head_armed.marker,
+        &head_armed.body,
+    );
+
+    // Reverting to head-1 refreshes the status class only; the shared head
+    // comment still renders head-2 in-progress from its delivered row.
+    observe_head(&store, &work, "head-1");
+    let rows = signals(&store, &work);
+    let latest_head = rows
+        .iter()
+        .rev()
+        .find(|row| row.artifact.starts_with("head:") && row.state != SignalStatus::Superseded)
+        .expect("latest head-class row");
+    assert_eq!(latest_head.head, rev("head-2"));
+    assert_head_signal_body(latest_head, "in_progress", None, None);
+
+    // The duplicate head-1 verdict re-seal must resettle the shared head
+    // comment even though head-1's own head rows are not in-progress.
+    seal_review(&store, &work, "head-1", &[]);
+    let rows = signals(&store, &work);
+    let resettled = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.artifact
+                .starts_with(&format!("head:settled:{}:", publication.publication_id))
+        })
+        .expect("cross-head in-progress head comment re-settles for head-1");
+    assert_eq!(
+        resettled.artifact,
+        format!("head:settled:{}:2", publication.publication_id)
+    );
+    assert_eq!(resettled.head, rev("head-1"));
+    assert_eq!(resettled.state, SignalStatus::Pending);
+    assert_head_signal_body(resettled, "reviewed", Some(0), None);
+}
+
+#[test]
 fn advisory_head_intents_are_not_settlement_blocking_actions() {
     let store = store();
     let (work, _execution) = submit(&store, "sig-head-advisory-blocking");

@@ -49,7 +49,14 @@ comment added for #928 on 2026-12-31)
   clean pass or identical finding set through `seal_round`'s idempotent
   early return) re-settles an in-progress comment with a fresh
   `status:settled:<publication_id>:<n>` episode, so a later same-head
-  review attempt's `InProgress` state is not left behind. An accepted
+  review attempt's `InProgress` state is not left behind. Because the
+  `shadow-review-head` comment is one upserted comment per change shared
+  across heads, the same duplicate verdict re-seal also restores it when
+  the newest non-superseded `head:*` row belongs to another head or still
+  renders `in_progress` (for example after a head revert whose
+  `ChangeHead` refresh emits only `status:head`), minting a fresh
+  `head:settled:<publication_id>:<n>` episode unless the recorded head
+  evidence already moved the target head past. An accepted
   `judge-findings` decision commits `status:judgment:<command_id>` so
   the open-findings table closes dismissed/accepted rows immediately
   (a later re-decision is another command id and refreshes again).
@@ -340,7 +347,12 @@ signal row so retries and reissues reuse identical bytes:
   Execution can carry the vehicle. On a duplicate-verdict resettle,
   the `status:*` and `head:*` classes are checked and re-settled
   independently, so a `status:head` refresh leaving one class inert
-  cannot strand the other in `in_progress`. The live transport appends its trailing
+  cannot strand the other in `in_progress`. The head class inspects the
+  newest non-superseded `head:*` row across the whole change (the single
+  shared comment's current rendering), so an in-progress or other-head
+  rendering left by another head's delivered signal is restored to the
+  target verdict; a target head the recorded evidence already moved past
+  is not resettled. The live transport appends its trailing
   `<!-- shadow-review-head -->` envelope; `find_comment` matches only
   that exact tail, while the body's own marker carries JSON and is
   never mistaken for the envelope. The marker lookup binds the posting
@@ -487,10 +499,13 @@ Contract cases the tests pin:
   `status:settled:<publication_id>:<n>` episode and a fresh
   `head:settled:<publication_id>:<n>` head episode;
 - a duplicate same-head verdict re-settles the head comment even when
-  only the head class was left in-progress (status already left it),
-  and a pending, failed, or unknown advisory head signal/action intent
-  never defers terminal settlement (`failed_advisory_head_signal_does_not_hold_the_terminal_settle`,
-  `advisory_head_intents_are_not_settlement_blocking_actions`);
+  only the head class was left in-progress (status already left it) or
+  when the newest head-class row belongs to another head (a reverted
+  head's shared comment restores this verdict), while a pending, failed,
+  or unknown advisory head signal/action intent never defers terminal
+  settlement (`failed_advisory_head_signal_does_not_hold_the_terminal_settle`,
+  `advisory_head_intents_are_not_settlement_blocking_actions`,
+  `legacy_failed_head_signal_records_advisory_warning_without_pause`);
 - the shadow-review-head body renders the hermes shape for
   in_progress/reviewed (0 and N findings)/error, escapes and bounds
   untrusted fields, mints its upsert vehicle under the Review actor
