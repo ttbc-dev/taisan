@@ -62,7 +62,8 @@ the poll head itself records nothing. See
 [review-publication](review-publication.md) §3.
 
 The upserted review status comment (`HostAction::UpsertComment`,
-#334/#902) uses the transport marker `shadow-status` and its body starts
+#334/#902, minted under the review role actor for #926) uses the
+transport marker `shadow-status` and its body starts
 with the locating `<!-- shadow-status -->` line plus the hidden
 `<!-- shadow-status {...} -->` heads marker. The transport appends its
 own trailing `<!-- shadow-status -->` envelope; `logical_comment_body`

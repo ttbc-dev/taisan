@@ -474,6 +474,7 @@ fn deliver(
     marker: &str,
     body: &str,
 ) {
+    let actor = intent(store, action_id).actor;
     let body_digest = sha256_hex(
         "comment-v1",
         &canonical_json(&serde_json::json!({ "body": body })),
@@ -483,12 +484,12 @@ fn deliver(
         work_id,
         ObservationFact::HostActionResult {
             action_id: action_id.into(),
-            authenticated_actor: Some(publisher()),
+            authenticated_actor: Some(actor.clone()),
             status: HostActionStatus::Applied,
             effects: vec![NormalizedEffectFact::CommentPosted {
                 change: change.clone(),
                 comment_id: "c-1".into(),
-                actor: publisher(),
+                actor,
                 marker: marker.into(),
                 body_digest,
                 target: None,
@@ -530,12 +531,13 @@ fn deliver_review(
 
 /// The adapter's failed receipt for an obligation's vehicle.
 fn fail_delivery(store: &SqliteStore, work_id: &WorkId, action_id: &str, reason: &str) {
+    let actor = intent(store, action_id).actor;
     emit(
         store,
         work_id,
         ObservationFact::HostActionResult {
             action_id: action_id.into(),
-            authenticated_actor: Some(publisher()),
+            authenticated_actor: Some(actor),
             status: HostActionStatus::Failed {
                 reason: reason.into(),
             },
@@ -938,7 +940,9 @@ fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
     let status = settled_status_for(&rows, &rev("head-1"));
     assert_shadow_status_body(status, &rev("head-1"), Some(&rev("head-1")));
     assert!(
-        status.body.contains("**✅ No open findings**"),
+        status
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         status.body
     );
@@ -947,6 +951,115 @@ fn a_sealed_verdict_commits_the_settled_and_status_obligations() {
         panic!("the status vehicle is an UpsertComment: {status_intent:?}");
     };
     assert_eq!(marker, "shadow-status");
+}
+
+#[test]
+fn status_vehicle_uses_review_role_actor_and_lifecycle_keeps_publication() {
+    let store = store();
+    let (work, _) = submit(&store, "sig-review-actor");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let rows = signals(&store, &work);
+    let settled = signal_for(&rows, "settled");
+    let status = settled_status_for(&rows, &rev("head-1"));
+    let settled_intent = intent(&store, settled.action_id.as_deref().unwrap());
+    let status_intent = intent(&store, status.action_id.as_deref().unwrap());
+    assert_eq!(settled_intent.role, ActorRole::Publication);
+    assert_eq!(settled_intent.actor, publisher());
+    assert_eq!(
+        status_intent.role,
+        ActorRole::Review,
+        "the shadow-status upsert posts under the review role binding"
+    );
+    assert_eq!(status_intent.actor, reviewer());
+    assert!(matches!(
+        status_intent.action,
+        HostAction::UpsertComment { .. }
+    ));
+
+    // The rendered status carries the hermes-aligned wording, a
+    // reconciled line for the recorded verdict with no zero withheld
+    // count, and the 12-char snapshot digest in its footer.
+    let publication = store
+        .transact(|tx| tx.publications_for_work(&work))
+        .unwrap()
+        .remove(0);
+    assert!(
+        status
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
+        "{}",
+        status.body
+    );
+    assert!(
+        status.body.contains(
+            "Reconciled: 0 posted · 0 still-open · 0 verified-fixed · 0 kept-open · 0 already-reported"
+        ),
+        "{}",
+        status.body
+    );
+    assert!(
+        !status.body.contains("inconclusive withheld"),
+        "{}",
+        status.body
+    );
+    assert!(
+        status.body.contains(&format!(
+            "snapshot `{}`",
+            &publication.snapshot_sha256[..12]
+        )),
+        "{}",
+        status.body
+    );
+    assert!(
+        status.body.contains(
+            "Next: nothing to chase — land the PR or keep working; any later finding appears as a fresh thread."
+        ),
+        "{}",
+        status.body
+    );
+}
+
+#[test]
+fn a_status_vehicle_without_a_review_actor_is_not_minted_or_reissued() {
+    let store = store();
+    let mut cfg = config();
+    cfg.host.actors.retain(|b| b.role != ActorRole::Review);
+    let (work, _) = submit_with(&store, &cfg, "sig-no-review-actor");
+    grant_comment_write(&store);
+    seal_review(&store, &work, "head-1", &[]);
+
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1")).clone();
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert!(
+        status.action_id.is_none(),
+        "no review actor means no status vehicle, never a publication-actor fallback"
+    );
+    assert_eq!(
+        decisions(&store, &status.signal_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
+    assert!(
+        !store
+            .transact(|tx| tx.action_intents())
+            .unwrap()
+            .iter()
+            .any(|i| matches!(i.action, HostAction::UpsertComment { .. })),
+        "no UpsertComment intent is recorded without a review actor"
+    );
+
+    let report = service(&store, Some(&work));
+    assert_eq!(report.reissued, 0, "{report:?}");
+    let rows = signals(&store, &work);
+    let status = settled_status_for(&rows, &rev("head-1"));
+    assert_eq!(status.state, SignalStatus::Pending);
+    assert!(status.action_id.is_none());
+    assert_eq!(
+        decisions(&store, &status.signal_id),
+        vec!["committed", "vehicle_unavailable"]
+    );
 }
 
 #[test]
@@ -2194,7 +2307,9 @@ fn same_head_reverdict_refreshes_the_shadow_status_comment() {
     let rows = signals(&store, &work);
     let clean = settled_status_for(&rows, &rev("head-1")).clone();
     assert!(
-        clean.body.contains("**✅ No open findings**"),
+        clean
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         clean.body
     );
@@ -2420,7 +2535,9 @@ fn accepted_judgment_refreshes_the_shadow_status_comment() {
         .expect("accepted judgment commits a status refresh obligation");
     assert_eq!(refreshed.marker, "shadow-status");
     assert!(
-        refreshed.body.contains("**✅ No open findings**"),
+        refreshed
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         refreshed.body
     );
@@ -2448,7 +2565,7 @@ fn head_move_status_refresh_reaches_the_stale_state() {
     assert!(
         settled_status_for(&signals(&store, &work), &rev("head-1"))
             .body
-            .contains("**✅ No open findings**")
+            .contains("**✅ No open findings — merge-ready candidate**")
     );
 
     observe_head(&store, &work, "head-2");
@@ -2966,7 +3083,9 @@ fn head_revert_prefers_the_reverted_heads_own_verdict() {
         .find(|row| row.artifact == "status:head" && row.head == rev("head-1"))
         .expect("reverting refreshes status:head for head-1");
     assert!(
-        reverted.body.contains("**✅ No open findings**"),
+        reverted
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "head-1's own pass verdict must render, not head-2's findings: {}",
         reverted.body
     );
@@ -3321,7 +3440,9 @@ fn identical_clean_pass_re_review_after_in_progress_resettles_status() {
         .expect("identical clean pass re-settles status");
     assert_eq!(resettled.state, SignalStatus::Pending);
     assert!(
-        resettled.body.contains("**✅ No open findings**"),
+        resettled
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         resettled.body
     );
@@ -3407,7 +3528,9 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
         judgment_status.body
     );
     assert!(
-        !judgment_status.body.contains("**✅ No open findings**"),
+        !judgment_status
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         judgment_status.body
     );
@@ -3428,7 +3551,9 @@ fn accepted_judgment_while_same_head_review_running_stays_in_progress() {
         .expect("duplicate verdict settles after judgment-in-progress");
     assert_eq!(settled.state, SignalStatus::Pending);
     assert!(
-        settled.body.contains("**✅ No open findings**"),
+        settled
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
         "{}",
         settled.body
     );

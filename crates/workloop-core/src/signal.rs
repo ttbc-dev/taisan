@@ -358,13 +358,24 @@ fn shadow_status_body(
             p.verdict_sha256.clone()
         }
     });
+    // The status footer shows the hermes `snapshot\`<sha12>\`` token:
+    // the verdict publication's snapshot digest. Legacy rows without
+    // the digest fall back to the recorded snapshot identity (stripping
+    // the `review-snapshot-` display prefix when present), then the
+    // sealed round id.
     let snapshot_id = publication.as_ref().map(|p| {
-        if p.snapshot_id.is_empty() {
-            p.round_id.clone().unwrap_or_default()
-        } else {
+        if !p.snapshot_sha256.is_empty() {
+            p.snapshot_sha256.clone()
+        } else if let Some(digest) = p.snapshot_id.strip_prefix("review-snapshot-") {
+            digest.to_string()
+        } else if !p.snapshot_id.is_empty() {
             p.snapshot_id.clone()
+        } else {
+            p.round_id.clone().unwrap_or_default()
         }
     });
+    let reconciled = publication.as_ref().map(|p| p.reconciled_counts);
+    let posted_findings = publication.as_ref().map(|p| p.findings_count).unwrap_or(0);
     let verdict_head = publication.as_ref().map(|p| p.head.object.clone());
     Ok(render_status(&ShadowStatusView {
         state,
@@ -372,6 +383,8 @@ fn shadow_status_body(
         verdict_head,
         verdict_digest,
         snapshot_id,
+        reconciled,
+        posted_findings,
         open,
         note: None,
         updated_unix_seconds: now_unix_seconds,
@@ -411,22 +424,46 @@ fn upsert_signal(
     })
 }
 
+/// The role whose bound actor and credential deliver one signal
+/// artifact. The upserted shadow-status comment posts under the review
+/// role's bound actor (#926 — the review App identity), never the
+/// publication actor; append-only lifecycle and resolution comments
+/// keep the publication role. No actor for that role means no vehicle
+/// for this obligation (never a fallback to the other role's actor).
+fn signal_vehicle_role(work: &Work, signal: &ReviewSignal) -> Option<ActorRole> {
+    let role = if is_status_artifact(&signal.artifact) {
+        ActorRole::Review
+    } else {
+        ActorRole::Publication
+    };
+    work.binding.actor_for(role).map(|_| role)
+}
+
+fn vehicle_unavailable_reason(signal: &ReviewSignal) -> &'static str {
+    if is_status_artifact(&signal.artifact) {
+        "no live execution, review actor, or comment_write grant"
+    } else {
+        "no live execution, publication actor, or comment_write grant"
+    }
+}
+
 /// Mint the delivery vehicle — `PostComment` for append-only
-/// artifacts, `UpsertComment` for the status artifact — under the
-/// publication role, head-guarded and carrying the obligation's
-/// marker. Returns the action id, or `None` when the capability
-/// report does not authorize `comment_create` or the binding names no
-/// publication actor — the row stays `pending` vehicle-less and the
-/// service pass re-offers it every pass.
+/// artifacts under the publication role, `UpsertComment` for the
+/// status artifact under the review role — head-guarded and carrying
+/// the obligation's marker. Returns the action id, or `None` when the
+/// capability report does not authorize `comment_write` or the
+/// binding names no actor for the artifact's role — the row stays
+/// `pending` vehicle-less and the service pass re-offers it every
+/// pass.
 fn mint_vehicle(
     tx: &mut dyn TxView,
     work: &Work,
     signal: &ReviewSignal,
     execution: &Execution,
 ) -> Result<Option<String>, StoreError> {
-    if work.binding.actor_for(ActorRole::Publication).is_none() {
+    let Some(role) = signal_vehicle_role(work, signal) else {
         return Ok(None);
-    }
+    };
     let action = if is_status_artifact(&signal.artifact) {
         HostAction::UpsertComment {
             change: signal.change.clone(),
@@ -442,7 +479,7 @@ fn mint_vehicle(
             body: signal.body.clone(),
         }
     };
-    crate::work::record_intent(tx, work, ActorRole::Publication, action, execution)
+    crate::work::record_intent(tx, work, role, action, execution)
 }
 
 /// The newest Execution this Work carries when it can still own a
@@ -598,7 +635,7 @@ pub(crate) fn commit_signal(
                 tx,
                 &signal_id,
                 "vehicle_unavailable",
-                Some("no live execution, publication actor, or comment_create grant".into()),
+                Some(vehicle_unavailable_reason(&signal).into()),
             )?;
         }
     }
@@ -923,8 +960,9 @@ pub(crate) fn note_signal_receipt(
 /// that could carry the re-issue and the obligation strands `pending`
 /// forever. An obligation defers exactly while a vehicle could still
 /// deliver — attempts unspent, the Work's latest Execution live and
-/// write-granted, a publication actor bound, `comment_write` reported
-/// usable.
+/// write-granted, `comment_write` reported usable, and an actor bound
+/// for the signal artifact's role (review for the shadow-status
+/// comment, publication for lifecycle/resolution comments).
 pub(crate) fn settle_blocking_signals(
     tx: &dyn ReadView,
     work: &Work,
@@ -934,7 +972,6 @@ pub(crate) fn settle_blocking_signals(
         .into_iter()
         .max_by_key(|e| e.ordinal)
         .is_some_and(|e| e.state.is_live() && e.allowed_effects.host_write)
-        && work.binding.actor_for(ActorRole::Publication).is_some()
         && crate::work::capability_held(
             tx,
             &work.binding.repository.host,
@@ -947,7 +984,9 @@ pub(crate) fn settle_blocking_signals(
         .pending_signals()?
         .into_iter()
         .filter(|s| {
-            s.work_id == work.id && s.attempts < work.policy.max_review_publication_attempts
+            s.work_id == work.id
+                && s.attempts < work.policy.max_review_publication_attempts
+                && signal_vehicle_role(work, s).is_some()
         })
         .map(|s| s.signal_id)
         .collect())
@@ -1140,7 +1179,7 @@ fn service_one(tx: &mut dyn TxView, signal: &ReviewSignal) -> Result<ServiceOutc
                     tx,
                     &signal.signal_id,
                     "vehicle_unavailable",
-                    Some("no publication actor or comment_create grant".into()),
+                    Some(vehicle_unavailable_reason(signal).into()),
                 )?;
             }
             Ok(ServiceOutcome::Unchanged)

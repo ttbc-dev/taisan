@@ -1724,8 +1724,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
     /// `discussion` — for thread writes and `CommentWrite`), and an
     /// entry is refreshed only when the capability sits in the Work's
     /// required set or is a declared implicit capability
-    /// (`SCOPED_IMPLICIT_CAPABILITIES`: `CommentWrite` for signal/status
-    /// and advisory review comments, plus `ReviewFeedback`,
+    /// (`SCOPED_IMPLICIT_CAPABILITIES`: `CommentWrite` for signal and
+    /// status comments plus advisory review comments, `ReviewFeedback`,
     /// `ThreadReply`, `ThreadResolve`) and every role's probe that
     /// capability uses proved the credential; an implicit capability
     /// with no applicable bound role records `unknown` rather than
@@ -1884,8 +1884,9 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         let capability_probes =
             |capability: &HostCapability| -> Vec<Option<&RepositoryPermissions>> {
                 if matches!(capability, HostCapability::CommentWrite) {
-                    // CommentWrite covers publication-role signal/status
-                    // comments and advisory review comments posted by the
+                    // CommentWrite covers publication-role signal comments,
+                    // the review-role shadow-status comment (#926), and
+                    // advisory review comments posted by the
                     // review/discussion identities: the publication
                     // credential and every bound reviewer credential that
                     // can perform the write must grant it.
@@ -1933,8 +1934,8 @@ impl<C: GitHubApi> GitHubAdapter<C> {
         // The scope's in-scope capability set is the Work's required
         // set plus every implicit capability (`SCOPED_IMPLICIT_CAPABILITIES`:
         // the review-lane effects `ReviewFeedback`, `ThreadReply`,
-        // `ThreadResolve` and the publication-role signal/status
-        // comment vehicle `CommentWrite`): accepted Work bindings never
+        // `ThreadResolve` and the publication-signal/review-status
+        // comment vehicles `CommentWrite`): accepted Work bindings never
         // record these in `required_capabilities`, yet Work-driven
         // effects depend on them, so a scoped pass must re-probe and
         // refresh them instead of carrying a stale
@@ -7142,8 +7143,8 @@ const REVIEW_LANE_CAPABILITIES: [HostCapability; 3] = [
 
 /// Capabilities a Work's frozen `required_capabilities` omits yet
 /// Work-driven effects depend on: every review-lane capability plus
-/// `CommentWrite`, which the publication-role signal/status comment
-/// vehicles require. A scoped capability refresh must re-probe and
+/// `CommentWrite`, which the publication-role signal comments and
+/// review-role shadow-status comment require. A scoped capability refresh must re-probe and
 /// refresh these rows rather than carry a stale Authorized row
 /// verbatim under a downgraded credential.
 const SCOPED_IMPLICIT_CAPABILITIES: [HostCapability; 4] = [

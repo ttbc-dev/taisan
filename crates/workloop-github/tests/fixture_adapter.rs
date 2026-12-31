@@ -2249,6 +2249,47 @@ fn a_sealed_verdicts_obligation_delivers_as_a_pr_review_through_the_fixture_outb
         reviews[0].head, "head-1",
         "the review binds the examined head"
     );
+    // #926: the upserted shadow-status comment posts under the review
+    // App identity with the hermes-aligned body; the lifecycle signal
+    // comment keeps the publication actor.
+    let comments = gh.comment_read(&change());
+    let status = comments
+        .iter()
+        .find(|c| c.body.starts_with("<!-- shadow-status -->"))
+        .expect("the shadow-status comment was posted");
+    assert_eq!(
+        status.author,
+        reviewer().actor.as_str(),
+        "the review App identity authors the shadow-status comment"
+    );
+    assert!(
+        status
+            .body
+            .contains("**✅ No open findings — merge-ready candidate**"),
+        "{}",
+        status.body
+    );
+    assert!(
+        status
+            .body
+            .contains("Reconciled: 0 posted · 0 still-open · 0 verified-fixed · 0 kept-open · 0 already-reported"),
+        "{}",
+        status.body
+    );
+    assert!(
+        !status.body.contains("inconclusive withheld"),
+        "{}",
+        status.body
+    );
+    let lifecycle = comments
+        .iter()
+        .find(|c| c.body.starts_with("review settled on head"))
+        .expect("the settled lifecycle comment was posted");
+    assert_eq!(
+        lifecycle.author,
+        publisher().actor.as_str(),
+        "lifecycle signal comments stay on the publication actor"
+    );
     let signals = store.transact(|tx| tx.signals_for_work(&work_id)).unwrap();
     assert_eq!(signals.len(), 2);
     for signal in &signals {

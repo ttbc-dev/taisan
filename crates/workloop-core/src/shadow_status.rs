@@ -14,8 +14,8 @@
 
 use crate::domain::canonical_json;
 use crate::publication::{
-    PublicationVerdict, escape_marker_json_text, severity_icon, truncate_finding_field,
-    truncate_marker_field_to,
+    PublicationVerdict, ReconciledCounts, escape_marker_json_text, severity_icon,
+    truncate_finding_field, truncate_marker_field_to,
 };
 use crate::text::forges_line_shape;
 
@@ -67,9 +67,17 @@ pub(crate) struct ShadowStatusView {
     pub verdict_head: Option<String>,
     /// Hex digest of the latest committed verdict artifact.
     pub verdict_digest: Option<String>,
-    /// The sealed round id of the displayed verdict (taisan's snapshot
-    /// identity in the footer).
+    /// The displayed verdict's snapshot digest (taisan's
+    /// `snapshot_sha256`, with the legacy `review-snapshot-<sha12>`
+    /// id as a fallback). The footer renders its first 12 characters,
+    /// matching the hermes `snapshot <sha12>` footer.
     pub snapshot_id: Option<String>,
+    /// The recorded reconciliation counts of the displayed verdict.
+    /// `None` when no verdict publication exists yet.
+    pub reconciled: Option<ReconciledCounts>,
+    /// Count of findings the displayed verdict's publication carries
+    /// (`findings_count`), rendered as the hermes `posted` count.
+    pub posted_findings: u32,
     /// The open findings of the latest verdict's sealed round.
     pub open: Vec<ShadowStatusRow>,
     /// Optional bounded note for an inconclusive outcome.
@@ -133,9 +141,10 @@ fn short_code(value: &str) -> String {
     }
 }
 
-/// Render the snapshot footer token: the full sealed round/footer id
-/// (line-shape controls collapsed, backticks replaced so the code span
-/// stays closed), bounded to 200 chars.
+/// Render the snapshot footer token: the first 12 characters of the
+/// snapshot digest (line-shape controls collapsed, backticks replaced
+/// so the code span stays closed), matching the hermes
+/// `snapshot\`<sha12>\`` footer.
 fn snapshot_token(value: &str) -> String {
     let collapsed: String = value
         .chars()
@@ -145,7 +154,7 @@ fn snapshot_token(value: &str) -> String {
         .trim()
         .replace('`', "'")
         .chars()
-        .take(200)
+        .take(12)
         .collect();
     if cleaned.is_empty() {
         "—".to_string()
@@ -307,9 +316,10 @@ pub(crate) fn render_status(view: &ShadowStatusView) -> String {
                 None => "No open findings are recorded at this head.".to_string(),
             };
             (
-                "✅ No open findings".to_string(),
+                "✅ No open findings — merge-ready candidate".to_string(),
                 explanation,
-                "nothing to chase — any later finding appears in a fresh verdict.".to_string(),
+                "nothing to chase — land the PR or keep working; any later finding appears as a fresh thread."
+                    .to_string(),
             )
         }
         ShadowStatusState::Open => {
@@ -342,7 +352,7 @@ pub(crate) fn render_status(view: &ShadowStatusView) -> String {
                 explanation,
                 format!(
                     "a re-review of {head} runs on the next dispatch — new findings (if any) \
-                     appear as fresh verdicts."
+                     appear as fresh threads."
                 ),
             )
         }
@@ -418,6 +428,24 @@ pub(crate) fn render_status(view: &ShadowStatusView) -> String {
             .unwrap_or_else(|| "—".to_string()),
     );
 
+    let reconciled_line = view.reconciled.map(|reconciled| {
+        let mut line = format!(
+            "Reconciled: {} posted · {} still-open · {} verified-fixed · {} kept-open · {} already-reported",
+            view.posted_findings,
+            reconciled.still_open,
+            reconciled.verified_fixed,
+            reconciled.kept_open,
+            reconciled.already_reported,
+        );
+        if reconciled.inconclusive_withheld > 0 {
+            line.push_str(&format!(
+                " · {} inconclusive withheld",
+                reconciled.inconclusive_withheld
+            ));
+        }
+        line
+    });
+
     let mut prefix_lines = vec![
         format!("<!-- {SHADOW_STATUS_MARKER} -->"),
         status_heads_marker(view),
@@ -425,8 +453,6 @@ pub(crate) fn render_status(view: &ShadowStatusView) -> String {
         String::new(),
         format!("**{headline}**"),
         explanation,
-        String::new(),
-        format!("Next: {next}"),
         String::new(),
     ];
     if stale && !view.open.is_empty() {
@@ -448,7 +474,15 @@ pub(crate) fn render_status(view: &ShadowStatusView) -> String {
         view.open.iter().map(render_row).collect()
     };
     let candidate_rows = rows.len().min(if total == 0 { 1 } else { MAX_STATUS_ROWS });
-    let tail = format!("\n\n{footer}");
+    let mut tail_lines = Vec::new();
+    if let Some(line) = reconciled_line {
+        tail_lines.push(line);
+        tail_lines.push(String::new());
+    }
+    tail_lines.push(format!("Next: {next}"));
+    tail_lines.push(String::new());
+    tail_lines.push(footer);
+    let tail = format!("\n\n{}", tail_lines.join("\n"));
     let prefix_len = prefix.chars().count();
     let tail_len = tail.chars().count();
 
@@ -494,6 +528,8 @@ mod tests {
             verdict_head: Some("b".repeat(40)),
             verdict_digest: Some("v".repeat(64)),
             snapshot_id: Some("round-abc".into()),
+            reconciled: None,
+            posted_findings: 0,
             open,
             note: None,
             updated_unix_seconds: 1_700_000_000,
@@ -524,34 +560,44 @@ mod tests {
     #[test]
     fn renders_every_hermes_status_state_with_required_sections() {
         let states = [
-            (ShadowStatusState::Clean, "✅ No open findings", vec![]),
+            (
+                ShadowStatusState::Clean,
+                "✅ No open findings — merge-ready candidate",
+                vec![],
+                "Next: nothing to chase — land the PR or keep working; any later finding appears as a fresh thread.",
+            ),
             (
                 ShadowStatusState::Open,
                 "🔴 1 finding(s) open at this head",
                 vec![row("high", "src/a.rs:10", "boundary bug", Some("thr-1"))],
+                "Next: address the open findings — a follow-up review re-checks them on the next head.",
             ),
             (
                 ShadowStatusState::FixPending,
                 "🟡 Findings addressed — re-review pending",
                 vec![],
+                "Next: a re-review of `bbbbbbbbbbbb` runs on the next dispatch — new findings (if any) appear as fresh threads.",
             ),
             (
                 ShadowStatusState::InProgress,
                 "⏳ Review in progress on this head",
                 vec![],
+                "Next: wait for the in-flight review — its verdict replaces this state.",
             ),
             (
                 ShadowStatusState::Inconclusive,
                 "⚪ Review inconclusive on this head — retry on the next dispatch",
                 vec![],
+                "Next: the outcome retries through its bounded path — inconclusive is a technical failure, not a review judgment, and a fresh verdict replaces this state when a review concludes.",
             ),
             (
                 ShadowStatusState::Stale,
                 "⚪ New head — review not yet dispatched",
                 vec![],
+                "Next: a review of `bbbbbbbbbbbb` starts on the next dispatch.",
             ),
         ];
-        for (state, headline, open) in states {
+        for (state, headline, open, next) in states {
             let body = render_status(&view(state, open));
             assert_eq!(body.lines().next(), Some("<!-- shadow-status -->"));
             assert!(
@@ -559,17 +605,96 @@ mod tests {
                 "{body}"
             );
             assert!(body.contains(&format!("**{headline}**")), "{body}");
-            assert!(body.contains("\nNext: "), "{body}");
+            assert!(body.contains(&format!("\n{next}\n")), "{body}");
             assert!(body.contains("| Severity | Finding | Thread |"), "{body}");
             assert!(body.contains("|---|---|---|"), "{body}");
             assert!(body.contains(
                 "<sub>verdict `vvvvvvvvvvvv` · snapshot `round-abc` · latest evidence head `bbbbbbbbbbbb`</sub>"
             ), "{body}");
+            // The table (and reconciled line, when present) sit before
+            // Next, which precedes the footer — the hermes order.
+            let table = body.find("| Severity | Finding | Thread |").unwrap();
+            let next_at = body.find(next).unwrap();
+            let footer = body.find("<sub>verdict ").unwrap();
+            assert!(table < next_at && next_at < footer, "{body}");
             let markers = status_markers(&body);
             assert_eq!(markers.len(), 1, "{body}");
             assert_eq!(markers[0]["current_head"], "b".repeat(40));
             assert_eq!(markers[0]["verdict_head"], "b".repeat(40));
         }
+    }
+
+    #[test]
+    fn hermes_fixture_renders_matching_clean_status_shape() {
+        // Reference captured from hermes-setup PR #879 (coding-worker
+        // shadow status). The taisan acceptance for #926 omits the
+        // zero `0 inconclusive withheld` suffix, keeps taisan's
+        // seconds-precision timestamp, and renders the 12-char snapshot
+        // digest; everything else matches byte-for-byte.
+        let view = ShadowStatusView {
+            state: ShadowStatusState::Clean,
+            current_head: "17bfaadef837c57ed86ffb5093243c48a45b1db2".into(),
+            verdict_head: Some("17bfaadef837c57ed86ffb5093243c48a45b1db2".into()),
+            verdict_digest: Some("87b5cc14cd42".into()),
+            snapshot_id: Some("e6dfce70848b".into()),
+            reconciled: Some(ReconciledCounts::default()),
+            posted_findings: 0,
+            open: vec![],
+            note: None,
+            updated_unix_seconds: 1_798_167_120,
+        };
+        let rendered = render_status(&view);
+        let fixture =
+            include_str!("../../../fixtures/review-signals/hermes-shadow-status-pr879.md");
+        let expected = fixture
+            .trim_end()
+            .replace("updated 2026-12-25T02:52Z", "updated 2026-12-25T02:52:00Z")
+            .replace(" · 0 inconclusive withheld", "");
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn reconciled_line_emits_for_verdicts_and_withheld_only_when_nonzero() {
+        let mut v = view(ShadowStatusState::Open, vec![]);
+        // No verdict publication: no reconciled line.
+        assert!(!render_status(&v).contains("Reconciled:"));
+        v.reconciled = Some(ReconciledCounts {
+            still_open: 2,
+            regressed: 1,
+            verified_fixed: 3,
+            kept_open: 4,
+            already_reported: 5,
+            inconclusive_withheld: 0,
+        });
+        v.posted_findings = 2;
+        let body = render_status(&v);
+        assert!(
+            body.contains(
+                "Reconciled: 2 posted · 2 still-open · 3 verified-fixed · 4 kept-open · 5 already-reported"
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("inconclusive withheld"), "{body}");
+        let table = body.find("| Severity | Finding | Thread |").unwrap();
+        let reconciled = body.find("Reconciled: ").unwrap();
+        let next = body.find("Next: ").unwrap();
+        let footer = body.find("<sub>verdict ").unwrap();
+        assert!(
+            table < reconciled && reconciled < next && next < footer,
+            "{body}"
+        );
+
+        v.reconciled = Some(ReconciledCounts {
+            inconclusive_withheld: 2,
+            ..ReconciledCounts::default()
+        });
+        let body = render_status(&v);
+        assert!(
+            body.contains(
+                "Reconciled: 2 posted · 0 still-open · 0 verified-fixed · 0 kept-open · 0 already-reported · 2 inconclusive withheld"
+            ),
+            "{body}"
+        );
     }
 
     #[test]
@@ -836,17 +961,18 @@ mod tests {
     }
 
     #[test]
-    fn footer_keeps_the_full_snapshot_id() {
+    fn footer_renders_the_12_char_snapshot_digest() {
         let mut v = view(ShadowStatusState::Clean, vec![]);
-        v.snapshot_id = Some("round-0123456789abcdef0123456789abcdef".into());
+        v.snapshot_id =
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
         let body = render_status(&v);
-        assert!(
-            body.contains("snapshot `round-0123456789abcdef0123456789abcdef`"),
-            "{body}"
-        );
+        assert!(body.contains("snapshot `0123456789ab`"), "{body}");
         v.snapshot_id = Some("round-`x`".into());
         let body = render_status(&v);
         assert!(body.contains("snapshot `round-'x'`"), "{body}");
+        v.snapshot_id = Some("\n".into());
+        let body = render_status(&v);
+        assert!(body.contains("snapshot `—`"), "{body}");
     }
 
     #[test]
