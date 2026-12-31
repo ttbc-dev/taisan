@@ -1299,6 +1299,14 @@ fn overflow_required_check_reset_uses_exact_membership() {
         Some(overflow_signature.as_str())
     );
 
+    // An intervening Pending re-run does not erase the overflowed
+    // failing set from membership reconstruction.
+    post(
+        "check-00",
+        rig.head.clone(),
+        CheckConclusion::Pending,
+        NOW + 105,
+    );
     post(
         "check-00",
         rig.head.clone(),
@@ -1347,5 +1355,85 @@ fn replaying_unknown_bound_evidence_preserves_a_newer_streak() {
     assert_eq!(
         after.equivalent_signature.as_deref(),
         Some("checks:ci:failure")
+    );
+}
+
+#[test]
+fn multi_check_failures_accumulate_across_fix_revisions() {
+    let items = bound_only_set("verification_argv[1]");
+    let mut cfg = stamped_cfg(&items);
+    cfg.lanes = LanePolicy {
+        invariant_check: true,
+        code_review: false,
+    };
+    cfg.policy.equivalent_failure_limit = 2;
+    cfg.required_checks = vec!["ci".into(), "sec".into()];
+    let rig = assess_rig_full("ic-914-multi-revision", ic_argv("[]"), true, &cfg, items);
+    let post = |check_id: &str, head: CommitRevision, conclusion: CheckConclusion, at: i64| {
+        handle_observation(
+            &rig.store,
+            &cfg,
+            &Observation {
+                delivery: None,
+                subject_work_id: Some(rig.work_id.clone()),
+                subject_execution_id: Some(rig.execution_id.clone()),
+                fact: ObservationFact::Check {
+                    change: rig.change.clone(),
+                    head,
+                    check_id: check_id.into(),
+                    producer: cfg.host.actors[0].actor.clone(),
+                    conclusion,
+                },
+                observed_unix_seconds: at,
+            },
+            at,
+        )
+        .unwrap();
+    };
+    post("ci", rig.head.clone(), CheckConclusion::Failure, NOW + 10);
+    post("sec", rig.head.clone(), CheckConclusion::Failure, NOW + 12);
+    let first = usage(&rig);
+    assert_eq!(first.equivalent_failure_streak, 1);
+    assert_eq!(
+        first.equivalent_signature.as_deref(),
+        Some("checks:ci+sec:failure")
+    );
+
+    let fix_head = CommitRevision::new(repo(), "1".repeat(40)).unwrap();
+    handle_observation(
+        &rig.store,
+        &cfg,
+        &Observation {
+            delivery: None,
+            subject_work_id: Some(rig.work_id.clone()),
+            subject_execution_id: Some(rig.execution_id.clone()),
+            fact: ObservationFact::ChangeHead {
+                change: rig.change.clone(),
+                head: fix_head.clone(),
+            },
+            observed_unix_seconds: NOW + 20,
+        },
+        NOW + 20,
+    )
+    .unwrap();
+    post("ci", fix_head.clone(), CheckConclusion::Failure, NOW + 30);
+    let mid = usage(&rig);
+    assert_eq!(
+        mid.equivalent_failure_streak, 2,
+        "the first failing check on the fix revision continues the same set"
+    );
+    assert_eq!(
+        mid.equivalent_signature.as_deref(),
+        Some("checks:ci+sec:failure")
+    );
+    post("sec", fix_head, CheckConclusion::Failure, NOW + 32);
+    let end = usage(&rig);
+    assert_eq!(
+        end.equivalent_failure_streak, 2,
+        "the sibling report of the same unchanged set is a duplicate"
+    );
+    assert_eq!(
+        end.equivalent_signature.as_deref(),
+        Some("checks:ci+sec:failure")
     );
 }

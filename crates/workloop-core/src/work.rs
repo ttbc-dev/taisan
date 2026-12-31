@@ -10490,6 +10490,10 @@ fn required_check_in_stored_signature(
             } = &o.fact
                 && c == change
                 && h == head
+                && matches!(
+                    conclusion,
+                    CheckConclusion::Failure | CheckConclusion::Success
+                )
             {
                 let replace = latest
                     .get(id.as_str())
@@ -11088,11 +11092,10 @@ fn assess_check_failure(
             ..
         } = &o.fact
             && c == change
-            && h == head
             && id == check_id
         {
             let key = (o.observed_unix_seconds, index);
-            if key > current_key {
+            if h == head && key > current_key {
                 return Ok(());
             }
             if prior_latest.is_none_or(|(t, i, _, _)| (t, i) < key) {
@@ -11100,7 +11103,21 @@ fn assess_check_failure(
             }
         }
     }
-    // The latest conclusion per named check on the current head.
+    let earlier_required_failure_on_head = observations[..current].iter().any(|o| {
+        matches!(
+            &o.fact,
+            ObservationFact::Check {
+                change: c,
+                head: h,
+                check_id: id,
+                conclusion: CheckConclusion::Failure,
+                ..
+            } if c == &target.change
+                && h == &target.head
+                && spec.payload.required_checks.iter().any(|required| required == id)
+        )
+    });
+    // The latest decisive conclusion per named check on the current head.
     let mut latest: BTreeMap<&str, (i64, usize, CheckConclusion)> = BTreeMap::new();
     for (index, o) in observations.iter().enumerate() {
         if let ObservationFact::Check {
@@ -11112,6 +11129,10 @@ fn assess_check_failure(
         } = &o.fact
             && change == &target.change
             && head == &target.head
+            && matches!(
+                conclusion,
+                CheckConclusion::Failure | CheckConclusion::Success
+            )
         {
             let replace = latest
                 .get(check_id.as_str())
@@ -11124,14 +11145,29 @@ fn assess_check_failure(
             }
         }
     }
+    let mut usage = tx
+        .work_usage(&work.id)?
+        .unwrap_or_else(|| WorkUsage::new(&work.id));
+    let stored_required_key = usage.equivalent_signature.as_deref().filter(|key| {
+        !is_bound_verification_signature_key(key)
+            && (key.starts_with("checks:") || key.starts_with("checks-json:"))
+    });
     let mut failing: Vec<String> = spec
         .payload
         .required_checks
         .iter()
-        .filter(|check_id| {
-            latest
-                .get(check_id.as_str())
-                .is_some_and(|(_, _, c)| c == &CheckConclusion::Failure)
+        .filter(|required| match latest.get(required.as_str()) {
+            Some((_, _, conclusion)) => conclusion == &CheckConclusion::Failure,
+            None => stored_required_key.is_some_and(|key| {
+                required_check_in_stored_signature(
+                    key,
+                    required,
+                    &spec.payload.required_checks,
+                    &observations,
+                    current,
+                    change,
+                )
+            }),
         })
         .cloned()
         .collect();
@@ -11143,14 +11179,13 @@ fn assess_check_failure(
     let signature = FailureSignature::required_checks(failing.iter().cloned())
         .expect("a non-empty failing set is a valid signature");
     let signature_key = signature.canonical_key();
-    let mut usage = tx
-        .work_usage(&work.id)?
-        .unwrap_or_else(|| WorkUsage::new(&work.id));
     // Only a duplicate re-read of the same unchanged still-failing check
-    // from the same producer is not a new failed validation. A distinct
-    // producer's recurring failure, a check that turned failing again
-    // after a non-failure observation, or a changed failing set counts.
+    // from the same producer is not a new failed validation. The first
+    // failing check report on a new head counts, later reports of the
+    // same unchanged set on that head are duplicates; a distinct
+    // producer or a changed failing set still counts.
     let duplicate_reread = usage.equivalent_signature.as_deref() == Some(signature_key.as_str())
+        && earlier_required_failure_on_head
         && prior_latest.is_some_and(|(_, _, conclusion, prior_producer)| {
             conclusion == &CheckConclusion::Failure && prior_producer == producer
         });
