@@ -34,7 +34,7 @@
 
 The upserted `<!-- shadow-status -->` comment's `HostAction::UpsertComment`
 vehicle is now minted under `ActorRole::Review` instead of
-`ActorRole::Publication` (`signal.rs:433-455,458-482`). The review role's
+`ActorRole::Publication` (`signal.rs:436-470,474-494,512-537`). The review role's
 bound actor authenticates the write through the existing adapter-boundary
 credential gate (`crates/workloop-github/src/adapter.rs:355`, selecting the
 binding by `intent.role`), so in the worker deployment the comment is
@@ -46,17 +46,17 @@ the #902 marker and bounds: clean headline/Next merge-ready wording,
 per-state Next lines, a Reconciled line from the recording publication's
 `reconciled_counts` / `findings_count` with `inconclusive withheld` only
 when nonzero, hermes tail ordering (table, Reconciled, Next, footer), and
-the footer's 12-character snapshot digest (`shadow_status.rs:148-162,298-514`).
+the footer's 12-character snapshot digest (`shadow_status.rs:148-164,298-518`).
 
 ## Invariants checked at the settling code
 
 - **Status writes are bound to the review role actor and credential.**
   `signal_vehicle_role` chooses `ActorRole::Review` only for
-  `status:*` artifacts (`signal.rs:433-440`), `mint_vehicle` refuses to
-  mint when that role has no bound actor (`signal.rs:458-465`, returning
-  `None`, never constructing a publication-role intent), and `record_intent`
+  `status:*` artifacts (`signal.rs:474-494`), `mint_vehicle` refuses to
+  mint when no role actor is deliverable (`signal.rs:512-520`, returning
+  `None`, never constructing a fallback publication intent), and `record_intent`
   writes the role's bound actor and requires `CommentWrite`
-  (`signal.rs:482`). The adapter gate resolves the role's `credential_ref`
+  (`signal.rs:536`). The adapter gate resolves the role's `credential_ref`
   at use time and requires the resolved credential to authenticate as the
   intent's actor (`crates/workloop-github/src/adapter.rs:355-407`). Pinned
   by `contract_review_signals.rs::status_vehicle_uses_review_role_actor_and_lifecycle_keeps_publication`
@@ -67,26 +67,28 @@ the footer's 12-character snapshot digest (`shadow_status.rs:148-162,298-514`).
   actor.** `signal_vehicle_role` returns `None` for status artifacts when
   the binding has no review actor; `mint_vehicle` then returns `None` and
   `service_one` records `vehicle_unavailable` without inserting any
-  `UpsertComment` intent (`signal.rs:1182`). `settle_blocking_signals`
+  `UpsertComment` intent (`signal.rs:1234-1239`). `settle_blocking_signals`
   counts a pending row only while its artifact's own role actor is bound
-  (`signal.rs:989`). A pre-#926 pending/failed status obligation whose
-  frozen binding has no review actor is recognized by its recorded
-  publication-role `UpsertComment` intent or pre-#926
-  `vehicle_unavailable` decision (`signal.rs::legacy_status_obligation`)
+  (`signal.rs:1020-1049`). A pre-#926 pending/failed status obligation whose
+  frozen binding has no review actor is recognized only when a
+  publication-role `UpsertComment` intent is linked to that obligation
+  (`action_id` or its minted/reissued decision reason) or by a
+  pre-#926 `vehicle_unavailable` decision (`signal.rs:436-470`)
   and keeps its original publication-role upsert reissue channel, the
   #903 legacy-migration pattern; a new obligation carries neither
   marker and never falls back. Pinned by
   `contract_review_signals.rs::a_status_vehicle_without_a_review_actor_is_not_minted_or_reissued`
   and
-  `contract_review_signals.rs::a_legacy_status_obligation_without_a_review_actor_reissues_through_publication_upsert`,
+  `contract_review_signals.rs::a_legacy_status_obligation_without_a_review_actor_reissues_through_publication_upsert`
+  (which also pins a fresh post-#926 status obligation on the same
+  legacy Work staying vehicle-less),
   `contract_review_signals.rs::status_pending_signal_holds_terminal_settle_only_when_its_role_actor_is_bound`,
   and `fixture_adapter.rs::publication_actor_shadow_status_comment_is_not_adopted_by_review_actor_upsert`
   (seeded publication-actor marker comment stays untouched beside the new
   review-actor comment).
 - **Marker ownership and upsert behavior are unchanged.** The
   `shadow-status` marker, hidden heads marker escaping, and head guard are
-  untouched (`shadow_status.rs:232-245`; `signal.rs` `status_heads_marker`
-  call). The adapter still finds/patches only a comment whose trailing
+  untouched (`shadow_status.rs:232-254,451`). The adapter still finds/patches only a comment whose trailing
   marker envelope matches and whose author equals `intent.actor`
   (`crates/workloop-github/src/adapter.rs:4666-4670,5878-5882`), so an
   existing publication-actor comment under the same marker is foreign to
@@ -96,25 +98,25 @@ the footer's 12-character snapshot digest (`shadow_status.rs:148-162,298-514`).
   still pin one-comment upsert behavior.
 - **Rendered status fields add no untrusted string surface.** The new
   Reconciled line formats only recorded `u32` counters from the verdict
-  publication (`shadow_status.rs:430-446`), and the footer snapshot token
+  publication (`shadow_status.rs:431-447`), and the footer snapshot token
   is sanitized with the same line-shape collapse/backtick replacement and
-  cut to 12 characters (`shadow_status.rs:148-162`). Finding table fields
+  cut to 12 characters (`shadow_status.rs:148-164`). Finding table fields
   still pass `status_field`/`table_field` with the 200-char and 20-row
-  bounds and the 60000-char body cap (`shadow_status.rs:167-229,298-514`).
+  bounds and the 60000-char body cap (`shadow_status.rs:167-229,298-518`).
   Pinned by `status_fields_are_plain_text_and_markers_are_inert`,
   `table_fields_stay_bounded_after_pipe_escaping_and_use_category_icons`,
   `a_large_open_table_is_bounded_with_an_omission_note`, and
   `hermes_fixture_renders_matching_clean_status_shape`.
 - **Capability grants are not widened.** `CommentWrite` was already
   probed under the publication credential when bound and every bound
-  review/discussion credential (`crates/workloop-github/src/adapter.rs:1885-1905`);
+  review/discussion credential (`crates/workloop-github/src/adapter.rs:1885-1904`);
   the change narrows the status write to the review binding and updates the
   normative wording to match. No new credential provider, env passthrough,
   mount, file path, or wire field is added.
 - **Failure handling remains bounded and advisory.** Because the status
   intent now runs under the review role, a failed status delivery is
   classified as an advisory review side effect
-  (`crates/workloop-core/src/work.rs:10637-10645`): it records the failure
+  (`crates/workloop-core/src/work.rs:9261-9289,10637-10645`): it records the failure
   on the signal row, charges the advisory transport account, and retries
   through the bounded service pass
   (`max_review_publication_attempts`) rather than pausing the publication

@@ -153,9 +153,12 @@ only head/verdict/snapshot fields, not run/work lines).
   the publication actor. A pre-#926 pending/failed status obligation
   whose frozen binding has no review actor is the upgrade exception
   (same shape as #903's legacy verdict channel): it is identified by
-  its recorded publication-role `UpsertComment` intent or pre-#926
-  `vehicle_unavailable` decision and reissues through its original
-  publication-role upsert channel so the upgrade does not strand it.
+  a publication-role `UpsertComment` intent linked to that obligation
+  (`action_id` or the obligation's minted/reissued decision reason) or
+  a pre-#926 `vehicle_unavailable` decision, and reissues through its
+  original publication-role upsert channel so the upgrade does not
+  strand it. A new obligation on the same legacy Work carries neither
+  link and still never falls back.
   The apply path reads
   `find_comment(marker, author = intent.actor)` — the marker is
   public, so the match binds the posting actor: a foreign comment

@@ -28,7 +28,7 @@ use workloop_core::command::*;
 use workloop_core::domain::*;
 use workloop_core::identity::*;
 use workloop_core::observation::*;
-use workloop_core::signal::{SignalStatus, service_review_signals};
+use workloop_core::signal::{SignalDecision, SignalStatus, service_review_signals};
 use workloop_core::store::*;
 use workloop_core::work::{HostTemplate, WorkloopConfig, handle_command, handle_observation};
 use workloop_store::sqlite::SqliteStore;
@@ -1102,6 +1102,15 @@ fn a_legacy_status_obligation_without_a_review_actor_reissues_through_publicatio
                     created_seq,
                 },
             })?;
+            let decision_seq = tx.alloc_seq()?;
+            tx.apply(&Effect::InsertSignalDecision {
+                decision: SignalDecision {
+                    signal_id: status.signal_id.clone(),
+                    seq: decision_seq,
+                    decision: "vehicle_minted".into(),
+                    reason: Some(legacy_action.clone()),
+                },
+            })?;
             let mut row = status.clone();
             row.action_id = Some(legacy_action.clone());
             row.attempts = 1;
@@ -1131,6 +1140,22 @@ fn a_legacy_status_obligation_without_a_review_actor_reissues_through_publicatio
         &intent.action,
         HostAction::UpsertComment { marker, .. } if marker == "shadow-status"
     ));
+
+    // A fresh post-#926 status obligation on the same legacy Work never
+    // reuses the old publication-role intent: it has no linked legacy
+    // action or pre-#926 decision, so it stays vehicle-less.
+    seal_review(&store, &work, "head-2", &[]);
+    let head2_status = settled_status_for(&signals(&store, &work), &rev("head-2")).clone();
+    assert_eq!(head2_status.state, SignalStatus::Pending);
+    assert!(
+        head2_status.action_id.is_none(),
+        "a new obligation on a legacy Work must not fall back to the old publication actor"
+    );
+    let report = service(&store, Some(&work));
+    assert_eq!(report.reissued, 0, "{report:?}");
+    let rows = signals(&store, &work);
+    let head2_status = settled_status_for(&rows, &rev("head-2"));
+    assert!(head2_status.action_id.is_none());
 }
 
 #[test]

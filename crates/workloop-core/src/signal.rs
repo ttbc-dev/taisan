@@ -437,17 +437,18 @@ fn legacy_status_obligation(tx: &dyn ReadView, signal: &ReviewSignal) -> Result<
     if !is_status_artifact(&signal.artifact) {
         return Ok(false);
     }
-    if tx
-        .signal_decisions(&signal.signal_id)?
-        .iter()
-        .any(|decision| {
-            decision.reason.as_deref().is_some_and(|reason| {
-                reason.contains("publication actor") || reason.contains("comment_create")
-            })
+    let decisions = tx.signal_decisions(&signal.signal_id)?;
+    if decisions.iter().any(|decision| {
+        decision.reason.as_deref().is_some_and(|reason| {
+            reason.contains("publication actor") || reason.contains("comment_create")
         })
-    {
+    }) {
         return Ok(true);
     }
+    let linked_reasons: std::collections::BTreeSet<&str> = decisions
+        .iter()
+        .filter_map(|decision| decision.reason.as_deref())
+        .collect();
     Ok(tx.action_intents()?.iter().any(|intent| {
         intent.work_id == signal.work_id
             && intent.role == ActorRole::Publication
@@ -456,6 +457,8 @@ fn legacy_status_obligation(tx: &dyn ReadView, signal: &ReviewSignal) -> Result<
                 HostAction::UpsertComment { change, marker, .. }
                     if marker == &signal.marker && change == &signal.change
             )
+            && (signal.action_id.as_deref() == Some(intent.action_id.as_str())
+                || linked_reasons.contains(intent.action_id.as_str()))
     }))
 }
 
