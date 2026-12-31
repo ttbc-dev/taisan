@@ -60,9 +60,22 @@ classification, verification pending-start replay, and normative docs).
   authorization deadline and does not extend it; a spent/unproven start
   reconciles stop and fences while holding its slot fail-closed.
 
+## Findings and dispositions
+
+- **Finding (shadow review on `c2f6021b`, security, blocker):** the
+  pending verification-start replay left `start_admission_refused` true
+  across the resend, so a faulted or crash-interrupted resend could have
+  spawned a live writer that the coordinator classified as never-started
+  and did not count against the endpoint pool. **Disposition: fixed in
+  the same change.** The replay now clears and persists the flag before
+  the wire send (fail-closed on a fault or crash), the verified
+  saturation arm persists the flag explicitly before the wait bookkeeping,
+  and `a_faulted_pending_start_resend_holds_the_slot_fail_closed`
+  regresses the faulted-resend shape.
+
 ## Verdict
 
-No findings. The change widens endpoint concurrency only through an
+The change widens endpoint concurrency only through an
 explicit validated operator bound, preserves the trust boundary and
 fail-closed capacity accounting, and adds regression coverage for the
 scope-distinction, pending-replay, slot-wait, and overlapping-isolation

@@ -3234,6 +3234,41 @@ fn a_pending_start_replays_verbatim() {
     assert_eq!(starts[3].operation_id, starts[0].operation_id);
 }
 
+/// A pending start resend that faults after a verified saturation
+/// answer may still have reached the endpoint's admission (a lost
+/// answer can mask a spawn), so the transient `start_admission_refused`
+/// flag clears durably before the wire send: the run fails closed as a
+/// possibly-live start holding its slot, never classified as a
+/// verified never-started backpressure wait (#696 review).
+#[test]
+fn a_faulted_pending_start_resend_holds_the_slot_fail_closed() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("pending-start-fault", argv_set.clone(), vec![]);
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared(), refused_slot_saturation()]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["start_admission_refused"], json!(true));
+
+    // The next pass replays the sealed start bytes; the wire faults.
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(run.phase, "prepared", "{run:?}");
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["start_admission_refused"],
+        json!(false),
+        "the transient flag clears before the resend so a fault fails closed: {detail}"
+    );
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "a faulted resend may have spawned — the run holds its slot fail-closed"
+    );
+}
+
 /// #738 (review): the staging bound is the leg spend itself — an
 /// endpoint that keeps answering `pending` with a rewound
 /// `next_offset` can never hold `bound` past the priced transfer

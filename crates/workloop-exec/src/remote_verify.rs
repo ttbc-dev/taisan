@@ -2698,6 +2698,19 @@ fn drive_run(
                     .as_deref()
                     .and_then(|b| ExecutorCommandV1::parse(b.as_bytes()).ok());
                 let receipt = if let Some(command) = pending {
+                    // A replay that faults may still have reached the
+                    // endpoint's admission (a lost answer can mask a
+                    // spawn), so the prior transient saturation flag
+                    // is cleared and persisted *before* the wire send —
+                    // a fault or crash-interrupted resend leaves the
+                    // run fail-closed as a possibly-live start that
+                    // holds its slot until a bound stop proof lands,
+                    // never classified as a verified never-started
+                    // backpressure wait.
+                    if detail.start_admission_refused {
+                        detail.start_admission_refused = false;
+                        persist_run(store, run, &detail)?;
+                    }
                     match transport.issue_recorded(&command) {
                         Ok(receipt) => receipt,
                         Err(_) => return Ok(()),
@@ -2837,6 +2850,13 @@ fn drive_run(
                     // bound's verdict and stays terminal.
                     "refused" if crate::remote_reconcile::receipt_is_slot_saturation(&receipt) => {
                         detail.start_admission_refused = true;
+                        // Persist the verified saturation flag before
+                        // the wait bookkeeping — `record_slot_wait`
+                        // rewrites the row only when the wait reason or
+                        // position changed, and the flag must never be
+                        // dropped from the durable row on a repeat
+                        // saturated pass.
+                        persist_run(store, run, &detail)?;
                         let position = Some(
                             queue_ahead(store, run, &detail)?
                                 .map(|(_, position)| position)
