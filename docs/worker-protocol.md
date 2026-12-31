@@ -286,7 +286,10 @@ untrusted runtime launder tracked repository content into the
 debris class — by staging the overwrite, or by committing it — so
 an overwrite with manifest-shaped bytes stays in the produced commit
 as the runtime's own `M`, and an honest `git rm` rides the delta as
-`D` either way. The coordinator holds the same line on
+`D` either way. Only remote custody has a debris class: an
+uncontained local launch commits no manifest, so a tracked slot
+there is repository content, never superseded evidence. The
+coordinator holds the same line on
 the collection side: when the channel carries the member, a produced
 commit that still holds any entry at the slot — manifest-shaped or
 repository content, file or not — is refused `Unfulfillable`, so a

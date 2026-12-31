@@ -339,6 +339,68 @@ fn contract_worker_local_manifest_write_gates_on_the_declared_file_slot() {
         "tracked content at the declared --file slot is never rewritten"
     );
 
+    // A leading `./` names the same tracked slot; the gate must
+    // compare normalized paths, not the raw spelling.
+    let args_dot = [
+        "clean-exit",
+        "run",
+        "--file",
+        "./notes.json",
+        "--request",
+        request_path.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    let leader_dot = spawn(&contract_bin(), &args_dot, &ws);
+    wait_for(
+        || matches!(port.inspect(&leader_dot), ProcessEvidence::Stopped { .. }),
+        "exit",
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.json")).unwrap(),
+        "repository content\n",
+        "a `./` spelling still names the tracked slot"
+    );
+
+    // A locally tracked blob that merely parses as a manifest is
+    // repository content, not superseded remote debris: an
+    // uncontained local launch commits no manifest.
+    let ws3 = tmp_root("localfile-local-manifest");
+    std::fs::write(
+        ws3.join("request.json"),
+        r#"{"request_id":"r","invocation_id":"i"}"#,
+    )
+    .unwrap();
+    init(
+        &ws3,
+        &[(
+            "notes.json",
+            "{\"format_version\":\"taisan.worker.artifact/1\"}",
+        )],
+    );
+    let out3 = ws3.join("out");
+    let request_path3 = ws3.join("request.json");
+    let args3 = [
+        "clean-exit",
+        "run",
+        "--file",
+        "notes.json",
+        "--request",
+        request_path3.to_str().unwrap(),
+        "--out",
+        out3.to_str().unwrap(),
+    ];
+    let leader3 = spawn(&contract_bin(), &args3, &ws3);
+    wait_for(
+        || matches!(port.inspect(&leader3), ProcessEvidence::Stopped { .. }),
+        "exit",
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws3.join("notes.json")).unwrap(),
+        "{\"format_version\":\"taisan.worker.artifact/1\"}",
+        "a local launch never classifies a tracked slot as manifest debris"
+    );
+
     let ws2 = tmp_root("localfile-other");
     std::fs::write(
         ws2.join("request.json"),

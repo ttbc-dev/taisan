@@ -47,11 +47,26 @@ fn workspace() -> PathBuf {
 /// root.
 fn declared_file(arg: Option<String>) -> Result<String, ()> {
     let name = arg.unwrap_or_else(|| "artifact.json".to_string());
-    let ok = !Path::new(&name).is_absolute()
-        && Path::new(&name)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-    if ok { Ok(name) } else { Err(()) }
+    let path = Path::new(&name);
+    if path.is_absolute() {
+        return Err(());
+    }
+    // Normalize `.` components away so the declared path compares
+    // verbatim against git's normalized tree paths (e.g. `./notes.json`
+    // names the same tracked slot as `notes.json`).
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            _ => return Err(()),
+        }
+    }
+    let normalized = normalized.to_str().ok_or(())?.to_string();
+    if normalized.is_empty() {
+        return Err(());
+    }
+    Ok(normalized)
 }
 
 /// Resolve `name` under `ws`, verifying every existing component —
@@ -833,11 +848,18 @@ enum SlotCustody {
 }
 
 /// Classify the slot from the HEAD tree as it stands now. Called
-/// before the worker touches the workspace.
+/// before the worker touches the workspace. Only remote custody may
+/// treat a committed manifest-shaped entry as superseded debris — a
+/// local launch commits no manifest, so a tracked slot there is
+/// always repository content.
 fn slot_custody_at_head(ws: &Path, name: &str) -> SlotCustody {
+    slot_custody_classify(ws, name, remote_invocation())
+}
+
+fn slot_custody_classify(ws: &Path, name: &str, remote: bool) -> SlotCustody {
     if !head_tracks(ws, name) {
         SlotCustody::Absent
-    } else if head_manifest_shaped(ws, name) {
+    } else if remote && head_manifest_shaped(ws, name) {
         SlotCustody::Debris
     } else {
         SlotCustody::Content

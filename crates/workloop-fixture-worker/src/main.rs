@@ -765,11 +765,18 @@ enum SlotCustody {
 }
 
 /// Classify the slot from the HEAD tree as it stands now. Called
-/// before the fixture touches the workspace.
+/// before the fixture touches the workspace. Only remote custody may
+/// treat a committed manifest-shaped entry as superseded debris — a
+/// local launch commits no manifest, so a tracked slot there is
+/// always repository content.
 fn slot_custody_at_head(ws: &Path, name: &str) -> SlotCustody {
+    slot_custody_classify(ws, name, remote_invocation())
+}
+
+fn slot_custody_classify(ws: &Path, name: &str, remote: bool) -> SlotCustody {
     if !head_tracks(ws, name) {
         SlotCustody::Absent
-    } else if head_manifest_shaped(ws, name) {
+    } else if remote && head_manifest_shaped(ws, name) {
         SlotCustody::Debris
     } else {
         SlotCustody::Content
@@ -1175,8 +1182,15 @@ mod tests {
         ));
         git(&["add", "artifact.json"]);
         git(&["commit", "-m", "runtime commits the overwrite"]);
+        // A manifest-shaped committed blob is superseded debris only
+        // under remote custody; an uncontained local launch commits no
+        // manifest, so the tracked slot stays repository content.
         assert!(matches!(
             slot_custody_at_head(&dir, "artifact.json"),
+            SlotCustody::Content
+        ));
+        assert!(matches!(
+            slot_custody_classify(&dir, "artifact.json", true),
             SlotCustody::Debris
         ));
         std::fs::remove_dir_all(&dir).unwrap();
