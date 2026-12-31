@@ -3244,6 +3244,47 @@ fn a_resumed_run_probes_under_its_sealed_bound() {
     );
 }
 
+/// A start refusal that cannot prove the start never ran — here a
+/// foreign-scope `limit_exceeded` — is possibly-live under contract
+/// §4.1: the verify drive never terminal-refuses and releases the slot
+/// on it, instead transitioning to observation-driven reconciliation
+/// while holding the slot fail-closed until a bound stop proof lands.
+#[test]
+fn a_foreign_scope_start_refusal_holds_the_slot_fail_closed() {
+    let argv_set = vec![vec!["cargo".to_string(), "test".to_string()]];
+    let fixture = fixture("foreign-scope-start", argv_set.clone(), vec![]);
+    let foreign = json!({
+        "status": "refused",
+        "reason": "limit_exceeded",
+        "limit_scope": "verify_task_bytes"
+    });
+    let (driver, _factory) = ScriptedFactory::up(vec![prepared(), foreign]);
+    let remote = drive_with(&fixture, driver);
+    drive_at(&fixture, &remote, NOW);
+
+    let run = runs(&fixture).pop().expect("a run row exists");
+    assert_eq!(
+        run.phase, "started",
+        "an ambiguous start refusal reconciles by observation, never terminal-refuses: {run:?}"
+    );
+    assert!(
+        workloop_core::capacity::run_holds_execution_slot(&run),
+        "the possibly-live run holds its endpoint slot fail-closed: {run:?}"
+    );
+    let detail: Value = serde_json::from_str(run.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        detail["wait_reason"], "start_outcome_unproven",
+        "the run records the unproven-start wait class: {detail}"
+    );
+    let result = result_for(&fixture, "verification_argv[0]");
+    assert!(
+        result
+            .as_ref()
+            .is_none_or(|r| r.result != VerificationOutcome::Fail),
+        "no terminal refusal evidence lands over a possibly-live writer: {result:?}"
+    );
+}
+
 /// A pending start attempt resends byte-for-byte — the same operation
 /// id and command digest every pass — so the endpoint replays
 /// admission on the one recorded operation instead of accumulating an

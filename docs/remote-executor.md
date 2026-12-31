@@ -294,6 +294,11 @@ waits, and the pass deadline bounds the wait for the slot. Only the
 execution-slot scope (`limit_scope: "execution_slots"`, or the
 absent member from a pre-#696 endpoint) is transient; any other
 `limit_exceeded` scope is a durable verdict that replays verbatim.
+A verification start refusal that cannot prove the start never ran
+— a foreign-scope `limit_exceeded`, `conflicting_replay`, or an
+ambiguous identity refusal — is never terminal: the run moves to
+observation-driven reconciliation and holds its slot fail-closed
+until a bound stop proof lands or the deadline fence applies.
 
 ### 2.2 Two independent pluggability axes
 

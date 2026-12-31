@@ -2893,7 +2893,7 @@ fn drive_run(
                         persist_run(store, run, &detail)?;
                         continue;
                     }
-                    "known_not_started" | "refused" => {
+                    "known_not_started" => {
                         return terminal_refused(
                             store,
                             remote,
@@ -2904,6 +2904,39 @@ fn drive_run(
                             &receipt_reason(Some(&receipt)),
                             now_unix_seconds,
                         );
+                    }
+                    // Only a refusal that proves the start never ran
+                    // (`refusal_proves_never_started`) can terminal-
+                    // refuse and release the slot. A durable refusal
+                    // that cannot prove it — a foreign-scope
+                    // `limit_exceeded`, `conflicting_replay`, or an
+                    // ambiguous identity refusal — is possibly-live
+                    // (contract §4.1): fail closed exactly like an
+                    // `unknown` answer, holding the slot through
+                    // observation-driven reconciliation until a bound
+                    // stop proof lands or the deadline fence applies.
+                    "refused"
+                        if workloop_core::capacity::receipt_proves_never_started(&receipt) =>
+                    {
+                        return terminal_refused(
+                            store,
+                            remote,
+                            run,
+                            &mut detail,
+                            subject,
+                            spec,
+                            &receipt_reason(Some(&receipt)),
+                            now_unix_seconds,
+                        );
+                    }
+                    "refused" => {
+                        detail.start_outcome_unproven = true;
+                        detail.start_admission_refused = false;
+                        detail.wait_reason = Some("start_outcome_unproven".into());
+                        detail.queue_position = None;
+                        run.phase = "started".into();
+                        persist_run(store, run, &detail)?;
+                        continue;
                     }
                     _ => return Ok(()),
                 }

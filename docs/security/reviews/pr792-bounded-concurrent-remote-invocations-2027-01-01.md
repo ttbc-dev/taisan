@@ -91,6 +91,17 @@ classification, verification pending-start replay, and normative docs).
   **Disposition: fixed in the same change** — the table row now states the
   fail-closed occupancy and the fence behavior.
 
+- **Finding (shadow review on `8b10ba16`, security, blocker):** the
+  verification drive terminal-refused (and released its slot on) any
+  start-leg `refused` receipt, including a foreign-scope `limit_exceeded`
+  that cannot prove the start never ran and that contract §4.1 classifies
+  as possibly-live. **Disposition: fixed in the same change.** Only a
+  refusal proving never-started (`known_not_started` or a definitive
+  refusal reason) terminal-refuses; every ambiguous durable refusal moves
+  the run to observation-driven reconciliation and holds its slot
+  fail-closed until a bound stop proof or fence. Covered by
+  `a_foreign_scope_start_refusal_holds_the_slot_fail_closed`.
+
 ## Verdict
 
 The change widens endpoint concurrency only through an
